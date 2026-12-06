@@ -29,9 +29,9 @@ stays out of the assembled context. No model calls or file reads occur.
 
 See [scoped-context semantics](docs/context.md) and
 [the example source](examples/context.py) for the API, provenance, bounds and
-explicit failure behavior. The package has no runtime dependencies. A plainA
-dependency and actual provider-pair qualification are pending; this slice does
-not claim a working harness or canvas.
+explicit failure behavior. The package has no runtime dependencies or plainA
+integration. Graph execution, persistence, model connections and presentation
+are not implemented.
 
 ## Verify and build
 
@@ -42,10 +42,18 @@ Using the same environment:
 .venv/Scripts/python -m pip wheel --no-index --no-build-isolation --no-deps --wheel-dir dist .
 ```
 
-The package tests build a local wheel and install it into a fresh environment,
-then check behavior and the example outside the source import path. These checks
-are offline after installing the pinned build/test tools. They establish pure
-operations and packaging, not plainA compatibility or model conformance.
+The package tests build source and wheel archives, check their contents and
+install the wheel into a fresh environment. They run the context example outside
+the source import path. These checks are offline after installing the pinned
+build/test tools.
+
+The wheel includes Python modules under `src/plaino`, JSON definitions under
+`src/plaino/graphs`, and HTML/CSS/JavaScript assets under `src/plaino/web` when
+present. The source archive also includes Python examples, Markdown guides in
+`docs`, tests, root license/notice files and `.gitignore` build metadata. Hidden
+data, private/conversation directories, caches and unrelated file types are
+excluded. Keep private data out of product source files; packaging filters do not
+redact their contents.
 
 Developer guidance: [architecture](docs/architecture.md),
 [project instructions](AGENTS.md), and [philosophy](docs/engineering/philosophy.md).

@@ -63,17 +63,8 @@ the [README](../README.md). It leaves a rejected cloud-database brainstorm among
 the originals, uses a current offline instruction, selects only an old UTF-8 label
 passage, and assembles an independent arithmetic question separately.
 
-## plainA boundary
+## Integration limits
 
-The operations are ordinary Python functions ready for composition around a
-public provider boundary. There is no copied runtime, private store or sibling
-checkout import. This foundation currently has no runtime dependency on plainA.
-No installed plainA revision or compatible provider pair has been qualified.
-
-When the actual plainA artifact and consumed public operations are available,
-declare the supported dependency, install the intended local wheel with
-`--no-index --no-deps`, record its version/hash and source revision, and run real
-consumer/provider contract checks against the exact pair. Do not install a package
-named `plaina` from an index as a substitute. A version constraint alone does not
-identify the intended artifact. Graph execution, persisted context, progression,
-model protocols and presentation remain separate implementation work.
+These operations are ordinary Python functions with no runtime dependencies or
+plainA integration. They return context values to the caller; graph execution,
+persisted context, model/tool progression and presentation are not implemented.
