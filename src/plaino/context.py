@@ -1,0 +1,127 @@
+"""Explicit passage selection and bounded, provider-independent context assembly."""
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Literal
+
+_Kind = Literal["instruction", "evidence", "message"]
+
+
+def _bound(name: str, value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class Source:
+    """Caller-supplied identity of an original revision, including its origin role."""
+
+    scope: str
+    key: str
+    revision: str
+    role: str
+
+    def __post_init__(self) -> None:
+        for name in ("scope", "key", "revision", "role"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a nonempty string")
+
+
+@dataclass(frozen=True, slots=True)
+class Record:
+    """Original evidence supplied by the caller; never read from a path implicitly."""
+
+    source: Source
+    text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Source):
+            raise TypeError("record source must be a Source")
+        if not isinstance(self.text, str):
+            raise TypeError("record text must be a string")
+
+
+@dataclass(frozen=True, slots=True)
+class Passage:
+    """Selected text with half-open Python character offsets in its original source."""
+
+    source: Source
+    start: int
+    end: int
+    text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Source):
+            raise TypeError("passage source must be a Source")
+        _bound("start", self.start)
+        _bound("end", self.end)
+        if self.end < self.start:
+            raise ValueError("end must be at least start")
+        if not isinstance(self.text, str):
+            raise TypeError("passage text must be a string")
+        if len(self.text) != self.end - self.start:
+            raise ValueError("passage text length must match its offsets")
+
+
+@dataclass(frozen=True, slots=True)
+class ContextItem:
+    """One derived context item; kind does not map to a provider message role."""
+
+    kind: _Kind
+    passage: Passage
+
+
+def select(record: Record, *, start: int, end: int) -> Passage:
+    """Copy exactly the requested passage, without clamping invalid offsets."""
+    if not isinstance(record, Record):
+        raise TypeError("selection requires a Record")
+    _bound("start", start)
+    _bound("end", end)
+    if not start <= end <= len(record.text):
+        raise ValueError("selection must satisfy 0 <= start <= end <= text length")
+    return Passage(record.source, start, end, record.text[start:end])
+
+
+def assemble(
+    scope: str,
+    *,
+    instructions: Iterable[Passage] = (),
+    selected: Iterable[Passage] = (),
+    messages: Iterable[Passage] = (),
+    max_items: int,
+    max_bytes: int,
+) -> tuple[ContextItem, ...]:
+    """Assemble current instructions, selected evidence, then local messages.
+
+    Order within each input is preserved. Only explicitly selected evidence can
+    cross scopes. Every supplied passage is required: excess size raises instead
+    of dropping or truncating content. Limits count items and UTF-8 text bytes,
+    excluding metadata and any later provider framing.
+    """
+    if not isinstance(scope, str) or not scope.strip():
+        raise ValueError("scope must be a nonempty string")
+    _bound("max_items", max_items)
+    _bound("max_bytes", max_bytes)
+    items: list[ContextItem] = []
+    text_bytes = 0
+    groups: tuple[tuple[_Kind, Iterable[Passage]], ...] = (
+        ("instruction", instructions), ("evidence", selected), ("message", messages),
+    )
+    for kind, passages in groups:
+        for passage in passages:
+            if len(items) >= max_items:
+                raise ValueError("context exceeds max_items; select fewer passages")
+            if not isinstance(passage, Passage):
+                raise TypeError("context inputs must contain Passage values")
+            if kind != "evidence" and passage.source.scope != scope:
+                raise ValueError(f"{kind} scope must match the context scope")
+            # Reject obvious overflow before allocating a UTF-8 encoding.
+            remaining = max_bytes - text_bytes
+            if len(passage.text) > remaining:
+                raise ValueError("context exceeds max_bytes; select less text")
+            text_bytes += len(passage.text.encode("utf-8"))
+            if text_bytes > max_bytes:
+                raise ValueError("context exceeds max_bytes; select less text")
+            items.append(ContextItem(kind, passage))
+    return tuple(items)
