@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling==1.32.4"]
+build-backend = "hatchling.build"
+
+[project]
+name = "plaino"
+version = "0.1.0"
+description = "Pure scoped-context operations for the plainO conversational harness"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest==9.1.1"]
+
+[tool.hatch.build]
+ignore-vcs = true
+include = [
+    "/src/plaino/**/*.py",
+    "/src/plaino/graphs/*.json",
+    "/src/plaino/web/*.html",
+    "/src/plaino/web/*.css",
+    "/src/plaino/web/*.js",
+]
+exclude = [
+    "**/.*",
+    "**/__pycache__",
+    "**/*.py[cod]",
+    "**/private",
+    "**/conversations",
+    "**/credentials.json",
+    "**/secrets.json",
+]
+
+[tool.hatch.build.targets.wheel]
+sources = ["src"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/pyproject.toml", "/README.md",
+    "/src/plaino/**/*.py", "/src/plaino/graphs/*.json",
+    "/src/plaino/web/*.html", "/src/plaino/web/*.css", "/src/plaino/web/*.js",
+    "/tests/**/*.py", "/tests/**/*.js", "/tests/**/*.mjs",
+    "/examples/**/*.py", "/docs/*.md",
+    "/LICEN[CS]E*", "/NOTICE*", "/COPYING*", "/AUTHORS*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
