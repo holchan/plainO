@@ -5,23 +5,32 @@ readable messages, raw serialized text, or defensive AsciiDoc text. Each output
 occurrence maps back to its original reference, including origin, source, turn
 and source-local sequence when supplied. The caller retains the originals.
 
-Status: standalone Python leaf with behavior tests. Node/composition registration,
-package installation, provider adapters and whole-app wiring remain with their
-owners. This module defines a small view input, not a graph, provider, result or
-history protocol. It has no runtime dependencies outside the Python standard
-library and performs no I/O, tool execution, context insertion or persistence.
+The formatter is available in the installable `plaino` Python package and works
+standalone. Node/composition registration, graph execution, provider adapters and
+rich browser rendering are not implemented. This module defines a small view
+input, not a graph, provider, result or history protocol. It has no runtime
+dependencies outside the Python standard library and performs no I/O, tool
+execution, context insertion or persistence.
 
-## Example
+## Install and try
 
-From the repository root in PowerShell, expose the source directory for this
-session (the bootstrap repository does not yet define an installable package):
+Requires Python 3.11 or newer. From the repository root in PowerShell, create an
+environment, install the pinned build/test tools, then build and install a wheel:
 
 ```powershell
-$env:PYTHONPATH = (Resolve-Path src).Path
-python
+python -m venv .venv
+.venv/Scripts/python -m pip install hatchling==1.32.4 pytest==9.1.1
+.venv/Scripts/python -m pip wheel --no-index --no-build-isolation --no-deps --wheel-dir dist .
+.venv/Scripts/python -m pip install --no-index --no-deps dist/plaino-0.1.0-py3-none-any.whl
+.venv/Scripts/python -I
 ```
 
-Then format a supplied tool observation:
+On POSIX systems use `.venv/bin/python` in place of `.venv/Scripts/python`.
+The installed formatter needs neither a source-path override nor a plainA
+installation. `-I` starts Python without adding the working directory to its
+import path. Import the formatter from `plaino.formatting` as shown below.
+
+In that Python session, format a supplied tool observation:
 
 ```python
 from plaino.formatting import FormatEvent, SourceRef, format_events
@@ -40,6 +49,10 @@ print(readable.text)
 # Found 2 reports.
 assert readable.mappings[0].reference == event.reference
 raw = format_events([event], view="raw")
+print(raw.text)
+# Raw JSON (unvalidated) / Tool observation:
+# {"count":2}
+assert raw.mappings[0].reference == event.reference
 ```
 
 `raw.text` contains a `Raw JSON (unvalidated) / Tool observation:` label followed
@@ -135,12 +148,12 @@ retry explicitly. No arbitrary payload is included in these validation errors.
 Sanitization is not secret redaction: the caller owns authorization, sensitivity
 and omission policy, including access to original references.
 
-## Verification and source boundary
+## Verification
 
-From the repository root, with Python and pytest available:
+From the repository root, using the installed environment above:
 
 ```powershell
-python -m pytest tests/test_formatting.py -q
+.venv/Scripts/python -m pytest tests/test_formatting.py tests/test_context.py tests/test_package.py -q
 ```
 
 Tests use independent expected text and spans, interleaved sources/turns, repeated
@@ -149,11 +162,7 @@ iterator failure, explicit truncation and bounded stream consumption. These are
 local callable tests; they establish neither actual provider pairing nor rich
 browser rendering.
 
-The implementation follows the scoped formatter requirement and the repository's
-[architecture](architecture.md) and [code guidance](engineering/code-standards.md)
-on role/provenance separation, honest unsupported behavior and resource bounds.
-The bootstrap checkout contains no formatter or accepted prototype code to reuse.
-Original Engineering dialogue/research and prototype findings were not exposed
-through registration tools in this implementation session; no donor-runtime or
-source-conformance claim is made. The tracked guidance provenance is recorded in
-[guidance-origin.json](engineering/guidance-origin.json).
+Package checks build wheel and source archives, verify their contents and install
+the wheel into a fresh environment. Formatting checks exercise the standalone
+callable. Supplying events, retaining originals and displaying the returned text
+remain the caller's responsibilities.
