@@ -1,0 +1,255 @@
+"""Explicit synchronous function dispatch with caller-owned observations."""
+
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass
+import inspect
+import json
+import math
+import re
+from threading import Lock
+from typing import Any
+
+
+def _json_value(value: Any) -> None:
+    """Reject Python coercions as well as values outside the JSON data model."""
+    if value is None or type(value) in (bool, int, str):
+        return
+    if type(value) is float and math.isfinite(value):
+        return
+    if type(value) is list:
+        for item in value:
+            _json_value(item)
+        return
+    if type(value) is dict and all(type(key) is str for key in value):
+        for item in value.values():
+            _json_value(item)
+        return
+    raise ValueError("value must contain only finite JSON data")
+
+
+def _encode(value: Any) -> str:
+    _json_value(value)
+    return json.dumps(value, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
+
+
+def _pairs(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+_TYPES = {
+    "object": lambda value: type(value) is dict,
+    "array": lambda value: type(value) is list,
+    "string": lambda value: type(value) is str,
+    "integer": lambda value: type(value) is int,
+    "number": lambda value: type(value) in (int, float),
+    "boolean": lambda value: type(value) is bool,
+    "null": lambda value: value is None,
+}
+
+
+def _schema(schema: dict) -> None:
+    if type(schema) is not dict:
+        raise ValueError("each parameter schema must be an object")
+    kind = schema.get("type")
+    if not isinstance(kind, str) or kind not in _TYPES:
+        raise ValueError("each parameter schema needs one supported type")
+    allowed = {"type", "description", "enum"}
+    if kind == "object":
+        allowed |= {"properties", "required", "additionalProperties"}
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if type(properties) is not dict or any(not key for key in properties):
+            raise ValueError("properties must map nonempty names to schemas")
+        if (type(required) is not list or any(type(key) is not str for key in required)
+                or len(required) != len(set(required)) or not set(required) <= properties.keys()):
+            raise ValueError("required must contain distinct declared property names")
+        if type(schema.get("additionalProperties", True)) is not bool:
+            raise ValueError("additionalProperties must be a boolean")
+        for child in properties.values():
+            _schema(child)
+    if kind == "array":
+        allowed.add("items")
+        if "items" not in schema:
+            raise ValueError("array schemas require items")
+        _schema(schema["items"])
+    if set(schema) - allowed:
+        raise ValueError("unsupported parameter schema keyword")
+    if "description" in schema and type(schema["description"]) is not str:
+        raise ValueError("schema description must be a string")
+    if "enum" in schema:
+        if type(schema["enum"]) is not list or not schema["enum"]:
+            raise ValueError("enum must be a nonempty array")
+        for value in schema["enum"]:
+            _arguments(value, {key: val for key, val in schema.items() if key != "enum"})
+
+
+def _arguments(value: Any, schema: dict) -> None:
+    if not _TYPES[schema["type"]](value):
+        raise ValueError("argument type does not match parameter schema")
+    if "enum" in schema and not any(
+        _equal(value, option) for option in schema["enum"]
+    ):
+        raise ValueError("argument is outside the allowed enum")
+    if schema["type"] == "object":
+        properties = schema.get("properties", {})
+        if not set(schema.get("required", [])) <= value.keys():
+            raise ValueError("required argument is missing")
+        if not schema.get("additionalProperties", True) and value.keys() - properties.keys():
+            raise ValueError("undeclared argument is not allowed")
+        for key, item in value.items():
+            if key in properties:
+                _arguments(item, properties[key])
+    elif schema["type"] == "array":
+        for item in value:
+            _arguments(item, schema["items"])
+
+
+def _equal(left: Any, right: Any) -> bool:
+    if type(left) is dict and type(right) is dict:
+        return left.keys() == right.keys() and all(_equal(left[key], right[key]) for key in left)
+    if type(left) is list and type(right) is list:
+        return len(left) == len(right) and all(_equal(a, b) for a, b in zip(left, right))
+    if type(left) is bool or type(right) is bool:
+        return type(left) is type(right) and left == right
+    return left == right
+
+
+@dataclass(frozen=True)
+class _Tool:
+    specification: dict
+    handler: Callable
+    signature: inspect.Signature
+
+
+class ObservationError(RuntimeError):
+    """An observer failed; observation retains the fact that could not be delivered."""
+
+    def __init__(self, observation: dict):
+        super().__init__(f"tool observation callback failed during {observation['phase']}")
+        self.observation = deepcopy(observation)
+
+
+class ToolRegistry:
+    """Register definitions without execution; only dispatch can invoke handlers.
+
+    observe receives detached dictionaries synchronously. Its attempted callback
+    must return before validation/handler execution proceeds. Call IDs are consumed
+    for this registry's lifetime, including failures; no retry occurs implicitly.
+    """
+
+    def __init__(self, *, observe: Callable[[dict], None] | None = None):
+        if observe is not None and (not callable(observe) or inspect.iscoroutinefunction(observe)
+                                    or inspect.isasyncgenfunction(observe)
+                                    or inspect.isgeneratorfunction(observe)):
+            raise TypeError("observe must be a synchronous callable or None")
+        self._observe = observe
+        self._tools: dict[str, _Tool] = {}
+        self._call_ids: set[str] = set()
+        self._lock = Lock()
+
+    def register(self, name: str, description: str, parameters: dict, handler: Callable) -> None:
+        """Register a synchronous handler invoked with decoded keyword arguments."""
+        if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
+            raise ValueError("name must contain 1-64 ASCII letters, digits, underscores or hyphens")
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError("description must be a nonempty string")
+        if (not callable(handler) or inspect.iscoroutinefunction(handler)
+                or inspect.isasyncgenfunction(handler)):
+            raise TypeError("handler must be a synchronous callable")
+        signature = inspect.signature(handler)
+        try:
+            snapshot = json.loads(_encode(parameters))
+            _schema(snapshot)
+            if snapshot["type"] != "object":
+                raise ValueError("parameters must describe an object")
+        except (TypeError, ValueError, RecursionError) as error:
+            raise ValueError("invalid parameters: " + str(error)) from error
+        specification = {
+            "type": "function", "name": name, "description": description,
+            "parameters": snapshot, "strict": False,
+        }
+        with self._lock:
+            if name in self._tools:
+                raise ValueError("tool name is already registered")
+            self._tools[name] = _Tool(specification, handler, signature)
+
+    def specifications(self) -> list[dict]:
+        """Return independent Responses function-tool definitions in registration order."""
+        with self._lock:
+            return [deepcopy(tool.specification) for tool in self._tools.values()]
+
+    def _notify(self, observation: dict) -> None:
+        if self._observe is not None:
+            try:
+                returned = self._observe(deepcopy(observation))
+                if (inspect.isawaitable(returned) or inspect.isasyncgen(returned)
+                        or inspect.isgenerator(returned)):
+                    if inspect.iscoroutine(returned):
+                        returned.close()
+                    raise TypeError("observe must complete synchronously")
+            except Exception as error:
+                raise ObservationError(observation) from error
+
+    @staticmethod
+    def _failure(call_id: str, code: str, message: str, **details: str) -> dict:
+        return {
+            "type": "function_call_output", "call_id": call_id,
+            "output": _encode({"error": {"code": code, "message": message, **details}}),
+        }
+
+    def dispatch(self, call: dict) -> dict:
+        """Consume one explicit call, observe the attempt, and return its JSON outcome."""
+        if type(call) is not dict:
+            raise TypeError("call must be a dictionary")
+        call_id = call.get("call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise ValueError("call_id must be a nonempty string")
+        # Capture only protocol fields; provider metadata is not executable input.
+        captured = {key: deepcopy(call[key]) for key in ("call_id", "name", "arguments") if key in call}
+        with self._lock:
+            if call_id in self._call_ids:
+                return self._failure(call_id, "duplicate_call", "Call ID was already consumed; reconcile its original outcome.")
+            self._call_ids.add(call_id)
+            name = captured.get("name")
+            tool = self._tools.get(name) if isinstance(name, str) else None
+        self._notify({"phase": "attempted", "call": captured})
+        handler_started = False
+        if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
+            result = self._failure(call_id, "invalid_call", "A valid tool name is required.")
+        elif tool is None:
+            result = self._failure(call_id, "unknown_tool", "Tool name is not registered.")
+        else:
+            try:
+                if type(captured.get("arguments")) is not str:
+                    raise ValueError("arguments must be a JSON string")
+                arguments = json.loads(captured["arguments"], object_pairs_hook=_pairs)
+                _json_value(arguments)
+                _arguments(arguments, tool.specification["parameters"])
+                tool.signature.bind(**arguments)
+            except (TypeError, ValueError, RecursionError):
+                result = self._failure(call_id, "invalid_arguments", "Arguments must be finite JSON matching the schema and handler signature.")
+            else:
+                handler_started = True
+                try:
+                    value = tool.handler(**arguments)
+                except Exception as error:
+                    result = self._failure(call_id, "handler_error", "Handler raised an exception; effects may have occurred.", exception_type=type(error).__name__)
+                else:
+                    try:
+                        if inspect.iscoroutine(value):
+                            value.close()
+                        output = _encode(value)
+                    except (TypeError, ValueError, RecursionError):
+                        result = self._failure(call_id, "invalid_result", "Handler returned unsupported JSON; effects may have occurred.")
+                    else:
+                        result = {"type": "function_call_output", "call_id": call_id, "output": output}
+                        self._notify({"phase": "completed", "call": captured, "result": result, "handler_started": True})
+                        return result
+        self._notify({"phase": "failed", "call": captured, "result": result, "handler_started": handler_started})
+        return result
