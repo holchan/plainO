@@ -1,0 +1,305 @@
+"""Durable conversational turns and external-effect evidence using SQLite."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+
+def _identifier(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+    return value
+
+
+def _validate_json_keys(value: Any) -> None:
+    """Reject keys the JSON encoder would coerce, losing original evidence."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON object keys must be strings")
+            _validate_json_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_json_keys(item)
+
+
+def _json_object(name: str, value: Any) -> tuple[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        raise TypeError(f"{name} must be a JSON object")
+    try:
+        _validate_json_keys(value)
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        decoded = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise ValueError(f"{name} must contain only JSON values") from error
+    return encoded, decoded
+
+
+class TurnStore:
+    """Persist sessions, proposed turns, effect attempts, and published results.
+
+    Each method is one short SQLite transaction. Callers perform model and tool
+    I/O between methods. An attempt without an observation remains ambiguous and
+    is reported by :meth:`recover`; this class never retries an external effect.
+    """
+
+    def __init__(self, path: str | Path):
+        self._connection = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA foreign_keys = ON")
+        self._connection.execute("PRAGMA busy_timeout = 5000")
+        self._connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(session_id),
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turns (
+                turn_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(session_id),
+                request_json TEXT NOT NULL,
+                response_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS effects (
+                effect_id TEXT PRIMARY KEY,
+                turn_id TEXT NOT NULL REFERENCES turns(turn_id),
+                call_id TEXT NOT NULL UNIQUE,
+                tool_call_json TEXT NOT NULL,
+                result_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(session_id),
+                turn_id TEXT,
+                effect_id TEXT,
+                kind TEXT NOT NULL CHECK (kind IN ('proposal', 'attempt', 'observation', 'published')),
+                payload_json TEXT NOT NULL,
+                FOREIGN KEY (turn_id) REFERENCES turns(turn_id),
+                FOREIGN KEY (effect_id) REFERENCES effects(effect_id)
+            );
+            """
+        )
+
+    def _write(self):
+        """Start a serializing writer transaction; always pair with commit/rollback."""
+        self._connection.execute("BEGIN IMMEDIATE")
+
+    def create_session(self, session_id: str) -> None:
+        session_id = _identifier("session_id", session_id)
+        self._write()
+        try:
+            self._connection.execute("INSERT INTO sessions(session_id) VALUES (?)", (session_id,))
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+
+    def append_user_message(self, session_id: str, content: str) -> dict[str, Any]:
+        session_id = _identifier("session_id", session_id)
+        if not isinstance(content, str):
+            raise TypeError("content must be a string")
+        envelope = {"role": "user", "content": content}
+        self._write()
+        try:
+            cursor = self._connection.execute(
+                "INSERT INTO messages(session_id, role, content) VALUES (?, 'user', ?)",
+                (session_id, content),
+            )
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        return {"id": cursor.lastrowid, **envelope}
+
+    def messages(self, session_id: str) -> list[dict[str, Any]]:
+        session_id = _identifier("session_id", session_id)
+        rows = self._connection.execute(
+            "SELECT message_id, role, content FROM messages WHERE session_id = ? ORDER BY message_id",
+            (session_id,),
+        )
+        return [{"id": row["message_id"], "role": row["role"], "content": row["content"]} for row in rows]
+
+    def events(self, session_id: str) -> list[dict[str, Any]]:
+        """Return the append-only proposal, effect, and publication event log."""
+        session_id = _identifier("session_id", session_id)
+        rows = self._connection.execute(
+            "SELECT event_id, turn_id, effect_id, kind, payload_json FROM events "
+            "WHERE session_id = ? ORDER BY event_id",
+            (session_id,),
+        )
+        return [
+            {
+                "id": row["event_id"], "turn_id": row["turn_id"], "effect_id": row["effect_id"],
+                "type": row["kind"], "data": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+
+    def begin_turn(self, session_id: str, turn_id: str, request: dict[str, Any]) -> dict[str, Any]:
+        session_id = _identifier("session_id", session_id)
+        turn_id = _identifier("turn_id", turn_id)
+        request_json, request_value = _json_object("request", request)
+        self._write()
+        try:
+            self._connection.execute(
+                "INSERT INTO turns(turn_id, session_id, request_json) VALUES (?, ?, ?)",
+                (turn_id, session_id, request_json),
+            )
+            self._connection.execute(
+                "INSERT INTO events(session_id, turn_id, kind, payload_json) VALUES (?, ?, 'proposal', ?)",
+                (session_id, turn_id, request_json),
+            )
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        return {"turn_id": turn_id, "session_id": session_id, "status": "proposed", "request": request_value}
+
+    def record_attempt(self, turn_id: str, effect_id: str, tool_call: dict[str, Any]) -> dict[str, Any]:
+        turn_id = _identifier("turn_id", turn_id)
+        effect_id = _identifier("effect_id", effect_id)
+        call_json, call_value = _json_object("tool_call", tool_call)
+        for name in ("call_id", "name", "arguments"):
+            if name not in call_value:
+                raise ValueError(f"tool_call requires {name}")
+        _identifier("tool_call.call_id", call_value["call_id"])
+        _identifier("tool_call.name", call_value["name"])
+        if not isinstance(call_value["arguments"], (str, dict)):
+            raise TypeError("tool_call.arguments must be a JSON string or object")
+        self._write()
+        try:
+            turn = self._connection.execute(
+                "SELECT session_id, response_json FROM turns WHERE turn_id = ?", (turn_id,)
+            ).fetchone()
+            if turn is None:
+                raise KeyError(f"unknown turn_id: {turn_id}")
+            if turn["response_json"] is not None:
+                raise ValueError("cannot attempt an effect for a published turn")
+            self._connection.execute(
+                "INSERT INTO effects(effect_id, turn_id, call_id, tool_call_json) VALUES (?, ?, ?, ?)",
+                (effect_id, turn_id, call_value["call_id"], call_json),
+            )
+            self._connection.execute(
+                "INSERT INTO events(session_id, turn_id, effect_id, kind, payload_json) "
+                "VALUES (?, ?, ?, 'attempt', ?)",
+                (turn["session_id"], turn_id, effect_id, call_json),
+            )
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        return {"effect_id": effect_id, "turn_id": turn_id, "status": "attempted", "tool_call": call_value}
+
+    def record_observation(self, turn_id: str, effect_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        turn_id = _identifier("turn_id", turn_id)
+        effect_id = _identifier("effect_id", effect_id)
+        result_json, result_value = _json_object("result", result)
+        self._write()
+        try:
+            effect = self._connection.execute(
+                "SELECT e.turn_id, e.result_json, t.session_id FROM effects e "
+                "JOIN turns t ON t.turn_id = e.turn_id WHERE e.effect_id = ?",
+                (effect_id,),
+            ).fetchone()
+            if effect is None or effect["turn_id"] != turn_id:
+                raise KeyError(f"unknown effect {effect_id} for turn {turn_id}")
+            if effect["result_json"] is not None:
+                raise ValueError("effect already has an observation")
+            self._connection.execute("UPDATE effects SET result_json = ? WHERE effect_id = ?", (result_json, effect_id))
+            self._connection.execute(
+                "INSERT INTO events(session_id, turn_id, effect_id, kind, payload_json) "
+                "VALUES (?, ?, ?, 'observation', ?)",
+                (effect["session_id"], turn_id, effect_id, result_json),
+            )
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        return {"effect_id": effect_id, "turn_id": turn_id, "status": "observed", "result": result_value}
+
+    def publish_turn(self, turn_id: str, response: dict[str, Any]) -> dict[str, Any]:
+        turn_id = _identifier("turn_id", turn_id)
+        response_json, response_value = _json_object("response", response)
+        self._write()
+        try:
+            turn = self._connection.execute(
+                "SELECT session_id, response_json FROM turns WHERE turn_id = ?", (turn_id,)
+            ).fetchone()
+            if turn is None:
+                raise KeyError(f"unknown turn_id: {turn_id}")
+            if turn["response_json"] is not None:
+                raise ValueError("turn is already published")
+            unresolved = self._connection.execute(
+                "SELECT 1 FROM effects WHERE turn_id = ? AND result_json IS NULL LIMIT 1", (turn_id,)
+            ).fetchone()
+            if unresolved:
+                raise ValueError("cannot publish a turn with an unobserved effect")
+            self._connection.execute("UPDATE turns SET response_json = ? WHERE turn_id = ?", (response_json, turn_id))
+            self._connection.execute(
+                "INSERT INTO messages(session_id, role, content) VALUES (?, 'assistant', ?)",
+                (turn["session_id"], response_json),
+            )
+            self._connection.execute(
+                "INSERT INTO events(session_id, turn_id, kind, payload_json) VALUES (?, ?, 'published', ?)",
+                (turn["session_id"], turn_id, response_json),
+            )
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        return {"turn_id": turn_id, "status": "published", "response": response_value}
+
+    def recover(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        if session_id is not None:
+            session_id = _identifier("session_id", session_id)
+        clauses = []
+        parameters: list[str] = []
+        if session_id is not None:
+            clauses.append("t.session_id = ?")
+            parameters.append(session_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        turns = self._connection.execute(
+            "SELECT t.turn_id, t.session_id, t.request_json, t.response_json FROM turns t" + where + " ORDER BY t.rowid",
+            parameters,
+        )
+        recovered = []
+        for turn in turns:
+            effects = self._connection.execute(
+                "SELECT effect_id, call_id, tool_call_json, result_json FROM effects WHERE turn_id = ? ORDER BY rowid",
+                (turn["turn_id"],),
+            )
+            effect_values = []
+            for effect in effects:
+                effect_values.append({
+                    "effect_id": effect["effect_id"], "call_id": effect["call_id"],
+                    "status": "observed" if effect["result_json"] is not None else "unknown",
+                    "tool_call": json.loads(effect["tool_call_json"]),
+                    "result": json.loads(effect["result_json"]) if effect["result_json"] is not None else None,
+                })
+            status = "published" if turn["response_json"] is not None else "proposed"
+            if any(effect["status"] == "unknown" for effect in effect_values):
+                status = "needs_reconciliation"
+            recovered.append({
+                "turn_id": turn["turn_id"], "session_id": turn["session_id"], "status": status,
+                "request": json.loads(turn["request_json"]),
+                "response": json.loads(turn["response_json"]) if turn["response_json"] is not None else None,
+                "effects": effect_values,
+            })
+        return recovered
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def __enter__(self) -> TurnStore:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
