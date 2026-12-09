@@ -155,6 +155,9 @@ def provider():
             requests.append({"path": self.path, "authorization": self.headers.get("Authorization"),
                              "content_type": self.headers.get("Content-Type"), "body": payload})
             reply = replies.popleft() if replies else completed()
+            if callable(reply):
+                reply(self)
+                return
             if reply == "timeout":
                 release.wait(3)
                 return
@@ -784,4 +787,422 @@ def test_product_provider_error_redacts_reopened_observations(
     assert sum(event["type"] == "published" for event in events) == 1
     assert messages == previous_messages
     assert KEY not in json.dumps(events)
+    assert KEY.encode() not in state.read_bytes()
+
+
+@pytest.fixture
+def streaming_components(product_components):
+    if importlib.util.find_spec("plaino.streaming_turn") is None:
+        pytest.skip("Pending required integration: plaino.streaming_turn")
+
+
+def stream_events(*texts, status="completed"):
+    response = completed("".join(texts))
+    response["status"] = status
+    response["output"][0]["status"] = status
+    return [
+        {"type": "response.created", "response": {"id": response["id"], "status": "in_progress"}},
+        *[{"type": "response.output_text.delta", "item_id": "msg_fixture",
+           "output_index": 0, "content_index": 0, "delta": text} for text in texts],
+        {"type": "response." + status, "response": response},
+    ]
+
+
+def sse_wire(events):
+    return b"".join(b"data: " + json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                    for event in events)
+
+
+def sse_reply(wire, *, before_terminal=None):
+    def send(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        try:
+            if before_terminal is not None:
+                prefix, terminal = wire
+                handler.wfile.write(prefix)
+                handler.wfile.flush()
+                assert before_terminal.wait(5), "consumer did not display the live delta"
+                handler.wfile.write(terminal)
+            else:
+                handler.wfile.write(wire)
+            handler.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The bounded consumer deliberately closes rejected streams.
+        finally:
+            handler.close_connection = True
+    return send
+
+
+def test_stream_option_help_and_empty_input_do_not_send(command, provider):
+    help_result = command("--help", inject=False, credential=None)
+    empty = command("--stream", inject=False, credential=None)
+    assert help_result.returncode == empty.returncode == 0
+    assert "--stream" in help_result.stdout
+    assert empty.stdout == empty.stderr == ""
+    assert provider[1] == []
+
+
+def test_product_stream_prints_ordered_utf8_deltas_and_hides_other_evidence(
+    streaming_components, command, provider,
+):
+    events = stream_events("Ol\u00e1 ", "\u4e16\u754c \U0001f642")
+    events[1:1] = [
+        {"type": "provider.future", "private": "HIDDEN-METADATA"},
+        {"type": "response.reasoning_text.delta", "delta": "HIDDEN-REASONING"},
+        {"type": "response.function_call_arguments.delta", "item_id": "tool-fixture",
+         "call_id": "call-fixture", "output_index": 1, "delta": "HIDDEN-TOOL"},
+    ]
+    provider[2].append(sse_reply(sse_wire(events)))
+    result = command("--stream", "Compare labels", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Ol\u00e1 \u4e16\u754c \U0001f642\n"
+    assert result.stderr == ""
+    assert len(provider[1]) == 1
+    assert provider[1][0]["body"] == {
+        "model": "fixture-model", "input": [{"role": "user", "content": "Compare labels"}], "stream": True,
+    }
+
+
+def test_product_stream_piped_turns_keep_history(streaming_components, command, provider):
+    provider[2].extend(sse_reply(sse_wire(stream_events(text))) for text in ("First.", "Second."))
+    result = command("--stream", input="\nFirst?\n \nSecond?\n", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "First.\nSecond.\n" and result.stderr == ""
+    assert len(provider[1]) == 2
+    assert provider[1][1]["body"]["input"] == [
+        {"role": "user", "content": "First?"}, {"role": "assistant", "content": "First."},
+        {"role": "user", "content": "Second?"},
+    ]
+
+
+@pytest.mark.parametrize("stream_again", [False, True])
+def test_product_stream_reopens_real_state_with_utf8_and_redacted_credentials(
+    streaming_components, command, provider, tmp_path, stream_again,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "stream.sqlite3"
+    events = stream_events("Ol\u00e1 " + KEY[:8], KEY[8:17], KEY[17:] + " \u4e16\u754c")
+    provider[2].append(sse_reply(sse_wire(events)))
+    first = command("--stream", "--state", state, input="Caf\u00e9?\n", inject=False)
+    provider[2].append(sse_reply(sse_wire(stream_events("Again."))) if stream_again else completed("Again."))
+    options = ["--stream"] if stream_again else []
+    second = command(*options, "--state", state, "Continue", inject=False)
+    assert first.returncode == second.returncode == 0, first.stderr + second.stderr
+    assert first.stdout == "Ol\u00e1 [redacted] \u4e16\u754c\n"
+    assert second.stdout == "Again.\n"
+    assert provider[1][1]["body"]["input"] == [
+        {"role": "user", "content": "Caf\u00e9?"},
+        {"role": "assistant", "content": "Ol\u00e1 [redacted] \u4e16\u754c"},
+        {"role": "user", "content": "Continue"},
+    ]
+    with TurnStore(state) as store:
+        assert len(store.messages("chat")) == 2
+        assert KEY not in json.dumps(store.events("chat"))
+    assert KEY.encode() not in state.read_bytes()
+
+
+def test_product_incomplete_stream_is_observed_without_publishing_completion(
+    streaming_components, command, provider, tmp_path,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "incomplete.sqlite3"
+    provider[2].append(sse_reply(sse_wire(stream_events("Partial", status="incomplete"))))
+    result = command("--stream", "--state", state, input="First\nDo not send\n", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Partial\n"
+    assert "incomplete response" in result.stderr and "No automatic retry" in result.stderr
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        assert store.messages("chat") == []
+        events = store.events("chat")
+        assert [event["type"] for event in events] == ["proposal", "attempt", "observation"]
+        assert events[-1]["data"]["response"]["status"] == "incomplete"
+
+
+def test_product_incomplete_stream_does_not_hide_an_observation_write_failure(
+    streaming_components, command, provider, tmp_path,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "write-failure.sqlite3"
+    with TurnStore(state) as store:
+        store.create_session("chat")
+    with sqlite3.connect(state) as connection:
+        connection.executescript("""
+            CREATE TRIGGER reject_observation BEFORE INSERT ON events
+            WHEN NEW.kind = 'observation'
+            BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+        """)
+    provider[2].append(sse_reply(sse_wire(stream_events("Partial", status="incomplete"))))
+    result = command("--stream", "--state", state, "Question", inject=False)
+    assert result.returncode == 1
+    assert result.stdout == "Partial"
+    assert "stream failed" in result.stderr
+    assert "provider returned an incomplete response" not in result.stderr
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        assert store.messages("chat") == []
+        assert [event["type"] for event in store.events("chat")] == ["proposal", "attempt"]
+        assert store.recover("chat")[0]["status"] == "needs_reconciliation"
+
+
+@pytest.mark.parametrize("failure", [
+    "provider", "disconnect", "malformed", "oversized-frame", "oversized-stream",
+    "oversized-delta", "invalid-delta", "missing-terminal", "done-only",
+    "status-mismatch", "bad-terminal", "bad-usage",
+])
+def test_product_stream_failures_keep_partial_text_without_completion_or_retry(
+    streaming_components, command, provider, tmp_path, failure,
+):
+    from plaino.store import TurnStore
+
+    events = stream_events("Partial")
+    prefix = sse_wire(events[:-1])
+    suffix = {
+        "provider": sse_wire([{"type": "error", "message": "Echo " + KEY}]),
+        "disconnect": b"",
+        "malformed": b"data: {broken " + KEY.encode() + b"\n\n",
+        "oversized-frame": b"data: " + b"x" * (1024 * 1024 + 1) + b"\n\n",
+        "oversized-stream": sse_wire([{"type": "provider.future"}] * 1001),
+        "oversized-delta": sse_wire([stream_events("x" * 100_001)[1]]),
+        "invalid-delta": sse_wire([{**events[1], "delta": 42}]),
+        "missing-terminal": b"data: {\"type\":\"provider.future\"}\n\n",
+        "done-only": b"data: [DONE]\n\n",
+        "status-mismatch": sse_wire([{"type": "response.completed", "response": {
+            "id": "resp_fixture", "status": "incomplete", "output": []}}]),
+        "bad-terminal": sse_wire([{"type": "response.completed", "response": {
+            "id": "resp_fixture", "status": "completed"}}]),
+        "bad-usage": sse_wire([{"type": "response.completed", "response": {
+            **completed("Partial"), "usage": {"output_tokens": -1}}}]),
+    }[failure]
+    state = tmp_path / "failed.sqlite3"
+    provider[2].append(sse_reply(prefix + suffix))
+    result = command("--stream", "--state", state, input="First\nDo not send\n", inject=False)
+    assert result.returncode == 1
+    assert result.stdout == "Partial"
+    assert "stream failed" in result.stderr and "No automatic retry" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        assert store.messages("chat") == []
+        assert not any(event["type"] == "published" for event in store.events("chat"))
+        assert store.recover("chat")[0]["status"] == "needs_reconciliation"
+    assert KEY.encode() not in state.read_bytes()
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+def test_product_stream_does_not_repeat_terminal_text(streaming_components, command, provider, refusal):
+    events = stream_events("Cannot ", "do that.")
+    if refusal:
+        for event in events[1:-1]:
+            event["type"] = "response.refusal.delta"
+        events[-1]["response"]["output"][0]["content"] = [
+            {"type": "refusal", "refusal": "Cannot do that."},
+        ]
+    else:
+        events = [events[0], events[-1]]
+    provider[2].append(sse_reply(sse_wire(events)))
+    result = command("--stream", "Question", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ("Cannot do that.\n" if refusal else "\n")
+    assert result.stderr == ""
+    assert len(provider[1]) == 1
+
+
+@pytest.mark.parametrize("budget", ["per-event", "cumulative-raw", "selected-output"])
+def test_product_stream_charges_original_events_before_credential_redaction(
+    streaming_components, command, provider, tmp_path, budget,
+):
+    from plaino.store import TurnStore
+
+    events = stream_events("Partial")
+    expected_preview = "Partial"
+    if budget == "per-event":
+        # Redaction would shrink this event below 100,000 JSON characters.
+        events[1:1] = [{"type": "provider.future", "echo": KEY * 5000}]
+        expected_preview = ""  # Even the first text delta must remain unread.
+    elif budget == "cumulative-raw":
+        # Each event fits; their original JSON exceeds 1,000,000 characters.
+        events[-1:-1] = [{"type": "provider.future", "echo": KEY * 3000}] * 13
+    else:
+        # Each original event fits. Preview plus terminal text exceeds 100,000
+        # selected characters, although the redacted total would fit.
+        events = stream_events(KEY * 1500, KEY * 1500)
+        expected_preview = "[redacted]" * 3000
+
+    state = tmp_path / "original-budgets.sqlite3"
+    provider[2].append(sse_reply(sse_wire(events)))
+    result = command("--stream", "--state", state, "Question", inject=False)
+    assert result.returncode == 1
+    assert result.stdout == expected_preview  # No rejected delta or success newline.
+    assert "stream failed" in result.stderr and "No automatic retry" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        assert store.messages("chat") == []
+        assert [event["type"] for event in store.events("chat")] == ["proposal", "attempt"]
+        assert store.recover("chat")[0]["status"] == "needs_reconciliation"
+    assert KEY.encode() not in state.read_bytes()
+
+
+def test_product_stream_transport_timeout_does_not_retry(streaming_components, command, provider):
+    release = threading.Event()
+
+    def hold_connection(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(sse_wire(stream_events("Partial")[:-1]))
+        handler.wfile.flush()
+        release.wait(5)
+        handler.close_connection = True
+
+    provider[2].append(hold_connection)
+    try:
+        result = command("--stream", "--timeout", "0.1", "Question", inject=False)
+    finally:
+        release.set()
+    assert result.returncode == 1
+    assert result.stdout == "Partial"
+    assert "stream failed" in result.stderr and "No automatic retry" in result.stderr
+    assert len(provider[1]) == 1
+
+
+def test_product_stream_flushes_before_terminal_and_interactive_prompts_use_stderr(
+    streaming_components, provider, monkeypatch, capsys,
+):
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    received = threading.Event()
+    original = sys.stdout
+    written = []
+
+    class ObservedOutput:
+        def write(self, text):
+            written.append(text)
+            return original.write(text)
+
+        def flush(self):
+            original.flush()
+            if "Live" in "".join(written):
+                received.set()
+
+    # Observe a flushed preview before permitting the server to send a terminal.
+    events = stream_events("Live")
+    provider[2].append(sse_reply((sse_wire(events[:-1]), sse_wire(events[-1:])), before_terminal=received))
+    monkeypatch.setattr(sys, "stdin", Terminal("Question\n"))
+    monkeypatch.setattr(sys, "stdout", ObservedOutput())
+    monkeypatch.setenv("CHAT_KEY", KEY)
+    result = main(["--stream", "--model", "fixture-model", "--base-url", provider[0],
+                   "--api-key-env", "CHAT_KEY"])
+    assert result == 0
+    assert received.is_set()
+    assert len(provider[1]) == 1
+    output = capsys.readouterr()
+    assert output.out == "Live\n"
+    assert output.err == "You> You> "
+
+
+def test_product_stream_ctrl_c_preserves_partial_output_and_closes_the_socket(
+    streaming_components, provider, monkeypatch, capsys, tmp_path,
+):
+    import signal
+    from plaino.store import TurnStore
+
+    original = sys.stdout
+    interrupted = False
+    closed = threading.Event()
+
+    class InterruptingOutput:
+        def write(self, text):
+            return original.write(text)
+
+        def flush(self):
+            nonlocal interrupted
+            original.flush()
+            if not interrupted:
+                interrupted = True
+                signal.raise_signal(signal.SIGINT)
+
+    def hold_connection(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(sse_wire(stream_events("Partial")[:-1]))
+        handler.wfile.flush()
+        handler.connection.settimeout(5)
+        if handler.connection.recv(1) == b"":
+            closed.set()
+        handler.close_connection = True
+
+    provider[2].append(hold_connection)
+    monkeypatch.setattr(sys, "stdout", InterruptingOutput())
+    monkeypatch.setenv("CHAT_KEY", KEY)
+    state = tmp_path / "interrupted.sqlite3"
+    result = main(["--stream", "--state", str(state), "--model", "fixture-model",
+                   "--base-url", provider[0], "--api-key-env", "CHAT_KEY", "Question"])
+    output = capsys.readouterr()
+    assert result == 130
+    assert output.out == "Partial"
+    assert "remote completion is unknown" in output.err and "No automatic retry" in output.err
+    assert KEY not in output.out + output.err
+    assert len(provider[1]) == 1
+    assert closed.wait(5), "Ctrl-C did not release the provider socket"
+    with TurnStore(state) as store:
+        assert store.messages("chat") == []
+        assert store.recover("chat")[0]["status"] == "needs_reconciliation"
+
+
+@pytest.fixture(scope="module")
+def installed_cli(tmp_path_factory):
+    destination = tmp_path_factory.mktemp("cli-package")
+    target = destination / "installed"
+    for arguments in (
+        ["wheel", "--no-index", "--no-deps", "--no-build-isolation", "--wheel-dir", str(destination), str(ROOT)],
+        ["install", "--no-index", "--no-deps", "--target", str(target),
+         str(destination / "plaino-0.1.0-py3-none-any.whl")],
+    ):
+        result = subprocess.run([sys.executable, "-m", "pip", *arguments], cwd=destination,
+                                capture_output=True, text=True, timeout=120, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+    return destination, target
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_product_installed_cli_runs_outside_checkout_with_utf8_and_state(
+    request, installed_cli, provider, stream,
+):
+    if stream:
+        request.getfixturevalue("streaming_components")
+    from plaino.store import TurnStore
+
+    destination, target = installed_cli
+    provider[2].append(sse_reply(sse_wire(stream_events("Ol\u00e1 \U0001f680"))) if stream
+                       else completed("Ol\u00e1 \U0001f680"))
+    state = destination / ("stream.sqlite3" if stream else "direct.sqlite3")
+    bootstrap = (
+        "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
+        "runpy.run_module('plaino.cli',run_name='__main__')"
+    )
+    result = subprocess.run([
+        sys.executable, "-I", "-S", "-c", bootstrap, "--model", "fixture-model",
+        "--base-url", provider[0], "--state", str(state), "--api-key-env", "CHAT_KEY",
+        *(["--stream"] if stream else []),
+    ], cwd=destination, env={**os.environ, "CHAT_KEY": KEY}, input="Caf\u00e9?\n".encode("utf-8"),
+        capture_output=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stderr.decode("utf-8")
+    assert result.stdout.decode("utf-8").replace("\r\n", "\n") == "Ol\u00e1 \U0001f680\n"
+    assert result.stderr == b""
+    assert len(provider[1]) == 1
+    assert provider[1][0]["body"]["stream"] is stream
+    assert provider[1][0]["body"]["input"] == [{"role": "user", "content": "Caf\u00e9?"}]
+    with TurnStore(state) as store:
+        assert len(store.messages("chat")) == 1
     assert KEY.encode() not in state.read_bytes()
