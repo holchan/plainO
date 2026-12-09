@@ -1,0 +1,594 @@
+"""Pure classification and planning for effects that cross a crash boundary.
+
+The store owns durable records.  This module accepts a snapshot of those records,
+checks their identities and ordering, and returns a plan that a store can append
+to its recovery journal.  In particular, an attempt without an observation is
+ambiguous: recovery may ask the caller to read the external world, but it never
+dispatches that effect again.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
+from enum import Enum
+from math import isfinite
+from typing import Any, Literal, TypeAlias
+
+JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
+JSONMapping: TypeAlias = dict[str, JSONValue]
+
+
+class EffectClassification(str, Enum):
+    """The durable facts currently known about one proposed effect."""
+
+    PROPOSED_ONLY = "proposed_only"
+    ATTEMPTED_OUTCOME_UNKNOWN = "attempted_outcome_unknown"
+    OBSERVED_FAILURE = "observed_failure"
+    OBSERVED_SUCCESS = "observed_success"
+    PUBLISHED = "published"
+
+    # Short aliases make the enum convenient without changing the serialized
+    # vocabulary used by recovery records.
+    PROPOSED = PROPOSED_ONLY
+    UNKNOWN = ATTEMPTED_OUTCOME_UNKNOWN
+    FAILURE = OBSERVED_FAILURE
+    SUCCESS = OBSERVED_SUCCESS
+
+
+RecoveryState = EffectClassification
+
+
+class RecoveryDecision(str, Enum):
+    """What the caller can safely do with the current snapshot."""
+
+    DISPATCH_PROPOSAL = "dispatch_proposal"
+    AWAIT_READBACK = "await_readback"
+    RECONCILE_READBACK = "reconcile_readback"
+    PUBLISH_OBSERVED = "publish_observed"
+    ALREADY_PUBLISHED = "already_published"
+
+
+class RecoveryAction(str, Enum):
+    """Explicit store actions; there is deliberately no retry-unknown action."""
+
+    DISPATCH = "dispatch"
+    AWAIT_READBACK = "await_readback"
+    RECORD_READBACK = "record_readback"
+    PUBLISH_SUCCESS = "publish_success"
+    PUBLISH_FAILURE = "publish_failure"
+    ALREADY_PUBLISHED = "already_published"
+
+
+Outcome: TypeAlias = Literal["success", "failure"]
+
+
+def _json_value(value: Any, *, path: str = "value") -> JSONValue:
+    """Copy and validate a JSON value, rejecting Python-only objects."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return deepcopy(value)
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError(f"{path} must contain finite JSON numbers")
+        return value
+    if isinstance(value, Mapping):
+        result: JSONMapping = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(f"{path} mapping keys must be strings")
+            result[key] = _json_value(item, path=f"{path}.{key}")
+        return result
+    if isinstance(value, list):
+        return [_json_value(item, path=f"{path}[{index}]") for index, item in enumerate(value)]
+    raise TypeError(f"{path} must be JSON-compatible")
+
+
+def _mapping(value: Any, *, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{name} must be a JSON-compatible mapping")
+    # Validate even fields that this version does not interpret.  A future store
+    # cannot accidentally smuggle a non-serializable value through this boundary.
+    _json_value(value, path=name)
+    return value
+
+
+def _text(value: Any, *, name: str, required: bool = True, default: str = "") -> str:
+    if not required and (value is None or value == ""):
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+    return value
+
+
+def _field(record: Mapping[str, Any], *names: str, default: Any = None) -> Any:
+    for name in names:
+        if name in record:
+            return record[name]
+    return default
+
+
+def _positive_int(value: Any, *, name: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _sequence(value: Any, *, name: str) -> Sequence[Any]:
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{name} must be a JSON array")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRecord:
+    """The turn identity and revision against which an effect was proposed."""
+
+    turn_id: str
+    revision: str = "0"
+
+    def __post_init__(self) -> None:
+        _text(self.turn_id, name="turn_id")
+        _text(self.revision, name="revision")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "TurnRecord":
+        record = _mapping(value, name="turn")
+        return cls(
+            _text(_field(record, "turn_id", "id"), name="turn_id"),
+            _text(_field(record, "revision", "turn_revision", default="0"), name="revision"),
+        )
+
+    def to_mapping(self) -> JSONMapping:
+        return {"turn_id": self.turn_id, "revision": self.revision}
+
+
+@dataclass(frozen=True, slots=True)
+class EffectAttempt:
+    """One original dispatch attempt, retained even after reconciliation."""
+
+    attempt_id: str
+    sequence: int
+    revision: str
+    request: JSONMapping
+
+    def __post_init__(self) -> None:
+        _text(self.attempt_id, name="attempt_id")
+        _positive_int(self.sequence, name="attempt sequence")
+        _text(self.revision, name="attempt revision")
+        request = _mapping(self.request, name="attempt request")
+        object.__setattr__(self, "request", deepcopy(dict(_json_value(request, path="attempt request"))))
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any], *, default_sequence: int) -> "EffectAttempt":
+        record = _mapping(value, name="attempt")
+        request = _field(record, "request", "payload", default={})
+        request_mapping = _mapping(request, name="attempt request")
+        return cls(
+            _text(_field(record, "attempt_id", "id"), name="attempt_id"),
+            _positive_int(_field(record, "sequence", "attempt_sequence", default=default_sequence), name="attempt sequence"),
+            _text(_field(record, "revision", "turn_revision", default="0"), name="attempt revision"),
+            deepcopy(dict(_json_value(request_mapping, path="attempt request"))),
+        )
+
+    def to_mapping(self) -> JSONMapping:
+        return {
+            "attempt_id": self.attempt_id,
+            "sequence": self.sequence,
+            "revision": self.revision,
+            "request": deepcopy(self.request),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class EffectObservation:
+    """A terminal observation tied to exactly one attempt."""
+
+    attempt_id: str
+    outcome: Outcome
+    evidence: JSONMapping
+    observation_id: str = ""
+
+    def __post_init__(self) -> None:
+        _text(self.attempt_id, name="observation attempt_id")
+        if self.outcome not in ("success", "failure"):
+            raise ValueError("observation outcome must be 'success' or 'failure'")
+        if not isinstance(self.evidence, Mapping):
+            raise TypeError("observation evidence must be a JSON-compatible mapping")
+        evidence = _json_value(self.evidence, path="observation evidence")
+        object.__setattr__(self, "evidence", deepcopy(dict(evidence)))
+        if self.observation_id and (not isinstance(self.observation_id, str) or not self.observation_id.strip()):
+            raise ValueError("observation_id must be a nonempty string when supplied")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "EffectObservation":
+        record = _mapping(value, name="observation")
+        evidence = _field(record, "evidence", "details", default={})
+        evidence_mapping = _mapping(evidence, name="observation evidence")
+        return cls(
+            _text(_field(record, "attempt_id", "attempt"), name="observation attempt_id"),
+            _field(record, "outcome", "status"),
+            deepcopy(dict(_json_value(evidence_mapping, path="observation evidence"))),
+            _text(_field(record, "observation_id", "id", default=""), name="observation_id", required=False),
+        )
+
+    def to_mapping(self) -> JSONMapping:
+        result: JSONMapping = {
+            "attempt_id": self.attempt_id,
+            "outcome": self.outcome,
+            "evidence": deepcopy(self.evidence),
+        }
+        if self.observation_id:
+            result["observation_id"] = self.observation_id
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedOutcome:
+    """The local publication fact, which can only follow a matching observation."""
+
+    attempt_id: str
+    outcome: Outcome
+    publication_id: str = ""
+    observation_id: str = ""
+
+    def __post_init__(self) -> None:
+        _text(self.attempt_id, name="published attempt_id")
+        if self.outcome not in ("success", "failure"):
+            raise ValueError("published outcome must be 'success' or 'failure'")
+        for name, value in (("publication_id", self.publication_id), ("observation_id", self.observation_id)):
+            if value and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{name} must be a nonempty string when supplied")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "PublishedOutcome":
+        record = _mapping(value, name="published")
+        return cls(
+            _text(_field(record, "attempt_id", "attempt"), name="published attempt_id"),
+            _field(record, "outcome", "status"),
+            _text(_field(record, "publication_id", "id", default=""), name="publication_id", required=False),
+            _text(_field(record, "observation_id", default=""), name="observation_id", required=False),
+        )
+
+    def to_mapping(self) -> JSONMapping:
+        result: JSONMapping = {"attempt_id": self.attempt_id, "outcome": self.outcome}
+        if self.publication_id:
+            result["publication_id"] = self.publication_id
+        if self.observation_id:
+            result["observation_id"] = self.observation_id
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class EffectRecord:
+    """An immutable snapshot of one proposed effect and its original evidence."""
+
+    effect_id: str
+    turn_id: str
+    proposal: JSONMapping
+    attempts: tuple[EffectAttempt, ...] = ()
+    observations: tuple[EffectObservation, ...] = ()
+    published: PublishedOutcome | None = None
+
+    def __post_init__(self) -> None:
+        _text(self.effect_id, name="effect_id")
+        _text(self.turn_id, name="effect turn_id")
+        proposal = _mapping(self.proposal, name="proposal")
+        object.__setattr__(self, "proposal", deepcopy(dict(_json_value(proposal, path="proposal"))))
+        if not isinstance(self.attempts, tuple) or not all(isinstance(item, EffectAttempt) for item in self.attempts):
+            raise TypeError("attempts must be a tuple of EffectAttempt values")
+        if not isinstance(self.observations, tuple) or not all(isinstance(item, EffectObservation) for item in self.observations):
+            raise TypeError("observations must be a tuple of EffectObservation values")
+        if self.published is not None and not isinstance(self.published, PublishedOutcome):
+            raise TypeError("published must be a PublishedOutcome or None")
+        _validate_history(self)
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "EffectRecord":
+        record = _mapping(value, name="effect")
+        attempts_value = _field(record, "attempts", "original_attempts", default=[])
+        observations_value = _field(record, "observations", "original_observations", default=[])
+        attempts = tuple(
+            EffectAttempt.from_mapping(item, default_sequence=index)
+            for index, item in enumerate(_sequence(attempts_value, name="attempts"), start=1)
+        )
+        observations = tuple(
+            EffectObservation.from_mapping(item)
+            for item in _sequence(observations_value, name="observations")
+        )
+        published_value = _field(record, "published", default=None)
+        if published_value is not None and not isinstance(published_value, Mapping):
+            raise TypeError("published must be a JSON-compatible mapping or null")
+        return cls(
+            _text(_field(record, "effect_id", "id"), name="effect_id"),
+            _text(_field(record, "turn_id", "turn"), name="effect turn_id"),
+            deepcopy(dict(_json_value(_mapping(_field(record, "proposal", "operation", default={}), name="proposal"), path="proposal"))),
+            attempts,
+            observations,
+            PublishedOutcome.from_mapping(published_value) if published_value is not None else None,
+        )
+
+    def to_mapping(self) -> JSONMapping:
+        return {
+            "effect_id": self.effect_id,
+            "turn_id": self.turn_id,
+            "proposal": deepcopy(self.proposal),
+            "attempts": [attempt.to_mapping() for attempt in self.attempts],
+            "observations": [observation.to_mapping() for observation in self.observations],
+            "published": self.published.to_mapping() if self.published else None,
+        }
+
+
+def _validate_history(effect: EffectRecord) -> None:
+    attempts_by_id: dict[str, EffectAttempt] = {}
+    previous_sequence = 0
+    for attempt in effect.attempts:
+        if attempt.attempt_id in attempts_by_id:
+            raise ValueError("attempt_id values must be unique")
+        if attempt.sequence <= previous_sequence:
+            raise ValueError("attempt sequences must be strictly increasing")
+        attempts_by_id[attempt.attempt_id] = attempt
+        previous_sequence = attempt.sequence
+
+    observations_by_attempt: dict[str, EffectObservation] = {}
+    for observation in effect.observations:
+        if observation.attempt_id not in attempts_by_id:
+            raise ValueError("observation refers to an unknown attempt")
+        if observation.attempt_id in observations_by_attempt:
+            raise ValueError("each attempt may have at most one observation")
+        observations_by_attempt[observation.attempt_id] = observation
+
+    # An unobserved attempt is an ambiguity fence.  A later attempt would be a
+    # blind retry, so reject such a record rather than silently selecting a row.
+    for attempt in effect.attempts[:-1]:
+        if attempt.attempt_id not in observations_by_attempt:
+            raise ValueError("an attempt after an unobserved attempt is stale or contradictory")
+
+    if effect.published is not None:
+        latest = effect.attempts[-1] if effect.attempts else None
+        observation = observations_by_attempt.get(effect.published.attempt_id)
+        if latest is None or effect.published.attempt_id != latest.attempt_id:
+            raise ValueError("published outcome must refer to the latest attempt")
+        if observation is None or observation.outcome != effect.published.outcome:
+            raise ValueError("published outcome must match its observed outcome")
+        if effect.published.observation_id and effect.published.observation_id != observation.observation_id:
+            raise ValueError("published outcome refers to a different observation")
+
+
+@dataclass(frozen=True, slots=True)
+class ReadbackEvidence:
+    """Caller-provided external readback used exactly once to resolve UNKNOWN."""
+
+    effect_id: str
+    turn_id: str
+    attempt_id: str
+    outcome: Outcome
+    evidence: JSONMapping
+    turn_revision: str | None = None
+    attempt_sequence: int | None = None
+    readback_id: str = ""
+
+    def __post_init__(self) -> None:
+        _text(self.effect_id, name="readback effect_id")
+        _text(self.turn_id, name="readback turn_id")
+        _text(self.attempt_id, name="readback attempt_id")
+        if self.outcome not in ("success", "failure"):
+            raise ValueError("readback outcome must be 'success' or 'failure'")
+        if not isinstance(self.evidence, Mapping) or not self.evidence:
+            raise ValueError("readback evidence must be a nonempty JSON mapping")
+        evidence = _json_value(self.evidence, path="readback evidence")
+        object.__setattr__(self, "evidence", deepcopy(dict(evidence)))
+        if self.turn_revision is not None:
+            _text(self.turn_revision, name="readback turn_revision")
+        if self.attempt_sequence is not None:
+            _positive_int(self.attempt_sequence, name="readback attempt_sequence")
+        if self.readback_id and (not isinstance(self.readback_id, str) or not self.readback_id.strip()):
+            raise ValueError("readback_id must be a nonempty string when supplied")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "ReadbackEvidence":
+        record = _mapping(value, name="readback")
+        evidence = _field(record, "evidence", "details", default=None)
+        if not isinstance(evidence, Mapping):
+            raise ValueError("readback requires explicit mapping evidence")
+        return cls(
+            _text(_field(record, "effect_id", "effect"), name="readback effect_id"),
+            _text(_field(record, "turn_id", "turn"), name="readback turn_id"),
+            _text(_field(record, "attempt_id", "attempt"), name="readback attempt_id"),
+            _field(record, "outcome", "status"),
+            deepcopy(dict(_json_value(evidence, path="readback evidence"))),
+            _text(_field(record, "turn_revision", "revision", default=""), name="readback turn_revision", required=False, default="") or None,
+            (_positive_int(_field(record, "attempt_sequence", "sequence"), name="readback attempt_sequence")
+             if _field(record, "attempt_sequence", "sequence") is not None else None),
+            _text(_field(record, "readback_id", "id", default=""), name="readback_id", required=False),
+        )
+
+    def to_mapping(self) -> JSONMapping:
+        result: JSONMapping = {
+            "effect_id": self.effect_id,
+            "turn_id": self.turn_id,
+            "attempt_id": self.attempt_id,
+            "outcome": self.outcome,
+            "evidence": deepcopy(self.evidence),
+        }
+        if self.turn_revision is not None:
+            result["turn_revision"] = self.turn_revision
+        if self.attempt_sequence is not None:
+            result["attempt_sequence"] = self.attempt_sequence
+        if self.readback_id:
+            result["readback_id"] = self.readback_id
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryPlan:
+    """A pure, appendable recovery decision over an effect snapshot."""
+
+    turn: TurnRecord
+    effect: EffectRecord
+    classification: EffectClassification
+    decision: RecoveryDecision
+    actions: tuple[RecoveryAction, ...]
+    readback: ReadbackEvidence | None = None
+    reconciled_observation: EffectObservation | None = None
+
+    @property
+    def state(self) -> EffectClassification:
+        """Alias used by stores that call the classification a state."""
+        return self.classification
+
+    def to_mapping(self) -> JSONMapping:
+        result: JSONMapping = {
+            "turn": self.turn.to_mapping(),
+            "effect": self.effect.to_mapping(),
+            "classification": self.classification.value,
+            "decision": self.decision.value,
+            "actions": [action.value for action in self.actions],
+            "readback": self.readback.to_mapping() if self.readback else None,
+            "reconciled_observation": (
+                self.reconciled_observation.to_mapping() if self.reconciled_observation else None
+            ),
+        }
+        return result
+
+    as_mapping = to_mapping
+    to_record = to_mapping
+
+
+def _coerce_turn(value: TurnRecord | Mapping[str, Any]) -> TurnRecord:
+    return value if isinstance(value, TurnRecord) else TurnRecord.from_mapping(value)
+
+
+def _coerce_effect(value: EffectRecord | Mapping[str, Any]) -> EffectRecord:
+    return value if isinstance(value, EffectRecord) else EffectRecord.from_mapping(value)
+
+
+def _coerce_readback(value: ReadbackEvidence | Mapping[str, Any] | None) -> ReadbackEvidence | None:
+    if value is None or isinstance(value, ReadbackEvidence):
+        return value
+    return ReadbackEvidence.from_mapping(value)
+
+
+def _assert_turn(effect: EffectRecord, turn: TurnRecord) -> None:
+    if effect.turn_id != turn.turn_id:
+        raise ValueError("effect belongs to a different turn")
+    for attempt in effect.attempts:
+        if attempt.revision != turn.revision:
+            raise ValueError("effect attempt revision is stale for this turn")
+
+
+def classify_effect(
+    turn: TurnRecord | Mapping[str, Any],
+    effect: EffectRecord | Mapping[str, Any],
+) -> EffectClassification:
+    """Classify a validated snapshot without performing I/O or changing it."""
+    turn_record = _coerce_turn(turn)
+    effect_record = _coerce_effect(effect)
+    _assert_turn(effect_record, turn_record)
+    if effect_record.published is not None:
+        return EffectClassification.PUBLISHED
+    if not effect_record.attempts:
+        return EffectClassification.PROPOSED_ONLY
+    latest = effect_record.attempts[-1]
+    observation = next(
+        (item for item in effect_record.observations if item.attempt_id == latest.attempt_id),
+        None,
+    )
+    if observation is None:
+        return EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN
+    return (
+        EffectClassification.OBSERVED_SUCCESS
+        if observation.outcome == "success"
+        else EffectClassification.OBSERVED_FAILURE
+    )
+
+
+def plan_recovery(
+    turn: TurnRecord | Mapping[str, Any],
+    effect: EffectRecord | Mapping[str, Any],
+    *,
+    readback: ReadbackEvidence | Mapping[str, Any] | None = None,
+) -> RecoveryPlan:
+    """Return safe recovery actions for a turn/effect snapshot.
+
+    A supplied readback is accepted only for the latest unobserved attempt.  It
+    becomes a proposed observation in the returned plan; the store must append
+    it and publish the matching outcome.  No plan for an ambiguous attempt ever
+    contains :attr:`RecoveryAction.DISPATCH`.
+    """
+    turn_record = _coerce_turn(turn)
+    effect_record = _coerce_effect(effect)
+    _assert_turn(effect_record, turn_record)
+    readback_record = _coerce_readback(readback)
+    original_classification = classify_effect(turn_record, effect_record)
+
+    if readback_record is not None:
+        if original_classification is not EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN:
+            raise ValueError("readback is stale because the effect is not ambiguous")
+        latest = effect_record.attempts[-1]
+        if readback_record.effect_id != effect_record.effect_id:
+            raise ValueError("readback belongs to a different effect")
+        if readback_record.turn_id != turn_record.turn_id:
+            raise ValueError("readback belongs to a different turn")
+        if readback_record.attempt_id != latest.attempt_id:
+            raise ValueError("readback is stale; it must identify the latest attempt")
+        if readback_record.turn_revision is not None and readback_record.turn_revision != turn_record.revision:
+            raise ValueError("readback revision is stale")
+        if readback_record.attempt_sequence is not None and readback_record.attempt_sequence != latest.sequence:
+            raise ValueError("readback attempt sequence is stale")
+        observation = EffectObservation(
+            attempt_id=latest.attempt_id,
+            outcome=readback_record.outcome,
+            evidence=deepcopy(readback_record.evidence),
+            observation_id=readback_record.readback_id,
+        )
+        classification = (
+            EffectClassification.OBSERVED_SUCCESS
+            if observation.outcome == "success"
+            else EffectClassification.OBSERVED_FAILURE
+        )
+        action = RecoveryAction.PUBLISH_SUCCESS if observation.outcome == "success" else RecoveryAction.PUBLISH_FAILURE
+        return RecoveryPlan(
+            turn_record,
+            effect_record,
+            classification,
+            RecoveryDecision.RECONCILE_READBACK,
+            (RecoveryAction.RECORD_READBACK, action),
+            readback_record,
+            observation,
+        )
+
+    if original_classification is EffectClassification.PROPOSED_ONLY:
+        return RecoveryPlan(
+            turn_record, effect_record, original_classification,
+            RecoveryDecision.DISPATCH_PROPOSAL, (RecoveryAction.DISPATCH,)
+        )
+    if original_classification is EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN:
+        return RecoveryPlan(
+            turn_record, effect_record, original_classification,
+            RecoveryDecision.AWAIT_READBACK, (RecoveryAction.AWAIT_READBACK,)
+        )
+    if original_classification is EffectClassification.PUBLISHED:
+        return RecoveryPlan(
+            turn_record, effect_record, original_classification,
+            RecoveryDecision.ALREADY_PUBLISHED, (RecoveryAction.ALREADY_PUBLISHED,)
+        )
+    outcome = "success" if original_classification is EffectClassification.OBSERVED_SUCCESS else "failure"
+    action = RecoveryAction.PUBLISH_SUCCESS if outcome == "success" else RecoveryAction.PUBLISH_FAILURE
+    return RecoveryPlan(
+        turn_record, effect_record, original_classification,
+        RecoveryDecision.PUBLISH_OBSERVED, (action,)
+    )
+
+
+# Concise names for callers that already use "classify"/"plan" terminology.
+classify = classify_effect
+plan = plan_recovery
+
+
+__all__ = [
+    "EffectAttempt", "EffectClassification", "EffectObservation", "EffectRecord",
+    "JSONMapping", "JSONValue", "Outcome", "PublishedOutcome", "ReadbackEvidence",
+    "RecoveryAction", "RecoveryDecision", "RecoveryPlan", "RecoveryState", "TurnRecord",
+    "classify", "classify_effect", "plan", "plan_recovery",
+]
