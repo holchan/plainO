@@ -1,0 +1,135 @@
+# Derived context cache
+
+`plaino.context_cache` provides an optional in-memory cache for the immutable
+`ContextItem` tuples returned by [context assembly](context.md). Each caller
+creates and owns its `ContextCache`. Original records, current instructions and
+the authoritative source revision registry remain outside the cache. Nothing
+reads files, extracts memory, calls a model or assembles context implicitly.
+
+## Use
+
+```python
+from plaino.context import Record, Source, assemble, select
+from plaino.context_cache import ContextCache, ContextKey, PassageRevision
+
+cache = ContextCache(max_entries=32, max_bytes=64_000)
+original = Record(Source("archive", "notes", "saved-3", "document"), "Keep café.")
+chosen = select(original, start=0, end=len(original.text))
+key = ContextKey.from_passages(
+    "chat", instruction_revision="accepted-2", selected=[chosen],
+)
+context = cache.get(key)
+if context is None:
+    context = assemble("chat", selected=[chosen], max_items=1, max_bytes=64)
+    retained = cache.put(key, context)
+    # False means the context is usable but was not retained due to capacity.
+
+assert [(item.kind, item.passage.text) for item in context] == [("evidence", "Keep café.")]
+
+# A lookup can use current caller-supplied revisions without loading source text.
+changed = ContextKey(
+    "chat", "accepted-2",
+    selected=[PassageRevision(Source("archive", "notes", "saved-4", "document"), 0, 10)],
+)
+assert cache.get(changed) is None
+assert cache.invalidate(key) is True
+```
+
+For reuse across calls, keep the cache in the caller that owns that scope's
+lifetime. A new instance starts empty. No installation beyond the standalone
+package is required; import this API by its module path.
+
+## Keys and currentness
+
+`PassageRevision(source, start, end)` contains an existing `Source` (scope, key,
+revision and origin role) and a half-open Python character range. The source
+revision must identify the original text exactly. Offsets are character indices,
+including combining characters, rather than UTF-8 byte or grapheme indices.
+`PassageRevision.from_passage(passage)` copies this identity without retaining
+the passage text or its original record.
+
+`ContextKey(scope, instruction_revision, instructions=(), selected=(),
+messages=())` describes all assembly inputs. Its groups contain
+`PassageRevision` values. `ContextKey.from_passages(...)` accepts the equivalent
+groups of `Passage` values. Group containers/iterables are detached into tuples;
+keys and their contained revision values are immutable and hashable. Order,
+duplicates, group membership, scope, every source identity field and both range
+endpoints participate in equality. Strings are opaque: there is no Unicode
+normalization, path resolution or revision ordering. Instructions and messages
+must have the key's scope; deliberately selected evidence may cross scopes.
+
+`instruction_revision` is a required nonempty caller-owned revision for the
+governing instruction snapshot, including an explicitly empty instruction set.
+Use a new revision when the accepted governing state changes. Individual
+instruction passage revisions also participate in the key.
+
+A hit proves only that this cache has a value for that exact key. Supplying an
+old key still returns old context after external edits or instruction corrections.
+The cache cannot authenticate text, verify acceptance, detect reused revision
+labels or determine currentness. Before consuming context, obtain current
+revisions from the external authority or explicitly invalidate old entries. Keep
+original records separately; cache eviction and invalidation only remove derived
+values. Recheck material authority at a consequential boundary.
+
+## Operations and limits
+
+- `get(key)` returns an immutable context tuple and marks it most recently used.
+  A miss returns `None`; an empty tuple is a hit.
+- `put(key, context)` copies the iterable to a tuple and validates its count,
+  kinds, source identities and ranges against the key. A mismatch raises
+  `ValueError`; unsupported types raise `TypeError`. It consumes at most the
+  expected item count plus one, then rejects excess. Iterator and encoding
+  failures propagate before any cache mutation. It cannot verify the text against
+  an external original or validate the caller's instruction revision.
+- Successful insertion or replacement returns `True`, marks the entry most
+  recently used and evicts least recently used entries until both bounds hold.
+  Replacement releases the previous byte charge. No clock or randomness affects
+  eviction. Misses, rejected insertions and failed insertions do not refresh use.
+- `max_entries` and `max_bytes` are required nonnegative integers, exposed as
+  read-only properties. Either limit being zero disables retention. An entry
+  larger than `max_bytes` returns `False` without evicting or replacing anything.
+  The caller can still use its assembled value.
+- `len(cache)` reports retained entries; `size_bytes` reports accounted payload
+  bytes. `invalidate(key)` removes that exact entry and returns whether it existed.
+  `clear()` removes all entries. Both release their byte charges.
+
+Byte accounting includes selected text and metadata. Each entry is charged for
+the strict UTF-8 encoding of compact JSON with `ensure_ascii=False` and separators
+`(',', ':')`, in this structure (all items in assembly order):
+
+```text
+[scope, instruction_revision,
+ [[kind, source.scope, source.key, source.revision, source.role, start, end, text], ...]]
+```
+
+JSON escaping and punctuation count. Invalid Unicode raises `UnicodeEncodeError`.
+The charge is a deterministic payload budget, not a measurement of Python heap
+usage. Object/container overhead, temporary validation/encoding allocations and
+caller-owned inputs are excluded. Entry count additionally bounds fixed entry
+overhead. Key construction consumes caller iterables; callers must bound those
+iterables and metadata themselves.
+
+Assembly's `max_items` and text-only `max_bytes` are separate from cache capacity.
+This cache stores complete validated assembly values and never truncates them.
+If consumption budgets change, the caller must recheck them before reuse; the
+cache does not claim that a hit fits a new provider or assembly budget.
+
+The cache has no persistence, TTL, background work, source-wide invalidation or
+cross-process sharing. Callers synchronize access when sharing an instance
+between threads. Scope-wide invalidation can use a scope-owned instance's
+`clear()` or caller-maintained exact keys. There is no runtime dependency and no
+automatic use by `assemble` or any other API.
+
+## Verification
+
+From the checkout root with the project's test dependencies available:
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m pytest tests/test_context_cache.py tests/test_context.py -q
+```
+
+The tests use real `Source`, `Record`, `Passage`, `select` and `assemble` values.
+They cover stale and mismatched revisions, instruction corrections, independent
+scopes, changed/deleted caller-owned files, mutable containers, Unicode ranges
+and bytes, failed insertions, explicit invalidation and deterministic eviction.

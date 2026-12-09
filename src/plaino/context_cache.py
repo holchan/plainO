@@ -1,0 +1,198 @@
+"""Optional caller-owned storage of derived context, never source authority."""
+
+from collections import OrderedDict
+from collections.abc import Iterable
+from dataclasses import dataclass
+import json
+
+from .context import ContextItem, Passage, Source
+
+
+def _bound(name: str, value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class PassageRevision:
+    """Exact source identity and half-open character range, without source text."""
+
+    source: Source
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Source):
+            raise TypeError("source must be a Source")
+        _bound("start", self.start)
+        _bound("end", self.end)
+        if self.end < self.start:
+            raise ValueError("end must be at least start")
+
+    @classmethod
+    def from_passage(cls, passage: Passage) -> "PassageRevision":
+        if not isinstance(passage, Passage):
+            raise TypeError("expected a Passage")
+        return cls(passage.source, passage.start, passage.end)
+
+
+@dataclass(frozen=True, slots=True)
+class ContextKey:
+    """Ordered assembly inputs and the caller's governing instruction revision.
+
+    Group iterables are copied to tuples; order and duplicates are significant.
+    Revisions are opaque and are neither authenticated nor ordered by the cache.
+    """
+
+    scope: str
+    instruction_revision: str
+    instructions: tuple[PassageRevision, ...] = ()
+    selected: tuple[PassageRevision, ...] = ()
+    messages: tuple[PassageRevision, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in ("scope", "instruction_revision"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a nonempty string")
+        for name in ("instructions", "selected", "messages"):
+            refs = tuple(getattr(self, name))
+            for ref in refs:
+                if not isinstance(ref, PassageRevision):
+                    raise TypeError("key groups must contain PassageRevision values")
+                if name != "selected" and ref.source.scope != self.scope:
+                    raise ValueError(f"{name} scope must match the context scope")
+            object.__setattr__(self, name, refs)
+
+    @classmethod
+    def from_passages(
+        cls,
+        scope: str,
+        *,
+        instruction_revision: str,
+        instructions: Iterable[Passage] = (),
+        selected: Iterable[Passage] = (),
+        messages: Iterable[Passage] = (),
+    ) -> "ContextKey":
+        """Describe existing passages without retaining their text or containers."""
+        return cls(
+            scope, instruction_revision,
+            tuple(map(PassageRevision.from_passage, instructions)),
+            tuple(map(PassageRevision.from_passage, selected)),
+            tuple(map(PassageRevision.from_passage, messages)),
+        )
+
+
+def _key(value: ContextKey) -> None:
+    if not isinstance(value, ContextKey):
+        raise TypeError("key must be a ContextKey")
+
+
+def _entry_size(key: ContextKey, items: tuple[ContextItem, ...]) -> int:
+    # One deterministic UTF-8 payload accounts for text, metadata and framing.
+    payload = [key.scope, key.instruction_revision, [
+        [item.kind, item.passage.source.scope, item.passage.source.key,
+         item.passage.source.revision, item.passage.source.role,
+         item.passage.start, item.passage.end, item.passage.text]
+        for item in items
+    ]]
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+    return sum(len(chunk.encode("utf-8")) for chunk in encoder.iterencode(payload))
+
+
+class ContextCache:
+    """In-memory LRU cache; callers own currentness, synchronization and lifetime.
+
+    Only explicit put/get/invalidate/clear operations change this instance. There
+    is no global cache, I/O, expiration, source resolution or assembly callback.
+    """
+
+    def __init__(self, *, max_entries: int, max_bytes: int) -> None:
+        _bound("max_entries", max_entries)
+        _bound("max_bytes", max_bytes)
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[
+            ContextKey, tuple[tuple[ContextItem, ...], int]
+        ] = OrderedDict()
+        self._size_bytes = 0
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def size_bytes(self) -> int:
+        """Accounted UTF-8 payload bytes, excluding Python object overhead."""
+        return self._size_bytes
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def get(self, key: ContextKey) -> tuple[ContextItem, ...] | None:
+        """Return an exact match and mark it recently used; None means a miss."""
+        _key(key)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        self._entries.move_to_end(key)
+        return entry[0]
+
+    def put(self, key: ContextKey, context: Iterable[ContextItem]) -> bool:
+        """Validate and retain assembled context, evicting least recently used.
+
+        Return False if disabled or this entry alone exceeds max_bytes; existing
+        entries then remain unchanged. Invalid input raises before any mutation.
+        """
+        _key(key)
+        expected = [
+            (kind, ref)
+            for kind, refs in (("instruction", key.instructions),
+                               ("evidence", key.selected), ("message", key.messages))
+            for ref in refs
+        ]
+        items = []
+        for index, item in enumerate(context):
+            if index >= len(expected):
+                raise ValueError("context does not match key: too many items")
+            if not isinstance(item, ContextItem):
+                raise TypeError("context must contain ContextItem values")
+            actual = (item.kind, PassageRevision.from_passage(item.passage))
+            if actual != expected[index]:
+                raise ValueError("context does not match key: kind, source or range")
+            items.append(item)
+        if len(items) != len(expected):
+            raise ValueError("context does not match key: missing items")
+        snapshot = tuple(items)
+        size = _entry_size(key, snapshot)
+        if self._max_entries == 0 or size > self._max_bytes:
+            return False
+
+        self.invalidate(key)
+        while self._entries and (
+            len(self._entries) >= self._max_entries
+            or self._size_bytes + size > self._max_bytes
+        ):
+            _, (_, removed_size) = self._entries.popitem(last=False)
+            self._size_bytes -= removed_size
+        self._entries[key] = (snapshot, size)
+        self._size_bytes += size
+        return True
+
+    def invalidate(self, key: ContextKey) -> bool:
+        """Remove one exact key; return whether it was present."""
+        _key(key)
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return False
+        self._size_bytes -= entry[1]
+        return True
+
+    def clear(self) -> None:
+        """Drop all derived entries without touching caller-owned originals."""
+        self._entries.clear()
+        self._size_bytes = 0
