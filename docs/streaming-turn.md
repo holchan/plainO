@@ -19,11 +19,16 @@ print(result.status, result.telemetry["total_latency_seconds"])
 ```
 
 `result.status` is `completed` only for an accepted `response.completed` event,
-and `incomplete` only for an accepted `response.incomplete` event. A stream that
-reaches EOF without either terminal is `partial`; transport, provider,
-cancellation, malformed-event, and budget failures are `failed` or
-`cancelled`. `terminal_status` remains `None` for those local outcomes and for
-provider `failed`/`cancelled`/`error` events. The composition never infers
+and `incomplete` only for an accepted `response.incomplete` event. Both require
+a response ID, matching status, an output list, valid reported usage, and no
+response error. Consumption stops at the first accepted terminal or provider
+failure, without pulling a later event. A caller-supplied iterator that reaches
+EOF without a terminal produces `partial`; the real `ResponsesClient` rejects
+premature EOF or `[DONE]` as a protocol failure. Transport, provider,
+malformed-event, and budget failures produce `failed`; a local cancellation
+produces `cancelled`. `terminal_status` is set only by the accepted completed or
+incomplete event. It can therefore retain that fact when subsequent cleanup
+fails and the overall `status` is `failed`. The composition never infers
 completion from a delta, `[DONE]`, EOF, usage, or a tool proposal.
 
 Every accepted input is copied into `raw_evidence`. The adapter's output values
@@ -33,10 +38,21 @@ dispatching them. Output text is a preview until the provider's completed
 terminal snapshot marks assistant content complete; deltas are not accumulated
 into a synthetic answer.
 
+An explicit `response_id` must match provider evidence. Otherwise the first
+accepted event carrying an identity binds the turn. Earlier identity-free
+outputs are rebound to that ID without changing their source locators or
+counting their telemetry twice. If no identity arrives, `result.response_id`
+remains `None`; output IDs use the adapter-local placeholder `response`, which
+is not provider identity evidence. Rejected events cannot establish identity.
+
 `StreamingTurnLimits` bounds admitted input events, serialized raw evidence,
 derived output events and selected output characters. Adapter structure budgets
 also bound each event's depth, node count and serialized size. Limits reject
-the next occurrence instead of truncating it. `TurnTelemetry` reports only
+the next occurrence instead of truncating it. Raw budgets count compact JSON
+with ASCII escaping, including JSON punctuation and escaped Unicode. Output
+character budgets count selected text code points; raw JSON has its separate
+budget. Structure and size are checked before copying event evidence. A rejected
+event adds neither raw evidence, output events nor telemetry. `TurnTelemetry` reports only
 provider-reported token counters and monotonic local timings; no token estimate
 or provider timestamp is invented. The returned telemetry is JSON-compatible
 and contains no event contents or credentials.
@@ -47,7 +63,23 @@ transport/provider/parser failure, cancellation, budget rejection, and explicit
 external effect. `run()` defaults to returning a failed result with a
 content-free `error` category; pass `raise_errors=True` when the caller also
 wants the original exception re-raised after cleanup. The partial detached
-result remains available as `turn.result`.
+result remains available as `turn.result`. Process-control exceptions such as
+`KeyboardInterrupt` always propagate after cleanup and recording the local
+result. Repeated `run()` or `close()` returns the recorded result without another
+submission or close attempt.
+
+`cleanup_error="stream_close_failure"` records a failed close attempt separately
+from the primary `error`. Cleanup failure makes an otherwise completed turn
+`failed`, while preserving validated terminal evidence and provider telemetry.
+A clock failure is visible as `telemetry_failure`; unavailable measurements stay
+unknown rather than being invented. Telemetry snapshots and the `metrics` and
+`usage` accessors are detached from the collector.
+
+Call `run()` and `close()` serially. While `run()` owns iteration, use the
+`cancellation` option: a token with `checkpoint()`, an event with `is_set()`, or
+a predicate returning true. Checks occur before each pull and after delivery.
+They cannot interrupt a blocking socket read; configure the client's timeout
+for that boundary. Local cancellation does not establish remote quiescence.
 
 This boundary is deliberately synchronous and standard-library-only. It does
 not dispatch tools, publish effects, persist evidence, reconnect, or retry.
@@ -57,6 +89,14 @@ ambiguous provider outcome before submitting it.
 Run the focused checks with:
 
 ```text
-python -m pytest tests/test_streaming_turn.py tests/test_streaming.py \
-    tests/test_event_output.py tests/test_telemetry.py -q -o pythonpath=src
+python -m pytest tests/test_streaming_turn.py tests/test_streaming.py tests/test_event_output.py tests/test_telemetry.py -q -o pythonpath=src
+python -m pytest tests/test_package.py -q -o pythonpath=src
 ```
+
+Composition fixtures exercise the real client, SSE parser, event adapter and
+telemetry with byte splits through UTF-8 characters and frame delimiters. Real
+loopback HTTP tests observe request cardinality and peer socket release on
+completion, parser/provider failure, cancellation and budget rejection. A wheel
+is installed into a temporary target and exercised outside the checkout with
+site packages disabled. These are offline provider simulations, not live
+provider conformance or billing evidence.

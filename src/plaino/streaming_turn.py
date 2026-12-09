@@ -15,7 +15,9 @@ import json
 import time
 from typing import Any
 
+from .cancellation import CancellationRequested
 from .event_output import EventOutputLimits, OutputEvent, ResponsesEventAdapter
+from .responses import ResponsesProtocolError, ResponsesProviderError, ResponsesTransportError
 from .telemetry import TurnTelemetry
 
 
@@ -29,17 +31,8 @@ def _json_snapshot(value: object, *, label: str) -> object:
         raise ValueError(f"{label} must contain finite JSON values") from None
 
 
-def _event_raw(event: dict) -> tuple[dict, str]:
-    """Make the event evidence independent from provider-owned dictionaries."""
-    try:
-        encoded = json.dumps(event, ensure_ascii=True, allow_nan=False,
-                             separators=(",", ":"))
-        detached = json.loads(encoded)
-    except (TypeError, ValueError, UnicodeError, RecursionError):
-        raise ValueError("stream event must contain finite JSON values") from None
-    if type(detached) is not dict:
-        raise TypeError("stream event must be a JSON object")
-    return detached, encoded
+class _BudgetExceeded(ValueError):
+    """A composition admission limit, with a fixed content-free category."""
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -110,6 +103,7 @@ class StreamingTurnResult:
     output_events: tuple[OutputEvent, ...]
     telemetry: dict[str, object]
     error: str | None = None
+    cleanup_error: str | None = None
 
     @property
     def raw_events(self) -> tuple[dict, ...]:
@@ -125,11 +119,11 @@ class StreamingTurnResult:
 
     @property
     def metrics(self) -> dict[str, object]:
-        return dict(self.telemetry)
+        return copy.deepcopy(self.telemetry)
 
     @property
     def usage(self) -> object:
-        return self.telemetry["usage"]
+        return copy.deepcopy(self.telemetry["usage"])
 
 
 class StreamingTurnError(RuntimeError):
@@ -152,17 +146,15 @@ def _response_identity(event: Mapping[str, object]) -> str | None:
 
 
 def _error_category(error: BaseException) -> str:
-    message = str(error)
-    if isinstance(error, ValueError) and message.startswith("stream exceeds "):
-        return message
-    name = type(error).__name__.lower()
-    if "cancel" in name or "interrupt" in name:
+    if isinstance(error, _BudgetExceeded):
+        return str(error)
+    if isinstance(error, (CancellationRequested, KeyboardInterrupt, GeneratorExit)):
         return "cancelled"
-    if "provider" in name:
+    if isinstance(error, ResponsesProviderError):
         return "provider_error"
-    if "protocol" in name or "json" in name or "value" in name or "type" in name:
+    if isinstance(error, (ResponsesProtocolError, ValueError, TypeError)):
         return "malformed_event"
-    if "transport" in name or "connection" in name or "timeout" in name:
+    if isinstance(error, (ResponsesTransportError, OSError)):
         return "transport_failure"
     return "failed"
 
@@ -172,9 +164,9 @@ class StreamingTurn:
 
     ``client.stream(payload)`` is called once during construction, while the
     provider's iterator remains lazy.  ``run`` closes that iterator on every
-    exit, including adapter failure and local cancellation.  A failed ``run``
-    re-raises its original exception; the detached partial result is available
-    as ``result`` (and ``run(..., raise_errors=False)`` returns it instead).
+    exit, including adapter failure and local cancellation. ``run`` returns a
+    detached result by default; ``raise_errors=True`` also re-raises the original
+    exception after cleanup. Process-control exceptions always propagate.
     """
 
     def __init__(
@@ -196,16 +188,20 @@ class StreamingTurn:
         snapshot = _json_snapshot(payload, label="payload")
         if type(snapshot) is not dict:
             raise TypeError("payload must be a dict")
-        if not isinstance(origin, str) or not origin:
-            raise ValueError("origin must be a nonempty string")
-        if turn is not None and (not isinstance(turn, str) or not turn):
-            raise ValueError("turn must be a nonempty string or None")
-        if response_id is not None and (not isinstance(response_id, str) or not response_id):
-            raise ValueError("response_id must be a nonempty string or None")
+        for name, value in (("origin", origin), ("turn", turn), ("response_id", response_id)):
+            if value is None and name != "origin":
+                continue
+            if not isinstance(value, str) or not value or len(value) > 512:
+                raise ValueError(f"{name} must be a nonempty string of at most 512 characters")
         if not isinstance(limits, StreamingTurnLimits):
             raise TypeError("limits must be StreamingTurnLimits")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if cancellation is not None and not any((
+            callable(cancellation), callable(getattr(cancellation, "checkpoint", None)),
+            callable(getattr(cancellation, "is_set", None)),
+        )):
+            raise TypeError("cancellation must provide checkpoint(), is_set(), or be callable")
 
         self.client = client
         self.payload = snapshot
@@ -216,16 +212,19 @@ class StreamingTurn:
         self.cancellation = cancellation
         self.telemetry = TurnTelemetry(clock=clock)
         self._stream = client.stream(copy.deepcopy(snapshot))
+        if not callable(getattr(self._stream, "close", None)):
+            raise TypeError("client.stream(payload) must return a closeable stream")
         self._closed = False
-        self._started = False
+        self._running = False
         self._result: StreamingTurnResult | None = None
         self._raw: list[dict] = []
         self._outputs: list[OutputEvent] = []
-        self._raw_chars = 0
         self._output_chars = 0
         self._adapter: ResponsesEventAdapter | None = None
         self._terminal_status: str | None = None
         self._provider_failure: str | None = None
+        self._measuring = False
+        self._finish_error: BaseException | None = None
 
     @property
     def result(self) -> StreamingTurnResult | None:
@@ -241,84 +240,84 @@ class StreamingTurn:
             return
         is_set = getattr(token, "is_set", None)
         if callable(is_set) and is_set():
-            raise RuntimeError("stream cancelled")
+            raise CancellationRequested("cancelled")
         if callable(token) and token():
-            raise RuntimeError("stream cancelled")
+            raise CancellationRequested("cancelled")
 
-    def _make_adapter(self, event: dict) -> ResponsesEventAdapter:
-        response_id = self.response_id or _response_identity(event) or "response"
-        self.response_id = response_id
+    def _make_adapter(self, identity: str | None) -> ResponsesEventAdapter:
         return ResponsesEventAdapter(
-            response_id, origin=self.origin, turn=self.turn,
+            identity or "response", origin=self.origin, turn=self.turn,
             limits=EventOutputLimits(
                 max_events=self.limits.max_events,
-                max_event_chars=self.limits.max_event_chars,
+                max_event_chars=min(self.limits.max_event_chars,
+                                    self.limits.max_raw_evidence_chars),
                 max_total_chars=self.limits.max_raw_evidence_chars,
                 max_depth=self.limits.max_depth,
                 max_nodes=self.limits.max_nodes,
             ),
         )
 
-    def _bind_adapter(self, event: dict) -> ResponsesEventAdapter:
-        """Bind the adapter once an omitted early identity becomes known."""
-        identity = _response_identity(event)
-        if self._adapter is not None and self.response_id == "response" and identity:
-            prior = self._raw
-            self.response_id = identity
-            self._adapter = self._make_adapter(event)
-            self._outputs = []
-            self._output_chars = 0
-            for item in prior:
-                outputs = self._adapter.feed(item)
-                self._outputs.extend(outputs)
-                self._output_chars += sum(len(output.event.text or "") for output in outputs)
-        elif self._adapter is None:
-            self._adapter = self._make_adapter(event)
-        return self._adapter
+    def _bind_adapter(self, event: dict) -> tuple[
+        ResponsesEventAdapter, list[OutputEvent] | None, str | None,
+    ]:
+        """Stage identity binding without letting rejected evidence change it."""
+        identity = self.response_id or _response_identity(event)
+        if self._adapter is not None and (self.response_id is not None or identity is None):
+            return self._adapter, None, identity
+        adapter = self._make_adapter(identity)
+        prior_outputs = []
+        for item in self._raw:
+            prior_outputs.extend(adapter.feed(item))
+        return adapter, prior_outputs, identity
 
     def _accept(self, event: object) -> None:
         """Admit one event and update the bounded owners only after validation."""
         if len(self._raw) >= self.limits.max_events:
-            raise ValueError("stream exceeds event budget")
+            raise _BudgetExceeded("stream exceeds event budget")
         if type(event) is not dict:
             raise TypeError("stream event must be a JSON object")
-        detached, encoded = _event_raw(event)
-        if self._raw_chars + len(encoded) > self.limits.max_raw_evidence_chars:
-            raise ValueError("stream exceeds raw evidence budget")
-        self._bind_adapter(detached)
-        outputs = self._adapter.feed(detached)
+        # Validate shape, depth, width and size before serializing or copying.
+        # The adapter's first output contains the detached canonical JSON.
+        adapter, prior_outputs, identity = self._bind_adapter(event)
+        try:
+            outputs = adapter.feed(event)
+        except ValueError as error:
+            if str(error) == "stream exceeds total character budget" or (
+                str(error) == "event exceeds character budget"
+                and self.limits.max_raw_evidence_chars < self.limits.max_event_chars
+            ):
+                raise _BudgetExceeded("stream exceeds raw evidence budget") from error
+            raise
+        detached = json.loads(outputs[0].event.raw)
+        kind = detached["type"]
+        if kind in ("response.completed", "response.incomplete"):
+            response = detached.get("response", {})
+            if (not isinstance(response.get("id"), str) or not response["id"]
+                    or type(response.get("output")) is not list
+                    or response.get("error") is not None):
+                raise ValueError("terminal event requires a valid response snapshot")
         if len(self._outputs) + len(outputs) > self.limits.max_output_events:
-            raise ValueError("stream exceeds output event budget")
+            raise _BudgetExceeded("stream exceeds output event budget")
         output_chars = sum(len(item.event.text or "") for item in outputs)
         if self._output_chars + output_chars > self.limits.max_output_chars:
-            raise ValueError("stream exceeds output character budget")
+            raise _BudgetExceeded("stream exceeds output character budget")
+        self._measuring = True
         self.telemetry.record(detached)
+        self._measuring = False
+        self._adapter = adapter
+        self.response_id = identity
+        if prior_outputs is not None:
+            self._outputs = prior_outputs
         self._raw.append(detached)
-        self._raw_chars += len(encoded)
         self._outputs.extend(outputs)
         self._output_chars += output_chars
-        kind = detached.get("type")
         if kind in ("response.completed", "response.incomplete"):
             self._terminal_status = kind.removeprefix("response.")
         elif kind in ("error", "response.failed", "response.cancelled"):
             self._provider_failure = kind
 
-    def _partial_result(self, status: str, error: str | None = None) -> StreamingTurnResult:
-        telemetry = self.telemetry.snapshot()
-        if status == "partial" and telemetry["status"] == "in_progress":
-            telemetry["status"] = "incomplete"
-        elif status == "failed" and telemetry["status"] == "in_progress":
-            telemetry["status"] = "failed"
-        elif status == "cancelled" and telemetry["status"] == "in_progress":
-            telemetry["status"] = "cancelled"
-        raw = _json_snapshot(self._raw, label="raw evidence")
-        return StreamingTurnResult(
-            status, self._terminal_status, self.response_id,
-            tuple(raw),
-            tuple(self._outputs), telemetry, error,
-        )
-
-    def _finish(self, status: str, error: str | None = None) -> StreamingTurnResult:
+    def _finish(self, status: str, error: str | None = None, *,
+                cleanup_error: str | None = None) -> StreamingTurnResult:
         if self._result is not None:
             return self._result
         try:
@@ -328,24 +327,47 @@ class StreamingTurn:
                 self.telemetry.finish("failed")
             elif status == "cancelled":
                 self.telemetry.finish("cancelled")
-        except Exception:
+        except BaseException as measurement_error:
             # A supplied clock is a measurement boundary.  It must not prevent
             # detached evidence and cleanup from being returned.
+            self._finish_error = measurement_error
             if error is None:
                 error = "telemetry_failure"
-        self._result = self._partial_result(status, error)
+            status = "failed"
+        self._result = StreamingTurnResult(
+            status, self._terminal_status, self.response_id,
+            tuple(copy.deepcopy(self._raw)), tuple(self._outputs),
+            self.telemetry.snapshot(), error, cleanup_error,
+        )
         return self._result
+
+    def _release(self) -> BaseException | None:
+        if self._closed:
+            return None
+        self._closed = True
+        try:
+            self._stream.close()
+        except BaseException as error:
+            return error
+        return None
 
     def close(self) -> StreamingTurnResult:
         """Close the provider iterator and record a local cancellation if needed."""
-        if not self._closed:
-            self._closed = True
-            close = getattr(self._stream, "close", None)
-            if callable(close):
-                close()
-        if self._result is None:
-            self._finish("cancelled", "cancelled")
-        return self._result
+        if self._result is not None:
+            return self._result
+        if self._running:
+            raise RuntimeError("use cooperative cancellation while run() is active")
+        error = self._release()
+        result = self._finish(
+            "failed" if error else "cancelled",
+            "stream_close_failure" if error else "cancelled",
+            cleanup_error="stream_close_failure" if error else None,
+        )
+        if error is not None and not isinstance(error, Exception):
+            raise error
+        if self._finish_error is not None and not isinstance(self._finish_error, Exception):
+            raise self._finish_error
+        return result
 
     def run(self, *, raise_errors: bool = False) -> StreamingTurnResult:
         """Consume events in arrival order and return detached composition state."""
@@ -353,42 +375,53 @@ class StreamingTurn:
             raise TypeError("raise_errors must be a bool")
         if self._result is not None:
             return self._result
+        if self._running:
+            raise RuntimeError("run() already owns this turn")
+        self._running = True
         original_error: BaseException | None = None
+        status, category = "partial", None
         try:
-            self._check_cancelled()
-            self._started = True
             iterator: Iterator[object] = iter(self._stream)
-            for event in iterator:
+            while True:
+                self._check_cancelled()
+                try:
+                    event = next(iterator)
+                except StopIteration:
+                    break
                 self._check_cancelled()
                 self._accept(event)
-            status = self._terminal_status or ("failed" if self._provider_failure else "partial")
-            result = self._finish(status)
-        except Exception as error:
+                if self._terminal_status or self._provider_failure:
+                    break
+            if self._terminal_status:
+                status = self._terminal_status
+            elif self._provider_failure:
+                status, category = "failed", "provider_error"
+        except BaseException as error:
             original_error = error
-            provider_event = getattr(error, "event", None)
-            if isinstance(provider_event, dict):
+            category = "telemetry_failure" if self._measuring else _error_category(error)
+            if isinstance(error, ResponsesProviderError) and isinstance(error.event, dict):
                 try:
-                    self._accept(provider_event)
-                except BaseException:
-                    pass
-            category = _error_category(error)
+                    self._accept(error.event)
+                except Exception as evidence_error:
+                    category = ("telemetry_failure" if self._measuring
+                                else _error_category(evidence_error))
             status = "cancelled" if category == "cancelled" else "failed"
-            result = self._finish(status, category)
         finally:
-            close_error: BaseException | None = None
-            if not self._closed:
-                self._closed = True
-                close = getattr(self._stream, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception as error:
-                        close_error = error
+            close_error = self._release()
             if original_error is None and close_error is not None:
-                result = self._finish("failed", "stream_close_failure")
+                status, category = "failed", "stream_close_failure"
                 original_error = close_error
-        if original_error is not None and raise_errors:
-            raise original_error
+            result = self._finish(status, category,
+                                  cleanup_error="stream_close_failure" if close_error else None)
+            self._running = False
+        for error in (original_error, close_error, self._finish_error):
+            if error is not None and not isinstance(error, Exception):
+                raise error
+        if raise_errors:
+            if original_error is not None:
+                raise original_error
+            if self._finish_error is not None:
+                raise self._finish_error
         return result
 
     consume = run
