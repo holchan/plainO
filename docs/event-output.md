@@ -1,0 +1,182 @@
+# Responses event output
+
+Use `plaino.event_output` to adapt decoded Responses streaming event dictionaries
+into source-linked inputs for the [existing formatter](output-formatting.md).
+This is a deterministic, standard-library-only presentation boundary. It neither
+opens a provider connection nor dispatches tools, persists evidence, publishes
+effects, or continues a model turn. Import it by module path; no registration is
+required.
+
+## Adapt a stream
+
+```python
+from plaino.event_output import ResponsesEventAdapter
+from plaino.formatting import format_events
+
+adapter = ResponsesEventAdapter("resp_7", origin="request-7", turn="turn-2")
+partial = adapter.feed({
+    "type": "response.output_text.delta", "sequence_number": 1,
+    "item_id": "msg_7", "output_index": 0, "content_index": 0,
+    "delta": "Store labels as UTF-8.",
+})
+assert partial[0].event.text == "Store labels as UTF-8."
+assert format_events([o.event for o in partial]).text == ""
+
+finished = adapter.feed({
+    "type": "response.completed", "sequence_number": 2,
+    "response": {
+        "id": "resp_7", "status": "completed", "output": [{
+            "id": "msg_7", "type": "message", "role": "assistant",
+            "status": "completed", "content": [{
+                "type": "output_text", "text": "Store labels as UTF-8.",
+            }],
+        }],
+    },
+})
+view = format_events([o.event for o in partial + finished])
+assert view.text == "Assistant:\nStore labels as UTF-8."
+assert view.mappings[-1].reference.source == "events/1/response/output/0/content/0"
+assert adapter.response_status == "completed"
+```
+
+`feed(dictionary)` returns a tuple of immutable `OutputEvent` values for that
+occurrence. For a finite iterable, use
+`adapt_response_events(events, response_id="resp_7", origin="request-7", turn="turn-2")`.
+It returns one tuple with the same semantics. Empty input returns an empty tuple.
+Keep an adapter per response and feed it in arrival order. Concurrent calls on
+one adapter are unsupported; the caller owns ordering and continuation.
+
+Each `OutputEvent` contains:
+
+| Field | Meaning |
+| --- | --- |
+| `event` | Existing `FormatEvent`, ready for `format_events` |
+| `input_index` | Zero-based admitted dictionary occurrence |
+| `event_type` | Original provider type, never used as readable prose |
+| `response_id` | Required caller-supplied response identity |
+| `item_id`, `call_id` | Event/item identity, or `None` when absent |
+| `output_index`, `content_index` | Provider indices or terminal snapshot positions |
+| `status` | Observed event/item status: `in_progress`, `completed`, `incomplete`, `error`, or `unknown` |
+| `response_status` | Governing first-terminal status, initially `in_progress` |
+| `disposition` | `accepted`, `duplicate`, or `late` |
+
+Item `completed` means provider item generation completed. Response `completed`
+means provider response generation completed. Neither establishes a tool attempt
+or an external effect outcome. `FormatEvent.complete` is deliberately more
+conservative than either status: it is true only for assistant content snapshots
+from the first accepted completed response, whose message status is also
+`completed`. Every tool proposal has `complete=False` and kind `tool_proposal`,
+never `tool` (the formatter's tool-observation role).
+
+## Supported dictionary shapes
+
+| Responses events | Adaptation |
+| --- | --- |
+| `response.output_text.delta` / `.done` | Exact `delta` / `text` as incomplete assistant content |
+| `response.refusal.delta` / `.done` | Exact `delta` / `refusal` as incomplete assistant content |
+| `response.function_call_arguments.delta` / `.done` | Exact `delta` / `arguments` as tool proposal content |
+| `response.custom_tool_call_input.delta` / `.done` | Exact `delta` / `input` as tool proposal content |
+| `response.output_item.added` / `.done` | Item and call correlation; reasoning, tool proposal, or metadata kind |
+| `response.created`, `.in_progress`, `.queued` | Progress metadata |
+| `response.reasoning.*`, `response.reasoning_text.*`, `response.reasoning_summary_*` | Reasoning kind, no selected readable text |
+| `response.completed`, `.incomplete`, `.failed`, `.cancelled` | Explicit terminal metadata and any supplied output snapshots |
+| `error` | Terminal error metadata; code/message remain in raw evidence |
+| Other event types, including content-part/audio/image/search telemetry | Inspectable metadata, no inferred prose or completion |
+
+Text events require `item_id`, `output_index`, and `content_index`; argument
+events require the first two. Added/done item events require `item.id` and
+`output_index`. An earlier event's call ID and output index are carried forward
+for that item when later events omit them; conflicting supplied identities are
+rejected. This also applies to terminal `response.output` items: an omitted
+`call_id` retains the established call ID in the derived occurrence without
+adding it to raw evidence. Terminal output positions must still match known
+item indices. Missing IDs are never invented. A supplied top-level `response_id` or
+`response.id` must match the adapter. Events without response identity use the
+explicit adapter identity; this does not authenticate their source.
+
+Terminal event type and `response.status` must agree. `failed` normalizes to
+`error`; `cancelled` normalizes to `incomplete`, while the original status stays
+in raw evidence. A completed response requires `response.output` as a list.
+Other terminals may omit output. Each output item receives a metadata occurrence
+retaining its item/call identity and output position. Only assistant `message`
+items have selected content: `output_text.text` and `refusal.refusal` become
+separate occurrences in content order. Empty strings remain empty strings.
+Other content types remain available in the terminal event's raw evidence.
+Incomplete/failed terminal snapshots retain text but never become completed
+formatter messages, even if an included item reports `completed`.
+
+There is no delta accumulation, synthetic final text, timestamp sorting, or
+sequence-based deduplication. `.done` text remains incomplete for readable
+selection until the terminal snapshot arrives. A disconnected stream of deltas
+stays partial. Use `OutputEvent.event.text` for a caller-owned streaming preview;
+do not label it completed output. `format_events` handles completed-message
+selection and defensive text escaping.
+
+The first accepted terminal determines `response_status`. Subsequent identical
+terminal dictionaries (ignoring `sequence_number` and object-key order) are
+`duplicate`; conflicting terminals and nonterminal events after termination are
+`late`. They remain raw source-linked occurrences but emit no new snapshots and
+cannot change governing status. Thus a late completion after an error cannot
+upgrade partial output, and a repeated completion cannot repeat the final answer.
+Callers can inspect late errors without treating them as a state transition.
+
+## Evidence and limits
+
+Each input dictionary emits its source occurrence first. Terminal item/content
+derivations follow at that input position, in array order. Source references use
+`origin`, `turn` (defaulting to the response ID), original `sequence_number` or
+`None`, and `source="events/N"`. Terminal derivations append JSON field/index
+paths such as `events/N/response/output/0/content/0`. Choose an origin that
+identifies the caller-owned evidence stream; retain the original dictionaries
+under these locators. There is no automatic source registry or persistence.
+
+The source occurrence's `raw` is a detached compact JSON serialization with
+Unicode escapes, not the original SSE bytes, whitespace or object identity.
+It preserves JSON values and key order. Derived item/content occurrences have
+`raw=None` and refer back into that serialized evidence; the formatter reports
+`missing_raw` for these in raw view. The readable `text` retains exact Unicode
+code points, including combining marks and emoji. Formatting can escape unsafe
+controls without changing this evidence.
+
+Raw view intentionally includes tool arguments, hidden reasoning, provider error
+messages and unknown fields. It is a diagnostic evidence view. The caller owns
+access control, sensitivity, retention and redaction; do not expose it as ordinary
+chat or place credentials in event payloads. The adapter performs no logging and
+validation errors do not interpolate payloads.
+
+`EventOutputLimits` defaults to 1,000 admitted input events, 100,000 serialized
+JSON characters per event, 1,000,000 total serialized characters, depth 32 and
+10,000 JSON nodes per event (including keys). All limits must be positive
+integers. JSON dictionaries/lists, strings, finite numbers, booleans and null
+are accepted; unsupported objects, non-string keys and cyclic/deep structures
+fail validation. Names are bounded to 512 code points. JSON escaping counts
+toward serialized budgets; these are neither byte nor grapheme budgets.
+
+Limits bound admitted evidence, item correlation state and derived output.
+Inputs are never silently truncated. Over-budget or malformed events raise
+`ValueError`/`TypeError` before changing adapter counters, identities or status.
+Repair the input or choose explicit larger budgets before retrying. Already
+returned occurrences remain valid. The batch API raises rather than returning a
+success-shaped partial tuple; use `feed` when partial progress must be retained.
+It pulls at most `max_events + 1` inputs, using one overflow event to detect an
+oversized iterable. Caller iterator exceptions propagate. Arbitrary time spent
+inside a caller iterator and caller-owned input allocation are outside these
+bounds. The adapter implements no timeout, cancellation or reconnection policy.
+
+## Verification
+
+From the repository root, with the documented development environment:
+
+```powershell
+python -m pytest tests/test_event_output.py tests/test_formatting.py -q -o pythonpath=src
+```
+
+Hand-authored protocol-shaped dictionaries test exact Unicode/deltas, source
+paths and identities, proposal/reasoning exclusion, incomplete/error handling,
+late and duplicate terminals, terminal call-ID carry-forward and conflict
+rejection, invalid identities, atomic rejection, resource
+limits and iterator failure against the real formatter. An offline wheel build
+and temporary target installation exercise adapter imports and formatting with
+isolated Python outside the checkout. These establish local dictionary and
+installed-package behavior, not live provider/SSE conformance or external tool
+execution. No provider SDK, browser renderer or network connection is needed.

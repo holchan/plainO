@@ -1,0 +1,376 @@
+"""Hand-authored Responses dictionaries, real formatter, and installed boundary."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from plaino.event_output import (
+    EventOutputLimits, ResponsesEventAdapter, adapt_response_events,
+)
+from plaino.formatting import SourceRef, format_events
+
+
+def terminal(status="completed", text="Store café ☕ and e\u0301."):
+    return {
+        "type": f"response.{status}", "sequence_number": 8,
+        "response": {"id": "resp_1", "status": status, "output": [
+            {"id": "msg_1", "type": "message", "role": "assistant",
+             "status": "completed", "content": [{"type": "output_text", "text": text}]},
+        ]},
+    }
+
+
+def delta(text="Store café ", sequence=3):
+    return {"type": "response.output_text.delta", "sequence_number": sequence,
+            "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": text}
+
+
+def readable(outputs, view="messages"):
+    return format_events([output.event for output in outputs], view=view)
+
+
+def test_unicode_deltas_snapshots_and_source_order_reach_real_formatter():
+    fixtures = [
+        {"type": "response.created", "sequence_number": 0,
+         "response": {"id": "resp_1", "status": "in_progress"}},
+        delta(), delta("☕ and e\u0301.", 2),  # no sequence sorting
+        {"type": "response.output_text.done", "sequence_number": 6,
+         "item_id": "msg_1", "output_index": 0, "content_index": 0,
+         "text": "Store café ☕ and e\u0301."},
+        terminal(),
+    ]
+    before = deepcopy(fixtures)
+    outputs = adapt_response_events(fixtures, response_id="resp_1", origin="request-7", turn="turn-2")
+    assert fixtures == before
+    assert [o.input_index for o in outputs] == [0, 1, 2, 3, 4, 4, 4]
+    assert [o.event.text for o in outputs[:4]] == [None, "Store café ", "☕ and e\u0301.", "Store café ☕ and e\u0301."]
+    assert [o.event.reference.sequence for o in outputs[:4]] == [0, 3, 2, 6]
+    assert sum(o.event.complete for o in outputs) == 1
+    assert outputs[-1].event.reference == SourceRef(
+        "request-7", "events/4/response/output/0/content/0", "turn-2", 8,
+    )
+    assert (outputs[-1].response_id, outputs[-1].item_id,
+            outputs[-1].output_index, outputs[-1].content_index) == ("resp_1", "msg_1", 0, 0)
+    rendered = readable(outputs)
+    assert rendered.text == "Assistant:\nStore café ☕ and e\u0301."
+    assert rendered.mappings[-1].reference == outputs[-1].event.reference
+    assert json.loads(outputs[2].event.raw) == fixtures[2]
+    assert all(o.event.raw_format == "json" for o in outputs)
+
+
+def test_tool_arguments_and_reasoning_never_become_effect_observations():
+    fixtures = [
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": {"id": "fc_1", "type": "function_call", "call_id": "call_9",
+                  "name": "save_file", "arguments": "", "status": "in_progress"}},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1",
+         "output_index": 0, "delta": '{"path":"café.txt"}'},
+        {"type": "response.function_call_arguments.done", "item_id": "fc_1",
+         "output_index": 0, "arguments": '{"path":"café.txt"}'},
+        {"type": "response.reasoning_text.delta", "item_id": "rs_1",
+         "output_index": 1, "content_index": 0, "delta": "hidden rationale"},
+        {"type": "response.completed", "response": {
+            "id": "resp_1", "status": "completed", "output": [
+                {"id": "fc_1", "type": "function_call", "call_id": "call_9",
+                 "status": "completed", "arguments": '{"path":"café.txt"}'},
+                {"id": "rs_1", "type": "reasoning", "summary": []},
+            ]}},
+    ]
+    outputs = adapt_response_events(fixtures, response_id="resp_1")
+    assert readable(outputs).text == ""
+    assert not any(o.event.complete or o.event.kind == "tool" for o in outputs)
+    assert outputs[1].event.text == '{"path":"café.txt"}'
+    assert outputs[1].call_id == outputs[2].call_id == outputs[-2].call_id == "call_9"
+    assert outputs[3].event.kind == "reasoning"
+    assert outputs[3].event.text is None
+    assert "hidden rationale" in readable(outputs, "raw").text
+    assert "save_file" in readable(outputs, "raw").text
+
+
+@pytest.mark.parametrize("event_type,field", [
+    ("response.custom_tool_call_input.delta", "delta"),
+    ("response.custom_tool_call_input.done", "input"),
+])
+def test_custom_tool_payload_is_only_a_proposal(event_type, field):
+    output = ResponsesEventAdapter("resp_1").feed({
+        "type": event_type, "item_id": "custom_1", "call_id": "call_c",
+        "output_index": 2, field: "delete('draft.txt')",
+    })[0]
+    assert (output.event.kind, output.event.text, output.event.complete) == (
+        "tool_proposal", "delete('draft.txt')", False,
+    )
+    assert readable([output]).text == ""
+
+
+@pytest.mark.parametrize("status,normalized", [("incomplete", "incomplete"), ("failed", "error"),
+                                                ("cancelled", "incomplete")])
+def test_incomplete_or_failed_response_cannot_publish_completed_item(status, normalized):
+    adapter = ResponsesEventAdapter("resp_1")
+    fixture = terminal(status)
+    fixture["response"]["incomplete_details"] = {"reason": "max_output_tokens"}
+    outputs = adapter.feed(fixture)
+    assert adapter.response_status == normalized
+    assert all(o.response_status == normalized for o in outputs)
+    assert outputs[0].status == normalized
+    assert outputs[-1].event.text == "Store café ☕ and e\u0301."
+    assert not any(o.event.complete for o in outputs)
+    assert readable(outputs).text == ""
+    assert "max_output_tokens" in readable(outputs, "raw").text
+
+
+def test_first_terminal_wins_and_late_conflicts_do_not_republish_text():
+    adapter = ResponsesEventAdapter("resp_1")
+    first = adapter.feed(terminal())
+    duplicate_fixture = terminal()
+    duplicate_fixture["sequence_number"] = 99
+    duplicate = adapter.feed(duplicate_fixture)
+    changed = adapter.feed(terminal(text="Different completed text"))
+    failed = adapter.feed(terminal("failed"))
+    late_delta = adapter.feed(delta("late"))
+    assert [o.disposition for o in duplicate + changed + failed + late_delta] == [
+        "duplicate", "late", "late", "late",
+    ]
+    assert all(not o.event.complete for o in duplicate + changed + failed + late_delta)
+    assert adapter.response_status == "completed"
+    assert failed[0].status == "error"
+    assert failed[0].response_status == "completed"
+    assert readable(first + duplicate + changed + failed + late_delta).text == "Assistant:\nStore café ☕ and e\u0301."
+
+
+def test_completion_after_error_does_not_upgrade_partial_stream():
+    adapter = ResponsesEventAdapter("resp_1")
+    partial = adapter.feed(delta())
+    failed = adapter.feed({"type": "error", "code": "server_error", "message": "stream interrupted"})
+    late = adapter.feed(terminal())
+    assert failed[0].status == adapter.response_status == "error"
+    assert late[0].disposition == "late"
+    assert readable(partial + failed + late).text == ""
+    assert json.loads(failed[0].event.raw)["message"] == "stream interrupted"
+
+
+def test_unknown_events_remain_raw_metadata_without_prose_or_completion():
+    fixture = {"type": "response.future_widget.done", "item_id": "w_1", "call_id": "call_w",
+               "output_index": 4, "text": "Pretend success", "status": "completed",
+               "future_payload": {"answer": [1, None, True]}}
+    output = ResponsesEventAdapter("resp_1").feed(fixture)[0]
+    assert (output.event.kind, output.status, output.event.text, output.event.complete) == (
+        "metadata", "unknown", None, False,
+    )
+    assert (output.item_id, output.call_id, output.output_index) == ("w_1", "call_w", 4)
+    assert json.loads(output.event.raw) == fixture
+    fixture["future_payload"]["answer"].append(2)
+    assert json.loads(output.event.raw)["future_payload"]["answer"] == [1, None, True]
+    assert readable([output]).mappings[0].omission == "unsupported_kind"
+    assert "Pretend success" in readable([output], "raw").text
+
+
+def test_refusal_and_empty_text_are_explicit_completed_assistant_content():
+    fixture = terminal(text="")
+    fixture["response"]["output"][0]["content"].append({"type": "refusal", "refusal": "Cannot comply."})
+    outputs = ResponsesEventAdapter("resp_1").feed(fixture)
+    assert readable(outputs).text == "Assistant:\n\n\nAssistant:\nCannot comply."
+    assert outputs[-2].event.text == ""
+
+
+def test_partial_item_and_unknown_content_cannot_be_promoted():
+    fixture = terminal()
+    fixture["response"]["output"][0]["status"] = "incomplete"
+    fixture["response"]["output"][0]["content"].append({"type": "future_text", "text": "hidden"})
+    outputs = ResponsesEventAdapter("resp_1").feed(fixture)
+    assert readable(outputs).text == ""
+    assert not any(o.event.complete for o in outputs)
+    assert "future_text" in readable(outputs, "raw").text
+
+
+@pytest.mark.parametrize("fixture,error", [
+    ([], TypeError),
+    ({"type": ""}, ValueError),
+    ({"type": "error", "response_id": "resp_other"}, ValueError),
+    ({"type": "error", "sequence_number": True}, ValueError),
+    ({"type": "error", "output_index": -1}, ValueError),
+    ({"type": "error", "item_id": "a", "item": {"id": "b"}}, ValueError),
+    ({"type": "error", "x": float("nan")}, ValueError),
+    ({"type": "error", "x": (1, 2)}, TypeError),
+    ({"type": "error", 1: "key"}, TypeError),
+    ({"type": "response.completed", "response": {"id": "resp_1", "status": "incomplete"}}, ValueError),
+    ({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}, TypeError),
+    ({**delta(), "delta": {"private": "do not echo"}}, TypeError),
+])
+def test_rejection_is_atomic_and_does_not_echo_payload(fixture, error):
+    adapter = ResponsesEventAdapter("resp_1")
+    with pytest.raises(error) as failure:
+        adapter.feed(fixture)
+    assert "do not echo" not in str(failure.value)
+    assert adapter.response_status == "in_progress"
+    assert adapter.feed(terminal())[0].event.reference.source == "events/0"
+
+
+def test_bad_terminal_content_does_not_commit_status_or_item_state():
+    adapter = ResponsesEventAdapter("resp_1")
+    bad = terminal()
+    bad["response"]["output"][0]["content"][0]["text"] = 7
+    with pytest.raises(TypeError, match="string payload"):
+        adapter.feed(bad)
+    assert adapter.response_status == "in_progress"
+    assert readable(adapter.feed(terminal())).text == "Assistant:\nStore café ☕ and e\u0301."
+
+
+def test_item_identity_is_correlated_and_conflicting_terminal_is_rejected():
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed({"type": "response.output_item.added", "output_index": 1,
+                  "item": {"id": "msg_1", "type": "message"}})
+    with pytest.raises(ValueError, match="item identity"):
+        adapter.feed(terminal())
+    with pytest.raises(ValueError, match="output index changed"):
+        adapter.feed(delta())
+    assert adapter.response_status == "in_progress"
+
+
+@pytest.mark.parametrize("item_type", ["function_call", "custom_tool_call"])
+@pytest.mark.parametrize("status,normalized", [
+    ("completed", "completed"), ("incomplete", "incomplete"),
+    ("failed", "error"), ("cancelled", "incomplete"),
+])
+def test_terminal_snapshot_carries_forward_omitted_call_id(item_type, status, normalized):
+    adapter = ResponsesEventAdapter("resp_1")
+    added = adapter.feed({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"id": "fc_1", "type": item_type, "call_id": "call_9",
+                 "status": "in_progress"},
+    })
+    fixture = {"type": f"response.{status}", "response": {
+        "id": "resp_1", "status": status, "output": [
+            {"id": "fc_1", "type": item_type, "status": "completed"},
+        ],
+    }}
+    finished = adapter.feed(fixture)
+    assert adapter.response_status == normalized
+    assert [o.input_index for o in added + finished] == [0, 1, 1]
+    assert (finished[-1].response_id, finished[-1].item_id,
+            finished[-1].call_id, finished[-1].output_index) == (
+        "resp_1", "fc_1", "call_9", 0,
+    )
+    assert finished[-1].event.reference == SourceRef(
+        "responses", "events/1/response/output/0", "resp_1",
+    )
+    assert finished[-1].event.kind == "tool_proposal"
+    assert all(o.response_status == normalized for o in finished)
+    assert all(not o.event.complete for o in added + finished)
+    assert readable(added + finished).text == ""
+    assert json.loads(finished[0].event.raw) == fixture
+    assert "call_id" not in fixture["response"]["output"][0]
+    duplicate = adapter.feed(deepcopy(fixture))
+    assert len(duplicate) == 1
+    assert duplicate[0].disposition == "duplicate"
+
+
+def test_supplied_conflicting_terminal_call_id_is_rejected_atomically():
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {"id": "fc_1", "type": "function_call", "call_id": "call_9"},
+    })
+    fixture = {"type": "response.completed", "response": {
+        "id": "resp_1", "status": "completed", "output": [
+            {"id": "fc_1", "type": "function_call", "call_id": "call_other",
+             "status": "completed"},
+        ],
+    }}
+    with pytest.raises(ValueError, match="terminal item identity"):
+        adapter.feed(fixture)
+    assert adapter.response_status == "in_progress"
+    del fixture["response"]["output"][0]["call_id"]
+    recovered = adapter.feed(fixture)
+    assert recovered[0].event.reference.source == "events/1"
+    assert recovered[-1].call_id == "call_9"
+    assert adapter.response_status == "completed"
+
+
+@pytest.mark.parametrize("limits,fixture", [
+    (EventOutputLimits(max_event_chars=30), delta()),
+    (EventOutputLimits(max_total_chars=30), delta()),
+    (EventOutputLimits(max_depth=1), {"type": "new", "data": [[1]]}),
+    (EventOutputLimits(max_nodes=3), {"type": "new", "data": [1, 2, 3]}),
+])
+def test_resource_limits_fail_visibly(limits, fixture):
+    with pytest.raises(ValueError, match="budget"):
+        ResponsesEventAdapter("resp_1", limits=limits).feed(fixture)
+
+
+def test_cycles_fail_with_bounded_depth():
+    fixture = {"type": "new"}
+    fixture["cycle"] = fixture
+    with pytest.raises(ValueError, match="structure budget"):
+        ResponsesEventAdapter("resp_1").feed(fixture)
+
+
+def test_stream_limit_consumes_only_one_overflow_event():
+    pulled = []
+
+    def source():
+        for index in range(100):
+            pulled.append(index)
+            yield delta(sequence=index)
+
+    with pytest.raises(ValueError, match="event budget"):
+        adapt_response_events(source(), response_id="resp_1", limits=EventOutputLimits(max_events=2))
+    assert pulled == [0, 1, 2]
+
+
+def test_total_budget_and_rejected_feed_leave_admitted_occurrences_intact():
+    fixture = {"type": "new"}
+    size = len('{"type":"new"}')
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(max_total_chars=size * 2))
+    first = adapter.feed(fixture)
+    with pytest.raises(ValueError, match="total character budget"):
+        adapter.feed(delta())
+    second = adapter.feed(fixture)
+    assert first[0].event.reference.source == "events/0"
+    assert second[0].event.reference.source == "events/1"
+    with pytest.raises(ValueError, match="total character budget"):
+        adapter.feed(fixture)
+
+
+def test_iterator_failure_propagates_without_fabricated_completion():
+    def source():
+        yield delta()
+        raise RuntimeError("connection closed")
+
+    with pytest.raises(RuntimeError, match="connection closed"):
+        adapt_response_events(source(), response_id="resp_1")
+
+
+def test_installed_adapter_and_formatter_work_outside_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    target = tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([str(arg) for arg in args], cwd=tmp_path,
+                                capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-m", "pip", "install", "--no-index", "--no-deps", "--target", target, wheel)
+    probe = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.event_output as adapter
+from plaino.formatting import format_events
+assert Path(adapter.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+fixture = json.loads(sys.argv[2])
+output = adapter.adapt_response_events([fixture], response_id='resp_1')
+assert format_events([o.event for o in output]).text == 'Assistant:\\nInstalled output'
+assert output[-1].event.reference.source == 'events/0/response/output/0/content/0'
+print('installed adapter and formatter passed')
+"""
+    assert run(sys.executable, "-I", "-c", probe, target,
+               json.dumps(terminal(text="Installed output"))) == "installed adapter and formatter passed\n"
