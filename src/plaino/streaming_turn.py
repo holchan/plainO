@@ -1,0 +1,447 @@
+"""Compose one closeable Responses stream into bounded turn evidence.
+
+This module owns the local lifecycle of a single caller-owned model turn.  It
+does not retry, dispatch tool proposals, publish effects, or turn text deltas
+into a completed answer.  The transport, event adapter, and telemetry remain
+separate boundaries; this module only routes one explicit payload through them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+import copy
+import json
+import time
+from typing import Any
+
+from .cancellation import CancellationRequested
+from .event_output import EventOutputLimits, OutputEvent, ResponsesEventAdapter
+from .responses import ResponsesProtocolError, ResponsesProviderError, ResponsesTransportError
+from .telemetry import TurnTelemetry
+
+
+def _json_snapshot(value: object, *, label: str) -> object:
+    """Validate strict JSON and return a detached value without echoing it."""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":"))
+        return json.loads(encoded)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise ValueError(f"{label} must contain finite JSON values") from None
+
+
+class _BudgetExceeded(ValueError):
+    """A composition admission limit, with a fixed content-free category."""
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class StreamingTurnLimits:
+    """Finite admission budgets for one stream composition.
+
+    Character budgets count compact JSON/code points, matching the existing
+    event adapter and formatter contracts.  ``max_raw_chars`` and
+    ``max_raw_evidence_chars`` are accepted as equivalent names so callers can
+    use the terminology from either boundary.
+    """
+
+    max_events: int
+    max_raw_evidence_chars: int
+    max_output_events: int
+    max_output_chars: int
+    max_event_chars: int
+    max_depth: int
+    max_nodes: int
+
+    def __init__(
+        self,
+        max_events: int = 1000,
+        max_raw_evidence_chars: int = 1_000_000,
+        max_output_events: int = 1000,
+        max_output_chars: int = 100_000,
+        max_event_chars: int = 100_000,
+        max_depth: int = 32,
+        max_nodes: int = 10_000,
+        *,
+        max_raw_chars: int | None = None,
+    ) -> None:
+        if max_raw_chars is not None:
+            if max_raw_evidence_chars != 1_000_000 and max_raw_chars != max_raw_evidence_chars:
+                raise ValueError("max_raw_chars conflicts with max_raw_evidence_chars")
+            max_raw_evidence_chars = max_raw_chars
+        values = {
+            "max_events": max_events,
+            "max_raw_evidence_chars": max_raw_evidence_chars,
+            "max_output_events": max_output_events,
+            "max_output_chars": max_output_chars,
+            "max_event_chars": max_event_chars,
+            "max_depth": max_depth,
+            "max_nodes": max_nodes,
+        }
+        for name, value in values.items():
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
+
+
+@dataclass(frozen=True, slots=True)
+class StreamingTurnResult:
+    """Detached evidence and measurements for one consumed stream.
+
+    ``status`` is ``completed`` or ``incomplete`` only after the corresponding
+    validated provider terminal event.  ``partial`` means the iterator ended
+    without that evidence; ``failed`` means a transport, provider, cancellation
+    or validation boundary failed.  ``error`` is a content-free diagnostic
+    category, never provider payload text.
+    """
+
+    status: str
+    terminal_status: str | None
+    response_id: str | None
+    raw_evidence: tuple[dict, ...]
+    output_events: tuple[OutputEvent, ...]
+    telemetry: dict[str, object]
+    error: str | None = None
+    cleanup_error: str | None = None
+
+    @property
+    def raw_events(self) -> tuple[dict, ...]:
+        return self.raw_evidence
+
+    @property
+    def outputs(self) -> tuple[OutputEvent, ...]:
+        return self.output_events
+
+    @property
+    def evidence(self) -> tuple[dict, ...]:
+        return self.raw_evidence
+
+    @property
+    def metrics(self) -> dict[str, object]:
+        return copy.deepcopy(self.telemetry)
+
+    @property
+    def usage(self) -> object:
+        return copy.deepcopy(self.telemetry["usage"])
+
+
+class StreamingTurnError(RuntimeError):
+    """Optional wrapper for callers that request exception-based failures."""
+
+    def __init__(self, message: str, *, result: StreamingTurnResult,
+                 cause: BaseException | None = None) -> None:
+        super().__init__(message)
+        self.result = result
+        self.cause = cause
+
+
+def _response_identity(event: Mapping[str, object]) -> str | None:
+    response = event.get("response")
+    if isinstance(response, Mapping) and isinstance(response.get("id"), str):
+        if response["id"]:
+            return response["id"]
+    value = event.get("response_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _error_category(error: BaseException) -> str:
+    if isinstance(error, _BudgetExceeded):
+        return str(error)
+    if isinstance(error, (CancellationRequested, KeyboardInterrupt, GeneratorExit)):
+        return "cancelled"
+    if isinstance(error, ResponsesProviderError):
+        return "provider_error"
+    if isinstance(error, (ResponsesProtocolError, ValueError, TypeError)):
+        return "malformed_event"
+    if isinstance(error, (ResponsesTransportError, OSError)):
+        return "transport_failure"
+    return "failed"
+
+
+class StreamingTurn:
+    """Own one explicit closeable stream and compose its accepted events.
+
+    ``client.stream(payload)`` is called once during construction, while the
+    provider's iterator remains lazy.  ``run`` closes that iterator on every
+    exit, including adapter failure and local cancellation. ``run`` returns a
+    detached result by default; ``raise_errors=True`` also re-raises the original
+    exception after cleanup. Process-control exceptions always propagate.
+    """
+
+    def __init__(
+        self,
+        client: object,
+        payload: Mapping[str, object],
+        *,
+        response_id: str | None = None,
+        origin: str = "responses",
+        turn: str | None = None,
+        limits: StreamingTurnLimits = StreamingTurnLimits(),
+        clock: Callable[[], float] = time.monotonic,
+        cancellation: object | None = None,
+    ) -> None:
+        if not callable(getattr(client, "stream", None)):
+            raise TypeError("client must provide stream(payload)")
+        if type(payload) is not dict:
+            raise TypeError("payload must be a dict")
+        snapshot = _json_snapshot(payload, label="payload")
+        if type(snapshot) is not dict:
+            raise TypeError("payload must be a dict")
+        for name, value in (("origin", origin), ("turn", turn), ("response_id", response_id)):
+            if value is None and name != "origin":
+                continue
+            if not isinstance(value, str) or not value or len(value) > 512:
+                raise ValueError(f"{name} must be a nonempty string of at most 512 characters")
+        if not isinstance(limits, StreamingTurnLimits):
+            raise TypeError("limits must be StreamingTurnLimits")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        if cancellation is not None and not any((
+            callable(cancellation), callable(getattr(cancellation, "checkpoint", None)),
+            callable(getattr(cancellation, "is_set", None)),
+        )):
+            raise TypeError("cancellation must provide checkpoint(), is_set(), or be callable")
+
+        self.client = client
+        self.payload = snapshot
+        self.response_id = response_id
+        self.origin = origin
+        self.turn = turn
+        self.limits = limits
+        self.cancellation = cancellation
+        self.telemetry = TurnTelemetry(clock=clock)
+        self._stream = client.stream(copy.deepcopy(snapshot))
+        if not callable(getattr(self._stream, "close", None)):
+            raise TypeError("client.stream(payload) must return a closeable stream")
+        self._closed = False
+        self._running = False
+        self._result: StreamingTurnResult | None = None
+        self._raw: list[dict] = []
+        self._outputs: list[OutputEvent] = []
+        self._output_chars = 0
+        self._adapter: ResponsesEventAdapter | None = None
+        self._terminal_status: str | None = None
+        self._provider_failure: str | None = None
+        self._measuring = False
+        self._finish_error: BaseException | None = None
+
+    @property
+    def result(self) -> StreamingTurnResult | None:
+        return self._result
+
+    def _check_cancelled(self) -> None:
+        token = self.cancellation
+        if token is None:
+            return
+        checkpoint = getattr(token, "checkpoint", None)
+        if callable(checkpoint):
+            checkpoint()
+            return
+        is_set = getattr(token, "is_set", None)
+        if callable(is_set) and is_set():
+            raise CancellationRequested("cancelled")
+        if callable(token) and token():
+            raise CancellationRequested("cancelled")
+
+    def _make_adapter(self, identity: str | None) -> ResponsesEventAdapter:
+        return ResponsesEventAdapter(
+            identity or "response", origin=self.origin, turn=self.turn,
+            limits=EventOutputLimits(
+                max_events=self.limits.max_events,
+                max_event_chars=min(self.limits.max_event_chars,
+                                    self.limits.max_raw_evidence_chars),
+                max_total_chars=self.limits.max_raw_evidence_chars,
+                max_depth=self.limits.max_depth,
+                max_nodes=self.limits.max_nodes,
+            ),
+        )
+
+    def _bind_adapter(self, event: dict) -> tuple[
+        ResponsesEventAdapter, list[OutputEvent] | None, str | None,
+    ]:
+        """Stage identity binding without letting rejected evidence change it."""
+        identity = self.response_id or _response_identity(event)
+        if self._adapter is not None and (self.response_id is not None or identity is None):
+            return self._adapter, None, identity
+        adapter = self._make_adapter(identity)
+        prior_outputs = []
+        for item in self._raw:
+            prior_outputs.extend(adapter.feed(item))
+        return adapter, prior_outputs, identity
+
+    def _accept(self, event: object) -> None:
+        """Admit one event and update the bounded owners only after validation."""
+        if len(self._raw) >= self.limits.max_events:
+            raise _BudgetExceeded("stream exceeds event budget")
+        if type(event) is not dict:
+            raise TypeError("stream event must be a JSON object")
+        # Validate shape, depth, width and size before serializing or copying.
+        # The adapter's first output contains the detached canonical JSON.
+        adapter, prior_outputs, identity = self._bind_adapter(event)
+        try:
+            outputs = adapter.feed(event)
+        except ValueError as error:
+            if str(error) == "stream exceeds total character budget" or (
+                str(error) == "event exceeds character budget"
+                and self.limits.max_raw_evidence_chars < self.limits.max_event_chars
+            ):
+                raise _BudgetExceeded("stream exceeds raw evidence budget") from error
+            raise
+        detached = json.loads(outputs[0].event.raw)
+        kind = detached["type"]
+        if kind in ("response.completed", "response.incomplete"):
+            response = detached.get("response", {})
+            if (not isinstance(response.get("id"), str) or not response["id"]
+                    or type(response.get("output")) is not list
+                    or response.get("error") is not None):
+                raise ValueError("terminal event requires a valid response snapshot")
+        if len(self._outputs) + len(outputs) > self.limits.max_output_events:
+            raise _BudgetExceeded("stream exceeds output event budget")
+        output_chars = sum(len(item.event.text or "") for item in outputs)
+        if self._output_chars + output_chars > self.limits.max_output_chars:
+            raise _BudgetExceeded("stream exceeds output character budget")
+        self._measuring = True
+        self.telemetry.record(detached)
+        self._measuring = False
+        self._adapter = adapter
+        self.response_id = identity
+        if prior_outputs is not None:
+            self._outputs = prior_outputs
+        self._raw.append(detached)
+        self._outputs.extend(outputs)
+        self._output_chars += output_chars
+        if kind in ("response.completed", "response.incomplete"):
+            self._terminal_status = kind.removeprefix("response.")
+        elif kind in ("error", "response.failed", "response.cancelled"):
+            self._provider_failure = kind
+
+    def _finish(self, status: str, error: str | None = None, *,
+                cleanup_error: str | None = None) -> StreamingTurnResult:
+        if self._result is not None:
+            return self._result
+        try:
+            if status == "partial":
+                self.telemetry.finish("incomplete")
+            elif status == "failed":
+                self.telemetry.finish("failed")
+            elif status == "cancelled":
+                self.telemetry.finish("cancelled")
+        except BaseException as measurement_error:
+            # A supplied clock is a measurement boundary.  It must not prevent
+            # detached evidence and cleanup from being returned.
+            self._finish_error = measurement_error
+            if error is None:
+                error = "telemetry_failure"
+            status = "failed"
+        self._result = StreamingTurnResult(
+            status, self._terminal_status, self.response_id,
+            tuple(copy.deepcopy(self._raw)), tuple(self._outputs),
+            self.telemetry.snapshot(), error, cleanup_error,
+        )
+        return self._result
+
+    def _release(self) -> BaseException | None:
+        if self._closed:
+            return None
+        self._closed = True
+        try:
+            self._stream.close()
+        except BaseException as error:
+            return error
+        return None
+
+    def close(self) -> StreamingTurnResult:
+        """Close the provider iterator and record a local cancellation if needed."""
+        if self._result is not None:
+            return self._result
+        if self._running:
+            raise RuntimeError("use cooperative cancellation while run() is active")
+        error = self._release()
+        result = self._finish(
+            "failed" if error else "cancelled",
+            "stream_close_failure" if error else "cancelled",
+            cleanup_error="stream_close_failure" if error else None,
+        )
+        if error is not None and not isinstance(error, Exception):
+            raise error
+        if self._finish_error is not None and not isinstance(self._finish_error, Exception):
+            raise self._finish_error
+        return result
+
+    def run(self, *, raise_errors: bool = False) -> StreamingTurnResult:
+        """Consume events in arrival order and return detached composition state."""
+        if type(raise_errors) is not bool:
+            raise TypeError("raise_errors must be a bool")
+        if self._result is not None:
+            return self._result
+        if self._running:
+            raise RuntimeError("run() already owns this turn")
+        self._running = True
+        original_error: BaseException | None = None
+        status, category = "partial", None
+        try:
+            iterator: Iterator[object] = iter(self._stream)
+            while True:
+                self._check_cancelled()
+                try:
+                    event = next(iterator)
+                except StopIteration:
+                    break
+                self._check_cancelled()
+                self._accept(event)
+                if self._terminal_status or self._provider_failure:
+                    break
+            if self._terminal_status:
+                status = self._terminal_status
+            elif self._provider_failure:
+                status, category = "failed", "provider_error"
+        except BaseException as error:
+            original_error = error
+            category = "telemetry_failure" if self._measuring else _error_category(error)
+            if isinstance(error, ResponsesProviderError) and isinstance(error.event, dict):
+                try:
+                    self._accept(error.event)
+                except Exception as evidence_error:
+                    category = ("telemetry_failure" if self._measuring
+                                else _error_category(evidence_error))
+            status = "cancelled" if category == "cancelled" else "failed"
+        finally:
+            close_error = self._release()
+            if original_error is None and close_error is not None:
+                status, category = "failed", "stream_close_failure"
+                original_error = close_error
+            result = self._finish(status, category,
+                                  cleanup_error="stream_close_failure" if close_error else None)
+            self._running = False
+        for error in (original_error, close_error, self._finish_error):
+            if error is not None and not isinstance(error, Exception):
+                raise error
+        if raise_errors:
+            if original_error is not None:
+                raise original_error
+            if self._finish_error is not None:
+                raise self._finish_error
+        return result
+
+    consume = run
+
+
+def compose_streamed_turn(
+    client: object,
+    payload: Mapping[str, object],
+    **kwargs: Any,
+) -> StreamingTurnResult:
+    """Compose one stream; keyword options are those of :class:`StreamingTurn`."""
+    return StreamingTurn(client, payload, **kwargs).run()
+
+
+stream_turn = compose_streamed_turn
+run_streaming_turn = compose_streamed_turn
+
+
+__all__ = [
+    "StreamingTurnLimits", "StreamingTurnResult", "StreamingTurnError",
+    "StreamingTurn", "compose_streamed_turn", "stream_turn",
+    "run_streaming_turn",
+]
