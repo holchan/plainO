@@ -1,0 +1,111 @@
+# Scoped tool permissions
+
+`plaino.tool_permissions` provides optional, pure authorization decisions for
+individual tool calls. Ordinary chat does not invoke this API or require an
+approval workflow. Import the module directly; it uses only the standard library.
+It neither stores authority nor dispatches tools.
+
+## Authorize a tool call
+
+Use an explicit conversation ID, registered tool name and declared effect.
+`read`, `write` and `external` are the supported effect classes. They describe,
+respectively, reads without mutation, local mutations and external consequences.
+Every class requires a matching user grant when this API is used. Missing or
+unrecognized effects fail closed with `unknown_effect`; no effect is inferred from
+tool names or arguments. A tool that can have several effects must declare a
+scope that covers the actual operation; this API does not classify operations.
+
+```python
+from plaino.tool_permissions import (
+    PermissionProposal, authorize, grant_permission, revoke_permission,
+)
+
+request = PermissionProposal("chat-7", "save_note", "write")
+assert authorize(request, permission=request, now=100).reason == "proposal_only"
+
+# The host has authenticated this user event and its conversation ownership.
+grant = grant_permission(
+    request, source="user", user_event_id="user-12", grant_id="permission-3",
+    now=100, expires_at=160,
+)
+decision = authorize(request, permission=grant, now=110)
+assert decision.allowed and decision.reason == "granted"
+
+# In an actual host, atomically save next_grant against current stored state
+# before dispatch. This assignment only demonstrates the pure transition.
+grant = decision.next_grant
+assert authorize(request, permission=grant, now=111).reason == "already_used"
+
+grant = revoke_permission(grant, source="user", now=112)
+assert authorize(request, permission=grant, now=113).reason == "revoked"
+```
+
+Names are exact, case-sensitive opaque strings; `*` has no wildcard meaning.
+A grant matches only the same conversation, tool and effect. It does not restrict
+arguments, paths, recipients or resource versions. The dispatcher must validate
+arguments and enforce any narrower target constraints separately.
+
+## API and lifecycle
+
+- `PermissionProposal(conversation_id, tool_name, effect)` is an immutable request,
+  with no authority. `effect` can be a string or `None` to retain an unknown
+  declaration for an explicit denial.
+- `grant_permission(proposal, *, source, user_event_id, grant_id, now, expires_at,
+  one_use=True)` returns an immutable `PermissionGrant`. Only `source="user"`
+  is accepted. Unknown effects and invalid lifetimes raise `ValueError`.
+  IDs are caller-owned; assign unique grant IDs and preserve the authenticated
+  originating user event. Replaying that event must not recreate unused authority.
+- `authorize(call, *, permission=None, now)` returns `AuthorizationDecision`
+  with `allowed`, stable `reason`, and `next_grant`. `permission` accepts a
+  proposal, grant, or `None`; arbitrary dictionaries are rejected. A successful
+  one-use decision returns a new consumed grant. A reusable grant
+  (`one_use=False`) stays usable until expiration or revocation. Denials preserve
+  the supplied grant; proposals and missing authority return no next grant.
+- `revoke_permission(grant, *, source, now)` returns a revoked grant from
+  user input, preserving the original snapshot. Repeated revocation retains the
+  original revocation timestamp. Revocation does not undo an attempted effect.
+
+Timestamps are caller-supplied finite numeric UTC epoch seconds. The valid
+interval is `granted_at <= now < expires_at`. The host owns a trustworthy clock;
+the module never reads system time. Non-finite times, booleans, invalid scope
+identifiers and inconsistent lifecycle snapshots raise errors instead of becoming
+permission decisions.
+
+Decision precedence is: `unknown_effect`, `no_grant`, `proposal_only`,
+`scope_mismatch`, `revoked`, `already_used`, `not_yet_valid`, `expired`, then
+`granted`. Denial reasons never echo tool arguments or arbitrary payload text.
+Revoked or consumed snapshots stay denied even if a supplied clock moves backward.
+
+## Host responsibilities and limits
+
+Authenticate user actions outside this module and verify the user's access to
+the conversation before creating or revoking grants. `source="user"` and
+`user_event_id` record provenance, not proof of identity. Do not deserialize model
+or tool output into grant objects, or trust role labels embedded in arguments.
+The model can propose an action; only a separately authenticated user action
+supplies authority. Derive the conversation and effect from trusted host state
+and registered tool declarations. Argument strings are never parsed or executed
+by this API; malicious argument fields cannot override a decision's scope.
+
+The host remains the single owner of canonical permission state. Load current
+state at the consequential boundary, evaluate, and atomically compare and save
+`next_grant` before dispatch. If another caller consumed or revoked the grant,
+reject the stale transition and reevaluate current state. This module does not
+provide that transaction, concurrency control, persistence or replay protection.
+Reusing an earlier unconsumed snapshot can produce another allowed decision;
+a pure function cannot detect an external update it was not given.
+
+An allowed decision only permits an attempt. Consume one-use authority before
+the attempt even if the tool later fails. Persist attempt and outcome evidence
+separately. An uncertain outcome requires external reconciliation, not automatic
+regranting or retry. A crash after saving consumption but before dispatch can
+leave authority spent without an effect. Previewing decisions leaves the original
+snapshot unchanged and does not execute, save or publish anything. A prior preview
+is not current execution permission.
+
+This is a library boundary with injected host state, not an integrated dispatcher,
+authentication service, argument sandbox, or policy engine. No global permission
+registry or mandatory chat approval flow is installed.
+
+From the repository root with the project source on `PYTHONPATH`, verify behavior
+with `python -m pytest tests/test_tool_permissions.py`.

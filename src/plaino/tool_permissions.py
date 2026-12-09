@@ -1,0 +1,169 @@
+"""Optional pure permission decisions; authentication, storage and dispatch are external."""
+
+from dataclasses import dataclass, replace
+from math import isfinite
+from typing import Literal
+
+
+_EFFECTS = frozenset({"read", "write", "external"})
+Reason = Literal[
+    "granted", "no_grant", "proposal_only", "unknown_effect", "scope_mismatch",
+    "not_yet_valid", "expired", "revoked", "already_used",
+]
+
+
+def _name(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+
+
+def _time(name: str, value: float) -> None:
+    if type(value) not in (int, float) or not isfinite(value):
+        raise ValueError(f"{name} must be a finite timestamp")
+
+
+def _user(source: str) -> None:
+    if source != "user":
+        raise ValueError("only authenticated user input can grant or revoke permission")
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionProposal:
+    """Requested exact scope. A proposal never carries execution authority.
+
+    Effects are 'read', 'write', 'external', or an unknown declaration (including
+    None). The host derives the effect from its trusted tool definition, never
+    from model-supplied arguments. Names are opaque, case-sensitive identifiers.
+    """
+
+    conversation_id: str
+    tool_name: str
+    effect: str | None
+
+    def __post_init__(self) -> None:
+        _name("conversation_id", self.conversation_id)
+        _name("tool_name", self.tool_name)
+        if self.effect is not None and not isinstance(self.effect, str):
+            raise TypeError("effect must be a string or None")
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionGrant:
+    """Caller-owned user authority and lifecycle snapshot, not a bearer token.
+
+    Construct only from authenticated user input or trusted stored state. A
+    source label and event ID document provenance; they do not authenticate it.
+    """
+
+    grant_id: str
+    proposal: PermissionProposal
+    source: str
+    user_event_id: str
+    granted_at: float
+    expires_at: float
+    one_use: bool = True
+    consumed_at: float | None = None
+    revoked_at: float | None = None
+
+    def __post_init__(self) -> None:
+        _name("grant_id", self.grant_id)
+        _name("user_event_id", self.user_event_id)
+        _user(self.source)
+        if not isinstance(self.proposal, PermissionProposal):
+            raise TypeError("proposal must be a PermissionProposal")
+        if self.proposal.effect not in _EFFECTS:
+            raise ValueError("cannot grant permission for an unknown effect")
+        _time("granted_at", self.granted_at)
+        _time("expires_at", self.expires_at)
+        if self.expires_at <= self.granted_at:
+            raise ValueError("expires_at must be later than granted_at")
+        if type(self.one_use) is not bool:
+            raise TypeError("one_use must be a bool")
+        for field in ("consumed_at", "revoked_at"):
+            timestamp = getattr(self, field)
+            if timestamp is not None:
+                _time(field, timestamp)
+                if timestamp < self.granted_at:
+                    raise ValueError(f"{field} cannot precede granted_at")
+        if self.consumed_at is not None and not self.one_use:
+            raise ValueError("only one-use grants can be consumed")
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizationDecision:
+    allowed: bool
+    reason: Reason
+    next_grant: PermissionGrant | None = None
+
+
+def grant_permission(
+    proposal: PermissionProposal,
+    *,
+    source: str,
+    user_event_id: str,
+    grant_id: str,
+    now: float,
+    expires_at: float,
+    one_use: bool = True,
+) -> PermissionGrant:
+    """Create a grant from host-authenticated user input, without storing it."""
+    return PermissionGrant(
+        grant_id, proposal, source, user_event_id, now, expires_at, one_use,
+    )
+
+
+def revoke_permission(
+    grant: PermissionGrant, *, source: str, now: float,
+) -> PermissionGrant:
+    """Return a revoked snapshot; repeated revocation preserves the first time."""
+    if not isinstance(grant, PermissionGrant):
+        raise TypeError("grant must be a PermissionGrant")
+    _user(source)
+    _time("now", now)
+    if now < grant.granted_at:
+        raise ValueError("revocation cannot precede granted_at")
+    return grant if grant.revoked_at is not None else replace(grant, revoked_at=now)
+
+
+def authorize(
+    call: PermissionProposal,
+    *,
+    permission: PermissionProposal | PermissionGrant | None = None,
+    now: float,
+) -> AuthorizationDecision:
+    """Evaluate one call against current authority; never dispatch or mutate.
+
+    An allowed one-use decision returns a consumed next_grant. Before attempting
+    the effect the host must atomically commit that transition against the current
+    stored snapshot, also excluding concurrent revocation. Reusing an old snapshot
+    defeats one-use enforcement. A decision is neither an attempt nor an outcome.
+    """
+    if not isinstance(call, PermissionProposal):
+        raise TypeError("call must be a PermissionProposal")
+    if permission is not None and not isinstance(permission, (PermissionProposal, PermissionGrant)):
+        raise TypeError("permission must be a PermissionProposal, PermissionGrant or None")
+    _time("now", now)
+    grant = permission if isinstance(permission, PermissionGrant) else None
+
+    reason: Reason
+    if call.effect not in _EFFECTS:
+        reason = "unknown_effect"
+    elif permission is None:
+        reason = "no_grant"
+    elif grant is None:
+        reason = "proposal_only"
+    elif call != grant.proposal:
+        reason = "scope_mismatch"
+    elif grant.revoked_at is not None:
+        reason = "revoked"
+    elif grant.consumed_at is not None:
+        reason = "already_used"
+    elif now < grant.granted_at:
+        reason = "not_yet_valid"
+    elif now >= grant.expires_at:
+        reason = "expired"
+    else:
+        if grant.one_use:
+            grant = replace(grant, consumed_at=now)
+        return AuthorizationDecision(True, "granted", grant)
+    return AuthorizationDecision(False, reason, grant)
