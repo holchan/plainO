@@ -1,0 +1,177 @@
+# Terminal chat
+
+`python -m plaino.cli` sends a single prompt or reads one prompt per line.
+It uses one direct `TurnRunner` with a `ResponsesClient` and an empty
+`ToolRegistry`. No planner, extra agent, background process or memory pipeline
+is required. Importing `plaino.cli` does not load runtime components or make
+requests; `--help` works without credentials.
+
+The CLI implementation uses the prerequisite APIs described below. At this
+candidate's verification, `plaino.responses` and `plaino.session` were not
+present in its checkout. Subprocess tests with explicitly injected boundaries
+passed; seven product integration checks remain pending.
+The commands that send prompts require a
+complete build containing `plaino.responses`, `plaino.session`, `plaino.tools`
+and, for saved conversations, `plaino.store`. Missing components cause a visible
+failure, never a substitute implementation.
+
+## Commands
+
+Use Python 3.11 or newer with the package installed. To run from a source
+checkout instead, set `PYTHONPATH=src` from that checkout (`$env:PYTHONPATH =
+'src'` in PowerShell, or `export PYTHONPATH=src` in a POSIX shell).
+
+Set a provider credential in the `CHAT_KEY` environment variable using your
+shell or credential manager. The commands below read that variable; they do not
+take a credential argument. Replace `YOUR_MODEL` with a model supported by your
+configured provider. The base URL is the API prefix before `/responses`.
+
+```console
+python -m plaino.cli --help
+python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY "Explain a Python context manager."
+python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY
+```
+
+The last command reads a line, sends it, prints the completed reply, and then
+reads another line. Blank lines send nothing. Finish with EOF (Ctrl-D on POSIX;
+Ctrl-Z then Enter in a Windows console), or interrupt with Ctrl-C. There are no
+slash commands: each nonblank line is user input. A quoted positional prompt
+is sent once, including any embedded newlines; stdin is not read in that mode.
+
+Piped input also sends one turn per nonblank line. For example, in PowerShell:
+
+```powershell
+"Remember the colour blue.", "Which colour?" | python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY
+```
+
+Or in a POSIX shell:
+
+```sh
+printf '%s\n' 'Remember the colour blue.' 'Which colour?' | python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY
+```
+
+Redirected stdin, stdout and stderr are configured as strict UTF-8 streams by
+the command, including on Windows where the process code page may otherwise be
+used for pipes. Prompts and replies therefore preserve non-ASCII text. Input
+that is not valid UTF-8 is rejected before a turn is sent and exits with code 1.
+Use a UTF-8 capable pipe or file for redirected input.
+
+Without `--state`, conversation state belongs to the runner in this process.
+To retain a conversation locally and select it again in another process:
+
+```console
+python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY --state chat.sqlite3 --session-id notes "Remember the colour blue."
+python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY --state chat.sqlite3 --session-id notes "Which colour?"
+```
+
+`--state` is a caller-selected SQLite file, not a default home directory.
+Its parent directory must exist. The default session ID is `chat`; use a
+different `--session-id` for a separate conversation. Before the first submitted
+prompt the CLI creates the selected session, or continues it if its primary key
+already exists. Other store failures stop the command before provider I/O.
+The runner and store own
+history, proposal, attempted-effect, observation and publication semantics.
+Opening a database does not resend a turn. The CLI does not replay unfinished
+work or offer automatic recovery. After an interrupted or failed saved turn,
+inspect the store's recovery records before deliberately sending further work;
+an interruption does not prove the provider stopped.
+
+## Options and output
+
+| Option | Meaning |
+| --- | --- |
+| `--model NAME` | Required explicit provider model. No fallback model. |
+| `--base-url URL` | Required HTTP(S) API prefix. Credentials, query strings and fragments in URLs are rejected. |
+| `--timeout SECONDS` | Positive finite transport timeout; default `60`. Passed to `ResponsesClient`, not a whole-session deadline. |
+| `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
+| `--state FILE` | Optional local `TurnStore` file. |
+| `--session-id ID` | Conversation identity; default `chat`. |
+
+Stdout contains completed assistant text, with a final newline for each turn.
+Assistant refusal text is displayed too. Intermediate responses and tool
+proposals are not replies. Diagnostics and terminal input prompts (`You> `)
+go to stderr. Piped input has no prompts. This command uses atomic
+`create` calls; it does not stream tokens or print provider telemetry. It
+registers no executable tools and provides no shell or filesystem execution.
+Applications needing tools should explicitly register handlers and use
+`TurnRunner` directly.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | All submitted prompts produced completed text; or EOF without input. |
+| `1` | Input/output, component, state or turn failure. Interactive processing stops. |
+| `2` | Invalid command arguments or missing/invalid credential configuration. |
+| `130` | Interrupted by Ctrl-C. Remote completion can remain unknown. |
+
+A failed turn produces no reply on stdout; replies from earlier successful
+turns remain. Output or state-close failures can occur after a turn was
+published, and cannot undo it. The CLI does not automatically retry any failed
+or ambiguous operation. Check the base URL, model, credential environment,
+provider availability and local file permissions as appropriate. Provider
+error bodies and exception strings are not printed because they may contain
+credentials. There is no debug mode that dumps requests or headers.
+
+The credential is passed only to the client transport. CLI inputs containing
+that exact value are rejected before they reach the runner. Exact occurrences,
+including a credential split across assistant text blocks or messages, echoed in a
+successful provider response or structured provider failure
+(`ResponsesProviderError.response` and `.event`) are replaced with `[redacted]`
+before response text is joined for display or durable publication. These are
+explicitly redacted observations;
+failures retain their exception type, status and error category and are never
+turned into successful replies or automatically retried.
+Parser diagnostics retain option names and error categories without echoing
+supplied values, including invalid explicit values for `--help` and `-h`.
+Redaction preserves content types, block boundaries and unrelated metadata;
+text offsets in provider annotations refer to the original provider text.
+No credential or configuration file is created by the CLI. Saved conversations
+do contain prompt and response content; select and protect their location
+accordingly. This redaction does not detect transformed or encoded secrets.
+
+## Component boundary and verification
+
+The CLI calls these public module APIs:
+
+```python
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner
+from plaino.tools import ToolRegistry
+from plaino.store import TurnStore  # only with --state
+
+client = ResponsesClient(base_url, api_key=credential, timeout=60)
+tools = ToolRegistry()  # no implicit registrations
+store = TurnStore(path)  # optional; CLI closes it on every exit path
+store.create_session(session_id)  # on first use; existing primary key means continue
+runner = TurnRunner(client, tools=tools, store=store)
+runner.run(session_id, user_input, model=model)
+```
+
+The runner owns all progression and persistence. The CLI decorates the client's
+`create(payload) -> dict` boundary to redact credentials and retain the last
+response for presentation. It does not require a runner-specific result type.
+Only after `run` returns successfully does it display a completed Responses
+`output` message containing assistant `output_text` or `refusal` content. A
+remaining `function_call`, incomplete response or missing text is a failure.
+
+Run the CLI checks from the checkout with `PYTHONPATH=src`:
+
+```console
+python -m pytest tests/test_cli.py -q
+python -m pytest tests/test_cli.py -q -k product
+```
+
+The first command includes subprocesses invoked as `python -m plaino.cli`
+against a loopback HTTP server. The boundary harness is enabled only by the
+tests, implements real HTTP and SQLite file I/O, and is labelled explicitly;
+it does not prove product store transactions, recovery, or runner integration.
+The seven `product` cases use the real component modules without injected
+substitutes and verify direct chat, piped conversation, database reopen/history,
+HTTP failure, and provider-declared failures that echo a fake credential.
+They also check fragmented credential redaction before successful publication,
+including reopened messages, events and raw SQLite bytes.
+The provider-failure cases continue an explicitly initialized session and reopen
+the real store to inspect observations, publications and database bytes after
+child exit.
+They explicitly report missing prerequisites as skipped. Those skips are
+pending required integration checks, not passed acceptance. No live provider
+compatibility or provider-side cancellation is claimed by the loopback tests.
