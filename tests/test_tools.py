@@ -1,0 +1,399 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pytest
+
+from plaino.tools import ObservationError, ToolRegistry
+
+
+def parameters():
+    return {
+        "type": "object", "properties": {"amount": {"type": "integer"}},
+        "required": ["amount"], "additionalProperties": False,
+    }
+
+
+def call(call_id="call-1", name="increment", arguments='{"amount":2}'):
+    return {"call_id": call_id, "name": name, "arguments": arguments}
+
+
+def error_code(result):
+    assert result["type"] == "function_call_output"
+    return json.loads(result["output"])["error"]["code"]
+
+
+def test_proposal_and_specification_do_not_execute_and_explicit_dispatch_is_correlated():
+    effects = []
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+
+    def increment(amount):
+        assert observations[-1]["phase"] == "attempted"
+        effects.append(amount)
+        return {"total": sum(effects), "label": "caf\u00e9"}
+
+    schema = parameters()
+    registry.register("increment", "Increment the counter", schema, increment)
+    proposal = call()
+    assert registry.specifications() == [{
+        "type": "function", "name": "increment", "description": "Increment the counter",
+        "parameters": parameters(), "strict": False,
+    }]
+    assert effects == observations == []
+    schema["properties"]["amount"]["type"] = "string"
+    view = registry.specifications()
+    view[0]["parameters"]["required"].clear()
+    result = registry.dispatch(proposal)
+    assert result == {
+        "type": "function_call_output", "call_id": "call-1",
+        "output": '{"total":2,"label":"caf\\u00e9"}',
+    }
+    assert effects == [2]
+    assert [event["phase"] for event in observations] == ["attempted", "completed"]
+    assert observations[0]["call"] == proposal
+    assert observations[1]["result"] == result
+    result["output"] = "changed by caller"
+    proposal["arguments"] = "changed draft"
+    assert json.loads(observations[1]["result"]["output"])["total"] == 2
+    assert observations[0]["call"]["arguments"] == '{"amount":2}'
+
+
+@pytest.mark.parametrize("name,description,handler", [
+    ("", "description", lambda: None), ("with space", "description", lambda: None),
+    ("x" * 65, "description", lambda: None), ("caf\u00e9", "description", lambda: None),
+    (None, "description", lambda: None), ("valid", " ", lambda: None),
+    ("valid", None, lambda: None), ("valid", "description", 42),
+])
+def test_invalid_definitions_are_not_published(name, description, handler):
+    registry = ToolRegistry()
+    with pytest.raises((ValueError, TypeError)):
+        registry.register(name, description, parameters(), handler)
+    assert registry.specifications() == []
+
+
+@pytest.mark.parametrize("schema", [
+    None, {}, {"type": "array", "items": {"type": "integer"}},
+    {"type": "object", "properties": []},
+    {"type": "object", "required": ["missing"]},
+    {"type": "object", "required": [[], []]},
+    {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a", "a"]},
+    {"type": "object", "additionalProperties": {"type": "string"}},
+    {"type": "object", "$ref": "unimplemented"},
+    {"type": "object", "properties": {"a": {"type": ["string", "null"]}}},
+    {"type": "object", "properties": {"a": {"type": "array"}}},
+    {"type": "object", "properties": {"a": {"type": "string", "enum": []}}},
+    {"type": "object", "properties": {"a": {"type": "string", "enum": [1]}}},
+    {"type": "object", "description": 1},
+    {"type": "object", "properties": {1: {"type": "string"}}},
+])
+def test_invalid_or_unsupported_schemas_fail_at_registration(schema):
+    registry = ToolRegistry()
+    with pytest.raises(ValueError, match="invalid parameters"):
+        registry.register("invalid", "Invalid schema", schema, lambda **kwargs: None)
+    assert registry.specifications() == []
+
+
+def test_duplicate_registration_cannot_replace_the_original_handler():
+    registry = ToolRegistry()
+    registry.register("increment", "Original", parameters(), lambda amount: "original")
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register("increment", "Replacement", parameters(), lambda amount: "replacement")
+    assert json.loads(registry.dispatch(call())["output"]) == "original"
+
+
+@pytest.mark.parametrize("arguments", [
+    None, {}, "", "{", "null", "[]", "2", '"text"',
+    '{"amount":true}', '{"amount":2.0}', '{"amount":"2"}', '{}',
+    '{"amount":2,"extra":3}', '{"amount":2,"amount":3}',
+    '{"amount":NaN}', '{"amount":Infinity}', '{"amount":1e999}',
+])
+def test_invalid_arguments_retain_failure_without_effect_or_replay(arguments):
+    effects = []
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("increment", "Increment", parameters(), lambda amount: effects.append(amount))
+    result = registry.dispatch(call(arguments=arguments))
+    assert result["call_id"] == "call-1"
+    assert error_code(result) == "invalid_arguments"
+    assert effects == []
+    assert [event["phase"] for event in observations] == ["attempted", "failed"]
+    assert observations[-1]["handler_started"] is False
+    assert observations[-1]["result"] == result
+    assert error_code(registry.dispatch(call())) == "duplicate_call"
+    assert effects == []
+    assert len(observations) == 2
+
+
+@pytest.mark.parametrize("bad_call,error", [
+    (None, TypeError), ([], TypeError), ({}, ValueError),
+    ({"call_id": None}, ValueError), ({"call_id": " "}, ValueError),
+    ({"call_id": 1}, ValueError),
+])
+def test_uncorrelatable_calls_raise_before_observation(bad_call, error):
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+    with pytest.raises(error):
+        registry.dispatch(bad_call)
+    assert observations == []
+
+
+@pytest.mark.parametrize("name,code", [(None, "invalid_call"), ([], "invalid_call"),
+                                       ("bad name", "invalid_call"), ("absent", "unknown_tool")])
+def test_unknown_or_invalid_names_have_correlated_retained_errors(name, code):
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+    result = registry.dispatch(call(name=name))
+    assert result["call_id"] == "call-1"
+    assert error_code(result) == code
+    assert observations[-1]["result"] == result
+    registry.register("increment", "Increment", parameters(), lambda amount: amount)
+    assert error_code(registry.dispatch(call())) == "duplicate_call"
+
+
+def test_nested_schema_optional_arguments_and_provider_metadata():
+    registry = ToolRegistry()
+    registry.register("collect", "Collect labels", {
+        "type": "object", "properties": {
+            "labels": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}},
+            "options": {"type": "object", "properties": {"enabled": {"type": "boolean"}},
+                        "required": ["enabled"], "additionalProperties": False},
+        }, "required": ["labels"], "additionalProperties": False,
+    }, lambda labels, options=None: {"labels": labels, "options": options})
+    proposed = call("collect-1", "collect", '{"labels":["a","b"]}')
+    proposed.update(type="function_call", id="provider-item-id", status="completed")
+    assert json.loads(registry.dispatch(proposed)["output"]) == {"labels": ["a", "b"], "options": None}
+    for index, arguments in enumerate([
+        '{"labels":["c"]}', '{"labels":[1]}',
+        '{"labels":[],"options":{}}', '{"labels":[],"options":{"enabled":1}}',
+    ]):
+        assert error_code(registry.dispatch(call(str(index), "collect", arguments))) == "invalid_arguments"
+
+
+def test_signature_mismatch_is_rejected_before_handler_entry():
+    effects = []
+    registry = ToolRegistry()
+    registry.register("increment", "Increment", parameters(), lambda: effects.append(1))
+    assert error_code(registry.dispatch(call())) == "invalid_arguments"
+    assert effects == []
+
+
+def test_handler_failure_preserves_effect_and_error_without_automatic_retry():
+    effects = []
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+
+    def fail(amount):
+        effects.append(amount)
+        raise OSError("private exception details")
+
+    registry.register("increment", "Increment", parameters(), fail)
+    result = registry.dispatch(call())
+    assert error_code(result) == "handler_error"
+    assert json.loads(result["output"])["error"]["exception_type"] == "OSError"
+    assert "private exception details" not in json.dumps(observations)
+    assert observations[-1]["handler_started"] is True
+    assert observations[-1]["result"] == result
+    assert error_code(registry.dispatch(call())) == "duplicate_call"
+    assert effects == [2]
+    assert len(observations) == 2
+    assert error_code(registry.dispatch(call("deliberate-repeat"))) == "handler_error"
+    assert effects == [2, 2]
+
+
+@pytest.mark.parametrize("value", [object(), (1, 2), {1: "coerced key"}, {"nested": float("nan")},
+                                  float("inf"), {1, 2}])
+def test_invalid_results_retain_failure_after_the_effect(value):
+    effects = []
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+
+    def increment(amount):
+        effects.append(amount)
+        return value
+
+    registry.register("increment", "Increment", parameters(), increment)
+    result = registry.dispatch(call())
+    assert error_code(result) == "invalid_result"
+    assert observations[-1]["result"] == result
+    assert observations[-1]["handler_started"] is True
+    assert error_code(registry.dispatch(call())) == "duplicate_call"
+    assert effects == [2]
+
+
+def test_cyclic_result_is_a_retained_failure():
+    value = []
+    value.append(value)
+    registry = ToolRegistry()
+    registry.register("increment", "Increment", parameters(), lambda amount: value)
+    assert error_code(registry.dispatch(call())) == "invalid_result"
+
+
+@pytest.mark.parametrize("value", [None, False, 3, 2.5, "", [1, "two", None], {"nested": [True]}])
+def test_json_results_are_encoded_without_a_success_wrapper(value):
+    registry = ToolRegistry()
+    registry.register("increment", "Increment", parameters(), lambda amount: value)
+    assert json.loads(registry.dispatch(call())["output"]) == value
+
+
+@pytest.mark.parametrize("phase", ["attempted", "completed", "failed"])
+def test_observer_failure_is_visible_and_does_not_replay_handler(phase):
+    effects = []
+
+    def observe(event):
+        if event["phase"] == phase:
+            event["call"]["arguments"] = "observer mutation"
+            raise OSError("observer unavailable")
+
+    registry = ToolRegistry(observe=observe)
+
+    def increment(amount):
+        effects.append(amount)
+        if phase == "failed":
+            raise RuntimeError("handler failed")
+        return amount
+
+    registry.register("increment", "Increment", parameters(), increment)
+    with pytest.raises(ObservationError) as failure:
+        registry.dispatch(call())
+    observation = failure.value.observation
+    assert observation["phase"] == phase
+    assert observation["call"]["arguments"] == '{"amount":2}'
+    assert isinstance(failure.value.__cause__, OSError)
+    assert effects == ([] if phase == "attempted" else [2])
+    if phase == "completed":
+        assert json.loads(observation["result"]["output"]) == 2
+    elif phase == "failed":
+        assert error_code(observation["result"]) == "handler_error"
+    assert error_code(registry.dispatch(call())) == "duplicate_call"
+    assert effects == ([] if phase == "attempted" else [2])
+
+
+def test_concurrent_duplicate_is_rejected_while_original_handler_is_running():
+    entered, release = Event(), Event()
+    effects = []
+    registry = ToolRegistry()
+
+    def increment(amount):
+        effects.append(amount)
+        entered.set()
+        assert release.wait(5), "test did not release handler"
+        return amount
+
+    registry.register("increment", "Increment", parameters(), increment)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        original = executor.submit(registry.dispatch, call())
+        try:
+            assert entered.wait(5), "handler did not start"
+            assert error_code(registry.dispatch(call())) == "duplicate_call"
+        finally:
+            release.set()
+        assert json.loads(original.result(timeout=5)["output"]) == 2
+    assert effects == [2]
+
+
+def test_registry_instances_have_independent_call_id_scopes():
+    registries = [ToolRegistry(), ToolRegistry()]
+    for registry in registries:
+        registry.register("increment", "Increment", parameters(), lambda amount: amount)
+        assert json.loads(registry.dispatch(call())["output"]) == 2
+
+
+def test_async_handlers_are_not_advertised():
+    async def handler(amount):
+        return amount
+
+    registry = ToolRegistry()
+    with pytest.raises(TypeError, match="synchronous"):
+        registry.register("increment", "Increment", parameters(), handler)
+    assert registry.specifications() == []
+
+
+def test_caller_can_retain_attempt_and_failed_outcome_in_real_json_lines(tmp_path):
+    journal = tmp_path / "observations.jsonl"
+    effect_file = tmp_path / "effect.txt"
+
+    def retain(observation):
+        with journal.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(observation) + "\n")
+
+    def increment(amount):
+        effect_file.write_text(str(amount), encoding="utf-8")
+        raise OSError("failed after writing")
+
+    registry = ToolRegistry(observe=retain)
+    registry.register("increment", "Increment", parameters(), increment)
+    output = registry.dispatch(call())
+    records = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    assert [record["phase"] for record in records] == ["attempted", "failed"]
+    assert records[-1]["result"] == output
+    assert error_code(output) == "handler_error"
+    assert effect_file.read_text(encoding="utf-8") == "2"
+    retained = journal.read_bytes()
+    assert error_code(registry.dispatch(call(arguments='{"amount":9}'))) == "duplicate_call"
+    assert journal.read_bytes() == retained
+    assert effect_file.read_text(encoding="utf-8") == "2"
+
+
+def test_reentrant_dispatch_during_attempt_cannot_invoke_handler_twice():
+    duplicates = []
+    effects = []
+
+    def observe(event):
+        if event["phase"] == "attempted":
+            duplicates.append(registry.dispatch(event["call"]))
+
+    registry = ToolRegistry(observe=observe)
+    registry.register("increment", "Increment", parameters(), lambda amount: effects.append(amount))
+    assert json.loads(registry.dispatch(call())["output"]) is None
+    assert error_code(duplicates[0]) == "duplicate_call"
+    assert effects == [2]
+
+
+def test_enum_uses_structural_json_equality_and_preserves_boolean_types():
+    registry = ToolRegistry()
+    registry.register("choose", "Choose", {
+        "type": "object", "properties": {
+            "value": {"type": "object", "enum": [{"a": 1, "b": [False]}]},
+        }, "required": ["value"], "additionalProperties": False,
+    }, lambda value: value)
+    output = registry.dispatch(call("one", "choose", '{"value":{"b":[false],"a":1.0}}'))
+    assert json.loads(output["output"]) == {"b": [False], "a": 1.0}
+    output = registry.dispatch(call("two", "choose", '{"value":{"b":[0],"a":1}}'))
+    assert error_code(output) == "invalid_arguments"
+
+
+def test_coroutine_returned_by_sync_handler_is_rejected_without_running_it():
+    effects = []
+
+    async def deferred(amount):
+        effects.append(amount)
+
+    registry = ToolRegistry()
+    registry.register("increment", "Increment", parameters(), lambda amount: deferred(amount))
+    assert error_code(registry.dispatch(call())) == "invalid_result"
+    assert effects == []
+
+
+def test_async_callable_observer_cannot_silently_skip_retention():
+    effects = []
+
+    class Observer:
+        async def __call__(self, observation):
+            effects.append(observation)
+
+    registry = ToolRegistry(observe=Observer())
+    registry.register("increment", "Increment", parameters(), lambda amount: effects.append(amount))
+    with pytest.raises(ObservationError) as failure:
+        registry.dispatch(call())
+    assert failure.value.observation["phase"] == "attempted"
+    assert effects == []
+
+
+def test_documented_example_runs():
+    # Exercise the maintained public example rather than maintaining another copy.
+    from pathlib import Path
+
+    guide = Path(__file__).resolve().parents[1] / "docs" / "tools.md"
+    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    exec(compile(example, str(guide), "exec"), {})

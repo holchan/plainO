@@ -1,0 +1,156 @@
+# Explicit tool dispatch
+
+`plaino.tools.ToolRegistry` advertises synchronous Python handlers as Responses
+function tools. Registration, obtaining specifications, and constructing or
+previewing a proposed call do not execute a handler. Only an explicit
+`dispatch(call)` can execute it. The caller decides whether a proposal is
+authorized and whether to publish the returned output into a model turn.
+
+```python
+import json
+from plaino.tools import ToolRegistry
+
+observations = []
+effects = []
+registry = ToolRegistry(observe=observations.append)
+
+def increment(amount):
+    effects.append(amount)
+    return {"total": sum(effects)}
+
+registry.register("increment", "Increment the counter", {
+    "type": "object",
+    "properties": {"amount": {"type": "integer"}},
+    "required": ["amount"],
+    "additionalProperties": False,
+}, increment)
+
+tools = registry.specifications()  # supply as Responses request tools
+proposal = {"call_id": "call-1", "name": "increment", "arguments": '{"amount":2}'}
+assert effects == []
+output = registry.dispatch(proposal)  # explicit execution decision
+assert output == {
+    "type": "function_call_output", "call_id": "call-1", "output": '{"total":2}',
+}
+assert json.loads(output["output"]) == {"total": 2}
+assert effects == [2]
+assert [event["phase"] for event in observations] == ["attempted", "completed"]
+```
+
+## Definitions and arguments
+
+`register(name, description, parameters, handler)` returns `None`. Names contain
+1–64 ASCII letters, digits, underscores or hyphens. Descriptions are nonempty
+strings. Duplicate names raise `ValueError` without replacing the original.
+Handlers must be synchronous callables with an inspectable Python signature;
+they receive decoded arguments as keyword arguments. Signature binding occurs
+before invoking the handler. No positional calling convention or asynchronous
+execution is provided.
+
+Parameters must be a finite JSON object schema with root `type: "object"`.
+Supported schema keywords are deliberately limited:
+
+| Keyword | Supported behavior |
+| --- | --- |
+| `type` | Required single type: `object`, `array`, `string`, `integer`, `number`, `boolean`, `null` |
+| `description` | Optional string |
+| `enum` | Nonempty array of values satisfying the rest of the schema; structural JSON equality, with booleans distinct from numbers |
+| `properties` | Object mapping nonempty names to recursively supported schemas |
+| `required` | Distinct declared property names; omitted means none |
+| `additionalProperties` | Boolean; omitted means `true` |
+| `items` | Required schema for every element of an array |
+
+Object keywords apply only to objects and `items` only to arrays. Unsupported
+keywords, references, unions, and invalid definitions raise `ValueError` at
+registration. This is a supported subset, not a general JSON Schema validator.
+It does not coerce types, insert defaults, or apply undeclared constraints.
+`integer` accepts a JSON integer representation, not a float such as `2.0`.
+Required names must be declared even when additional properties are allowed.
+
+`specifications()` returns a list in registration order, each containing `type:
+"function"`, `name`, `description`, `parameters`, and `strict: false`. The explicit
+non-strict flag preserves optional parameters; local validation still runs before
+execution. These are flat Responses definitions. The method returns independent
+copies; changing an input schema or returned specification cannot change the
+registered tool. No provider request or live protocol compatibility check occurs.
+
+`dispatch(call)` requires a dictionary with a nonempty string `call_id`, a valid
+registered `name`, and `arguments` containing a JSON string that decodes to an
+object matching the schema and handler signature. Duplicate object keys,
+non-finite numbers, malformed JSON and unsupported arguments fail before the
+handler. Extra provider metadata such as `id`, `type` and `status` is ignored;
+only the three protocol fields enter observations or execution. The caller must
+assemble complete streamed calls before dispatching them.
+
+## Results and observations
+
+Successful results serialize the handler's JSON value directly into `output`;
+there is no success wrapper. Supported result values are `None`, booleans,
+integers, finite floats, strings, lists, and dictionaries with string keys,
+recursively. Tuples, sets, cycles, custom objects and non-finite numbers produce
+an `invalid_result` failure. JSON strings use ASCII escapes, preserving Unicode
+values without requiring a particular output encoding.
+
+Failures with a valid call ID return the same correlated output record containing
+`{"error":{"code":"...","message":"..."}}`. Codes are `invalid_call`,
+`unknown_tool`, `invalid_arguments`, `handler_error`, `invalid_result`, and
+`duplicate_call`. Handler errors also include `exception_type`; arbitrary
+exception messages and tracebacks are excluded from output and observations.
+Treat the error object as an application convention: a handler could itself
+return an object of that shape. The terminal observation's phase distinguishes
+successful handler data from a dispatcher failure.
+
+Non-dictionary calls raise `TypeError`; missing, blank or non-string call IDs
+raise `ValueError` because a correlated result cannot be constructed. A new
+nonempty ID is introduced by its first explicit dispatch; this registry does not
+maintain a separate list of model proposals or authenticate provider-issued IDs.
+Unknown tool names return `unknown_tool` and do not execute anything.
+
+The optional constructor argument `observe=callback` receives detached dictionary
+snapshots synchronously:
+
+- `{"phase":"attempted","call":{...}}` records the explicit dispatch request,
+  before argument validation or handler entry. It does not assert an effect.
+- `{"phase":"completed","call":{...},"result":{...},"handler_started":true}`
+  means the handler returned a serializable result.
+- `{"phase":"failed","call":{...},"result":{...},"handler_started":bool}`
+  retains validation or execution failure. When `handler_started` is true, effects
+  may already have occurred, even though no usable result was obtained.
+
+The caller owns observation retention, access control and publication. An
+in-memory list, as above, is transient. A callback may instead save each snapshot
+at a caller-owned durable boundary. Mutating a snapshot does not change execution
+or a returned result. Tool arguments and results are retained as supplied, so
+handlers and callers must keep secret material out of those payloads.
+
+Callback exceptions raise `ObservationError` chained from the original exception.
+Its `observation` attribute retains the detached observation that failed delivery.
+An attempted callback failure stops execution before handler entry. A terminal
+callback failure occurs after the handler; its observation retains the actual
+result, which the caller can reconcile and publish explicitly. No callback retry
+or replacement result is generated. Observers must complete synchronously.
+
+## Identity and recovery limits
+
+Every first dispatch with a valid ID consumes that ID before callbacks or handler
+entry, including invalid requests and observer failures. Reusing it returns
+`duplicate_call`, without another handler invocation or observation. This rejection
+does not overwrite the original observations or assert that the original failed.
+Changing arguments or registering a previously unknown tool does not enable reuse.
+A deliberate repeat requires a new ID and a new caller decision.
+
+ID reservation is protected within one registry, including concurrent or reentrant
+dispatch. Handlers and callbacks run outside the registry lock; callers must make
+their own handlers and observation stores safe for overlapping distinct calls.
+There is no ordering guarantee across distinct concurrent calls.
+
+The registry keeps definitions and consumed IDs only in memory, for its lifetime.
+There is no reset, replay, saved-result lookup, eviction, timeout, process recovery,
+effect rollback, remote reconciliation or exactly-once guarantee. Recreating a
+registry starts a new ID scope. Memory usage grows with consumed IDs; callers own
+registry lifetime, request size limits and durable recovery across lifetimes.
+`BaseException` interruptions propagate and may leave only an attempted observation.
+After interruption, process loss, a handler error, or failed terminal observation
+delivery, reconcile effects using caller-owned evidence before authorizing another
+call. A completed dispatch is a local handler/result fact; it does not claim remote
+effect settlement or publication into a conversation.
