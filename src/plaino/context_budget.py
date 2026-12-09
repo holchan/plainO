@@ -1,0 +1,159 @@
+"""Pure priority-based planning for bounded context evidence."""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Literal
+
+from .context import ContextItem, Passage, assemble
+
+_OmissionReason = Literal["byte_limit", "token_limit", "item_limit"]
+
+
+def _limit(name: str, value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class OptionalEvidence:
+    """A caller-selected passage and its stable selection priority."""
+
+    passage: Passage
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.passage, Passage):
+            raise TypeError("optional evidence passage must be a Passage")
+        if type(self.priority) is not int:
+            raise TypeError("priority must be an integer")
+
+
+@dataclass(frozen=True, slots=True)
+class OmittedEvidence:
+    """Optional evidence excluded whole, with its source and omission reason."""
+
+    evidence: OptionalEvidence
+    reason: _OmissionReason
+
+    @property
+    def passage(self) -> Passage:
+        return self.evidence.passage
+
+
+@dataclass(frozen=True, slots=True)
+class ContextPlan:
+    """Chosen context and accounting for its exact passage text."""
+
+    items: tuple[ContextItem, ...]
+    omitted: tuple[OmittedEvidence, ...]
+    text_bytes: int
+    token_count: int | None
+
+    @property
+    def context(self) -> tuple[ContextItem, ...]:
+        return self.items
+
+    @property
+    def bytes_used(self) -> int:
+        return self.text_bytes
+
+    @property
+    def tokens_used(self) -> int | None:
+        return self.token_count
+
+
+def _count_tokens(tokenizer: Callable[[str], int], passages: Iterable[Passage]) -> int:
+    count = tokenizer("".join(passage.text for passage in passages))
+    if type(count) is not int or count < 0:
+        raise ValueError("tokenizer must return a nonnegative integer")
+    return count
+
+
+def plan_context(
+    scope: str,
+    *,
+    instructions: Iterable[Passage] = (),
+    selected: Iterable[OptionalEvidence] = (),
+    max_items: int,
+    max_bytes: int,
+    max_tokens: int | None = None,
+    tokenizer: Callable[[str], int] | None = None,
+) -> ContextPlan:
+    """Keep required instructions and fit optional evidence within limits.
+
+    Optional evidence is considered by descending priority, with input order as
+    the tie breaker. Accepted evidence is emitted in the original caller order.
+    Required instructions cannot be dropped or truncated. The selected iterator
+    is consumed at most ``max_items + 1`` values: an extra value makes an excess
+    candidate visible as a ``ValueError`` rather than silently hiding it.
+
+    ``text_bytes`` counts strict UTF-8 passage bytes. ``token_count`` is ``None``
+    without a tokenizer. With a tokenizer, it measures the concatenated exact
+    candidate text and is never inferred from byte or character counts.
+    """
+    if not isinstance(scope, str) or not scope.strip():
+        raise ValueError("scope must be a nonempty string")
+    _limit("max_items", max_items)
+    _limit("max_bytes", max_bytes)
+    if max_tokens is not None:
+        _limit("max_tokens", max_tokens)
+        if tokenizer is None:
+            raise ValueError("max_tokens requires a tokenizer callback")
+    if tokenizer is not None and not callable(tokenizer):
+        raise TypeError("tokenizer must be callable")
+
+    required = assemble(scope, instructions=instructions, max_items=max_items, max_bytes=max_bytes)
+    required_passages = tuple(item.passage for item in required)
+    used_bytes = sum(len(passage.text.encode("utf-8")) for passage in required_passages)
+    if tokenizer is None:
+        required_tokens = None
+    else:
+        required_tokens = _count_tokens(tokenizer, required_passages)
+        if max_tokens is not None and required_tokens > max_tokens:
+            raise ValueError("required instructions exceed max_tokens")
+
+    candidates: list[tuple[int, OptionalEvidence]] = []
+    for index, candidate in enumerate(selected):
+        if index >= max_items:
+            raise ValueError("selected evidence exceeds max_items scan bound")
+        if not isinstance(candidate, OptionalEvidence):
+            raise TypeError("selected inputs must contain OptionalEvidence values")
+        candidates.append((index, candidate))
+
+    accepted: dict[int, OptionalEvidence] = {}
+    omitted: dict[int, OmittedEvidence] = {}
+    ranked = sorted(candidates, key=lambda pair: (-pair[1].priority, pair[0]))
+    for index, candidate in ranked:
+        if len(required) + len(accepted) >= max_items:
+            omitted[index] = OmittedEvidence(candidate, "item_limit")
+            continue
+        passage_bytes = len(candidate.passage.text.encode("utf-8"))
+        if used_bytes + passage_bytes > max_bytes:
+            omitted[index] = OmittedEvidence(candidate, "byte_limit")
+            continue
+        if max_tokens is not None and tokenizer is not None:
+            # Adjacent text can affect tokenization. Measure the output's
+            # caller order, even though priority controls admission.
+            prospective_indices = sorted((*accepted, index))
+            prospective = required_passages + tuple(
+                candidate.passage if key == index else accepted[key].passage
+                for key in prospective_indices
+            )
+            if _count_tokens(tokenizer, prospective) > max_tokens:
+                omitted[index] = OmittedEvidence(candidate, "token_limit")
+                continue
+        accepted[index] = candidate
+        used_bytes += passage_bytes
+
+    ordered = tuple(accepted[index] for index in sorted(accepted))
+    final_passages = required_passages + tuple(item.passage for item in ordered)
+    items = assemble(
+        scope, instructions=required_passages,
+        selected=(item.passage for item in ordered),
+        max_items=max_items, max_bytes=max_bytes,
+    )
+    token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
+    return ContextPlan(items, tuple(omitted[index] for index in sorted(omitted)), used_bytes, token_count)
+
+
+__all__ = ["ContextPlan", "OmittedEvidence", "OptionalEvidence", "plan_context"]
