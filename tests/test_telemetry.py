@@ -1,0 +1,281 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from plaino.telemetry import TurnTelemetry
+
+
+def collector(*times):
+    return TurnTelemetry(clock=iter(times).__next__)
+
+
+def test_exact_stream_timings_counts_and_reported_usage():
+    turn = collector(10, 10.25, 10.5, 10.75, 11, 11.5, 12)
+    turn.record({"type": "response.created", "response": {"created_at": 999999}})
+    turn.record({"type": "response.output_text.delta", "delta": ""})
+    turn.record({"type": "response.function_call_arguments.delta", "delta": "{}"})
+    turn.record({"type": "response.output_text.delta", "delta": "Hello"})
+    turn.record({"type": "response.output_text.delta", "delta": " world"})
+    turn.record({"type": "response.completed", "response": {"usage": {
+        "input_tokens": 120, "output_tokens": 17,
+        "input_tokens_details": {"cached_tokens": 80},
+    }}})
+    assert turn.snapshot() == {
+        "status": "completed",
+        "time_to_first_event_seconds": 0.25,
+        "time_to_first_text_seconds": 1.0,
+        "total_latency_seconds": 2.0,
+        "usage": {"input_tokens": 120, "output_tokens": 17, "cached_tokens": 80},
+        "event_count": 6,
+        "event_counts": {
+            "response.created": 1, "response.output_text.delta": 3,
+            "response.function_call_arguments.delta": 1, "response.completed": 1,
+        },
+    }
+
+
+def test_unused_and_in_progress_snapshots_do_not_read_clock_or_invent_completion():
+    turn = collector(0, 0)
+    assert turn.snapshot() == {
+        "status": "in_progress", "time_to_first_event_seconds": None,
+        "time_to_first_text_seconds": None, "total_latency_seconds": None,
+        "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+        "event_count": 0, "event_counts": {},
+    }
+    turn.record({"type": "response.output_text.delta", "delta": "x"})
+    assert turn.snapshot()["time_to_first_event_seconds"] == 0
+    assert turn.snapshot()["time_to_first_text_seconds"] == 0
+    assert turn.snapshot()["total_latency_seconds"] is None
+    assert turn.snapshot()["status"] == "in_progress"
+
+
+def test_only_nonempty_output_text_deltas_establish_first_text():
+    turn = collector(0, 1, 2, 3, 4, 5)
+    turn.record({"type": "response.output_text.delta", "delta": None})
+    turn.record({"type": "response.output_text.done", "text": "full text"})
+    turn.record({"type": "response.refusal.delta", "delta": "refusal"})
+    turn.record({"type": "response.reasoning_summary_text.delta", "delta": "summary"})
+    assert turn.snapshot()["time_to_first_text_seconds"] is None
+    turn.record({"type": "response.output_text.delta", "delta": " "})
+    assert turn.snapshot()["time_to_first_text_seconds"] == 5
+
+
+@pytest.mark.parametrize("event_type, expected", [
+    ("response.completed", "completed"), ("response.failed", "failed"),
+    ("response.cancelled", "cancelled"), ("response.incomplete", "incomplete"),
+    ("error", "failed"),
+])
+def test_terminal_outcomes_are_distinct_and_do_not_require_text(event_type, expected):
+    turn = collector(20, 23)
+    turn.record({"type": event_type})
+    result = turn.snapshot()
+    assert result["status"] == expected
+    assert result["time_to_first_event_seconds"] == 3
+    assert result["time_to_first_text_seconds"] is None
+    assert result["total_latency_seconds"] == 3
+    assert result["usage"] == {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+
+
+@pytest.mark.parametrize("response, expected", [
+    (None, {"input_tokens": None, "output_tokens": None, "cached_tokens": None}),
+    ({}, {"input_tokens": None, "output_tokens": None, "cached_tokens": None}),
+    ({"usage": None}, {"input_tokens": None, "output_tokens": None, "cached_tokens": None}),
+    ({"usage": {"input_tokens": 5}}, {"input_tokens": 5, "output_tokens": None, "cached_tokens": None}),
+    ({"usage": {"output_tokens": 0, "input_tokens_details": None}},
+     {"input_tokens": None, "output_tokens": 0, "cached_tokens": None}),
+    ({"usage": {"input_tokens_details": {"cached_tokens": 0}}},
+     {"input_tokens": None, "output_tokens": None, "cached_tokens": 0}),
+])
+def test_missing_partial_and_zero_usage_remain_distinguishable(response, expected):
+    turn = collector(0, 1)
+    turn.record({"type": "response.completed", "response": response})
+    assert turn.snapshot()["usage"] == expected
+
+
+def test_duplicate_and_conflicting_terminals_count_deliveries_without_rewriting_outcome():
+    turn = collector(0, 2, 3, 4, 5)
+    event = {"type": "response.completed", "response": {"usage": {"input_tokens": 4}}}
+    turn.record(event)
+    event["response"]["usage"]["input_tokens"] = 999
+    turn.record(event)
+    turn.record({"type": "response.failed", "response": {"usage": "ignored after terminal"}})
+    turn.record({"type": "response.output_text.delta", "delta": "late"})
+    turn.finish("cancelled")
+    assert turn.snapshot() == {
+        "status": "completed", "time_to_first_event_seconds": 2,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 2,
+        "usage": {"input_tokens": 4, "output_tokens": None, "cached_tokens": None},
+        "event_count": 4,
+        "event_counts": {"response.completed": 2, "response.failed": 1, "response.output_text.delta": 1},
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled", "incomplete"])
+def test_explicit_local_finish_without_provider_terminal(status):
+    turn = collector(4, 4.5, 6, 7)
+    turn.record({"type": "response.output_text.delta", "delta": "partial"})
+    turn.finish(status)
+    turn.finish("completed")  # Must not sample time or overwrite the first outcome.
+    turn.record({"type": "response.completed", "response": {"usage": {"output_tokens": 9}}})
+    result = turn.snapshot()
+    assert result["status"] == status
+    assert result["total_latency_seconds"] == 2
+    assert result["time_to_first_text_seconds"] == 0.5
+    assert result["usage"] == {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+    assert result["event_count"] == 2
+
+
+def test_local_cancellation_before_any_event_does_not_manufacture_first_event():
+    turn = collector(1, 1.25)
+    turn.finish("cancelled")
+    result = turn.snapshot()
+    assert result["time_to_first_event_seconds"] is None
+    assert result["time_to_first_text_seconds"] is None
+    assert result["total_latency_seconds"] == 0.25
+    assert result["event_count"] == 0
+
+
+def test_interleaved_turns_and_mutated_snapshots_are_isolated():
+    first, second = collector(0, 1, 5), collector(10, 12, 14)
+    first.record({"type": "response.created"})
+    second.record({"type": "response.output_text.delta", "delta": "x"})
+    original = first.snapshot()
+    edited = first.snapshot()
+    edited["event_counts"]["response.created"] = 100
+    edited["usage"]["input_tokens"] = 99
+    edited["status"] = "completed"
+    assert first.snapshot() == original
+    first.finish("failed")
+    second.record({"type": "response.completed", "response": {"usage": {"output_tokens": 2}}})
+    assert original["status"] == "in_progress"
+    assert first.snapshot()["total_latency_seconds"] == 5
+    assert first.snapshot()["time_to_first_text_seconds"] is None
+    assert second.snapshot()["total_latency_seconds"] == 4
+    assert second.snapshot()["time_to_first_text_seconds"] == 2
+    assert first.snapshot()["usage"]["output_tokens"] is None
+    assert second.snapshot()["usage"]["output_tokens"] == 2
+
+
+def test_snapshots_exclude_content_credentials_arbitrary_event_names_and_usage_fields():
+    marker = "FAKE-PRIVATE-CONTENT"
+    turn = collector(0, 1, 2, 3, 4)
+    turn.record({"type": marker, "api_key": marker, "prompt": marker})
+    turn.record({"type": "response.function_call_arguments.delta", "delta": marker})
+    turn.record({"type": "response.output_text.delta", "delta": marker})
+    turn.record({"type": "response.failed", "error": {"message": marker}, "response": {
+        "id": marker, "output": marker, "usage": {"input_tokens": 1, marker: marker},
+    }})
+    result = turn.snapshot()
+    encoded = json.dumps(result, allow_nan=False)
+    assert marker not in encoded
+    assert json.loads(encoded) == result
+    assert result["event_counts"]["other"] == 1
+
+
+def test_unknown_event_names_share_one_bounded_counter():
+    turn = TurnTelemetry(clock=lambda: 1)
+    for index in range(1000):
+        turn.record({"type": f"unknown.{index}"})
+    assert turn.snapshot()["event_counts"] == {"other": 1000}
+    assert turn.snapshot()["event_count"] == 1000
+
+
+@pytest.mark.parametrize("event", [None, [], "private"])
+def test_non_mapping_events_are_rejected(event):
+    turn = collector(0)
+    with pytest.raises(TypeError, match="event must be a mapping"):
+        turn.record(event)
+    assert turn.snapshot()["event_count"] == 0
+
+
+@pytest.mark.parametrize("event", [{}, {"type": ""}, {"type": 7}])
+def test_missing_or_invalid_types_are_rejected_without_sampling_time(event):
+    turn = collector(0)
+    with pytest.raises(ValueError, match="event type"):
+        turn.record(event)
+    assert turn.snapshot()["event_count"] == 0
+
+
+@pytest.mark.parametrize("response", [
+    "FAKE-PRIVATE-CONTENT", {"usage": []}, {"usage": {"input_tokens_details": []}},
+    {"usage": {"input_tokens": -1}}, {"usage": {"output_tokens": True}},
+    {"usage": {"input_tokens": 1.5}}, {"usage": {"output_tokens": float("nan")}},
+    {"usage": {"input_tokens_details": {"cached_tokens": "FAKE-PRIVATE-CONTENT"}}},
+])
+def test_invalid_terminal_usage_is_atomic_and_errors_do_not_echo_payloads(response):
+    turn = collector(0, 2)
+    before = turn.snapshot()
+    with pytest.raises(ValueError) as error:
+        turn.record({"type": "response.completed", "response": response})
+    assert "FAKE-PRIVATE-CONTENT" not in str(error.value)
+    assert turn.snapshot() == before
+    turn.finish("failed")
+    assert turn.snapshot()["total_latency_seconds"] == 2
+
+
+@pytest.mark.parametrize("value", [True, "private", None, float("nan"), float("inf"), 10**400])
+def test_invalid_initial_clock_values_are_rejected(value):
+    with pytest.raises(ValueError, match="clock must return"):
+        TurnTelemetry(clock=lambda: value)
+
+
+@pytest.mark.parametrize("method", ["record", "finish"])
+@pytest.mark.parametrize("invalid", [9, float("nan"), float("inf"), "private", True])
+def test_invalid_later_clock_values_leave_state_unchanged(method, invalid):
+    turn = collector(10, invalid, 12)
+    before = turn.snapshot()
+    with pytest.raises(ValueError, match="clock must return"):
+        if method == "record":
+            turn.record({"type": "response.created"})
+        else:
+            turn.finish("failed")
+    assert turn.snapshot() == before
+    turn.finish("cancelled")
+    assert turn.snapshot()["total_latency_seconds"] == 2
+
+
+def test_clock_cannot_regress_after_a_successful_event():
+    turn = collector(10, 12, 11)
+    turn.record({"type": "response.created"})
+    before = turn.snapshot()
+    with pytest.raises(ValueError, match="nondecreasing"):
+        turn.record({"type": "response.completed"})
+    assert turn.snapshot() == before
+
+
+def test_overflowing_elapsed_time_is_not_json_compatible_and_is_rejected():
+    turn = collector(-1e308, 1e308)
+    with pytest.raises(ValueError, match="finite elapsed"):
+        turn.finish("failed")
+    json.dumps(turn.snapshot(), allow_nan=False)
+
+
+def test_invalid_clock_and_final_status_are_visible():
+    with pytest.raises(TypeError, match="clock must be callable"):
+        TurnTelemetry(clock=1)
+    turn = collector(0)
+    with pytest.raises(ValueError, match="status must be"):
+        turn.finish("success")
+    assert turn.snapshot()["status"] == "in_progress"
+
+
+def test_clock_failure_is_propagated_without_publishing_completion():
+    def broken_clock():
+        yield 0
+        raise RuntimeError("clock unavailable")
+
+    turn = TurnTelemetry(clock=broken_clock().__next__)
+    with pytest.raises(RuntimeError, match="clock unavailable"):
+        turn.finish("completed")
+    assert turn.snapshot()["status"] == "in_progress"
+
+
+def test_documented_example_runs_with_exact_metrics():
+    guide = Path(__file__).resolve().parents[1] / "docs" / "telemetry.md"
+    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    namespace = {}
+    exec(compile(example, str(guide), "exec"), namespace)
+    assert namespace["metrics"]["usage"] == {
+        "input_tokens": 120, "output_tokens": 17, "cached_tokens": 80,
+    }
