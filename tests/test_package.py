@@ -162,7 +162,7 @@ def test_local_wheel_installs_and_runs_outside_checkout_without_runtime_dependen
     run(sys.executable, "-m", "pip", "--python", executable, "install", "--no-index", "--no-deps", wheel, cwd=tmp_path)
     probe = """
 import json
-from importlib.metadata import version
+from importlib.metadata import metadata, version
 from pathlib import Path
 import plaino
 from plaino import Record, Source, assemble, select
@@ -173,14 +173,17 @@ print(json.dumps({
     'version': version('plaino'),
     'file': str(Path(plaino.__file__).resolve()),
     'items': [(item.kind, item.passage.source.role, item.passage.text) for item in context],
-    'plaina_loaded': 'plaina' in __import__('sys').modules,
+    'runtime_dependencies': [
+        requirement for requirement in metadata('plaino').get_all('Requires-Dist', [])
+        if 'extra ==' not in requirement
+    ],
 }))
 """
     result = json.loads(run(executable, "-I", "-c", probe, cwd=tmp_path))
     assert result["version"] == "0.1.0"
     assert Path(result["file"]).is_relative_to(environment)
     assert result["items"] == [["evidence", "document", "Keep café."]]
-    assert result["plaina_loaded"] is False
+    assert result["runtime_dependencies"] == []
 
     output = run(executable, "-I", "-X", "utf8", ROOT / "examples/context.py", cwd=tmp_path)
     assert output.splitlines() == [

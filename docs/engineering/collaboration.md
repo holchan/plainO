@@ -31,8 +31,8 @@ These roles may be separate workers for substantial/risky slices. Do not require
 - Results identify actual candidate/base/revisions, executed commands, results/artifacts and limitations. Do not copy whole source archives into every handoff or retain hidden reasoning as product authority.
 - Complete means the relevant obligation's evidence supports completion. Analysis, candidate commit, qualification, integration and user acceptance remain distinct states.
 
-## Two-product coordination
+## Standalone product contracts
 
-Use two source repositories: C:/plainA and C:/plainO. plainA must remain useful without plainO; plainO is a normal consumer/composition package. Shared interface ownership is explicit and changes are serialized where needed. Test both independently and as a pinned compatible pair. Avoid duplicating a runtime or creating undocumented imports into another checkout.
+plainO is maintained as a standalone repository. Its atomic contracts, package imports and tests must work without a sibling checkout or mutable external runtime. Shared interfaces are owned explicitly inside this repository; changes are serialized where needed and tested against the declared package boundary. Avoid duplicating a runtime or creating undocumented imports into another checkout.
 
-Project-local guidance is a tracked snapshot with origin/version information. Proposed rule changes are reviewed and adopted explicitly; do not silently overwrite instructions while a worker is executing. Each task reads the actual applicable instructions and records the meaningful source bindings.
+Project-local guidance is maintained with its provenance status recorded. Legacy imported text remains historical evidence where retained; current standalone contracts supersede it locally. Proposed rule changes are adopted explicitly; do not silently overwrite instructions while a worker is executing. Each task reads the applicable instructions and records meaningful source bindings.

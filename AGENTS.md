@@ -1,12 +1,12 @@
 # plainO engineering
 
-plainO is a conversational harness expressed through ordinary plainA nodes/compositions. It consumes supported plainA operations for instructions/context, model/tool progression, data/files, resources, presentation and recovery. It must not duplicate the plainA runtime or depend on a sibling mutable source checkout by accident.
+plainO is a standalone atomic conversational harness. Its contracts cover scoped context, original evidence versus current instructions, Responses API model turns and streaming telemetry, explicit tool dispatch, effect proposals and outcomes with recovery, and direct ordinary chat. APIs are neutral and self-contained; agent societies and external runtime integrations are optional, never prerequisites.
 
-Before editing, read the task acceptance, docs/architecture.md and the relevant docs/engineering/ guidance: philosophy.md, code-standards.md, test-standards.md, documentation-standards.md, git-standards.md and collaboration.md. Distinguish explicit user requirements, accepted contracts, open alternatives and historical assistant proposals.
+Before editing, read the task acceptance, docs/architecture.md and the relevant docs/engineering/ guidance: philosophy.md, code-standards.md, test-standards.md, documentation-standards.md, git-standards.md and collaboration.md. Distinguish explicit user requirements, accepted contracts, open alternatives and historical proposals. The imported guidance snapshot is historical and locally superseded by the standalone contracts in these documents.
 
 Workbench owns live assignments, checkouts, execution, review, qualification and integration. Work only in the assigned task checkout and owned files. Do not create a Markdown queue, spawn descendant tasks without explicit assignment, or edit shared roots. Preserve unrelated changes.
 
-Capabilities and presentation use the ordinary node/composition model. Keep authored definitions, instances, active execution, original evidence, current governing state and derived views distinct. Autosave/preview/editing do not send work. Unknown effects require reconciliation; current conditions matter at consequences.
+Keep authored definitions, instances, active execution, original evidence, current governing state and derived views distinct. Direct chat must stay usable without a constructed workflow. Autosave, preview and editing do not send work. Unknown effects require reconciliation; current conditions matter at consequences.
 
 Test observable behavior with independent oracles and real boundaries where claimed. Zero discovered tests, skipped required prerequisites and model success claims are not proof. Run relevant meaningful checks, preserve failures, and report actual commands/results for the exact candidate. Do not weaken tests or retry until green.
 

@@ -26,7 +26,7 @@ python -m venv .venv
 ```
 
 On POSIX systems use `.venv/bin/python` in place of `.venv/Scripts/python`.
-The installed formatter needs neither a source-path override nor a plainA
+The installed formatter needs neither a source-path override nor another project
 installation. `-I` starts Python without adding the working directory to its
 import path. Import the formatter from `plaino.formatting` as shown below.
 

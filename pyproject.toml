@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "plaino"
 version = "0.1.0"
-description = "Pure scoped-context operations for the plainO conversational harness"
+description = "Standalone atomic conversational harness"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

@@ -65,6 +65,7 @@ passage, and assembles an independent arithmetic question separately.
 
 ## Integration limits
 
-These operations are ordinary Python functions with no runtime dependencies or
-plainA integration. They return context values to the caller; graph execution,
-persisted context, model/tool progression and presentation are not implemented.
+These operations are ordinary Python functions with no runtime dependencies.
+They return context values to the caller; persisted context, Responses API model
+turns, tool dispatch, transactional recovery and chat presentation are not
+implemented.

@@ -1,6 +1,6 @@
 # Code and review standards
 
-Status: proposed engineering contract for plainA and the scoped Engineering repair. These rules are not already enforced merely because this file exists. Task prompts, tools, tests, and independent reviews must adopt the relevant rules before we claim compliance.
+Status: proposed engineering contract for standalone plainO. These rules are not already enforced merely because this file exists. Task prompts, tools, tests, and independent reviews must adopt the relevant rules before we claim compliance. This local contract supersedes the imported guidance snapshot.
 
 Apply rules proportionally. A rule buys correctness, comprehensibility, useful performance, or maintainability; it does not justify a framework or approval step without a concrete need. A documented exception identifies the affected behavior, reason, and verification in the existing task. It does not start another planning campaign.
 
@@ -12,8 +12,8 @@ Apply rules proportionally. A rule buys correctness, comprehensibility, useful p
 - **CODE-04 — Compose policy; keep atomic operations real.** A queue claim, compare-and-set, resource lease, or effect settlement may be a native primitive. Ordering, batching, retries, and specialist behavior should open into inspectable code/compositions. Never emulate atomicity with an unprotected graph read followed by a write.
 - **CODE-05 — Make abstraction earn its cost.** Add a module or interface for a distinct responsibility, caller, failure boundary, or useful substitution. Avoid single-use forwarding layers, universal ontologies, configurable frameworks with one consumer, and a class per trivial operation.
 - **CODE-06 — Preserve a simple direct path.** A plain answer or deterministic transformation does not require an architect, memory extractor, reviewer model, workflow, or durable Work object. Additional model calls need a concrete information, capability, or assurance benefit.
-- **CODE-07 — Expose actual implementation boundaries.** Opening a composition shows the graph that runs. A primitive identifies its source/dependencies. An external harness remains labelled external until its internals really have been exposed. No fake tool proposals presented as native execution.
-- **CODE-08 — Give progression one owner.** One loop owns a conversation's model/tool continuation. Native Codex and plainA cannot both continue the same turn independently. Tools return correlated results to that owner.
+- **CODE-07 — Expose actual implementation boundaries.** An atomic API identifies the behavior and dependencies it implements. Optional orchestration accurately describes the operations it runs. No fake tool proposals presented as native execution.
+- **CODE-08 — Give progression one owner.** One loop owns a conversation's model/tool continuation. Two independent runtimes cannot both continue the same turn. Tools return correlated results to that owner.
 
 ## Interfaces and values
 
