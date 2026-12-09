@@ -1,0 +1,125 @@
+# Governing instructions and evidence
+
+`plaino.authority` records explicit user adoption and revocation as immutable
+Python values. Selecting text, proposing an instruction, assembling evidence or
+summarizing a conversation does not change the governing instructions. Raw
+`Record` values remain in the caller's evidence archive; authority retains exact
+`Passage` references, including original scope, source key, revision, role and
+offsets. It does not rewrite an assistant suggestion as user-origin text.
+
+## Example
+
+The caller invokes adoption only after an explicit user action. Here the user
+adopts a suggestion, then supersedes it with a correction:
+
+```python
+from plaino.authority import Authority, adopt, propose, revoke
+from plaino.context import Record, Source, assemble, select
+
+def passage(record):
+    return select(record, start=0, end=len(record.text))
+
+suggestion = Record(Source("catalogue", "suggestion", "1", "assistant"),
+                    "Publish drafts.")
+approval = Record(Source("catalogue", "approval", "1", "user"),
+                  "Adopt the publishing suggestion.")
+correction = Record(Source("catalogue", "correction", "1", "user"),
+                    "Keep drafts private.")
+removal = Record(Source("catalogue", "removal", "1", "user"),
+                 "Remove the storage instruction.")
+originals = (suggestion, approval, correction, removal)
+
+empty = Authority("catalogue")
+candidate = propose(empty, "storage", passage(suggestion))
+assert empty.instructions == ()  # Previewing has no governing effect.
+public = adopt(empty, candidate, decision=passage(approval), current_record=suggestion)
+private = adopt(public, propose(public, "storage", passage(correction)),
+                decision=passage(correction), current_record=correction)
+
+context = assemble(private.scope, instructions=private.instructions,
+                   selected=[passage(suggestion)], max_items=2, max_bytes=100)
+assert [(item.kind, item.passage.text) for item in context] == [
+    ("instruction", "Keep drafts private."), ("evidence", "Publish drafts."),
+]
+removed = revoke(private, "storage", decision=passage(removal), expected_revision=2)
+assert removed.instructions == ()
+assert len(removed.history) == 3
+assert public.instructions[0].source.role == "assistant"
+assert originals[0].text == "Publish drafts."
+```
+
+## API and revision rules
+
+- `Authority(scope, history=())` owns one scope's accepted decision history.
+  `revision` starts at zero and increases once per accepted change. `current`
+  returns active `Proposal` values; `instructions` returns their passages for
+  the existing `context.assemble` function. Both are derived tuples.
+- `propose(authority, key, passage)` returns
+  `Proposal(scope, revision, key, passage)` pinned to that authority revision.
+  The key names an instruction slot, independent of the original source key.
+  The passage must be nonblank and local to the authority's scope. Any origin
+  role can supply a candidate. A proposal changes neither history nor instructions.
+- `adopt(authority, proposal, decision=..., current_record=...)` returns a new
+  authority. The decision must be a nonblank, same-scope `Passage` with origin
+  role exactly `user`. The proposal must match the scope and current authority
+  revision. The supplied current `Record` must match the proposal's entire
+  `Source` identity and selected text at the original offsets. An adoption
+  replaces the active instruction with the same key, retaining the old adoption
+  in history. First-adoption order is preserved when replacing a key.
+- `revoke(authority, key, decision=..., expected_revision=...)` returns a new
+  authority after checking a same-scope user decision, exact authority revision
+  and an active key. Revocation removes that instruction; it never revives an
+  older instruction. Adopting a revoked key again places it last.
+- `Change(revision, key, decision, proposal=None)` records an accepted change.
+  A present proposal means adoption; `None` means revocation. The full tuple of
+  changes retains user decision references and superseded proposals. Rebuilding
+  `Authority(scope, history)` checks contiguous revisions, scope, proposal/key
+  consistency and revocation of active keys. It does not reauthenticate history.
+
+Authority revisions are nonnegative integers; source revisions remain opaque
+strings. No lexical or numeric source revision ordering is inferred. A newer
+source record rejects an old proposal even if its text is identical. An unrelated
+accepted change also makes outstanding proposals stale. Inspect the current
+authority and source, make a fresh proposal, and obtain a user decision applicable
+to that proposal. Do not automatically reuse an old approval after rejection.
+
+Invalid values or preconditions raise `TypeError` or `ValueError`; no new authority
+is returned and previous values remain unchanged. Unknown or repeated revocations
+fail. These operations perform no I/O, persistence, model call or external effect.
+They do not record failed attempts; callers may retain those separately.
+
+## Caller responsibilities and limits
+
+The caller owns original evidence, source freshness, user authentication, and the
+meaning of an explicit adoption action. A `user` role label is necessary for a
+decision but cannot prove consent: a historical user quote is still evidence
+until the caller explicitly invokes adoption. Tool output claiming user approval,
+assistant brainstorms and generated summaries cannot themselves serve as user
+decision passages. This module does not infer intent from text or detect malicious
+instructions inside quotes. Deliberate user adoption can accept a passage of any
+origin role; selection or summarization alone never does so.
+
+Supply the actual current record at adoption, not an archived record merely to
+make validation pass. No archive is consulted implicitly. Constructed `Passage`
+and history values are caller assertions, not signed provenance. A summary has
+its own source; there is no automatic summary-to-original provenance mapping.
+Keep its supporting evidence separately and adopt its exact text only deliberately.
+
+Revisions apply within one caller-owned authority lineage. Two independent
+branches can have the same scope and revision. These pure values do not coordinate
+concurrent writers, merge branches or provide a database compare-and-set. A shared
+owner must atomically publish/check its current snapshot, retain original records
+and accepted history, and recheck current authority before consequential work.
+History is retained in full; updates validate it and allocate a new tuple, so
+cost grows with accepted changes. No automatic history pruning is implemented.
+
+Cross-scope evidence still uses `context.assemble(selected=...)`; it cannot be
+adopted as a local instruction directly. A user can author a new local instruction
+with a separate explicit decision and retain the foreign original as evidence.
+Instruction keys do not implement semantic conflict resolution between different
+keys. Context budgeting and provider role mapping remain the responsibility of
+their existing boundaries; this API does not create a provider request or promise
+that a model will obey the distinction.
+
+Run the focused behavioral checks from the repository root with the configured
+Python test environment: `python -m pytest tests/test_authority.py tests/test_context.py`.
