@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from copy import deepcopy
 import math
 import os
 import re
@@ -19,6 +20,9 @@ class _ArgumentParser(argparse.ArgumentParser):
             message = "unrecognized arguments; use --help for supported options"
         elif message.startswith("argument "):
             option = message.split(":", 1)[0]
+            names = option.removeprefix("argument ").split("/")
+            if not all(name in self._option_string_actions for name in names):
+                option = "argument"
             if "expected one argument" in message:
                 detail = "expected one argument"
             elif "ignored explicit argument" in message:
@@ -27,10 +31,7 @@ class _ArgumentParser(argparse.ArgumentParser):
                 detail = "invalid value"
             message = f"{option}: {detail}"
         else:
-            # Keep future argparse diagnostics safe even when they do not use
-            # the current ``argument --option`` spelling.  This fallback only
-            # strips quoted values; the stable parser text remains actionable.
-            message = re.sub(r"'[^']*'|\"[^\"]*\"", "[value]", message)
+            message = "invalid arguments; use --help for supported options"
         super().error(message)
 
 
@@ -122,14 +123,10 @@ def _redact(value, secret: str):
 
 
 def _redact_assistant_fragments(value, secret: str):
-    """Redact credentials spanning adjacent assistant content blocks.
+    """Sanitize the same assembled text that display consumes, before storage.
 
-    Providers may fragment one logical response across multiple ``output_text``
-    blocks.  Redacting each block independently lets a credential straddle the
-    boundary and reach the runner's durable publication path.  The response has
-    already been detached by ``_redact``; collapsing the sanitized logical text
-    into the first block keeps the joined assistant text intact while preserving
-    all non-text content and metadata.
+    Replace only matching spans, keeping message/content types and unrelated
+    text in their original blocks. The caller owns this detached observation.
     """
     if isinstance(value, list):
         for item in value:
@@ -139,39 +136,47 @@ def _redact_assistant_fragments(value, secret: str):
         return
     output = value.get("output")
     if isinstance(output, list):
+        fields = []
         for item in output:
             if not isinstance(item, dict) or item.get("type") != "message" or item.get("role") != "assistant":
                 continue
             content = item.get("content")
             if not isinstance(content, list):
                 continue
-            run = []
-            for part in [*content, None]:
-                field = None
-                if isinstance(part, dict):
-                    if part.get("type") == "output_text" and isinstance(part.get("text"), str):
-                        field = "text"
-                    elif part.get("type") == "refusal" and isinstance(part.get("refusal"), str):
-                        field = "refusal"
-                if field is None:
-                    if len(run) > 1:
-                        joined = "".join(item[field_name] for item, field_name in run)
-                        joined = joined.replace(secret, "[redacted]")
-                        first, first_field = run[0]
-                        first[first_field] = joined
-                        for item, field_name in run[1:]:
-                            item[field_name] = ""
-                    run = []
-                else:
-                    run.append((part, field))
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                field = {"output_text": "text", "refusal": "refusal"}.get(part.get("type"))
+                if field is not None and isinstance(part.get(field), str):
+                    fields.append((part, field))
+        joined = "".join(part[field] for part, field in fields)
+        matches = list(re.finditer(re.escape(secret), joined))
+        start = 0
+        for part, field in fields:
+            text = part[field]
+            end = start + len(text)
+            cursor = start
+            pieces = []
+            for match in matches:
+                if match.end() <= start:
+                    continue
+                if match.start() >= end:
+                    break
+                pieces.append(text[cursor - start:max(start, match.start()) - start])
+                if match.start() >= start:
+                    pieces.append("[redacted]")
+                cursor = min(end, match.end())
+            pieces.append(text[cursor - start:])
+            part[field] = "".join(pieces)
+            start = end
     for child in value.values():
         _redact_assistant_fragments(child, secret)
 
 
 def _safe_redact(value, secret: str):
-    detached = _redact(value, secret)
+    detached = deepcopy(value)
     _redact_assistant_fragments(detached, secret)
-    return detached
+    return _redact(detached, secret)
 
 
 class _ReplyClient:

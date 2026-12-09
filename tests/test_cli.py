@@ -88,7 +88,7 @@ if os.environ.get("PLAINO_TEST_INJECT_BOUNDARIES") == "yes":
                 self.db.execute("INSERT INTO messages VALUES (?, 'user', ?)", (session, prompt))
                 for item in response.get("output", []):
                     if item.get("type") == "message":
-                        text = "".join(part.get("text", "") for part in item["content"])
+                        text = "".join(part.get("text", part.get("refusal", "")) for part in item["content"])
                         self.db.execute("INSERT INTO messages VALUES (?, 'assistant', ?)", (session, text))
 
         def observe_failure(self, response):
@@ -120,7 +120,7 @@ if os.environ.get("PLAINO_TEST_INJECT_BOUNDARIES") == "yes":
             else:
                 self.history[session_id] = request["input"] + [
                     {"role": "assistant", "content": "".join(
-                        part.get("text", "") for item in response.get("output", [])
+                        part.get("text", part.get("refusal", "")) for item in response.get("output", [])
                         if item.get("type") == "message" for part in item["content"]
                     )}
                 ]
@@ -344,10 +344,13 @@ def test_echoed_credential_is_redacted_before_output_and_boundary_persistence(co
     assert KEY.encode() not in state.read_bytes()
 
 
-def test_fragmented_echoed_credential_is_redacted_before_output_and_persistence(command, provider, tmp_path):
+@pytest.mark.parametrize("layout", ["adjacent", "non-text", "messages", "refusal"])
+def test_fragmented_echoed_credential_is_redacted_before_output_and_persistence(
+    command, provider, tmp_path, layout,
+):
     state = tmp_path / "fragmented-secret.sqlite3"
     split = len(KEY) // 2
-    provider[2].append({
+    response = {
         "id": "resp_fragmented", "status": "completed", "output": [{
             "id": "msg_fragmented", "type": "message", "role": "assistant",
             "status": "completed", "content": [
@@ -355,7 +358,18 @@ def test_fragmented_echoed_credential_is_redacted_before_output_and_persistence(
                 {"type": "output_text", "text": KEY[split:] + " safely."},
             ],
         }],
-    })
+    }
+    content = response["output"][0]["content"]
+    if layout == "non-text":
+        content.insert(1, {"type": "image", "detail": "opaque metadata"})
+    elif layout == "messages":
+        response["output"].append({
+            "id": "msg_second", "type": "message", "role": "assistant",
+            "status": "completed", "content": [content.pop()],
+        })
+    elif layout == "refusal":
+        content[1] = {"type": "refusal", "refusal": content[1]["text"]}
+    provider[2].append(response)
 
     result = command("--state", state, "Question")
 
@@ -364,20 +378,45 @@ def test_fragmented_echoed_credential_is_redacted_before_output_and_persistence(
     with sqlite3.connect(state) as connection:
         response = json.loads(connection.execute("SELECT body FROM responses").fetchone()[0])
         messages = connection.execute("SELECT role, content FROM messages ORDER BY rowid").fetchall()
-    assert messages == [("user", "Question"), ("assistant", "Echo [redacted] safely.")]
-    assert response["output"][0]["content"] == [
-        {"type": "output_text", "text": "Echo [redacted] safely."},
-        {"type": "output_text", "text": ""},
-    ]
+    assert messages[0] == ("user", "Question")
+    assert "".join(text for role, text in messages if role == "assistant") == "Echo [redacted] safely."
     assert KEY not in json.dumps(response)
     assert KEY.encode() not in state.read_bytes()
 
 
+def test_redaction_preserves_content_boundaries_and_metadata():
+    response = completed()
+    response["output"][0]["content"] = [
+        {"type": "output_text", "text": "Echo " + KEY[:8], "annotations": [{"start_index": 0}]},
+        {"type": "refusal", "refusal": KEY[8:] + " safely."},
+        {"type": "output_text", "text": " Unchanged.", "annotations": []},
+    ]
+
+    class Client:
+        def create(self, payload):
+            return response
+
+    redacted = _ReplyClient(Client(), KEY).create({"input": "Question"})
+    assert redacted["output"][0]["content"] == [
+        {"type": "output_text", "text": "Echo [redacted]", "annotations": [{"start_index": 0}]},
+        {"type": "refusal", "refusal": " safely."},
+        {"type": "output_text", "text": " Unchanged.", "annotations": []},
+    ]
+    assert response["output"][0]["content"][0]["text"] == "Echo " + KEY[:8]
+
+
 @pytest.mark.parametrize("status", ["failed", "completed"])
-def test_provider_error_evidence_is_redacted_before_crossing_client_boundary(status):
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_provider_error_evidence_is_redacted_before_crossing_client_boundary(status, fragmented):
     # An error envelope may carry a completed status; its error still means failure.
     response = {"id": "resp_error", "status": status, "output": [],
                 "error": {"code": "provider_error", "message": "Echo: " + KEY}}
+    if fragmented:
+        response["output"] = completed()["output"]
+        response["output"][0]["content"] = [
+            {"type": "output_text", "text": "Echo: " + KEY[:8]},
+            {"type": "output_text", "text": KEY[8:]},
+        ]
     event = {"type": "error", "response": response, "details": [{KEY: "Echo: " + KEY}]}
 
     class ProviderError(Exception):
@@ -396,7 +435,11 @@ def test_provider_error_evidence_is_redacted_before_crossing_client_boundary(sta
         client.create({"model": "fixture-model", "input": "Question"})
     assert caught.value is failure
     assert caught.value.response == {
-        "id": "resp_error", "status": status, "output": [],
+        "id": "resp_error", "status": status, "output": [] if not fragmented else [{
+            "id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "Echo: [redacted]"},
+                        {"type": "output_text", "text": ""}],
+        }],
         "error": {"code": "provider_error", "message": "Echo: [redacted]"},
     }
     assert KEY not in json.dumps(caught.value.event)
@@ -514,6 +557,7 @@ def test_explicit_help_values_do_not_echo_credentials_in_parser_diagnostics(comm
     assert result.stdout == ""
     assert "usage:" in result.stderr
     assert "explicit value is not accepted" in result.stderr
+    assert "argument -h/--help:" in result.stderr
     assert KEY not in result.stderr
     assert provider[1] == []
 
@@ -661,6 +705,35 @@ def test_product_state_reopens_without_injected_boundaries(product_components, c
     assert len(provider[1]) == 2
     body = json.dumps(provider[1][1]["body"])
     assert "Remember blue." in body and "Blue." in body and "What colour?" in body
+    assert KEY.encode() not in state.read_bytes()
+
+
+def test_product_fragmented_credential_is_redacted_before_publication(
+    product_components, command, provider, tmp_path,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "product-fragmented.sqlite3"
+    response = completed()
+    response["output"][0]["content"] = [
+        {"type": "output_text", "text": "Echo " + KEY[:8], "annotations": []},
+        {"type": "output_text", "text": KEY[8:] + " safely.", "annotations": []},
+    ]
+    provider[2].append(response)
+    result = command("--state", state, "Question", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Echo [redacted] safely.\n"
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        events = store.events("chat")
+        messages = store.messages("chat")
+    assert sum(event["type"] == "observation" for event in events) == 1
+    assert sum(event["type"] == "published" for event in events) == 1
+    assert json.loads(messages[0]["content"])["messages"] == [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "content": "Echo [redacted] safely."},
+    ]
+    assert KEY not in json.dumps(events) + json.dumps(messages)
     assert KEY.encode() not in state.read_bytes()
 
 

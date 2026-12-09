@@ -7,9 +7,10 @@ is required. Importing `plaino.cli` does not load runtime components or make
 requests; `--help` works without credentials.
 
 The CLI implementation uses the prerequisite APIs described below. At this
-candidate's verification, the runtime modules were not present in its checkout.
-Subprocess tests with explicitly injected boundaries passed; the six product
-integration checks remain pending. The commands that send prompts require a
+candidate's verification, `plaino.responses` and `plaino.session` were not
+present in its checkout. Subprocess tests with explicitly injected boundaries
+passed; seven product integration checks remain pending.
+The commands that send prompts require a
 complete build containing `plaino.responses`, `plaino.session`, `plaino.tools`
 and, for saved conversations, `plaino.store`. Missing components cause a visible
 failure, never a substitute implementation.
@@ -112,13 +113,17 @@ credentials. There is no debug mode that dumps requests or headers.
 
 The credential is passed only to the client transport. CLI inputs containing
 that exact value are rejected before they reach the runner. Exact occurrences,
-including a credential split across adjacent assistant text blocks, echoed in a
+including a credential split across assistant text blocks or messages, echoed in a
 successful provider response or structured provider failure
 (`ResponsesProviderError.response` and `.event`) are replaced with `[redacted]`
 before response text is joined for display or durable publication. These are
 explicitly redacted observations;
 failures retain their exception type, status and error category and are never
 turned into successful replies or automatically retried.
+Parser diagnostics retain option names and error categories without echoing
+supplied values, including invalid explicit values for `--help` and `-h`.
+Redaction preserves content types, block boundaries and unrelated metadata;
+text offsets in provider annotations refer to the original provider text.
 No credential or configuration file is created by the CLI. Saved conversations
 do contain prompt and response content; select and protect their location
 accordingly. This redaction does not detect transformed or encoded secrets.
@@ -159,11 +164,14 @@ The first command includes subprocesses invoked as `python -m plaino.cli`
 against a loopback HTTP server. The boundary harness is enabled only by the
 tests, implements real HTTP and SQLite file I/O, and is labelled explicitly;
 it does not prove product store transactions, recovery, or runner integration.
-The six `product` cases use the real component modules without injected
+The seven `product` cases use the real component modules without injected
 substitutes and verify direct chat, piped conversation, database reopen/history,
 HTTP failure, and provider-declared failures that echo a fake credential.
-The latter cases continue an explicitly initialized session and reopen the real
-store to inspect observations, publications and database bytes after child exit.
+They also check fragmented credential redaction before successful publication,
+including reopened messages, events and raw SQLite bytes.
+The provider-failure cases continue an explicitly initialized session and reopen
+the real store to inspect observations, publications and database bytes after
+child exit.
 They explicitly report missing prerequisites as skipped. Those skips are
 pending required integration checks, not passed acceptance. No live provider
 compatibility or provider-side cancellation is claimed by the loopback tests.
