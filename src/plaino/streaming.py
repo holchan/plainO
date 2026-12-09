@@ -1,0 +1,197 @@
+"""Incremental decoding for Responses API server-sent events."""
+
+from collections.abc import Iterable, Iterator
+import codecs
+import json
+import math
+import re
+from typing import Any
+
+
+MAX_FRAME_BYTES = 1_048_576
+"""Maximum UTF-8 size of one SSE frame, including its line endings."""
+
+_DECODE_CHUNK_BYTES = 4096
+_LINE_ENDINGS = re.compile(b"[\r\n]")
+
+
+class SSEFrameTooLargeError(ValueError):
+    """Raised when an SSE frame exceeds :data:`MAX_FRAME_BYTES`."""
+
+
+class IncompleteSSEFrameError(ValueError):
+    """Raised when the stream ends before a pending SSE frame is delimited."""
+
+
+def _reject_json_constant(_: str) -> None:
+    raise ValueError("non-standard JSON constant")
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON number exceeds finite float range")
+    return number
+
+
+def _decode_segments(chunk: bytes) -> Iterator[bytes]:
+    """Bound decoding work without decoding past a possible event boundary."""
+    for offset in range(0, len(chunk), _DECODE_CHUNK_BYTES):
+        block = chunk[offset:offset + _DECODE_CHUNK_BYTES]
+        start = 0
+        for ending in _LINE_ENDINGS.finditer(block):
+            yield block[start:ending.end()]
+            start = ending.end()
+        if start < len(block):
+            yield block[start:]
+
+
+def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+    """Yield JSON objects from Responses API SSE ``data`` events.
+
+    UTF-8 sequences and protocol lines may cross input chunk boundaries. LF,
+    CRLF, and lone CR line endings are accepted; comment lines and fields other
+    than ``data`` are ignored. Multiple data lines are joined with a newline as
+    required by SSE before JSON decoding. The JSON object is yielded without
+    filtering, so tool, usage, unknown, and provider error events are retained
+    in their original order.
+
+    Complete events are yielded before a later malformed frame is examined,
+    even when both arrive in one chunk. ``[DONE]`` ends iteration without
+    validating trailing bytes and is not yielded. It is a transport terminator,
+    not evidence that a response completed successfully. An unterminated frame,
+    invalid UTF-8 or JSON, non-finite number, non-object event, or frame larger
+    than :data:`MAX_FRAME_BYTES` raises ``ValueError`` (or its specific subclass).
+    A complete final event must therefore include its SSE blank-line delimiter.
+    This parser performs no network access and owns no response lifecycle.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    line: list[str] = []
+    data_lines: list[str] = []
+    frame_bytes = 0
+    pending_cr = False
+    at_stream_start = True
+    terminated = False
+
+    def add_bytes(count: int) -> None:
+        nonlocal frame_bytes
+        frame_bytes += count
+        if frame_bytes > MAX_FRAME_BYTES:
+            raise SSEFrameTooLargeError(
+                f"SSE frame exceeds {MAX_FRAME_BYTES} bytes"
+            )
+
+    def finish_line() -> dict[str, Any] | None:
+        nonlocal frame_bytes, data_lines, terminated
+        text = "".join(line)
+        line.clear()
+        if not text:
+            frame_bytes = 0
+            if not data_lines:
+                return None
+            payload = "\n".join(data_lines)
+            data_lines = []
+            if payload == "[DONE]":
+                terminated = True
+                return None
+            try:
+                event = json.loads(
+                    payload,
+                    parse_constant=_reject_json_constant,
+                    parse_float=_parse_finite_float,
+                )
+            except (json.JSONDecodeError, ValueError):
+                raise ValueError("SSE data event is not valid JSON") from None
+            if not isinstance(event, dict):
+                raise ValueError("SSE data event must be a JSON object")
+            return event
+
+        if text.startswith(":"):
+            return None
+        field, separator, value = text.partition(":")
+        if field == "data":
+            if separator and value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+        return None
+
+    def consume(decoded: str) -> Iterator[dict[str, Any]]:
+        nonlocal pending_cr, at_stream_start
+        for character in decoded:
+            width = len(character.encode("utf-8"))
+            if at_stream_start:
+                at_stream_start = False
+                if character == "\ufeff":
+                    add_bytes(width)
+                    continue
+            if pending_cr:
+                if character == "\n":
+                    add_bytes(width)
+                    pending_cr = False
+                    result = finish_line()
+                    if terminated:
+                        return
+                    if result is not None:
+                        yield result
+                    continue
+                pending_cr = False
+                result = finish_line()
+                if terminated:
+                    return
+                if result is not None:
+                    yield result
+            if character == "\r":
+                add_bytes(width)
+                pending_cr = True
+            elif character == "\n":
+                add_bytes(width)
+                result = finish_line()
+                if terminated:
+                    return
+                if result is not None:
+                    yield result
+            else:
+                add_bytes(width)
+                line.append(character)
+
+    for chunk in chunks:
+        if not isinstance(chunk, bytes):
+            raise TypeError("SSE chunks must be bytes")
+        for segment in _decode_segments(chunk):
+            # Resolve a lone CR before decoding the next line. That line may
+            # contain invalid UTF-8, while this one may complete an event/DONE.
+            if pending_cr and not segment.startswith(b"\n"):
+                pending_cr = False
+                result = finish_line()
+                if terminated:
+                    return
+                if result is not None:
+                    yield result
+            try:
+                decoded = decoder.decode(segment, final=False)
+            except UnicodeDecodeError:
+                raise ValueError("SSE stream is not valid UTF-8") from None
+            yield from consume(decoded)
+            if terminated:
+                return
+            # Buffered UTF-8 prefixes already arrived on the wire. Check them
+            # now, but count their full character only once when it decodes.
+            if frame_bytes + len(decoder.getstate()[0]) > MAX_FRAME_BYTES:
+                raise SSEFrameTooLargeError(
+                    f"SSE frame exceeds {MAX_FRAME_BYTES} bytes"
+                )
+
+    try:
+        tail = decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        raise ValueError("SSE stream is not valid UTF-8") from None
+    yield from consume(tail)
+    if pending_cr:
+        pending_cr = False
+        result = finish_line()
+        if terminated:
+            return
+        if result is not None:
+            yield result
+    if line or data_lines or frame_bytes:
+        raise IncompleteSSEFrameError("SSE stream ended with an unterminated frame")
