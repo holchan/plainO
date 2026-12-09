@@ -131,23 +131,27 @@ def plan_context(
         if used_bytes + passage_bytes > max_bytes:
             omitted[index] = OmittedEvidence(candidate, "byte_limit")
             continue
-        # Tokenization can depend on adjacent text and therefore on caller
-        # order.  Rank candidates by priority, but always measure the exact
-        # order that the returned plan will preserve.
-        prospective_indices = sorted((*accepted, index))
-        prospective = required_passages + tuple(
-            candidate.passage if key == index else accepted[key].passage
-            for key in prospective_indices
-        )
-        if max_tokens is not None and tokenizer is not None and _count_tokens(tokenizer, prospective) > max_tokens:
-            omitted[index] = OmittedEvidence(candidate, "token_limit")
-            continue
+        if max_tokens is not None and tokenizer is not None:
+            # Adjacent text can affect tokenization. Measure the output's
+            # caller order, even though priority controls admission.
+            prospective_indices = sorted((*accepted, index))
+            prospective = required_passages + tuple(
+                candidate.passage if key == index else accepted[key].passage
+                for key in prospective_indices
+            )
+            if _count_tokens(tokenizer, prospective) > max_tokens:
+                omitted[index] = OmittedEvidence(candidate, "token_limit")
+                continue
         accepted[index] = candidate
         used_bytes += passage_bytes
 
     ordered = tuple(accepted[index] for index in sorted(accepted))
     final_passages = required_passages + tuple(item.passage for item in ordered)
-    items = assemble(scope, instructions=required_passages, selected=(item.passage for item in ordered), max_items=max_items, max_bytes=max_bytes)
+    items = assemble(
+        scope, instructions=required_passages,
+        selected=(item.passage for item in ordered),
+        max_items=max_items, max_bytes=max_bytes,
+    )
     token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
     return ContextPlan(items, tuple(omitted[index] for index in sorted(omitted)), used_bytes, token_count)
 
