@@ -1,0 +1,76 @@
+# Role-preserving input records
+
+`plaino.messages` provides the small value layer between caller-owned
+conversation history and a Responses API request. It does not call a provider,
+choose current instructions, or read source references. The caller supplies
+current instructions through its request configuration; message history cannot
+promote quoted text into instructions.
+
+```python
+from plaino.messages import Message, SourceReference, TextPart, to_responses_input
+
+history = [
+    Message(
+        "user",
+        [TextPart("Find the answer in the attached note.")],
+        [SourceReference("notes", "note.txt", "rev-3", "document")],
+    ),
+    Message("assistant", [TextPart("I will check it.")]),
+]
+payload = to_responses_input(history)
+```
+
+`Message` accepts exactly the provider-supported roles `user`, `assistant`,
+and `tool`. `TextPart` is the supported content part. An assistant tool call
+uses `FunctionCallPart(call_id, name, arguments)` where `arguments` is bounded,
+valid JSON whose top level is an object. Numbers must remain finite when parsed
+as Python numbers, including nested values; exponent overflow such as `1e999`
+is rejected. Validation preserves the original argument string, including
+whitespace and numeric spelling. A tool result has one `TextPart` and a
+matching `tool_call_id`. Calls and results must occur in order, each call has
+exactly one result, and duplicate call IDs are rejected.
+
+`SourceReference(scope, key, revision, role, start=None, end=None)` preserves
+where caller evidence came from, including optional half-open offsets. It is
+metadata on the immutable record. The Responses schema has no source-reference
+field, so conversion does not expose it to the model, turn it into text, or
+silently place it in an unsupported payload field.
+
+`to_responses_input` returns detached ordinary dictionaries:
+
+* user and prior assistant text become `input_text` content in `EasyInputMessage` records;
+* calls become `{type: "function_call", call_id, name, arguments}`;
+* results become `{type: "function_call_output", call_id, output}`.
+
+Assistant history uses the input-message form: it retains `role: "assistant"`
+and input text parts. It does not manufacture provider output IDs, completion
+status, annotations or phase. If those output metadata need replaying, retain
+them separately; this API supports text history and explicit calls/results only.
+The text shape follows the published
+[EasyInputMessageParam](https://github.com/openai/openai-python/blob/2441cae4ec82c44782dfb392c57818489028784a/src/openai/types/responses/easy_input_message_param.py)
+and
+[ResponseInputTextParam](https://github.com/openai/openai-python/blob/2441cae4ec82c44782dfb392c57818489028784a/src/openai/types/responses/response_input_text_param.py)
+contracts. Local tests check this supported schema subset; no live provider
+acceptance or model instruction-following behavior is claimed.
+
+The values are frozen and input collections are copied at construction. Text,
+arguments, parts, references, message count and encoded payload bytes are
+bounded; limits are explicit errors rather than truncation. Sets, mappings,
+strings and bytes are rejected as histories because their ordering or shape is
+ambiguous. Unsupported roles, image-like content, malformed JSON, duplicate
+JSON keys, orphan results and missing results are rejected. Unicode is preserved
+and byte budgets use strict UTF-8 encoding.
+
+`max_bytes` limits the UTF-8 bytes of the complete compact JSON input array,
+counted as `json.dumps(payload, ensure_ascii=False, separators=(",", ":"))`.
+The bound includes array/message framing, JSON escaping, names and call/result
+IDs. It excludes caller-owned request fields such as current instructions.
+This matches the local encoder's JSON byte count; a provider may apply its own
+wire representation separately.
+Even an empty history needs two bytes for `[]`; a lower budget is rejected.
+
+The default limits are conservative local safety bounds (1,000 messages, 64
+parts per message, 1,000,000 encoded input bytes). Callers can lower them with
+`max_messages` and `max_bytes`; increasing limits beyond these defaults is not
+supported by this value layer. Provider token limits and the meaning of source
+access permissions remain the caller/adapter's responsibility.
