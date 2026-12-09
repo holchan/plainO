@@ -1,0 +1,254 @@
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+
+import pytest
+
+from plaino.store import TurnStore
+
+
+def tool_call(call_id="call-1"):
+    return {"type": "function_call", "call_id": call_id, "name": "lookup", "arguments": {"key": "cafe"}}
+
+
+def test_session_messages_and_published_turn_survive_database_reopen(tmp_path):
+    path = tmp_path / "turns.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        first = store.append_user_message("chat", "Hello")
+        assert first == {"id": 1, "role": "user", "content": "Hello"}
+        original_request = {"model": "example", "input": [{"role": "user", "content": "Hello"}]}
+        store.begin_turn("chat", "turn-1", original_request)
+        original_request["input"].clear()
+        store.record_attempt("turn-1", "effect-1", tool_call())
+        store.record_observation("turn-1", "effect-1", {"output": "Hi"})
+        store.publish_turn("turn-1", {"id": "resp-1", "status": "completed", "output": [{"text": "Hi"}]})
+
+    with TurnStore(path) as reopened:
+        assert reopened.messages("chat") == [
+            {"id": 1, "role": "user", "content": "Hello"},
+            {"id": 2, "role": "assistant", "content": '{"id":"resp-1","status":"completed","output":[{"text":"Hi"}]}'},
+        ]
+        assert reopened.recover("chat") == [{
+            "turn_id": "turn-1", "session_id": "chat", "status": "published",
+            "request": {"model": "example", "input": [{"role": "user", "content": "Hello"}]},
+            "response": {"id": "resp-1", "status": "completed", "output": [{"text": "Hi"}]},
+            "effects": [{"effect_id": "effect-1", "call_id": "call-1", "status": "observed",
+                         "tool_call": tool_call(), "result": {"output": "Hi"}}],
+        }]
+
+
+def test_attempt_without_observation_is_ambiguous_after_process_crash(tmp_path):
+    path = tmp_path / "crash.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-crash", {"input": "run tool"})
+    script = """
+import os, sys
+from plaino.store import TurnStore
+store = TurnStore(sys.argv[1])
+store.record_attempt('turn-crash', 'effect-crash', {
+    'type': 'function_call', 'call_id': 'stable-call', 'name': 'write', 'arguments': {'value': 1}
+})
+os._exit(23)
+"""
+    completed = subprocess.run([sys.executable, "-c", script, str(path)], check=False, env=os.environ.copy())
+    assert completed.returncode == 23
+    with TurnStore(path) as recovered:
+        turn = recovered.recover("chat")[0]
+        assert turn["status"] == "needs_reconciliation"
+        assert turn["response"] is None
+        assert turn["effects"] == [{
+            "effect_id": "effect-crash", "call_id": "stable-call", "status": "unknown",
+            "tool_call": {"type": "function_call", "call_id": "stable-call", "name": "write", "arguments": {"value": 1}},
+            "result": None,
+        }]
+        with pytest.raises(ValueError, match="unobserved"):
+            recovered.publish_turn("turn-crash", {"status": "completed"})
+
+
+def test_duplicate_ids_and_invalid_envelopes_fail_without_partial_events(tmp_path):
+    with TurnStore(tmp_path / "ids.sqlite") as store:
+        store.create_session("chat")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.create_session("chat")
+        store.begin_turn("chat", "turn-1", {"input": "original"})
+        with pytest.raises(sqlite3.IntegrityError):
+            store.begin_turn("chat", "turn-1", {"input": "changed"})
+        with pytest.raises(ValueError, match="call_id"):
+            store.record_attempt("turn-1", "effect-1", {"name": "lookup", "arguments": {}})
+        store.record_attempt("turn-1", "effect-1", tool_call())
+        store.begin_turn("chat", "turn-2", {"input": "second"})
+        with pytest.raises(sqlite3.IntegrityError):
+            store.record_attempt("turn-2", "effect-2", tool_call())
+        assert [turn["turn_id"] for turn in store.recover()] == ["turn-1", "turn-2"]
+        assert [turn["effects"] for turn in store.recover()] == [[{
+            "effect_id": "effect-1", "call_id": "call-1", "status": "unknown",
+            "tool_call": tool_call(), "result": None,
+        }], []]
+        with pytest.raises(ValueError, match="JSON values"):
+            store.begin_turn("chat", "bad-json", {"number": float("nan")})
+
+
+def test_duplicate_observation_and_publish_are_rejected_without_rewriting_originals(tmp_path):
+    with TurnStore(tmp_path / "immutable.sqlite") as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-1", {"input": "original"})
+        store.record_attempt("turn-1", "effect-1", tool_call())
+        store.record_observation("turn-1", "effect-1", {"value": "first"})
+        with pytest.raises(ValueError, match="already has"):
+            store.record_observation("turn-1", "effect-1", {"value": "changed"})
+        store.publish_turn("turn-1", {"status": "completed"})
+        with pytest.raises(ValueError, match="already published"):
+            store.publish_turn("turn-1", {"status": "failed"})
+        assert store.recover()[0]["request"] == {"input": "original"}
+        assert store.recover()[0]["effects"][0]["result"] == {"value": "first"}
+
+
+def test_published_response_and_message_roll_back_together_on_database_failure(tmp_path):
+    with TurnStore(tmp_path / "atomic-publish.sqlite") as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-1", {"input": "question"})
+        store._connection.execute(
+            "CREATE TRIGGER reject_assistant BEFORE INSERT ON messages "
+            "WHEN NEW.role = 'assistant' BEGIN SELECT RAISE(ABORT, 'injected failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
+            store.publish_turn("turn-1", {"status": "completed"})
+        assert store.messages("chat") == []
+        assert store.events("chat") == [{
+            "id": 1, "turn_id": "turn-1", "effect_id": None,
+            "type": "proposal", "data": {"input": "question"},
+        }]
+        assert store.recover()[0]["status"] == "proposed"
+
+
+def test_two_connections_racing_for_same_turn_id_have_one_winner(tmp_path):
+    path = tmp_path / "writers.sqlite"
+    with TurnStore(path) as setup:
+        setup.create_session("chat")
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def write(request):
+        barrier.wait()
+        with TurnStore(path) as store:
+            try:
+                store.begin_turn("chat", "same-id", {"input": request})
+                outcomes.append((request, "committed"))
+            except Exception as error:
+                outcomes.append((request, type(error)))
+
+    threads = [threading.Thread(target=write, args=("first",)),
+               threading.Thread(target=write, args=("second",))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert all(not thread.is_alive() for thread in threads)
+    assert sum(result == "committed" for _, result in outcomes) == 1
+    with TurnStore(path) as check:
+        winner = check.recover()[0]
+        assert winner["request"]["input"] in {"first", "second"}
+        assert len(check._connection.execute("SELECT event_id FROM events WHERE turn_id = 'same-id'").fetchall()) == 1
+
+
+def test_foreign_key_failure_rolls_back_proposal_and_session_failure(tmp_path):
+    with TurnStore(tmp_path / "rollback.sqlite") as store:
+        with pytest.raises(sqlite3.IntegrityError):
+            store.append_user_message("missing", "must not appear")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.begin_turn("missing", "orphan", {"input": "must not appear"})
+        store.create_session("chat")
+        assert store.messages("chat") == []
+        assert store.recover() == []
+
+
+def test_effect_observation_must_match_owning_turn(tmp_path):
+    with TurnStore(tmp_path / "ownership.sqlite") as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-1", {})
+        store.begin_turn("chat", "turn-2", {})
+        store.record_attempt("turn-1", "effect-1", tool_call())
+        with pytest.raises(KeyError, match="unknown effect"):
+            store.record_observation("turn-2", "effect-1", {"ok": True})
+        assert store.recover()[0]["effects"][0]["status"] == "unknown"
+
+
+def test_events_keep_proposal_attempt_observation_and_publication_order(tmp_path):
+    with TurnStore(tmp_path / "events.sqlite") as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-1", {"input": "question"})
+        store.record_attempt("turn-1", "effect-1", tool_call())
+        store.record_observation("turn-1", "effect-1", {"value": 42})
+        store.publish_turn("turn-1", {"status": "completed"})
+        assert [(event["type"], event["turn_id"], event["effect_id"]) for event in store.events("chat")] == [
+            ("proposal", "turn-1", None), ("attempt", "turn-1", "effect-1"),
+            ("observation", "turn-1", "effect-1"), ("published", "turn-1", None),
+        ]
+
+
+@pytest.mark.parametrize("boundary", ["request", "tool_call", "result", "response"])
+@pytest.mark.parametrize("key, string_key", [(1, "1"), (True, "true"), (None, "null"), (1.5, "1.5")])
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "inside-array"])
+def test_non_string_keys_are_rejected_without_durable_mutation(tmp_path, boundary, key, string_key, nested):
+    path = tmp_path / "invalid-keys.sqlite"
+    invalid = {key: "original", string_key: "distinct"}
+    payload = {"metadata": [{"nested": invalid}]} if nested else invalid
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.append_user_message("chat", "Keep the original inputs")
+        if boundary != "request":
+            store.begin_turn("chat", "turn-1", {"input": "original"})
+        if boundary == "result":
+            store.record_attempt("turn-1", "effect-1", tool_call())
+        before = (store.recover(), store.events("chat"), store.messages("chat"))
+        with pytest.raises(ValueError, match="JSON"):
+            if boundary == "request":
+                store.begin_turn("chat", "turn-1", payload)
+            elif boundary == "tool_call":
+                store.record_attempt("turn-1", "effect-1", {**tool_call(), **payload})
+            elif boundary == "result":
+                store.record_observation("turn-1", "effect-1", payload)
+            else:
+                store.publish_turn("turn-1", payload)
+    with TurnStore(path) as reopened:
+        assert (reopened.recover(), reopened.events("chat"), reopened.messages("chat")) == before
+
+
+def test_json_values_and_string_keys_survive_all_boundaries_unchanged(tmp_path):
+    path = tmp_path / "json-values.sqlite"
+    expected = {
+        "1": "integer spelling", "true": "boolean spelling", "null": "null spelling",
+        "": {"café": [None, True, False, 0, -2, 1.5, "text", [], {}]},
+    }
+    request = {"input": expected}
+    call = {**tool_call(), "arguments": expected}
+    result = {"output": expected}
+    response = {"output": [expected]}
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-1", request)
+        store.record_attempt("turn-1", "effect-1", call)
+        store.record_observation("turn-1", "effect-1", result)
+        store.publish_turn("turn-1", response)
+        expected[""]["café"].clear()
+
+    originals = {
+        "1": "integer spelling", "true": "boolean spelling", "null": "null spelling",
+        "": {"café": [None, True, False, 0, -2, 1.5, "text", [], {}]},
+    }
+    with TurnStore(path) as reopened:
+        turn = reopened.recover()[0]
+        assert turn["request"] == {"input": originals}
+        assert turn["effects"][0]["tool_call"]["arguments"] == originals
+        assert turn["effects"][0]["result"] == {"output": originals}
+        assert turn["response"] == {"output": [originals]}
+        assert [event["data"] for event in reopened.events("chat")] == [
+            {"input": originals}, {**tool_call(), "arguments": originals},
+            {"output": originals}, {"output": [originals]},
+        ]
+        assert json.loads(reopened.messages("chat")[0]["content"]) == {"output": [originals]}

@@ -1,0 +1,39 @@
+# Transactional turn storage
+
+`plaino.store.TurnStore` is a small standard-library SQLite store for direct conversational turns. It keeps the original request, each tool attempt, each observed result, and the published response as separate immutable evidence. The database is the authority for recovery; model and tool calls happen outside its writer transactions.
+
+```python
+from plaino.store import TurnStore
+
+with TurnStore("conversation.sqlite") as store:
+    store.create_session("chat")
+    store.append_user_message("chat", "Find the current status")
+    store.begin_turn("chat", "turn-1", {"input": "Find the current status"})
+    store.record_attempt("turn-1", "effect-1", {
+        "type": "function_call", "call_id": "call-1", "name": "status",
+        "arguments": {"scope": "project"},
+    })
+    # Execute the tool after record_attempt commits, then record its observation.
+    store.record_observation("turn-1", "effect-1", {"state": "ready"})
+    store.publish_turn("turn-1", {
+        "id": "response-1", "status": "completed", "output": [{"text": "Ready"}],
+    })
+```
+
+## Envelopes and boundaries
+
+Session IDs, turn IDs, effect IDs and tool `call_id` values are non-empty strings and are unique at their respective boundaries. Requests, tool calls, observations and responses are JSON objects. A tool call requires `call_id`, `name` and `arguments`; arguments may be a JSON object or a provider-compatible JSON string. User messages are stored as `{id, role: "user", content}`. Assistant messages contain the compact JSON response envelope as their content so reopening the database does not lose provider fields.
+
+All object keys must be strings, including objects nested inside arrays or tool arguments. Non-string keys are rejected rather than converted (for example, `1` and `"1"` cannot silently collapse into one field). Invalid keys, non-finite numbers and unserializable values raise `ValueError` before a writer transaction begins, leaving records, messages and events unchanged. String-valued tool arguments are preserved verbatim; the caller owns validation of their embedded JSON.
+
+`begin_turn` commits a proposal. `record_attempt` commits the stable effect identity and call envelope; it does not execute the tool. `record_observation` commits the result exactly once. `publish_turn` requires every attempted effect to have an observation and atomically stores the response, assistant message and published event. Duplicate IDs, mismatched turn/effect ownership, repeated observations and repeated publication fail without changing earlier records.
+
+`events(session_id)` reads the append-only event stream in commit order. Each event includes its ID, type, turn/effect identity, and JSON data. User messages are available from `messages(session_id)`; turn events cover the proposal and effect/publication lifecycle.
+
+## Recovery and crash behavior
+
+`recover(session_id=None)` returns every proposed turn with its request, effects and response. An unobserved attempt has status `unknown`, and its turn has status `needs_reconciliation`. This is the ambiguous window after a process can have crossed an external boundary but lost its acknowledgement. Recovery does not replay it, infer success, or permit publication until a caller reconciles the effect and records an observation. A turn with no effects remains `proposed` and can be published once its response is ready.
+
+Each mutating method uses a short `BEGIN IMMEDIATE` SQLite transaction with foreign keys and a busy timeout. A failed insert or constraint rolls back its complete event batch. SQLite provides writer serialization across connections; external I/O must remain between committed store calls. This implementation does not claim remote idempotency, distributed locking, or exactly-once external effects.
+
+The store creates its schema with `CREATE TABLE IF NOT EXISTS`; it has no migration support for an incompatible existing schema. Use a new database or migrate deliberately if the schema is changed in a future version.
