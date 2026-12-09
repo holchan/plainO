@@ -1,0 +1,331 @@
+"""Deterministic presentation adaptation of one caller-owned Responses stream.
+
+No transport, tool dispatch or effect settlement occurs here. Original event
+dictionaries are serialized as evidence; only terminal assistant snapshots can
+become completed readable messages.
+"""
+
+from dataclasses import dataclass
+import json
+import math
+from collections.abc import Iterable
+
+from plaino.formatting import FormatEvent, SourceRef
+
+
+@dataclass(frozen=True)
+class EventOutputLimits:
+    """Hard admission budgets; over-budget input raises without changing state."""
+
+    max_events: int = 1000
+    max_event_chars: int = 100_000
+    max_total_chars: int = 1_000_000
+    max_depth: int = 32
+    max_nodes: int = 10_000
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f"{name} must be a positive integer")
+
+
+@dataclass(frozen=True)
+class OutputEvent:
+    """One source-linked occurrence, with presentation and protocol facts apart."""
+
+    event: FormatEvent
+    input_index: int
+    event_type: str
+    response_id: str
+    item_id: str | None
+    call_id: str | None
+    output_index: int | None
+    content_index: int | None
+    status: str
+    response_status: str
+    disposition: str = "accepted"
+
+
+_TERMINALS = {
+    "response.completed": ("completed", "completed"),
+    "response.incomplete": ("incomplete", "incomplete"),
+    "response.failed": ("failed", "error"),
+    "response.cancelled": ("cancelled", "incomplete"),
+    "error": (None, "error"),
+}
+_TEXT = {
+    "response.output_text.delta": "delta",
+    "response.output_text.done": "text",
+    "response.refusal.delta": "delta",
+    "response.refusal.done": "refusal",
+}
+_ARGUMENTS = {
+    "response.function_call_arguments.delta": "delta",
+    "response.function_call_arguments.done": "arguments",
+    "response.custom_tool_call_input.delta": "delta",
+    "response.custom_tool_call_input.done": "input",
+}
+
+
+def _name(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 512:
+        raise ValueError(f"{field} must be a nonempty string of at most 512 characters")
+    return value
+
+
+def _index(value: object, field: str) -> int | None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError(f"{field} must be a nonnegative integer or None")
+    return value
+
+
+def _serialize(event: dict, limits: EventOutputLimits) -> str:
+    # Validate before serialization: depth, width and large strings/numbers must
+    # not make json.dumps traverse an unbounded or cyclic caller object.
+    nodes = 0
+    chars = 0
+
+    def visit(value: object, depth: int) -> None:
+        nonlocal nodes, chars
+        nodes += 1
+        if nodes > limits.max_nodes or depth > limits.max_depth:
+            raise ValueError("event exceeds JSON structure budget")
+        if type(value) is str:
+            chars += len(value)
+        elif value is None or type(value) is bool:
+            pass
+        elif type(value) is int:
+            if value.bit_length() > limits.max_event_chars * 4:
+                raise ValueError("event exceeds character budget")
+        elif type(value) is float:
+            if not math.isfinite(value):
+                raise ValueError("event must contain finite JSON numbers")
+        elif type(value) is dict:
+            for key, child in value.items():
+                if type(key) is not str:
+                    raise TypeError("event JSON keys must be strings")
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        elif type(value) is list:
+            for child in value:
+                visit(child, depth + 1)
+        else:
+            raise TypeError("event must contain only JSON values")
+        if chars > limits.max_event_chars:
+            raise ValueError("event exceeds character budget")
+
+    visit(event, 0)
+    raw = json.dumps(event, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    if len(raw) > limits.max_event_chars:
+        raise ValueError("event exceeds character budget")
+    return raw
+
+
+class ResponsesEventAdapter:
+    """Own adaptation state for exactly one response, in supplied arrival order.
+
+    feed returns metadata first, followed by any terminal assistant content
+    snapshots. response_id is explicit even for events which omit it. There is
+    no delta accumulation: the provider's completed response.output is the
+    authoritative snapshot. A first terminal wins; later evidence stays visible.
+    """
+
+    def __init__(
+        self, response_id: str, *, origin: str = "responses",
+        turn: str | None = None, limits: EventOutputLimits = EventOutputLimits(),
+    ) -> None:
+        self.response_id = _name(response_id, "response_id")
+        self.origin = _name(origin, "origin")
+        self.turn = _name(turn, "turn") if turn is not None else response_id
+        if not isinstance(limits, EventOutputLimits):
+            raise TypeError("limits must be EventOutputLimits")
+        self.limits = limits
+        self._count = 0
+        self._chars = 0
+        self._status = "in_progress"
+        self._terminal: str | None = None
+        self._terminal_evidence: str | None = None
+        self._items: dict[str, tuple[str | None, int | None]] = {}
+
+    @property
+    def response_status(self) -> str:
+        return self._status
+
+    def feed(self, event: dict) -> tuple[OutputEvent, ...]:
+        """Admit one JSON dictionary atomically, or raise TypeError/ValueError.
+
+        Rejected events consume no budget or identities. Caller iterator errors
+        propagate through adapt_response_events; no retry or execution is implied.
+        """
+        if type(event) is not dict:
+            raise TypeError("event must be a JSON dictionary")
+        if self._count >= self.limits.max_events:
+            raise ValueError("stream exceeds event budget")
+        raw = _serialize(event, self.limits)
+        if self._chars + len(raw) > self.limits.max_total_chars:
+            raise ValueError("stream exceeds total character budget")
+        # Work on a detached JSON snapshot, not mutable caller-owned evidence.
+        data = json.loads(raw)
+        event_type = _name(data.get("type"), "event type")
+        sequence = _index(data.get("sequence_number"), "sequence_number")
+        response = data.get("response", {})
+        item = data.get("item", {})
+        if type(response) is not dict or type(item) is not dict:
+            raise TypeError("response and item must be JSON dictionaries when supplied")
+        for identity in (data.get("response_id"), response.get("id")):
+            if identity is not None and identity != self.response_id:
+                raise ValueError("event response identity does not match adapter")
+        item_id = data.get("item_id", item.get("id"))
+        call_id = data.get("call_id", item.get("call_id"))
+        for field, nested in (("item_id", "id"), ("call_id", "call_id")):
+            if field in data and nested in item and data[field] != item[nested]:
+                raise ValueError("event and nested item identities disagree")
+        if item_id is not None:
+            item_id = _name(item_id, "item_id")
+        if call_id is not None:
+            call_id = _name(call_id, "call_id")
+        output_index = _index(data.get("output_index"), "output_index")
+        content_index = _index(data.get("content_index"), "content_index")
+        prior_call, prior_index = self._items.get(item_id, (None, None))
+        if call_id is not None and prior_call is not None and call_id != prior_call:
+            raise ValueError("item call identity changed")
+        if output_index is not None and prior_index is not None and output_index != prior_index:
+            raise ValueError("item output index changed")
+        call_id = call_id if call_id is not None else prior_call
+        output_index = output_index if output_index is not None else prior_index
+
+        terminal = _TERMINALS.get(event_type)
+        status = "unknown"
+        disposition = "late" if self._terminal else "accepted"
+        response_status = self._status
+        terminal_evidence = None
+        if terminal:
+            expected, status = terminal
+            terminal_evidence = json.dumps(
+                {key: value for key, value in data.items() if key != "sequence_number"},
+                sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+            )
+            if expected is not None and response.get("status") != expected:
+                raise ValueError("terminal response status does not match event type")
+            if self._terminal:
+                disposition = "duplicate" if terminal_evidence == self._terminal_evidence else "late"
+            else:
+                response_status = status
+
+        kind, text = "metadata", None
+        if event_type in _TEXT or event_type in _ARGUMENTS:
+            field = (_TEXT | _ARGUMENTS)[event_type]
+            text = data.get(field)
+            if not isinstance(text, str):
+                raise TypeError("text or argument event requires a string payload")
+            if item_id is None or output_index is None:
+                raise ValueError("text or argument event requires item_id and output_index")
+            if event_type in _TEXT and content_index is None:
+                raise ValueError("text event requires content_index")
+            kind = "assistant" if event_type in _TEXT else "tool_proposal"
+            status = "completed" if event_type.endswith(".done") else "in_progress"
+        elif event_type in ("response.output_item.added", "response.output_item.done"):
+            if item_id is None or output_index is None:
+                raise ValueError("output item event requires item identity and output_index")
+            kind = "reasoning" if item.get("type") == "reasoning" else "metadata"
+            if item.get("type") in ("function_call", "custom_tool_call"):
+                kind = "tool_proposal"
+            status = _status(item.get("status"))
+        elif event_type.startswith(("response.reasoning.", "response.reasoning_text.",
+                                    "response.reasoning_summary_")):
+            kind = "reasoning"
+        elif event_type in ("response.created", "response.in_progress", "response.queued"):
+            status = "in_progress"
+
+        source = f"events/{self._count}"
+
+        def occurrence(
+            path: str, kind: str, text: str | None, complete: bool,
+            *, raw: str | None = None, item_id: str | None = item_id,
+            call_id: str | None = call_id, output_index: int | None = output_index,
+            content_index: int | None = content_index, status: str = status,
+        ) -> OutputEvent:
+            return OutputEvent(
+                FormatEvent(SourceRef(self.origin, path, self.turn, sequence),
+                            kind, text, complete, raw, "json"),
+                self._count, event_type, self.response_id, item_id, call_id,
+                output_index, content_index, status, response_status, disposition,
+            )
+
+        result = [occurrence(source, kind, text, False, raw=raw)]
+        if terminal and event_type != "error" and disposition == "accepted":
+            output = response.get("output", [] if status != "completed" else None)
+            if type(output) is not list:
+                raise TypeError("terminal response requires an output list")
+            for oi, message in enumerate(output):
+                if type(message) is not dict:
+                    raise TypeError("response output items must be dictionaries")
+                message_id = _name(message.get("id"), "output item id")
+                message_call = message.get("call_id")
+                if message_call is not None:
+                    message_call = _name(message_call, "call_id")
+                previous_call, previous_index = self._items.get(message_id, (None, None))
+                if (previous_call is not None and message_call is not None
+                    and message_call != previous_call) or (
+                    previous_index is not None and oi != previous_index
+                ):
+                    raise ValueError("terminal item identity does not match stream")
+                message_call = message_call if message_call is not None else previous_call
+                message_status = _status(message.get("status"))
+                item_kind = {"function_call": "tool_proposal", "custom_tool_call": "tool_proposal",
+                             "reasoning": "reasoning"}.get(message.get("type"), "metadata")
+                result.append(occurrence(
+                    f"{source}/response/output/{oi}", item_kind, None, False,
+                    item_id=message_id, call_id=message_call, output_index=oi,
+                    content_index=None, status=message_status,
+                ))
+                if message.get("type") != "message" or message.get("role") != "assistant":
+                    continue
+                content = message.get("content")
+                if type(content) is not list:
+                    raise TypeError("assistant message requires a content list")
+                for ci, part in enumerate(content):
+                    if type(part) is not dict:
+                        raise TypeError("message content parts must be dictionaries")
+                    field = {"output_text": "text", "refusal": "refusal"}.get(part.get("type"))
+                    if field is None:
+                        continue
+                    if not isinstance(part.get(field), str):
+                        raise TypeError("assistant content requires a string payload")
+                    result.append(occurrence(
+                        f"{source}/response/output/{oi}/content/{ci}", "assistant",
+                        part[field], status == message_status == "completed", item_id=message_id,
+                        call_id=None, output_index=oi, content_index=ci, status=message_status,
+                    ))
+
+        # Commit only after every emitted snapshot has passed validation.
+        self._count += 1
+        self._chars += len(raw)
+        if item_id is not None and disposition == "accepted":
+            self._items[item_id] = (call_id, output_index)
+        if terminal and self._terminal is None:
+            self._terminal = event_type
+            self._terminal_evidence = terminal_evidence
+            self._status = response_status
+        return tuple(result)
+
+
+def _status(value: object) -> str:
+    return {"completed": "completed", "incomplete": "incomplete",
+            "failed": "error", "in_progress": "in_progress"}.get(value, "unknown")
+
+
+def adapt_response_events(
+    events: Iterable[dict], *, response_id: str, origin: str = "responses",
+    turn: str | None = None, limits: EventOutputLimits = EventOutputLimits(),
+) -> tuple[OutputEvent, ...]:
+    """Adapt a finite stream with the same bounds and semantics as feed.
+
+    At most max_events + 1 inputs are pulled: the extra event detects overflow.
+    Use feed for incremental consumption, including partial stream presentation.
+    """
+    adapter = ResponsesEventAdapter(response_id, origin=origin, turn=turn, limits=limits)
+    result: list[OutputEvent] = []
+    for event in events:
+        result.extend(adapter.feed(event))
+    return tuple(result)
