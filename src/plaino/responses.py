@@ -1,0 +1,182 @@
+"""One explicit Responses API request at a time, without retries or tool execution."""
+
+import http.client
+import json
+import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from urllib.parse import urlsplit
+
+
+class ResponsesError(Exception):
+    """Base class for client failures; messages omit request and provider contents."""
+
+
+class ResponsesTransportError(ResponsesError):
+    """The connection failed; the remote turn's outcome may be unknown."""
+
+
+class ResponsesProtocolError(ResponsesError):
+    """The provider returned an invalid or unfinished response."""
+
+
+class ResponsesHTTPError(ResponsesError):
+    """A non-success HTTP status, with up to 64 KiB of original body evidence."""
+
+    def __init__(self, status_code: int, body: bytes):
+        self.status_code = status_code
+        self.body = body
+        super().__init__(f"Responses endpoint returned HTTP {status_code}")
+
+
+class ResponsesProviderError(ResponsesError):
+    """A provider-declared failure, retaining its response or stream event."""
+
+    def __init__(self, *, response=None, event=None):
+        self.response = response
+        self.event = event
+        super().__init__("Responses provider reported a failed or cancelled turn")
+
+
+def _invalid_constant(value):
+    raise ValueError("Non-finite JSON number")
+
+
+def _response(value):
+    if not isinstance(value, dict):
+        raise ResponsesProtocolError("Expected a JSON response object")
+    if "error" in value and value["error"] is not None:
+        raise ResponsesProviderError(response=value)
+    if not isinstance(value.get("id"), str) or not value["id"]:
+        raise ResponsesProtocolError("Response is missing its id")
+    status = value.get("status")
+    if status in ("failed", "cancelled"):
+        raise ResponsesProviderError(response=value)
+    if status not in ("completed", "incomplete", "queued", "in_progress"):
+        raise ResponsesProtocolError("Response has an unsupported status")
+    if not isinstance(value.get("output"), list):
+        raise ResponsesProtocolError("Response output must be an array")
+    return value
+
+
+class ResponsesClient:
+    """Synchronous standard-library HTTP client for a configured API base URL."""
+
+    def __init__(self, base_url, api_key=None, timeout=60):
+        if not isinstance(base_url, str) or any(ord(c) <= 32 for c in base_url):
+            raise ValueError("base_url must be an absolute HTTP(S) URL")
+        try:
+            url = urlsplit(base_url)
+            port = url.port
+        except ValueError:
+            raise ValueError("base_url must be an absolute HTTP(S) URL") from None
+        if (url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.password is not None
+                or url.query or url.fragment):
+            raise ValueError("base_url must be HTTP(S), without credentials, query or fragment")
+        if api_key is not None and (
+            not isinstance(api_key, str) or not api_key
+            or any(ord(c) < 33 or ord(c) > 126 for c in api_key)
+        ):
+            raise ValueError("api_key must be a nonempty printable ASCII token")
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a finite positive number of seconds")
+        self._scheme = url.scheme
+        self._host = url.hostname
+        self._port = port
+        path = url.path.rstrip("/")
+        self._path = path if path.endswith("/responses") else path + "/responses"
+        self._api_key = api_key
+        self._timeout = timeout
+
+    @staticmethod
+    def _body(payload, stream):
+        if not isinstance(payload, dict):
+            raise TypeError("payload must be a dict")
+        if not isinstance(payload.get("model"), str) or not payload["model"].strip():
+            raise ValueError("payload requires an explicit nonempty model")
+        if not isinstance(payload.get("input"), (str, list)):
+            raise ValueError("payload requires explicit string or array input")
+        if "instructions" in payload and payload["instructions"] is not None and not isinstance(payload["instructions"], str):
+            raise ValueError("instructions must be a string or null")
+        if "tools" in payload and (
+            not isinstance(payload["tools"], list)
+            or any(not isinstance(tool, dict) for tool in payload["tools"])
+        ):
+            raise ValueError("tools must be an array of objects")
+        try:
+            return json.dumps({**payload, "stream": stream}, ensure_ascii=False,
+                              allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise ValueError("payload must contain finite, UTF-8 JSON values") from None
+
+    @contextmanager
+    def _post(self, body, stream):
+        connection_type = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(self._host, self._port, timeout=self._timeout)
+        response = None
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+        }
+        if self._api_key is not None:
+            headers["Authorization"] = "Bearer " + self._api_key
+        try:
+            connection.request("POST", self._path, body=body, headers=headers)
+            response = connection.getresponse()
+            if not 200 <= response.status < 300:
+                raise ResponsesHTTPError(response.status, response.read(65536))
+            media_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+            if stream:
+                valid_type = media_type == "text/event-stream"
+            else:
+                valid_type = media_type == "application/json" or (
+                    media_type.startswith("application/") and media_type.endswith("+json")
+                )
+            if not valid_type:
+                raise ResponsesProtocolError("Unexpected response Content-Type")
+            yield response
+        except (OSError, http.client.HTTPException):
+            raise ResponsesTransportError("Responses connection interrupted; remote outcome may be unknown") from None
+        finally:
+            if response is not None:
+                response.close()
+            connection.close()
+
+    def create(self, payload: dict) -> dict:
+        """POST once with stream=false and return the validated provider object."""
+        body = self._body(payload, False)
+        with self._post(body, False) as response:
+            raw = response.read()
+        try:
+            value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
+        except (ValueError, UnicodeError, RecursionError):
+            raise ResponsesProtocolError("Expected a UTF-8 JSON response") from None
+        return _response(value)
+
+    def stream(self, payload: dict) -> Iterator[dict]:
+        """Lazily POST once; close this iterator to release a suspended stream."""
+        body = self._body(payload, True)
+        from .streaming import iter_sse
+
+        with self._post(body, True) as response:
+            def chunks():
+                while chunk := response.read1(65536):
+                    yield chunk
+
+            for event in iter_sse(chunks()):
+                if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"]:
+                    raise ResponsesProtocolError("Expected a typed Responses stream event")
+                kind = event["type"]
+                if kind in ("error", "response.failed", "response.cancelled"):
+                    raise ResponsesProviderError(response=event.get("response"), event=event)
+                terminal = kind in ("response.completed", "response.incomplete")
+                if terminal:
+                    value = _response(event.get("response"))
+                    if value["status"] != kind.removeprefix("response."):
+                        raise ResponsesProtocolError("Terminal event and response status disagree")
+                yield event
+                if terminal:
+                    return
+            raise ResponsesProtocolError("Stream ended before a terminal response event")
