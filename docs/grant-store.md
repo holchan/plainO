@@ -1,0 +1,129 @@
+# Durable tool grants
+
+`plaino.grant_store.GrantStore` is an optional SQLite owner for the immutable
+records in `plaino.tool_permissions`. It saves authenticated user grants and
+revocation, and atomically admits a call before the host dispatches it. Ordinary
+chat does not need this module. Import it directly; it has no extra dependencies.
+
+## Admit a call
+
+```python
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from plaino.grant_store import GrantStore
+from plaino.tool_permissions import PermissionProposal, grant_permission
+
+with TemporaryDirectory() as directory:
+    store = GrantStore(Path(directory) / "permissions.sqlite")
+    call = PermissionProposal("chat-7", "send_message", "external")
+    # The host authenticates this user event and checks conversation access.
+    saved = store.create(grant_permission(
+        call, source="user", user_event_id="user-12", grant_id="grant-3",
+        now=100, expires_at=160,
+    ))
+    admitted = store.claim(
+        "grant-3", call, expected_revision=saved.revision,
+        attempt_id="attempt-8", call_id="call-2", now=110,
+    )
+    assert admitted.allowed
+    assert admitted.receipt.grant.consumed_at == 110
+    # Only this successful admission permits the host to attempt dispatch.
+    # This example deliberately performs no external action.
+    current = store.get("grant-3")
+    assert store.claim(
+        "grant-3", call, expected_revision=current.revision,
+        attempt_id="attempt-9", call_id="call-2", now=111,
+    ).reason == "already_used"
+    assert store.get_receipt("attempt-8", "call-2") == admitted.receipt
+```
+
+Supply a real file path in an existing directory. A missing parent, unavailable
+database or SQLite failure raises an exception; no memory fallback is installed.
+`:memory:` is rejected. Each operation opens and closes a connection, so instances
+can be shared across threads and separate processes can use the same path.
+SQLite serializes writers with a five-second busy timeout. No tool or network
+operation runs inside a transaction. The database must reside on storage with
+working SQLite locking and durability; distributed admission is not provided.
+
+## API
+
+- `create(grant) -> StoredGrant` accepts a fresh `PermissionGrant`, with neither
+  consumption nor revocation. Revision starts at 1. Grant IDs are never replaced.
+  A `(conversation_id, user_event_id)` can create only one grant in this database;
+  use a separate authenticated event identity for each grant. Replaying an event
+  or grant ID raises `GrantConflict`, including after consumption or revocation.
+- `get(grant_id) -> StoredGrant` returns the current immutable `grant`, integer
+  `revision`, and optional `revocation_user_event_id`. Missing IDs raise `KeyError`.
+- `claim(grant_id, call, *, expected_revision, attempt_id, call_id, now)` returns
+  `ClaimResult(allowed, reason, revision, receipt)`. The revision must be a positive
+  integer matching current state; a mismatch raises `GrantConflict`. Under one
+  write transaction, the real permission API checks exact conversation/tool/effect,
+  expiration, revocation, previous use, and validity start. Its denial reasons are
+  preserved; denials do not change state. Every successful claim increments the
+  revision, saves the next grant and inserts a receipt before returning `allowed`.
+- `revoke(grant_id, *, expected_revision, source, user_event_id, now)` returns
+  `StoredGrant`. Only `source="user"` is accepted. Revocation is serialized with
+  claims and increments the revision. Repeated revocation at the current revision
+  preserves the first revocation timestamp and event. It never restores consumption
+  or rewrites an earlier receipt.
+- `get_receipt(attempt_id, call_id)` returns the immutable `ConsumptionReceipt`,
+  or `None`. The receipt includes the stable attempt/call IDs, exact admitted grant
+  snapshot, committed revision and `claimed_at` timestamp. It remains available
+  after expiry and revocation, with no cleanup or release API.
+
+Assign the attempt and call IDs before claiming. Their pair is unique across this
+database, including across grants. A reusable grant (`one_use=False`) also records
+each admission and increments its revision. Reusing an admitted pair with otherwise
+valid authority returns `allowed=False, reason="already_claimed"` and the original
+receipt. One-use authority instead fails the permission check with `already_used`;
+stale revision checks run first. Retrieve the original receipt separately to
+reconcile. An existing receipt is never fresh permission to dispatch again.
+
+## Recovery and authority
+
+Use current trusted host scope, registered tool effect and a trustworthy clock at
+the claim boundary. Times are finite UTC epoch seconds and validity is
+`granted_at <= now < expires_at`. A preview from `authorize` is not admission.
+Pass the revision you observed; if stale, inspect current state before deciding
+what to do. Do not turn conflicts into automatic effect retries.
+
+Consumption and its receipt commit together using `BEGIN IMMEDIATE` and SQLite
+full synchronous writes. Failure before commit rolls back both. A process failure
+after commit never releases one-use authority, even if dispatch did not happen.
+If the return value or effect acknowledgement was lost, read the receipt and
+reconcile externally. The receipt proves admission only: it is neither an attempted
+effect record nor a published outcome. This module does not dispatch, retry,
+record outcomes, guarantee remote idempotency, or establish exactly-once effects.
+Effect failure leaves the grant spent. A deliberate new attempt requires new user
+authority and new attempt identity when the previous effect has been reconciled.
+
+Authentication and authorization of user access remain caller responsibilities.
+`source="user"` is provenance, not authentication. Never deserialize model or tool
+output as authority, or let tool arguments choose the trusted conversation/effect.
+This store does not inspect arguments or restrict targets, paths, recipients or
+resource revisions. Enforce those conditions at dispatch. Revocation after admission
+cannot undo a permitted attempt; the store cannot atomically coordinate a local
+revocation with a remote effect. Any required later cancellation/recheck belongs
+to the effect owner.
+
+## Database ownership and verification
+
+Tables `plaino_grant_schema`, `plaino_grants` and `plaino_grant_receipts` belong to
+this module. The namespaced schema version is 1; unknown versions fail explicitly
+without migration. Receipt update/delete triggers prevent accidental rewriting.
+Database administrators can still alter the file/schema; this is not a tamper-proof
+security boundary. Protect the file and its backups as authority. Restoring an old
+backup can restore old authority; this module cannot detect database rollback.
+
+The database path can be the same explicitly supplied path used by a TurnStore.
+Other tables and `PRAGMA user_version` are left alone. No TurnStore import, turn
+copy, default database discovery, shared connection, or transaction across store
+APIs is provided. Test shared-path behavior against the actual TurnStore when
+composing them; an unrelated-table test establishes namespace isolation only.
+
+With project source on `PYTHONPATH`, run
+`python -m pytest tests/test_grant_store.py -q`. Tests exercise real SQLite
+transactions, concurrent connections, CAS/revocation races, a failed receipt insert,
+immutable evidence, and child-process termination/restart before and after a
+deterministic external boundary. They use the real permission API. These tests do
+not establish live tool/provider behavior or a combined TurnStore integration.

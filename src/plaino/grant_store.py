@@ -1,0 +1,225 @@
+"""Optional SQLite authority storage; no tool dispatch or effect retry."""
+
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+import json
+from math import isfinite
+from os import PathLike, fspath
+import sqlite3
+
+from plaino.tool_permissions import (
+    PermissionGrant, PermissionProposal, authorize, revoke_permission,
+)
+
+
+class GrantConflict(RuntimeError):
+    """A grant/event already exists or an expected revision is stale."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredGrant:
+    grant: PermissionGrant
+    revision: int
+    revocation_user_event_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConsumptionReceipt:
+    """Committed admission evidence, not proof of dispatch or effect success."""
+
+    attempt_id: str
+    call_id: str
+    grant: PermissionGrant
+    revision: int
+    claimed_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimResult:
+    allowed: bool
+    reason: str
+    revision: int
+    receipt: ConsumptionReceipt | None = None
+
+
+def _name(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+
+
+def _revision(value: int) -> None:
+    if type(value) is not int or value < 1:
+        raise ValueError("expected_revision must be a positive integer")
+
+
+def _encode(grant: PermissionGrant) -> str:
+    return json.dumps(asdict(grant), allow_nan=False, sort_keys=True)
+
+
+def _decode(payload: str) -> PermissionGrant:
+    fields = json.loads(payload)
+    fields["proposal"] = PermissionProposal(**fields["proposal"])
+    return PermissionGrant(**fields)
+
+
+class GrantStore:
+    """Persist user grants and serialize claim/revocation using local transactions.
+
+    Each operation opens and closes its own connection. Supply a real file path;
+    it may be the explicitly selected TurnStore database. No turn data is owned
+    here. Authentication and trusted scope/clock selection belong to the caller.
+    """
+
+    def __init__(self, db_path: str | PathLike[str]) -> None:
+        self.db_path = fspath(db_path)
+        if not self.db_path or self.db_path == ":memory:":
+            raise ValueError("db_path must name a persistent SQLite file")
+        with self._transaction(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS plaino_grant_schema (version INTEGER NOT NULL)")
+            versions = db.execute("SELECT version FROM plaino_grant_schema").fetchall()
+            if not versions:
+                db.execute("INSERT INTO plaino_grant_schema VALUES (1)")
+            elif versions != [(1,)]:
+                raise ValueError("unsupported grant schema version; expected version 1")
+            db.execute("""CREATE TABLE IF NOT EXISTS plaino_grants (
+                grant_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                user_event_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision > 0),
+                payload TEXT NOT NULL,
+                revocation_user_event_id TEXT,
+                UNIQUE (conversation_id, user_event_id)
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS plaino_grant_receipts (
+                attempt_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                grant_id TEXT NOT NULL REFERENCES plaino_grants(grant_id),
+                revision INTEGER NOT NULL,
+                claimed_at REAL NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (attempt_id, call_id)
+            )""")
+            for operation in ("UPDATE", "DELETE"):
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS plaino_grant_receipts_no_{operation.lower()}
+                    BEFORE {operation} ON plaino_grant_receipts BEGIN
+                    SELECT RAISE(ABORT, 'consumption receipts are immutable'); END""")
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False):
+        db = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA synchronous = FULL")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
+        row = db.execute(
+            "SELECT payload, revision, revocation_user_event_id FROM plaino_grants WHERE grant_id = ?",
+            (grant_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(grant_id)
+        return StoredGrant(_decode(row[0]), row[1], row[2])
+
+    @staticmethod
+    def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
+        row = db.execute(
+            """SELECT payload, revision, claimed_at FROM plaino_grant_receipts
+               WHERE attempt_id = ? AND call_id = ?""", (attempt_id, call_id),
+        ).fetchone()
+        return None if row is None else ConsumptionReceipt(
+            attempt_id, call_id, _decode(row[0]), row[1], row[2],
+        )
+
+    def create(self, grant: PermissionGrant) -> StoredGrant:
+        """Insert fresh authenticated user authority, never overwrite/regrant."""
+        if not isinstance(grant, PermissionGrant):
+            raise TypeError("grant must be a PermissionGrant")
+        if grant.consumed_at is not None or grant.revoked_at is not None:
+            raise ValueError("create requires a fresh grant")
+        with self._transaction(write=True) as db:
+            try:
+                db.execute("INSERT INTO plaino_grants VALUES (?, ?, ?, 1, ?, NULL)", (
+                    grant.grant_id, grant.proposal.conversation_id, grant.user_event_id, _encode(grant),
+                ))
+            except sqlite3.IntegrityError as exc:
+                raise GrantConflict("grant ID or conversation user event already exists") from exc
+        return StoredGrant(grant, 1)
+
+    def get(self, grant_id: str) -> StoredGrant:
+        _name("grant_id", grant_id)
+        with self._transaction() as db:
+            return self._get(db, grant_id)
+
+    def get_receipt(self, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
+        _name("attempt_id", attempt_id)
+        _name("call_id", call_id)
+        with self._transaction() as db:
+            return self._receipt(db, attempt_id, call_id)
+
+    def revoke(
+        self, grant_id: str, *, expected_revision: int, source: str,
+        user_event_id: str, now: float,
+    ) -> StoredGrant:
+        """CAS a user revocation; retain the first revocation event and time."""
+        _name("grant_id", grant_id)
+        _name("user_event_id", user_event_id)
+        _revision(expected_revision)
+        with self._transaction(write=True) as db:
+            stored = self._get(db, grant_id)
+            if stored.revision != expected_revision:
+                raise GrantConflict("stale grant revision")
+            revoked = revoke_permission(stored.grant, source=source, now=now)
+            if stored.grant.revoked_at is not None:
+                return stored
+            revision = stored.revision + 1
+            db.execute("""UPDATE plaino_grants SET payload = ?, revision = ?,
+                          revocation_user_event_id = ? WHERE grant_id = ?""",
+                       (_encode(revoked), revision, user_event_id, grant_id))
+            return StoredGrant(revoked, revision, user_event_id)
+
+    def claim(
+        self, grant_id: str, call: PermissionProposal, *, expected_revision: int,
+        attempt_id: str, call_id: str, now: float,
+    ) -> ClaimResult:
+        """Commit admission before the caller dispatches; never re-admit a receipt.
+
+        Denial does not mutate authority. Every successful claim increments its
+        revision, including reusable grants, and records the exact admitted state.
+        A stale revision raises GrantConflict. A repeated identity is denied even
+        when a new grant is supplied. Read its receipt to reconcile, never retry.
+        """
+        for name, value in (("grant_id", grant_id), ("attempt_id", attempt_id), ("call_id", call_id)):
+            _name(name, value)
+        _revision(expected_revision)
+        if not isinstance(call, PermissionProposal):
+            raise TypeError("call must be a PermissionProposal")
+        if type(now) not in (int, float) or not isfinite(now):
+            raise ValueError("now must be a finite timestamp")
+        with self._transaction(write=True) as db:
+            stored = self._get(db, grant_id)
+            if stored.revision != expected_revision:
+                raise GrantConflict("stale grant revision")
+            decision = authorize(call, permission=stored.grant, now=now)
+            if not decision.allowed:
+                return ClaimResult(False, decision.reason, stored.revision)
+            previous = self._receipt(db, attempt_id, call_id)
+            if previous is not None:
+                return ClaimResult(False, "already_claimed", stored.revision, previous)
+            consumed = decision.next_grant
+            revision = stored.revision + 1
+            payload = _encode(consumed)
+            db.execute("UPDATE plaino_grants SET payload = ?, revision = ? WHERE grant_id = ?",
+                       (payload, revision, grant_id))
+            db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                       (attempt_id, call_id, grant_id, revision, now, payload))
+            receipt = ConsumptionReceipt(attempt_id, call_id, consumed, revision, now)
+        return ClaimResult(True, "granted", revision, receipt)
