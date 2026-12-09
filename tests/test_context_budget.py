@@ -74,6 +74,30 @@ def test_token_limit_omission_does_not_hide_later_smaller_priority_evidence():
     assert plan.token_count == 2
 
 
+def test_token_limit_uses_caller_order_for_order_sensitive_tokenizers():
+    earlier = OptionalEvidence(passage("A", key="earlier"), priority=1)
+    later = OptionalEvidence(passage("B", key="later"), priority=2)
+
+    def tokenizer(text):
+        # The callback models a tokenizer whose boundaries depend on adjacent
+        # text.  The planner must measure the returned caller order (AB), not
+        # the priority admission order (BA).
+        return 0 if text == "BA" else len(text)
+
+    plan = plan_context(
+        "chat", selected=[earlier, later], max_items=2, max_bytes=2,
+        max_tokens=1, tokenizer=tokenizer,
+    )
+
+    assert [(item.passage.source.key, item.passage.text) for item in plan.items] == [
+        ("later", "B")
+    ]
+    assert [(item.evidence.passage.source.key, item.reason) for item in plan.omitted] == [
+        ("earlier", "token_limit")
+    ]
+    assert plan.token_count == 1
+
+
 def test_required_instructions_are_never_dropped_to_fit_limits():
     required = passage("must keep", key="instruction")
     optional = OptionalEvidence(passage("x", key="optional"), priority=100)
@@ -118,6 +142,23 @@ def test_unicode_offsets_text_and_token_count_are_exact():
     }
     assert plan.text_bytes == 7
     assert plan.token_count == 3
+
+
+def test_selected_cross_scope_evidence_keeps_original_source_identity():
+    evidence = OptionalEvidence(
+        passage("archived", scope="archive", key="old", revision="r7"),
+        priority=3,
+    )
+
+    plan = plan_context("chat", selected=[evidence], max_items=1, max_bytes=20)
+
+    chosen = plan.items[0].passage
+    assert chosen.source.scope == "archive"
+    assert chosen.source.key == "old"
+    assert chosen.source.revision == "r7"
+    assert chosen.start == 0
+    assert chosen.end == len("archived")
+    assert chosen.text == "archived"
 
 
 @pytest.mark.parametrize("priority", [True, 1.5, "high"])

@@ -34,14 +34,15 @@ its original source identity, role, character offsets and exact text.
 iterator is consumed at most `max_items + 1` values; an additional value raises
 an explicit scan-bound error, so an unbounded generator cannot be exhausted.
 
-`plan.text_bytes` counts only selected passage text encoded as strict UTF-8. It
-is a payload-byte measurement, never an inferred token count. To use a real
-tokenizer, pass both `max_tokens` and a `tokenizer(text) -> nonnegative int`
-callback. The callback receives the concatenated exact candidate text, allowing
-provider-specific tokenization without pretending byte estimates are measured
-tokens. `plan.token_count` is `None` unless a callback was supplied. A token limit
-without a callback is rejected. Provider framing, metadata, and special-token
-policy remain outside this pure API.
+`plan.text_bytes` counts every instruction and accepted evidence passage in the
+plan, encoded as strict UTF-8. It is a payload-byte measurement, never an
+inferred token count. To use a real tokenizer, pass both `max_tokens` and a
+`tokenizer(text) -> nonnegative int` callback. The callback receives the
+concatenated exact candidate text, allowing provider-specific tokenization
+without pretending byte estimates are measured tokens. `plan.token_count` is
+`None` unless a callback was supplied. A token limit without a callback is
+rejected. Provider framing, metadata, and special-token policy remain outside
+this pure API.
 
 The caller decides which evidence is eligible and which instruction snapshot is
 current. The planner is not an automatic memory policy. Its `plan.items` can be

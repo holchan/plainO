@@ -131,7 +131,14 @@ def plan_context(
         if used_bytes + passage_bytes > max_bytes:
             omitted[index] = OmittedEvidence(candidate, "byte_limit")
             continue
-        prospective = required_passages + tuple(accepted[key].passage for key in sorted(accepted)) + (candidate.passage,)
+        # Tokenization can depend on adjacent text and therefore on caller
+        # order.  Rank candidates by priority, but always measure the exact
+        # order that the returned plan will preserve.
+        prospective_indices = sorted((*accepted, index))
+        prospective = required_passages + tuple(
+            candidate.passage if key == index else accepted[key].passage
+            for key in prospective_indices
+        )
         if max_tokens is not None and tokenizer is not None and _count_tokens(tokenizer, prospective) > max_tokens:
             omitted[index] = OmittedEvidence(candidate, "token_limit")
             continue
