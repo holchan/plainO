@@ -1,14 +1,16 @@
 # plainO
 
-plainO is being built as an inspectable conversational harness composed from
-ordinary plainA nodes. Its instructions, selected context and model/tool progression
-will be available to inspect and change through the same composition model.
+plainO is a standalone atomic conversational harness. Its product contract covers
+scoped context, original evidence versus current instructions, Responses API model
+turns and streaming telemetry, explicit tool dispatch, transactional effect
+proposals and published outcomes with recovery, and direct ordinary chat. APIs are
+neutral and self-contained; no agent society or external runtime is required.
 
 The current package provides **pure scoped-context selection and assembly**: keep
 original evidence separate from current instructions, select an exact old passage,
 preserve roles and provenance, and enforce explicit text-size limits. Independent
-scopes and batches inherit no conversation history. There is no chat interface,
-model connection, persistent memory or execution loop yet.
+scopes and batches inherit no conversation history. Responses API turns, tool
+dispatch, transactional effects, recovery and chat presentation are not implemented.
 
 ## Try the context example
 
@@ -29,9 +31,9 @@ stays out of the assembled context. No model calls or file reads occur.
 
 See [scoped-context semantics](docs/context.md) and
 [the example source](examples/context.py) for the API, provenance, bounds and
-explicit failure behavior. The package has no runtime dependencies or plainA
-integration. Graph execution, persistence, model connections and presentation
-are not implemented.
+explicit failure behavior. The package has no runtime dependencies. Persistence,
+Responses API connections, tool execution, transactional recovery and chat
+presentation remain future implementation work.
 
 ## Verify and build
 

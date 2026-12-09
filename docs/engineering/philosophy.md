@@ -1,14 +1,14 @@
-# plainA and plainO engineering philosophy
+# plainO engineering philosophy
 
 These principles guide implementation and review. They are grounded in the current user discussion and the frozen contexto_chatbot research. They are not evidence that an implementation satisfies them. A reviewer cites a concrete behavior, tradeoff and consequence, not merely a slogan.
 
 ## Product and composition
 
-1. **One compositional model.** Meaningful execution, data access, resources and presentation are available through nodes. Git, environments, library/catalogue, tabs, layout and model tools do not become privileged parallel products. A native leaf exposes the real boundary it implements.
-2. **Easy first, deep when opened.** A user can start plainO and converse immediately. The actual instructions, context, tools, loop, files and views can be opened and changed. Do not force users to construct a harness before asking a question or replace real internals with a decorative graph.
+1. **Atomic operations are independently usable.** A capability has a neutral, self-contained interface that can be used without a mandatory graph, workflow or agent society. Optional orchestration does not hide or replace the atomic boundary.
+2. **Easy first, deep when opened.** A user can start plainO and converse directly. Instructions, scoped context, tool dispatch, effect handling and recovery have explicit contracts that can be inspected and changed. Do not force users to construct a harness before asking a question or replace real behavior with a decorative view.
 3. **Reuse the smallest useful vocabulary.** A specialist is normally an arrangement of general operations. Add a primitive for a real atomic boundary or missing capability, not a profession. Good: documentation helper built from search/read/select/request/reply. Bad: opaque DocumentationAgent with hidden queue and memory policy.
-4. **Compositions are real programs.** The graph shown is the graph executed. Definition, placement, state, execution and presentation have explicit relationships. Nesting does not require an OS process, disk transaction or model call per box.
-5. **plainA supplies general capability; plainO composes it.** plainA must work without importing plainO. plainO must use supported plainA interfaces and ordinary node definitions. Avoid mirrored runtimes, hidden assistant-only capabilities and duplicated canonical state across repositories.
+4. **Orchestration is explicit.** When a loop or composition coordinates operations, its execution, state ownership, and presentation relationships are clear. Nesting does not require an OS process, disk transaction or model call per operation.
+5. **Atomic APIs stay standalone.** Each plainO capability has a neutral contract and works without importing a sibling package, mutable checkout or hidden runtime. Avoid mirrored runtimes, hidden assistant-only capabilities and duplicated canonical state across repositories.
 
 ## Values, state and time
 

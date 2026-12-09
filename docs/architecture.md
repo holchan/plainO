@@ -1,11 +1,21 @@
-# plainO boundaries
+# plainO product boundaries
 
-Status: initial source-grounded boundary; detailed interfaces and hypotheses are under active design and prototype review.
+plainO is a standalone atomic conversational harness. The product contract covers
+scoped context that keeps original evidence distinct from current instructions,
+Responses API model turns with streaming telemetry, explicit tool dispatch,
+transactional proposals and attempted effects, published outcomes and recovery,
+and direct ordinary chat. These APIs are neutral and self-contained. No agent
+society, graph runtime, sibling package, or external mutable checkout is required.
 
-plainO is a conversational harness expressed through ordinary plainA nodes/compositions. It consumes supported plainA operations for instructions/context, model/tool progression, data/files, resources, presentation and recovery. It must not duplicate the plainA runtime or depend on a sibling mutable source checkout by accident.
+The direct chat path must work without assembling a workflow. Additional
+capabilities may be composed when useful, while each atomic API remains usable on
+its own. A model turn has one continuation owner. A tool call is dispatched
+explicitly and correlated with its result. A proposed effect, an attempted effect,
+and a published outcome are separate facts; an ambiguous attempt is reconciled
+before a potentially duplicate consequence. Original observations, current
+instructions, drafts and derived views retain distinct ownership.
 
-The user selected two source repositories. Cross-repository compatibility must be explicit and tested against the intended provider/consumer revisions. No circular imports or private checkout-path dependency. Source layout, schema details, Python/native host division and selected dependency tooling are not frozen by this bootstrap.
-
-The ordinary user receives a ready-to-use presentation; advanced users can inspect/change real nested compositions. File/version/environment/Git/library/UI capabilities remain available through normal nodes. Small dependable native/OS/transaction leaves identify their real implementation boundaries.
-
-An initial working slice must demonstrate actual behavior, meaningful tests and a maintained usage example. This document is not a claim that a canvas or harness already exists.
+The current Python package implements pure scoped-context and event-formatting
+operations. Responses API transport, streaming turns, tool dispatch, durable
+effects/recovery and chat presentation are not implemented yet. This document
+states the accepted product direction and does not claim those behaviors exist.
