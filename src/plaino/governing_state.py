@@ -1,0 +1,242 @@
+"""Optional SQLite publication of explicit, scoped user instruction decisions."""
+
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+import json
+from os import PathLike, fspath
+from pathlib import Path
+import sqlite3
+
+from plaino.authority import Authority, Change, Proposal, adopt, revoke
+from plaino.context import Passage, Record, Source, select
+
+
+class RevisionConflict(ValueError):
+    """The persisted authority changed after the caller inspected it."""
+
+    def __init__(self, expected: int, actual: int):
+        self.expected = expected
+        self.actual = actual
+        super().__init__(f"stale authority revision: expected {expected}, actual {actual}")
+
+
+@dataclass(frozen=True, slots=True)
+class ProposalEvidence:
+    """An immutable proposal and its full caller-supplied original record."""
+
+    proposal_id: str
+    proposal: Proposal
+    original_record: Record
+
+
+def _name(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+
+
+def _expected_revision(value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError("expected_revision must be a nonnegative integer")
+
+
+def _dump(value: Passage | Record) -> str:
+    return json.dumps(asdict(value), allow_nan=False)
+
+
+def _passage(encoded: str) -> Passage:
+    value = json.loads(encoded)
+    return Passage(Source(**value.pop("source")), **value)
+
+
+def _record(encoded: str) -> Record:
+    value = json.loads(encoded)
+    return Record(Source(**value["source"]), value["text"])
+
+
+class GoverningStore:
+    """Persist authority decisions without running models, tools or ordinary chat.
+
+    Each method owns a fresh connection and a short local transaction. There is
+    no long-lived connection to close, cache to invalidate or callback in a lock.
+    Callers own authentication, explicit intent and current source selection.
+    """
+
+    def __init__(self, db_path: str | PathLike[str]):
+        path = fspath(db_path)
+        _name("db_path", path)
+        if path == ":memory:":
+            raise ValueError("db_path must name an on-disk SQLite database")
+        # Pin relative paths at construction, even if the caller later changes cwd.
+        self._db_path = str(Path(path).absolute())
+        with self._transaction(write=True) as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plaino_governing_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    schema_version INTEGER NOT NULL
+                )
+            """)
+            connection.execute("""
+                INSERT OR IGNORE INTO plaino_governing_meta VALUES (1, 1)
+            """)
+            version = connection.execute(
+                "SELECT schema_version FROM plaino_governing_meta WHERE singleton = 1"
+            ).fetchone()[0]
+            if version != 1:
+                raise ValueError(f"unsupported governing schema version: {version}")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plaino_governing_proposals (
+                    scope TEXT NOT NULL,
+                    proposal_id TEXT NOT NULL,
+                    authority_revision INTEGER NOT NULL CHECK (authority_revision >= 0),
+                    instruction_key TEXT NOT NULL,
+                    passage TEXT NOT NULL,
+                    original_record TEXT NOT NULL,
+                    PRIMARY KEY (scope, proposal_id)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plaino_governing_changes (
+                    scope TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision > 0),
+                    instruction_key TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    proposal_id TEXT,
+                    PRIMARY KEY (scope, revision),
+                    FOREIGN KEY (scope, proposal_id)
+                        REFERENCES plaino_governing_proposals (scope, proposal_id)
+                )
+            """)
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False):
+        with closing(sqlite3.connect(self._db_path, isolation_level=None)) as connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _proposal(connection: sqlite3.Connection, scope: str, proposal_id: str) -> ProposalEvidence:
+        row = connection.execute("""
+            SELECT authority_revision, instruction_key, passage, original_record
+            FROM plaino_governing_proposals WHERE scope = ? AND proposal_id = ?
+        """, (scope, proposal_id)).fetchone()
+        if row is None:
+            raise KeyError((scope, proposal_id))
+        revision, key, passage, original = row
+        return ProposalEvidence(
+            proposal_id, Proposal(scope, revision, key, _passage(passage)), _record(original)
+        )
+
+    @staticmethod
+    def _load(connection: sqlite3.Connection, scope: str) -> Authority:
+        rows = connection.execute("""
+            SELECT c.revision, c.instruction_key, c.decision, c.proposal_id,
+                   p.authority_revision, p.instruction_key, p.passage
+            FROM plaino_governing_changes AS c
+            LEFT JOIN plaino_governing_proposals AS p
+              ON p.scope = c.scope AND p.proposal_id = c.proposal_id
+            WHERE c.scope = ? ORDER BY c.revision
+        """, (scope,)).fetchall()
+        history = tuple(
+            Change(revision, key, _passage(decision),
+                   None if proposal_id is None else
+                   Proposal(scope, proposal_revision, proposal_key, _passage(passage)))
+            for revision, key, decision, proposal_id, proposal_revision, proposal_key, passage in rows
+        )
+        return Authority(scope, history)
+
+    def load(self, scope: str) -> Authority:
+        """Read a consistent authority snapshot; an unseen scope is revision zero."""
+        _name("scope", scope)
+        with self._transaction() as connection:
+            return self._load(connection, scope)
+
+    def record_proposal(
+        self, proposal_id: str, proposal: Proposal, *, original_record: Record,
+    ) -> ProposalEvidence:
+        """Archive original evidence and a proposal; never adopt it implicitly.
+
+        IDs are immutable within a scope, including after supersession/revocation.
+        An old revision may be archived, but cannot be adopted over newer state.
+        """
+        _name("proposal_id", proposal_id)
+        if not isinstance(proposal, Proposal):
+            raise TypeError("proposal must be a Proposal")
+        if not isinstance(original_record, Record):
+            raise TypeError("original_record must be a Record")
+        if select(original_record, start=proposal.passage.start,
+                  end=proposal.passage.end) != proposal.passage:
+            raise ValueError("proposal passage must match the original record")
+        passage, original = _dump(proposal.passage), _dump(original_record)
+        with self._transaction(write=True) as connection:
+            connection.execute("""
+                INSERT INTO plaino_governing_proposals
+                    (scope, proposal_id, authority_revision, instruction_key, passage, original_record)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (proposal.scope, proposal_id, proposal.revision, proposal.key, passage, original))
+        return ProposalEvidence(proposal_id, proposal, original_record)
+
+    def proposal(self, scope: str, proposal_id: str) -> ProposalEvidence:
+        """Read one archived proposal, whether adopted, superseded or unaccepted."""
+        _name("scope", scope)
+        _name("proposal_id", proposal_id)
+        with self._transaction() as connection:
+            return self._proposal(connection, scope, proposal_id)
+
+    def proposals(self, scope: str) -> tuple[ProposalEvidence, ...]:
+        """Read all proposals in recording order, without promoting any to authority."""
+        _name("scope", scope)
+        with self._transaction() as connection:
+            ids = connection.execute("""
+                SELECT proposal_id FROM plaino_governing_proposals
+                WHERE scope = ? ORDER BY rowid
+            """, (scope,)).fetchall()
+            return tuple(self._proposal(connection, scope, row[0]) for row in ids)
+
+    @staticmethod
+    def _check_revision(authority: Authority, expected_revision: int) -> None:
+        if authority.revision != expected_revision:
+            raise RevisionConflict(expected_revision, authority.revision)
+
+    def adopt(
+        self, scope: str, proposal_id: str, *, expected_revision: int,
+        decision: Passage, current_record: Record,
+    ) -> Authority:
+        """Atomically check scope/revision and publish an explicit user adoption."""
+        _name("scope", scope)
+        _name("proposal_id", proposal_id)
+        _expected_revision(expected_revision)
+        with self._transaction(write=True) as connection:
+            authority = self._load(connection, scope)
+            self._check_revision(authority, expected_revision)
+            proposal = self._proposal(connection, scope, proposal_id).proposal
+            updated = adopt(authority, proposal, decision=decision, current_record=current_record)
+            connection.execute("""
+                INSERT INTO plaino_governing_changes
+                    (scope, revision, instruction_key, decision, proposal_id)
+                VALUES (?, ?, ?, ?, ?)
+            """, (scope, updated.revision, proposal.key, _dump(decision), proposal_id))
+        return updated
+
+    def revoke(
+        self, scope: str, key: str, *, expected_revision: int, decision: Passage,
+    ) -> Authority:
+        """Atomically revoke an active key; never revive an earlier adoption."""
+        _name("scope", scope)
+        _name("key", key)
+        _expected_revision(expected_revision)
+        with self._transaction(write=True) as connection:
+            authority = self._load(connection, scope)
+            self._check_revision(authority, expected_revision)
+            updated = revoke(authority, key, decision=decision, expected_revision=expected_revision)
+            connection.execute("""
+                INSERT INTO plaino_governing_changes
+                    (scope, revision, instruction_key, decision, proposal_id)
+                VALUES (?, ?, ?, ?, NULL)
+            """, (scope, updated.revision, key, _dump(decision)))
+        return updated

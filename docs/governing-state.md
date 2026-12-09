@@ -1,0 +1,161 @@
+# Durable governing instructions
+
+`plaino.governing_state.GoverningStore` optionally stores proposals and explicit
+user decisions in a caller-selected local SQLite file. It uses the existing
+[`plaino.authority`](authority.md) API to validate adoption and revocation. Plain
+chat and pure context assembly do not require this store. Importing the module
+does not open a database, start a runtime, dispatch tools or call a model.
+
+## Example
+
+This example uses a temporary database. For persistence across process restarts,
+pass an explicit application-owned file path in an existing directory instead.
+The caller invokes `adopt` only after authenticating an explicit user action.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.authority import propose
+from plaino.context import Record, Source, assemble, select
+from plaino.governing_state import GoverningStore
+
+def whole(record):
+    return select(record, start=0, end=len(record.text))
+
+suggestion = Record(Source("catalogue", "suggestion", "1", "assistant"),
+                    "Keep drafts private.")
+approval = Record(Source("catalogue", "approval", "1", "user"),
+                  "Adopt this storage instruction.")
+removal = Record(Source("catalogue", "removal", "1", "user"),
+                 "Remove the storage instruction.")
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "instructions.sqlite"
+    store = GoverningStore(path)
+    snapshot = store.load("catalogue")
+    proposal = propose(snapshot, "storage", whole(suggestion))
+    store.record_proposal("suggestion-1", proposal, original_record=suggestion)
+    assert store.load("catalogue").instructions == ()
+
+    accepted = store.adopt("catalogue", "suggestion-1",
+                           expected_revision=snapshot.revision,
+                           decision=whole(approval), current_record=suggestion)
+    assert accepted.revision == 1
+    assert accepted.instructions[0].source.role == "assistant"
+
+    reopened = GoverningStore(path)
+    assert reopened.load("catalogue") == accepted
+    context = assemble("catalogue", instructions=accepted.instructions,
+                       selected=[whole(suggestion)], max_items=2, max_bytes=100)
+    assert [item.kind for item in context] == ["instruction", "evidence"]
+
+    removed = reopened.revoke("catalogue", "storage", expected_revision=1,
+                              decision=whole(removal))
+    assert removed.instructions == ()
+    assert len(removed.history) == 2
+    assert reopened.proposal("catalogue", "suggestion-1").original_record == suggestion
+```
+
+## API
+
+- `GoverningStore(db_path)` initializes schema version 1 at that explicit file.
+  Relative paths are resolved at construction. Blank paths and `:memory:` are
+  rejected; parent directories are not created. Each operation opens and closes
+  its own connection, so the store has no `close()` requirement. Independent
+  store instances, threads and processes coordinate through SQLite locking.
+- `load(scope) -> Authority` returns a consistent immutable snapshot. An unseen
+  scope has revision zero and empty history. Instructions are derived from
+  accepted history, never from all stored proposals.
+- `record_proposal(proposal_id, proposal, original_record=...) -> ProposalEvidence`
+  records the pure `Proposal` and its full original `Record`, including text
+  outside the selected passage. The record must exactly match the proposal's
+  source and selected offsets/text. It changes no governing revision. IDs are
+  caller-chosen and immutable within each scope; duplicate IDs raise
+  `sqlite3.IntegrityError`, even for an identical retry. A stale proposal can be
+  archived as evidence, but adoption still rejects it.
+- `proposal(scope, proposal_id) -> ProposalEvidence` retrieves one original
+  proposal. Missing or cross-scope IDs raise `KeyError`. `ProposalEvidence` has
+  `proposal_id`, `proposal` and `original_record` fields, all immutable.
+- `proposals(scope) -> tuple[ProposalEvidence, ...]` returns proposals in recording
+  order, including unaccepted and superseded proposals. It returns `()` for an
+  unseen scope.
+- `adopt(scope, proposal_id, expected_revision=..., decision=..., current_record=...)`
+  returns the committed `Authority`. The required scope selects the exact
+  authority and proposal namespace; the required revision is compared with the
+  persisted authority inside the write transaction. The pure authority API also
+  checks the proposal's captured scope/revision, a local nonblank user decision,
+  and the caller-supplied current record's complete source identity and selected
+  text. A fresh expected revision does not rebase a stale proposal. Replacing an
+  active instruction key retains its original order and supersession history.
+- `revoke(scope, key, expected_revision=..., decision=...)` returns the committed
+  `Authority` after the same scope/revision and user-decision checks. Unknown or
+  already revoked keys fail. Revocation never revives a superseded instruction;
+  explicitly adopting that key again places it last.
+
+Only successful adoption/revocation advances the scope's authority revision, by
+one. Revisions are nonnegative integers, excluding booleans. They are independent
+of opaque source revision strings and proposal IDs. Scopes are independent; there
+is no implicit scope inheritance or cross-scope adoption. Use deliberate selection
+for foreign evidence, or author a new local instruction with separate provenance.
+
+## Transactions and recovery
+
+Each write uses `BEGIN IMMEDIATE`, checks the current authority and publishes its
+change in one local transaction. Two writers with the same expected revision
+cannot both succeed in that scope. A stale persisted revision raises
+`RevisionConflict`, a `ValueError` with integer `expected` and `actual` attributes.
+Read the current snapshot and source, obtain a decision applicable to a fresh
+proposal, and try deliberately. Do not silently retry an old approval against a
+new revision.
+
+Pure authority validation failures raise `TypeError` or `ValueError`. SQLite
+constraint, locking, file and I/O errors remain visible as `sqlite3` exceptions;
+SQLite's default lock timeout is five seconds. There is no automatic retry.
+Transactions roll back on failure and connections always close. Successful
+methods return only after commit. If the caller loses the returned result, reload
+history and inspect the proposal/decision before repeating the action. A repeated
+write with the previous expected revision is rejected. This API is not a general
+idempotency service and does not record failed attempts or external outcomes.
+
+The only owned tables are `plaino_governing_meta`, `plaino_governing_proposals`
+and `plaino_governing_changes`. Proposals preserve original evidence separately
+from append-only accepted changes. Current state is derived from that history,
+so there is no second mutable instruction head. The store does not create or
+copy turn/effect tables and does not set database-wide `user_version` or journal
+mode. It can share a file with another SQLite owner such as TurnStore; callers
+must keep all owners' transactions short. Foreign-key enforcement is local to
+the store's connections. Unsupported governing schema versions fail explicitly
+without migration or reinterpretation.
+
+## Responsibility and limits
+
+Callers own user authentication, explicit intent, original-source freshness and
+when to consume the returned instructions. A `user` role label cannot prove
+consent. A proposal, assistant claim, quoted historical approval, tool output,
+summary, preview or autosave never invokes adoption implicitly. An accepted
+assistant passage retains its assistant origin; acceptance is a separate fact.
+The store trusts caller-supplied records and decisions and does not consult an
+archive, authenticate provenance or infer permission from text.
+
+Source acquisition and user interaction happen before calling the API; there are
+no supplied callbacks, tools, network requests or model calls inside transactions.
+Current-source validation covers the record supplied at that boundary; it cannot
+atomically fence later changes in an external archive. A loaded authority is a
+snapshot, so consequential consumers must recheck material current conditions.
+
+Full history and proposal evidence are retained with no pruning, encryption or
+redaction. Supply only evidence appropriate for this local database and protect
+the file. Loading and updating an authority validate its full history, with cost
+proportional to accepted changes; proposal listing returns the full scope's
+archive. This API targets local instruction histories, not an unbounded event
+stream. It provides no provider integration, model runtime, semantic conflict
+resolution between keys, or external-effect recovery.
+
+Run behavioral checks with the configured Python environment from the repository
+root: `python -m pytest tests/test_governing_state.py tests/test_authority.py tests/test_context.py`.
+The authority prerequisite must be present. Tests use real SQLite files, independent
+connections competing at a synchronization barrier, reopen, and an injected SQL
+trigger failure after an insert to verify rollback. Namespace isolation is tested
+against an independent SQLite table; combined TurnStore integration must also be
+qualified when that implementation is available.
