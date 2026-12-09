@@ -1,0 +1,151 @@
+# Scoped local file tools
+
+Use `plaino.file_tools.register_file_tools` to explicitly add `inspect_file` and
+`read_file` to a `plaino.tools.ToolRegistry`. The caller supplies an allowed root,
+chooses what files to expose and authorizes each dispatch. Nothing is registered
+globally. Registration checks the root and configuration, but does not read file
+contents, list directories or execute proposed calls.
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.file_tools import register_file_tools
+from plaino.tools import ToolRegistry
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "notes.txt").write_bytes("Aé🙂Z".encode("utf-8"))
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+    files = register_file_tools(
+        registry, allowed_root=root,
+        max_source_bytes=1024, max_read_bytes=64,
+    )
+    definitions = registry.specifications()  # no file contents are read
+    inspected = registry.dispatch({
+        "call_id": "inspect-1", "name": "inspect_file",
+        "arguments": json.dumps({"path": "notes.txt"}),
+    })
+    source = json.loads(inspected["output"])["source"]
+    selected = registry.dispatch({
+        "call_id": "read-1", "name": "read_file",
+        "arguments": json.dumps({
+            "path": "notes.txt", "revision": source["revision"],
+            "start": 1, "end": 3, "max_bytes": 6,
+        }),
+    })
+    evidence = json.loads(selected["output"])
+    assert evidence["kind"] == "evidence"
+    assert evidence["text"] == "é🙂"
+    assert evidence["selected_bytes"] == 6
+    assert [event["phase"] for event in observations] == [
+        "attempted", "completed", "attempted", "completed",
+    ]
+```
+
+## API and selection
+
+`register_file_tools(registry, *, allowed_root, max_source_bytes=1048576,
+max_read_bytes=65536)` returns the `ScopedFiles` instance used by the handlers.
+Both limits must be positive integers. An invalid or missing root raises a
+sanitized `ValueError`. The two fixed names must be available. Registration uses
+two public `registry.register` calls: if the second name collides, the first
+registration remains. There is no replacement or transactional rollback API.
+
+`ScopedFiles(allowed_root, *, max_source_bytes=1048576, max_read_bytes=65536)`
+also works directly, with these methods returning JSON-compatible dictionaries:
+
+| Method | Required arguments | Result |
+| --- | --- | --- |
+| `inspect_file` | `path` | `{"kind":"file_metadata","source":{...}}` |
+| `read_file` | `path`, `revision`, `start`, `end`, `max_bytes` | `{"kind":"evidence","source":{...},"start":1,"end":3,"text":"é🙂","selected_bytes":6}` |
+
+`source` contains the root-relative `path`, `revision`, `encoding: "utf-8"`,
+original file `bytes` and decoded Unicode `characters`. A revision is
+`sha256:` followed by the lowercase SHA-256 digest of **all original bytes**,
+including any BOM and CR/LF. Touching a file leaves its content revision stable;
+identical replacement bytes also have the same revision. This is content evidence,
+not a file identity, authorization token, retained snapshot or historical lookup.
+
+Inspection reads and validates the complete bounded file but returns no text.
+Reading takes a new bounded snapshot, verifies the supplied revision, then returns
+exactly the selected text. A changed revision returns `stale_revision`, without
+the changed contents. Inspect again, reconsider the selection and dispatch with
+a new call ID. Later changes cannot alter an already returned observation.
+
+Offsets are half-open Python Unicode character indices: `0 <= start <= end <=
+characters`. They are not UTF-8 byte, UTF-16 code-unit, grapheme or line indices.
+Combining marks count separately. No newline conversion, BOM removal, replacement
+decoding, trimming or implicit range expansion occurs. Empty selections and files
+are supported. UTF-8 output size must fit the call's nonnegative `max_bytes`,
+which must also be no greater than the configured `max_read_bytes`. Overflow is
+an error, never partial/truncated output. The source limit bounds full-file work,
+even for a small selection. Limits cover source and selected text bytes, excluding
+JSON escapes and metadata; the registry caller owns protocol request/output limits.
+
+## Paths and operating-system boundary
+
+Paths are exact, nonempty root-relative names using `/` between components. There
+is no globbing, environment/home expansion, directory listing, recursive scan,
+search, subprocess, file mutation or network API. Reject absolute/drive/UNC paths,
+`.`/`..`, empty components, backslashes, control characters, Windows reserved
+device names, alternate streams, trailing spaces/dots and Windows punctuation.
+This portable subset deliberately rejects some valid POSIX names.
+
+The caller's root is resolved once at configuration, making any root alias an
+explicit caller choice. Its filesystem identity is checked on each operation;
+replacing the root requires a new `ScopedFiles`. Descendant symlinks (even those
+pointing inside the root) and Windows reparse points, including junctions, are
+rejected. Only regular files reached through ordinary directories are supported.
+
+On POSIX, directory-relative descriptors and `O_NOFOLLOW` prevent path-component
+swaps from following links. Size, timestamps and identity are checked across the
+read and the final named entry. On Windows, `CreateFileW` opens reparse points
+without following them; directory handles prevent rename/delete and the file
+handle denies writers and replacement while bytes are read. A sharing conflict
+is visible as `file_unavailable`. Handles close on success and failure.
+
+These tools are not a sandbox against malicious processes with write access to
+the root. POSIX does not provide a transactional snapshot: a writer capable of
+altering content while restoring metadata, or relocating opened directories, is
+outside the guarantee. Hard links, mounts and ordinary files containing secrets
+cannot be distinguished by pathname containment. Expose a dedicated root whose
+contents and writers the caller trusts. Select an explicit safe file; there is no
+credential-name classifier or redaction of deliberately requested text. Environment
+values, absolute resolved paths and raw OS exception messages are not returned.
+
+## Failures and observations
+
+File failures return `{"error":{"code":"...","message":"..."}}` without
+file contents or absolute root paths. Codes are:
+
+| Code | Action |
+| --- | --- |
+| `invalid_path` | Choose an ordinary relative path in the supported subset. |
+| `unsafe_path` | Select a regular source without symlinks or reparse points. |
+| `not_regular_file` | Select a regular file through ordinary directories. |
+| `not_found` | Choose an existing file. |
+| `file_unavailable` | Check permissions, sharing conflicts and path safety. |
+| `source_too_large` | Select a smaller source or explicitly configure a higher source budget. |
+| `invalid_encoding` | Supply a UTF-8 source; no lossy decoding is performed. |
+| `source_changed` | Inspect again, or reconfigure if the allowed root was replaced. |
+| `stale_revision` | Inspect again and choose a range in the new revision. |
+| `invalid_arguments` / `invalid_range` | Correct the revision, offsets or integer limits. |
+| `read_too_large` | Select fewer UTF-8 bytes within the configured limit. |
+
+Through the registry, malformed/schema-invalid arguments fail before handler
+entry with the registry's `invalid_arguments`. Expected file errors are handler
+**data**: the registry terminal phase is `completed`, and consumers must inspect
+the output's `error` field. It means the file operation returned an error, not that
+text was read successfully. Unexpected handler exceptions remain registry
+`handler_error` failures. [Tool dispatch](tools.md) defines call-ID consumption,
+observer failures and caller-owned retention; these tools add no retry/replay loop.
+
+The caller decides whether to retain observations or publish selected text into a
+model turn. Text is labelled evidence and never becomes governing instructions,
+executes commands or enters context automatically. A caller can explicitly wrap
+returned text in `plaino.context.Record` with a `Source` whose role is `file`, then
+select passages for `assemble(..., selected=...)`. No context scope or instruction
+authority is granted by a path, revision or file contents.
