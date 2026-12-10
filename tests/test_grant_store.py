@@ -35,6 +35,139 @@ def claim(store, **changes):
     return store.claim("grant-1", CALL, **values)
 
 
+def database_records(path):
+    """Read exact persisted rows independently of GrantStore decoding."""
+    with sqlite3.connect(path) as db:
+        return (
+            db.execute("SELECT * FROM plaino_grants ORDER BY grant_id").fetchall(),
+            db.execute("SELECT * FROM plaino_grant_receipts ORDER BY attempt_id, call_id").fetchall(),
+            db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone()[0],
+        )
+
+
+@pytest.mark.parametrize(("field", "location", "revoked"), [
+    (field, location, False)
+    for field in ("grant_id", "conversation_id", "user_event_id")
+    for location in ("index", "payload")
+] + [
+    ("revocation", location, revoked)
+    for location in ("index", "payload")
+    for revoked in (False, True)
+])
+@pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
+def test_inconsistent_grant_records_reject_without_mutation(
+    store, field, location, revoked, operation,
+):
+    saved = store.create(grant())
+    unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
+    if revoked:
+        saved = store.revoke("grant-1", expected_revision=1, source="user",
+                             user_event_id="rev-1", now=105)
+
+    lookup_id = "grant-1"
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        if location == "index":
+            column = "revocation_user_event_id" if field == "revocation" else field
+            value = None if revoked else "different-index-identity"
+            db.execute(f"UPDATE plaino_grants SET {column} = ? WHERE grant_id = ?",
+                       (value, lookup_id))
+            if field == "grant_id":
+                lookup_id = value
+        else:
+            payload = json.loads(db.execute(
+                "SELECT payload FROM plaino_grants WHERE grant_id = ?", (lookup_id,),
+            ).fetchone()[0])
+            if field == "conversation_id":
+                payload["proposal"][field] = "different-payload-conversation"
+            elif field == "revocation":
+                payload["revoked_at"] = None if revoked else 105
+            else:
+                payload[field] = "different-payload-identity"
+            db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
+                       (json.dumps(payload), lookup_id))
+
+    reopened = GrantStore(store.db_path)
+    before = database_records(store.db_path)
+    assert before[2] == 0
+    with pytest.raises(ValueError) as error:
+        if operation == "get":
+            reopened.get(lookup_id)
+        elif operation == "claim":
+            reopened.claim(lookup_id, CALL, expected_revision=saved.revision,
+                           attempt_id="attempt-1", call_id="call-1", now=110)
+        else:
+            reopened.revoke(lookup_id, expected_revision=saved.revision, source="user",
+                            user_event_id="new-revocation", now=110)
+    assert str(error.value) == "inconsistent grant store record"
+    assert database_records(store.db_path) == before
+    assert reopened.get("unrelated-grant") == unrelated
+    assert reopened.claim("unrelated-grant", CALL, expected_revision=1,
+                          attempt_id="unrelated-attempt", call_id="call-1", now=110).allowed
+
+
+def test_receipt_with_another_grants_payload_rejects_read_and_repeated_claims(store):
+    store.create(grant())
+    store.create(grant(grant_id="grant-2", user_event_id="user-13"))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        payload = json.loads(db.execute(
+            "SELECT payload FROM plaino_grants WHERE grant_id = 'grant-2'",
+        ).fetchone()[0])
+        payload["consumed_at"] = 110
+        db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                   ("attempt-1", "call-1", "grant-1", 2, 110, json.dumps(payload)))
+    # Production immutability triggers remain active even on this inconsistent row.
+    for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
+                      "DELETE FROM plaino_grant_receipts"):
+        with sqlite3.connect(store.db_path) as db:
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(statement)
+
+    reopened = GrantStore(store.db_path)
+    before = database_records(store.db_path)
+    assert before[2] == 1
+    with pytest.raises(ValueError) as error:
+        reopened.get_receipt("attempt-1", "call-1")
+    assert str(error.value) == "inconsistent grant store record"
+    assert database_records(store.db_path) == before
+    for grant_id in ("grant-1", "grant-2", "grant-1"):
+        before = database_records(store.db_path)
+        with pytest.raises(ValueError) as error:
+            reopened.claim(grant_id, CALL, expected_revision=1,
+                           attempt_id="attempt-1", call_id="call-1", now=111)
+        assert str(error.value) == "inconsistent grant store record"
+        assert database_records(store.db_path) == before
+    assert claim(reopened, attempt_id="distinct-attempt", now=111).allowed
+
+
+@pytest.mark.parametrize("one_use", [True, False])
+def test_historical_receipts_survive_later_claims_expiry_revocation_and_reopen(store, one_use):
+    original = grant(one_use=one_use)
+    store.create(original)
+    admitted = claim(store, now=110.125)
+    receipt = admitted.receipt
+    expected_grant = replace(original, consumed_at=110.125) if one_use else original
+    assert receipt.grant == expected_grant
+    assert (receipt.revision, receipt.claimed_at) == (2, 110.125)
+    if not one_use:
+        assert claim(store, expected_revision=2, call_id="call-2", now=115).allowed
+        assert GrantStore(store.db_path).get_receipt("attempt-1", "call-1") == receipt
+        repeated = claim(store, expected_revision=3, now=120)
+        assert not repeated.allowed and repeated.reason == "already_claimed"
+        assert repeated.receipt == receipt
+    revision = 2 if one_use else 3
+    # Expiration is observed at the caller's clock, without rewriting history.
+    assert not claim(store, expected_revision=revision, attempt_id="expired", now=200).allowed
+    assert GrantStore(store.db_path).get_receipt("attempt-1", "call-1") == receipt
+    store.revoke("grant-1", expected_revision=revision, source="user",
+                 user_event_id="rev-1", now=201.625)
+    reopened = GrantStore(store.db_path)
+    assert reopened.get("grant-1").grant.revoked_at == 201.625
+    assert reopened.get_receipt("attempt-1", "call-1") == receipt
+    assert receipt.grant.revoked_at is None
+
+
 @pytest.mark.parametrize("path_type", [str, Path])
 @pytest.mark.parametrize("alternate_exists", [False, True])
 def test_relative_path_keeps_authority_after_cwd_change(

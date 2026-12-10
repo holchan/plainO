@@ -125,22 +125,33 @@ class GrantStore:
     @staticmethod
     def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
         row = db.execute(
-            "SELECT payload, revision, revocation_user_event_id FROM plaino_grants WHERE grant_id = ?",
+            """SELECT payload, revision, revocation_user_event_id,
+                      grant_id, conversation_id, user_event_id
+               FROM plaino_grants WHERE grant_id = ?""",
             (grant_id,),
         ).fetchone()
         if row is None:
             raise KeyError(grant_id)
-        return StoredGrant(_decode(row[0]), row[1], row[2])
+        grant = _decode(row[0])
+        if (grant.grant_id != row[3]
+                or grant.proposal.conversation_id != row[4]
+                or grant.user_event_id != row[5]
+                or (grant.revoked_at is None) != (row[2] is None)):
+            raise ValueError("inconsistent grant store record")
+        return StoredGrant(grant, row[1], row[2])
 
     @staticmethod
     def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
         row = db.execute(
-            """SELECT payload, revision, claimed_at FROM plaino_grant_receipts
+            """SELECT payload, revision, claimed_at, grant_id FROM plaino_grant_receipts
                WHERE attempt_id = ? AND call_id = ?""", (attempt_id, call_id),
         ).fetchone()
-        return None if row is None else ConsumptionReceipt(
-            attempt_id, call_id, _decode(row[0]), row[1], row[2],
-        )
+        if row is None:
+            return None
+        grant = _decode(row[0])
+        if grant.grant_id != row[3]:
+            raise ValueError("inconsistent grant store record")
+        return ConsumptionReceipt(attempt_id, call_id, grant, row[1], row[2])
 
     def create(self, grant: PermissionGrant) -> StoredGrant:
         """Insert fresh authenticated user authority, never overwrite/regrant."""
