@@ -1,5 +1,6 @@
 """Behavioral checks for the closeable streamed-turn composition."""
 
+import copy
 import json
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import traceback
 
 import pytest
 
@@ -44,11 +46,13 @@ class ProviderStream:
         self.index = 0
         self.closed = False
         self.close_count = 0
+        self.pull_count = 0
 
     def __iter__(self):
         return self
 
     def __next__(self):
+        self.pull_count += 1
         if self.index == len(self.events):
             if self.error is not None:
                 error, self.error = self.error, None
@@ -64,11 +68,15 @@ class ProviderStream:
 
 
 class Client:
+    """Record stream construction eagerly, separately from iterator pulls."""
+
     def __init__(self, stream):
         self.stream_object = stream
         self.payloads = []
+        self.stream_constructions = 0
 
     def stream(self, payload):
+        self.stream_constructions += 1
         self.payloads.append(payload)
         return self.stream_object
 
@@ -117,6 +125,143 @@ def test_raw_and_payload_values_are_detached():
     payload["input"][0]["content"] = "mutated"
     assert result.raw_evidence[0]["response"]["id"] == "resp-1"
     assert client.payloads[0]["input"][0]["content"] == "x"
+
+
+@pytest.mark.parametrize("key,collision", [
+    (7349281, False), (True, False), (7349281.625, False), (None, False), (1, True),
+], ids=["integer", "bool", "finite-float", "null", "collision"])
+@pytest.mark.parametrize("location", ["root", "extension", "schema", "array", "tuple"])
+def test_request_keys_reject_before_stream_construction(key, collision, location, capsys, caplog):
+    rejected = {key: {"private-nested-marker": "private-object-content"}}
+    if collision:
+        rejected["1"] = "distinct-string-member"
+    extension = {"array": [], "tuple": ()}
+    properties = {}
+    payload = {"model": "m", "input": "private-input-content",
+               "tools": [{"parameters": {"properties": properties}}],
+               "future_extension": extension}
+    if location == "root":
+        payload.update(rejected)
+    elif location == "extension":
+        extension["nested"] = rejected
+    elif location == "schema":
+        properties.update(rejected)
+    elif location == "array":
+        extension["array"].append({"nested": rejected})
+    else:
+        extension["tuple"] = ("sequence", {"nested": rejected})
+    original = copy.deepcopy(payload)
+    original_rejected = copy.deepcopy(rejected)
+    array, sequence = extension["array"], extension["tuple"]
+    stream = ProviderStream([completed()])
+    client = Client(stream)
+    constructed = []
+    with pytest.raises(ValueError) as caught:
+        constructed.append(StreamingTurn(client, payload))
+    assert str(caught.value) == (
+        "payload must contain finite, UTF-8 JSON values with string object keys"
+    )
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 0
+    assert client.payloads == constructed == []
+    assert payload == original and rejected == original_rejected
+    assert payload["future_extension"] is extension
+    assert extension["array"] is array and extension["tuple"] is sequence
+    assert payload["tools"][0]["parameters"]["properties"] is properties
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    for private in ("private-nested-marker", "private-object-content", "private-input-content"):
+        assert private not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("invalid", [
+    "high-surrogate-value", "low-surrogate-value", "high-surrogate-key", "low-surrogate-key",
+    "dict-cycle", "list-cycle", "tuple-cycle", "nan", "infinity", "negative-infinity", "unsupported",
+])
+def test_request_values_reject_without_construction_or_disclosure(invalid, capsys, caplog):
+    values = ["private-value-marker"]
+    payload = {"model": "m", "input": "private-input-content", "extension": values}
+    if invalid == "dict-cycle":
+        value = payload
+    elif invalid == "list-cycle":
+        value = values
+    elif invalid == "tuple-cycle":
+        value = (values,)
+    else:
+        value = {
+            "high-surrogate-value": "private-string-\ud800",
+            "low-surrogate-value": "private-string-\udfff",
+            "high-surrogate-key": {"private-key-\ud800": "private-key-value"},
+            "low-surrogate-key": {"private-key-\udfff": "private-key-value"},
+            "nan": float("nan"), "infinity": float("inf"),
+            "negative-infinity": -float("inf"), "unsupported": {"private-unsupported-marker"},
+        }[invalid]
+    values.append(value)
+    original = payload.copy()
+    original_members = value.copy() if isinstance(value, dict) else None
+    stream = ProviderStream([completed()])
+    client = Client(stream)
+    constructed = []
+    with pytest.raises(ValueError) as caught:
+        constructed.append(StreamingTurn(client, payload))
+    assert str(caught.value) == (
+        "payload must contain finite, UTF-8 JSON values with string object keys"
+    )
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 0
+    assert client.payloads == constructed == []
+    assert list(payload) == list(original)
+    assert all(payload[key] is member for key, member in original.items())
+    assert len(values) == 2 and values[0] == "private-value-marker" and values[1] is value
+    if original_members is not None:
+        assert list(value) == list(original_members)
+        assert all(value[key] is member for key, member in original_members.items())
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    for private in ("private-value-marker", "private-input-content", "private-string-",
+                    "private-key-", "private-key-value", "private-unsupported-marker", "RecursionError"):
+        assert private not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+def test_request_snapshot_preserves_string_names_unicode_and_shared_containers():
+    shared = {"1": "numeric name", "true": False, "null": None, "": "empty name",
+              "caf\u00e9": "\u96ea", "\U0001f30d": "\U0001f680", "literal\\u96ea": r"\ud800"}
+    sequence = (shared, {"1": 17, "nested": ("\U0001f30d", r"\u96ea")})
+    payload = {"model": "m", "input": "labels", "future_extension": {
+        "members": shared, "array": [shared], "tuple": sequence,
+    }, "tools": [{"parameters": {"properties": {"1": {"type": "string"}}}}]}
+    expected = {
+        "model": "m", "input": "labels", "future_extension": {
+            "members": {"1": "numeric name", "true": False, "null": None, "": "empty name",
+                        "caf\u00e9": "\u96ea", "\U0001f30d": "\U0001f680", "literal\\u96ea": r"\ud800"},
+            "array": [{"1": "numeric name", "true": False, "null": None, "": "empty name",
+                       "caf\u00e9": "\u96ea", "\U0001f30d": "\U0001f680", "literal\\u96ea": r"\ud800"}],
+            "tuple": [{"1": "numeric name", "true": False, "null": None, "": "empty name",
+                       "caf\u00e9": "\u96ea", "\U0001f30d": "\U0001f680", "literal\\u96ea": r"\ud800"},
+                      {"1": 17, "nested": ["\U0001f30d", r"\u96ea"]}],
+        }, "tools": [{"parameters": {"properties": {"1": {"type": "string"}}}}],
+    }
+    original = copy.deepcopy(payload)
+    stream = ProviderStream([completed()])
+    client = Client(stream)
+    turn = StreamingTurn(client, payload)
+    assert client.stream_constructions == 1 and stream.pull_count == 0
+    assert client.payloads == [expected] and turn.payload == expected
+    assert payload == original
+    assert payload["future_extension"]["members"] is shared
+    assert payload["future_extension"]["array"][0] is shared
+    assert payload["future_extension"]["tuple"] is sequence and sequence[0] is shared
+    shared["1"] = "changed"
+    sequence[1]["nested"] = ()
+    payload["tools"][0]["parameters"]["properties"].clear()
+    payload["input"] = "changed"
+    assert client.payloads == [expected] and turn.payload == expected
+    turn.payload["future_extension"]["members"].clear()
+    assert client.payloads == [expected]
+    result = turn.run()
+    assert result.status == result.terminal_status == "completed"
+    assert turn.run() is turn.close() is result
+    assert client.stream_constructions == stream.close_count == stream.pull_count == 1
 
 
 @pytest.mark.parametrize("events,expected", [
@@ -563,6 +708,39 @@ def loopback_provider(wire):
             thread.join(timeout=3)
             assert not thread.is_alive()
     assert not errors, errors
+
+
+@pytest.mark.parametrize("key", [7349281, True, 7349281.625, None, 1],
+                         ids=["integer", "bool", "finite-float", "null", "collision"])
+def test_real_client_composition_rejects_keys_before_stream_or_post(key, capsys, caplog):
+    from plaino.responses import ResponsesClient
+
+    constructions, constructed = [], []
+
+    class RecordingResponsesClient(ResponsesClient):
+        def stream(self, payload):
+            constructions.append(payload)
+            return super().stream(payload)
+
+    rejected = {key: "private-request-marker", "1": "distinct-string-member"}
+    payload = {"model": "m", "input": "labels", "extension": ({"nested": [rejected]},)}
+    original = copy.deepcopy(payload)
+    with loopback_provider(sse_frame(completed())) as (base, requests, peer_closed):
+        client = RecordingResponsesClient(base, api_key="fake-private-credential", timeout=3)
+        with pytest.raises(ValueError) as caught:
+            constructed.append(StreamingTurn(client, payload))
+            constructed[-1].run(raise_errors=True)
+    assert str(caught.value) == (
+        "payload must contain finite, UTF-8 JSON values with string object keys"
+    )
+    assert requests == constructions == constructed == []
+    assert not peer_closed.is_set()
+    assert payload == original and payload["extension"][0]["nested"][0] is rejected
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    assert "private-request-marker" not in diagnostic
+    assert "fake-private-credential" not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize("mode,expected", [
