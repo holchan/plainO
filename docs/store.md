@@ -41,15 +41,17 @@ snapshot even if another connection publishes or inserts records during the
 read. Results retain turn/effect insertion order and contain detached values.
 This applies to both writable and read-only stores.
 
-Recovery starts a deferred read transaction when the connection has no active
-transaction. The first query establishes its snapshot; recovery closes its
-cursors and releases that transaction before returning or propagating a query
-or decoding failure. It neither reserves the writer nor changes journal mode.
+When the connection has no active transaction, recovery opens a savepoint for
+its read snapshot. The first query establishes that snapshot; recovery closes
+its cursors and releases the savepoint before returning or propagating a query
+or decoding failure. This inspection does not issue `BEGIN`, reserve the writer
+or change journal mode, including when called during request admission.
 If the caller already owns a transaction, recovery uses that transaction's
 snapshot (including its local changes) and leaves its lifetime to the caller,
-without committing or rolling it back. Separate public read calls (`recover`,
-`messages`, `events`) do not share a snapshot unless the caller supplies a
-surrounding transaction; a later call normally sees newly committed records.
+without committing, rolling back or releasing a caller savepoint. Separate
+public read calls (`recover`, `messages`, `events`) do not share a snapshot unless
+the caller supplies a surrounding transaction; a later call normally sees newly
+committed records.
 
 Each mutating method uses a short `BEGIN IMMEDIATE` SQLite transaction with foreign keys and a busy timeout. A failed insert or constraint rolls back its complete event batch. SQLite provides writer serialization across connections; external I/O must remain between committed store calls. This implementation does not claim remote idempotency, distributed locking, or exactly-once external effects.
 

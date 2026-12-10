@@ -46,8 +46,9 @@ class TurnStore:
     """Persist sessions, proposed turns, effect attempts, and published results.
 
     Mutations use short SQLite transactions; recovery reads one snapshot.
-    Callers perform model and tool I/O between methods. An attempt without an observation remains ambiguous and
-    is reported by :meth:`recover`; this class never retries an external effect.
+    Callers perform model and tool I/O between methods. An attempt without an
+    observation remains ambiguous and is reported by :meth:`recover`; this class
+    never retries an external effect.
     """
 
     def __init__(self, path: str | Path, *, read_only: bool = False):
@@ -314,11 +315,12 @@ class TurnStore:
             clauses.append("t.session_id = ?")
             parameters.append(session_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        # A deferred read transaction keeps even the final turn's effect query
-        # on the turn query's snapshot, without acquiring a writer reservation.
+        # A savepoint keeps even the final turn's effects on the turn query's
+        # snapshot. Inspection does not issue BEGIN or reserve the writer;
+        # admission may inspect recovery before validating a new request.
         owns_snapshot = not self._connection.in_transaction
         if owns_snapshot:
-            self._connection.execute("BEGIN")
+            self._connection.execute("SAVEPOINT plaino_recovery")
         try:
             with closing(self._connection.cursor()) as turns, closing(self._connection.cursor()) as effects:
                 turns.execute(
@@ -350,10 +352,10 @@ class TurnStore:
                     })
                 return recovered
         finally:
-            # Release only our read transaction, including on query/JSON errors.
+            # Nothing was written, so releasing also handles query/JSON errors.
             # A caller's transaction and its snapshot belong to that caller.
             if owns_snapshot:
-                self._connection.rollback()
+                self._connection.execute("RELEASE SAVEPOINT plaino_recovery")
 
     def close(self) -> None:
         self._connection.close()

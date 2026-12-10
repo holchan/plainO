@@ -338,10 +338,12 @@ def recover_across_commit(path, reader, writer, session_id, turn_id):
     boundary = []
     committed = []
     errors = []
+    reader_statements = []
     writer_statements = []
     writer.set_trace_callback(writer_statements.append)
 
     def before_effects(statement):
+        reader_statements.append(statement)
         if f"FROM effects WHERE turn_id = '{turn_id}'" in statement and not boundary:
             boundary.append(statement)
             # sqlite3 suppresses trace callback exceptions, so retain them for
@@ -364,6 +366,9 @@ def recover_across_commit(path, reader, writer, session_id, turn_id):
     assert not writer.in_transaction
     assert not reader._connection.in_transaction
     assert reader._connection.total_changes == changes
+    # Admission reads recovery before validating a new request. Inspection
+    # must preserve the existing rejection boundary without issuing BEGIN.
+    assert not any(sql.lstrip().upper().startswith("BEGIN") for sql in reader_statements)
     assert database_snapshot(path) == committed[0]
     return recovered
 
@@ -526,7 +531,8 @@ def test_recovery_releases_owned_snapshot_after_decode_or_query_failure(tmp_path
 
 @pytest.mark.parametrize("read_only", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "decode-failure", "query-failure"])
-def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, read_only, outcome):
+@pytest.mark.parametrize("transaction", ["BEGIN", "SAVEPOINT plaino_recovery"], ids=["transaction", "savepoint"])
+def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, read_only, outcome, transaction):
     path = tmp_path / "caller-transaction.sqlite"
     with TurnStore(path) as setup:
         assert setup._connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
@@ -537,7 +543,8 @@ def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, 
     before = database_snapshot(path)
     with TurnStore(path, read_only=read_only) as reader:
         connection = reader._connection
-        connection.execute("BEGIN")
+        # Even a caller savepoint with the same name remains caller-owned.
+        connection.execute(transaction)
         if not read_only:
             connection.execute("INSERT INTO sessions VALUES ('caller-owned')")
         statements = []
