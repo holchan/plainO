@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 
 import pytest
 
@@ -18,7 +19,7 @@ from plaino.cancellation import CancellationToken
 from plaino.responses import ResponsesClient
 from plaino.session import TurnError, TurnRunner
 from plaino.store import TurnStore
-from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner, _snapshot
 from plaino.streaming_turn import StreamingTurnLimits
 
 
@@ -109,6 +110,177 @@ def runner(store, base, **kwargs):
 def stream_diagnostics(turn):
     return next(effect["tool_call"]["arguments"]["observation"] for effect in turn["effects"]
                 if effect["tool_call"].get("type") == "stream_evidence")
+
+
+def durable_rows(path):
+    """Read canonical rows independently of TurnStore's recovery projections."""
+    with sqlite3.connect(path) as connection:
+        return {table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in ("turns", "effects", "messages", "events")}
+
+
+INVALID_TEXT = ["private-high-\ud800", "private-low-\udfff", "private-pair-\ud83d\ude80"]
+SCALAR_ERROR = "stored evidence must contain only valid Unicode scalar values"
+
+
+def assert_scalar_error(error):
+    assert type(error) is ValueError
+    assert str(error) == SCALAR_ERROR
+    assert error.__cause__ is None
+    rendered = "".join(traceback.format_exception(error))
+    assert "private-" not in rendered
+    assert "UnicodeEncodeError" not in rendered
+
+
+@pytest.mark.parametrize("invalid", INVALID_TEXT, ids=["high", "low", "surrogate-pair"])
+@pytest.mark.parametrize("location", ["root-value", "array", "object", "key", "nested-key"])
+def test_invalid_unicode_reconciliation_never_admits_marker(tmp_path, invalid, location):
+    evidence = {
+        "root-value": {"receipt": invalid},
+        "array": {"receipt": ["checked", [invalid]]},
+        "object": {"receipt": {"lookup": {"status": invalid}}},
+        "key": {invalid: "checked"},
+        "nested-key": {"receipt": [{invalid: "checked"}]},
+    }[location]
+    path = tmp_path / "scalar-reconciliation.sqlite"
+    create_database(path)
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Compare")
+        before = durable_rows(path)
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            original = durable.recover("chat")[0]
+            statements = []
+            store._connection.set_trace_callback(statements.append)
+            with pytest.raises(ValueError) as caught:
+                durable.reconcile("chat", original["turn_id"], evidence)
+            assert_scalar_error(caught.value)
+            assert not any(s.lstrip().upper().startswith("BEGIN") for s in statements)
+            assert durable_rows(path) == before
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            assert durable_rows(path) == before
+            assert durable.recover("chat")[0] == original
+            assert original["status"] == "needs_reconciliation"
+            assert not any(e["tool_call"]["type"] == "stream_reconciliation"
+                           for e in original["effects"])
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Blocked")
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Blocked")
+            assert blocked.value.code == "needs_reconciliation"
+            assert durable_rows(path) == before
+            assert len(requests) == 1
+            durable.reconcile("chat", original["turn_id"], {"receipt": "checked"})
+            assert durable.recover("chat")[0]["status"] == "reconciled"
+            assert store.messages("chat") == []
+            assert len(requests) == 1
+    with provider(wire(events("resp-later"))) as (base, requests):
+        with TurnStore(path) as store:
+            runner(store, base).run("chat", "Deliberate later run")
+            assert len(requests) == 1
+            assert requests[0]["input"] == [{"role": "user", "content": "Deliberate later run"}]
+
+
+@pytest.mark.parametrize("invalid", INVALID_TEXT, ids=["high", "low", "surrogate-pair"])
+@pytest.mark.parametrize("boundary", ["root", "request", "proposal", "observation", "publication"])
+def test_snapshot_rejects_invalid_scalar_text_without_echoing_payload(invalid, boundary):
+    values = {
+        "root": invalid,
+        "request": {"input": [{"role": "user", "content": invalid}]},
+        "proposal": {"schema": "plaino.streaming.proposal/1", "request": {"model": invalid}},
+        "observation": {"raw_evidence": [{"nested": {invalid: "value"}}]},
+        "publication": {"schema": "plaino.session.turn/1", "messages": [{"content": invalid}]},
+    }
+    with pytest.raises(ValueError) as caught:
+        _snapshot(values[boundary], 10_000)
+    assert_scalar_error(caught.value)
+
+
+@pytest.mark.parametrize("invalid", INVALID_TEXT, ids=["high", "low", "surrogate-pair"])
+@pytest.mark.parametrize("field", ["user_input", "model"])
+def test_invalid_request_text_fails_before_any_proposal(tmp_path, invalid, field):
+    path = tmp_path / "invalid-request.sqlite"
+    create_database(path)
+    before = durable_rows(path)
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            statements = []
+            store._connection.set_trace_callback(statements.append)
+            with pytest.raises(ValueError) as caught:
+                runner(store, base).run("chat", invalid if field == "user_input" else "Compare",
+                                        model=invalid if field == "model" else "requested-model")
+            assert_scalar_error(caught.value)
+            assert not any(s.lstrip().upper().startswith("BEGIN") for s in statements)
+        assert requests == []
+    assert durable_rows(path) == before
+
+
+@pytest.mark.parametrize("invalid", INVALID_TEXT[:2], ids=["high", "low"])
+@pytest.mark.parametrize("location", ["value", "key", "assistant-text"])
+def test_invalid_custom_client_evidence_cannot_settle_or_publish(tmp_path, invalid, location):
+    path = tmp_path / "invalid-returned-evidence.sqlite"
+    create_database(path)
+    values = events(text=invalid if location == "assistant-text" else "Answer")
+    if location == "value":
+        values[2]["value"] = {"nested": [invalid]}
+    elif location == "key":
+        values[2]["value"] = {"nested": [{invalid: "value"}]}
+    requests = []
+
+    class Client:
+        def stream(self, payload):
+            requests.append(payload)
+            return iter_stream(values)
+
+    with TurnStore(path) as store:
+        with pytest.raises(DurableStreamingTurnError) as caught:
+            DurableStreamingTurnRunner(Client(), store).run("chat", "Compare")
+        assert_scalar_error(caught.value.__cause__)
+        assert caught.value.evidence_write_failed
+    with TurnStore(path) as store:
+        turn = DurableStreamingTurnRunner(Client(), store).recover("chat")[0]
+        assert turn["status"] == "needs_reconciliation"
+        assert turn["response"] is None
+        assert all(e["status"] == "unknown" for e in turn["effects"])
+        assert store.messages("chat") == []
+        assert [e["type"] for e in store.events("chat")] == ["proposal", "attempt", "attempt"]
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("text", ["\U0001f680", "e\u0301", "", r"\ud800"])
+def test_scalar_text_round_trips_in_stream_and_reconciliation(tmp_path, text):
+    path = tmp_path / "valid-scalars.sqlite"
+    create_database(path)
+    original = events(text=text)
+    original[2]["value"] = {text: [text]}
+    with provider(wire(original)) as (base, requests):
+        with TurnStore(path) as store:
+            runner(store, base).run("chat", text)
+        with TurnStore(path) as store:
+            turn = runner(store, base).recover("chat")[0]
+            assert turn["request"]["request"]["input"] == [{"role": "user", "content": text}]
+            assert turn["effects"][0]["result"]["raw_evidence"] == original
+            assert turn["response"]["responses"] == [original[-1]["response"]]
+            assert turn["response"]["messages"][0]["content"] == text
+            assert turn["response"]["messages"][-1]["content"] == text
+        assert len(requests) == 1
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            with pytest.raises(DurableStreamingTurnError):
+                durable.run("chat", "Interrupted")
+            turn_id = durable.recover("chat")[-1]["turn_id"]
+            evidence = {text: {"nested": [text]}}
+            durable.reconcile("chat", turn_id, evidence)
+            evidence.clear()
+        with TurnStore(path) as store:
+            turn = runner(store, base).recover("chat")[-1]
+            assert turn["status"] == "reconciled"
+            assert turn["effects"][-1]["result"]["evidence"] == {text: {"nested": [text]}}
+        assert len(requests) == 1
 
 
 def test_completed_loopback_turn_reopens_with_original_and_source_linked_evidence(tmp_path):
