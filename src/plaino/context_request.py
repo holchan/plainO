@@ -48,6 +48,10 @@ def _name(name: str, value: str) -> None:
     value.encode("utf-8", errors="strict")
 
 
+def _encoded_size(encoder: json.JSONEncoder, value: object) -> int:
+    return sum(len(chunk.encode("utf-8", errors="strict")) for chunk in encoder.iterencode(value))
+
+
 def prepare_context_request(
     scope: str,
     items: Iterable[ContextItem],
@@ -61,8 +65,10 @@ def prepare_context_request(
     Input must retain assemble's instruction/evidence/message group order.
     Only selected evidence may cross scopes. Byte accounting covers the entire
     compact request JSON (ensure_ascii=False, strict UTF-8), not just text.
-    The messages value layer's safety limits also apply. No I/O or authority
-    decision occurs here; callers own selection, currentness and submission.
+    The empty request is checked before opening items, and every occurrence is
+    checked before requesting another. The messages value layer's safety limits
+    also apply. No I/O or authority decision occurs here; callers own selection,
+    currentness and submission.
     """
     _bound("max_items", max_items)
     _bound("max_bytes", max_bytes)
@@ -72,10 +78,13 @@ def prepare_context_request(
         raise TypeError("items must be an ordered iterable of ContextItem values")
 
     encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    used_bytes = _encoded_size(encoder, {"model": model, "instructions": "", "input": []})
+    if used_bytes > max_bytes:
+        raise ValueError("request exceeds max_bytes")
     instructions: list[str] = []
     instruction_chars = 0
-    instruction_bytes = 0
-    messages: list[Message] = []
+    messages: list[dict[str, object]] = []
+    input_bytes = 2  # The empty array's brackets are already in used_bytes.
     provenance: list[RequestProvenance] = []
     group_order = {"instruction": 0, "evidence": 1, "message": 2}
     last_group = 0
@@ -102,14 +111,16 @@ def prepare_context_request(
             raise ValueError(f"{item.kind} scope must match the request scope")
         if len(passage.text) > max_bytes:
             raise ValueError("request exceeds max_bytes")
-        text_bytes = len(passage.text.encode("utf-8", errors="strict"))
+        passage.text.encode("utf-8", errors="strict")
 
         if item.kind == "instruction":
             separator = 2 if instructions else 0
             start = instruction_chars + separator
             instruction_chars = start + len(passage.text)
-            instruction_bytes += separator + text_bytes
-            if instruction_bytes > max_bytes:
+            # Quotes already belong to the empty instructions string. Each LF
+            # in the joining separator becomes two bytes in JSON (backslash+n).
+            used_bytes += _encoded_size(encoder, passage.text) - 2 + 2 * separator
+            if used_bytes > max_bytes:
                 raise ValueError("request exceeds max_bytes")
             instructions.append(passage.text)
             path: tuple[str | int, ...] = ("instructions",)
@@ -133,7 +144,20 @@ def prepare_context_request(
                 role = source.role
             path = ("input", len(messages), "content", 0, "text")
             start, end = 0, len(text)
-            messages.append(Message(role, (TextPart(text),)))
+            if len(messages) >= MAX_MESSAGES:
+                raise ValueError("input exceeds max_messages")
+            # Keep value validation and provider framing owned by messages.
+            # Only user/assistant text messages occur here, so each conversion
+            # is independent; count the combined array limits separately.
+            message = to_responses_input((Message(role, (TextPart(text),)),))[0]
+            contribution = _encoded_size(encoder, message) + int(bool(messages))
+            input_bytes += contribution
+            if input_bytes > MAX_INPUT_BYTES:
+                raise ValueError("input exceeds max_bytes")
+            used_bytes += contribution
+            if used_bytes > max_bytes:
+                raise ValueError("request exceeds max_bytes")
+            messages.append(message)
 
         provenance.append(RequestProvenance(
             index, item.kind, source, passage.start, passage.end, path, start, end,
@@ -142,14 +166,6 @@ def prepare_context_request(
     payload: dict[str, object] = {
         "model": model,
         "instructions": "\n\n".join(instructions),
-        "input": to_responses_input(
-            messages, max_messages=min(max_items, MAX_MESSAGES),
-            max_bytes=min(max_bytes, MAX_INPUT_BYTES),
-        ),
+        "input": messages,
     }
-    used_bytes = 0
-    for chunk in encoder.iterencode(payload):
-        used_bytes += len(chunk.encode("utf-8", errors="strict"))
-        if used_bytes > max_bytes:
-            raise ValueError("request exceeds max_bytes")
     return PreparedContextRequest(payload, tuple(provenance))
