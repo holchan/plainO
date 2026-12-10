@@ -63,6 +63,130 @@ def test_unicode_deltas_snapshots_and_source_order_reach_real_formatter():
     assert all(o.event.raw_format == "json" for o in outputs)
 
 
+@pytest.mark.parametrize("text", [
+    "\U0001f680", "e\u0301", "", r"\ud800\udfff", "\ud7ff\ue000", "\U0010ffff",
+])
+def test_scalar_text_and_literal_escape_spellings_remain_exact(text):
+    response_id, item_id, call_id = "resp-" + text, "item-" + text, "call-" + text
+    fixtures = [
+        {"type": "response.output_text.delta", "sequence_number": 0,
+         "item_id": item_id, "call_id": call_id, "output_index": 0,
+         "content_index": 0, "delta": text, "unknown": [{text: text}]},
+        {"type": "response.completed", "sequence_number": 1, "response": {
+            "id": response_id, "status": "completed", "output": [{
+                "id": item_id, "type": "message", "role": "assistant",
+                "status": "completed", "content": [{"type": "output_text", "text": text}],
+            }],
+        }},
+    ]
+    before = deepcopy(fixtures)
+    outputs = adapt_response_events(
+        fixtures, response_id=response_id, origin="source-" + text, turn="turn-" + text,
+    )
+    assert fixtures == before
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+    assert all(o.event.raw.isascii() for o in outputs if o.event.raw is not None)
+    assert [outputs[0].event.text, outputs[-1].event.text] == [text, text]
+    assert outputs[0].call_id == outputs[-2].call_id == call_id
+    assert outputs[-1].event.reference == SourceRef(
+        "source-" + text, "events/1/response/output/0/content/0", "turn-" + text, 1,
+    )
+    assert readable(outputs).text == "Assistant:\n" + text
+
+
+@pytest.mark.parametrize("bad_text", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud83d\ude80"])
+@pytest.mark.parametrize("field", ["response_id", "origin", "turn"])
+def test_constructor_rejects_surrogate_labels_without_payload_or_chain(field, bad_text):
+    labels = {"response_id": "resp_1", field: "private-label-" + bad_text}
+    with pytest.raises(ValueError) as failure:
+        ResponsesEventAdapter(**labels)
+    assert failure.value.args == ("text must contain only Unicode scalar values",)
+    assert failure.value.__cause__ is None
+    assert failure.value.__context__ is None
+
+
+@pytest.mark.parametrize("bad_text", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud83d\ude80"])
+@pytest.mark.parametrize("shape", ["nested_value", "nested_key", "delta", "arguments", "terminal"])
+@pytest.mark.parametrize("terminated", [False, True])
+def test_surrogate_rejection_preserves_occurrences_correlations_and_exact_budgets(
+    bad_text, shape, terminated,
+):
+    first = terminal(text="Earlier answer") if terminated else delta("Earlier preview")
+    payload = "private-evidence-" + bad_text
+    bad = {"type": "response.future", "item_id": "new_a", "output_index": 1,
+           "call_id": "call_a"}
+    if shape == "nested_value":
+        bad["unknown"] = [{"nested": [payload]}]
+    elif shape == "nested_key":
+        bad["unknown"] = [{payload: "value"}]
+    elif shape in ("delta", "arguments"):
+        bad.update(type=("response.output_text.delta" if shape == "delta"
+                         else "response.function_call_arguments.delta"),
+                   content_index=0, delta=payload)
+    else:
+        # The last output item is bad, after valid content and new correlations.
+        bad = {"type": "response.completed", "response": {
+            "id": "resp_1", "status": "completed", "output": [
+                {"id": "msg_1", "type": "message", "role": "assistant",
+                 "status": "completed", "content": [{"type": "output_text", "text": "Unpublished"}]},
+                {"id": "new_a", "type": "function_call", "call_id": "call_a"},
+                {"id": "new_b", "type": "message", "role": "assistant", "call_id": "call_b",
+                 "status": "completed", "content": [{"type": "output_text", "text": payload}]},
+            ],
+        }}
+    bad_before = deepcopy(bad)
+    # Independent events reuse rejected IDs with different calls and positions.
+    reuse_a = {"type": "response.future", "item_id": "new_a", "output_index": 2,
+               "call_id": "call_b"}
+    reuse_b = {"type": "response.future", "item_id": "new_b", "output_index": 1,
+               "call_id": "call_a"}
+    omitted = {"type": "response.future", "item_id": "new_a"}
+    final = terminal(text="Earlier answer" if terminated else "Later answer")
+    if not terminated:
+        final["response"]["output"].extend([
+            {"id": "new_b", "type": "function_call"},
+            {"id": "new_a", "type": "custom_tool_call"},
+        ])
+    valid = [first, reuse_a, reuse_b, omitted, final]
+    before = deepcopy(valid)
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=5, max_total_chars=budget,
+    ))
+    outputs = list(adapter.feed(first))
+    earlier = tuple(outputs)
+    with pytest.raises(ValueError) as failure:
+        outputs.extend(adapter.feed(bad))
+    assert failure.value.args == ("text must contain only Unicode scalar values",)
+    assert failure.value.__cause__ is None
+    assert failure.value.__context__ is None
+    assert tuple(outputs) == earlier
+    assert bad == bad_before
+    assert adapter.response_status == ("completed" if terminated else "in_progress")
+    later = adapter.feed(reuse_a) + adapter.feed(reuse_b) + adapter.feed(omitted)
+    assert [(o.event.reference.source, o.item_id, o.call_id, o.output_index) for o in later] == [
+        ("events/1", "new_a", "call_b", 2),
+        ("events/2", "new_b", "call_a", 1),
+        ("events/3", "new_a", "call_b", 2),
+    ]
+    finished = adapter.feed(final)
+    assert [o.event.reference.source for o in finished] == (["events/4"] if terminated else [
+        "events/4", "events/4/response/output/0", "events/4/response/output/0/content/0",
+        "events/4/response/output/1", "events/4/response/output/2",
+    ])
+    if not terminated:
+        assert [(o.item_id, o.call_id, o.output_index) for o in finished[-2:]] == [
+            ("new_b", "call_a", 1), ("new_a", "call_b", 2),
+        ]
+    assert finished[0].disposition == ("duplicate" if terminated else "accepted")
+    outputs.extend(later + finished)
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+    assert valid == before
+    assert adapter.response_status == "completed"
+    assert sum(o.event.complete for o in outputs) == 1
+    assert readable(outputs).text == "Assistant:\n" + ("Earlier answer" if terminated else "Later answer")
+
+
 def test_tool_arguments_and_reasoning_never_become_effect_observations():
     fixtures = [
         {"type": "response.output_item.added", "output_index": 0,
@@ -722,6 +846,75 @@ def test_streaming_turn_closes_on_call_ownership_conflict_without_admitting_it(c
     assert turn.run() is turn.close() is result
     assert client.payloads == [payload]
     assert stream.read_count == 3
+    assert stream.close_count == 1
+
+
+@pytest.mark.parametrize("bad_text", ["\ud800", "\udc00", "\ud83d\ude80"])
+@pytest.mark.parametrize("shape", ["delta", "unknown", "terminal"])
+def test_streaming_turn_closes_once_on_surrogate_evidence_after_admitted_delta(bad_text, shape):
+    class DictionaryStream:
+        def __init__(self, events):
+            self.events = iter(events)
+            self.read_count = self.close_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.read_count += 1
+            return next(self.events)
+
+        def close(self):
+            self.close_count += 1
+
+    class DictionaryClient:
+        def __init__(self, stream):
+            self.stream_object = stream
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return self.stream_object
+
+    first = delta("Earlier \U0001f680 e\u0301 preview")
+    if shape == "delta":
+        bad = delta("private-invalid-" + bad_text)
+    elif shape == "unknown":
+        bad = {"type": "response.future", "unknown": [{"private-invalid-" + bad_text: "value"}]}
+    else:
+        bad = terminal(text="Unpublished answer")
+        bad["response"]["output"].append({
+            "id": "late_bad_item", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "private-invalid-" + bad_text}],
+        })
+    fixtures = [first, bad, terminal(text="Never read")]
+    before = deepcopy(fixtures)
+    stream = DictionaryStream(fixtures)
+    client = DictionaryClient(stream)
+    payload = {"model": "fixture-model", "input": "Explain labels"}
+    turn = StreamingTurn(client, payload, response_id="resp_1", origin="dictionary-stream", turn="turn-7")
+    result = turn.run()
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "malformed_event"
+    assert result.cleanup_error is None
+    assert result.terminal_status is None
+    assert result.raw_evidence == (first,)
+    assert len(result.output_events) == 1
+    output, = result.output_events
+    assert output.event.reference == SourceRef("dictionary-stream", "events/0", "turn-7", 3)
+    assert json.loads(output.event.raw) == first
+    assert output.event.text == "Earlier \U0001f680 e\u0301 preview"
+    assert output.response_status == "in_progress"
+    assert not output.event.complete
+    assert readable(result.output_events).text == ""
+    assert result.telemetry["event_count"] == 1
+    diagnostics = json.dumps({"error": result.error, "cleanup_error": result.cleanup_error,
+                              "telemetry": result.telemetry})
+    assert "private-invalid-" not in diagnostics
+    assert fixtures == before
+    assert turn.run() is turn.close() is result
+    assert client.payloads == [payload]
+    assert stream.read_count == 2
     assert stream.close_count == 1
 
 
