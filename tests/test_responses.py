@@ -369,6 +369,118 @@ def test_direct_json_preserves_finite_numbers_and_distinct_provider_members():
         assert len(requests) == 1
 
 
+@pytest.mark.parametrize("body", [
+    br'{"id":"private-value-\ud800","status":"completed","output":[]}',
+    br'{"id":"private-value-\udfff","status":"completed","output":[]}',
+    br'{"id":"r","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"private-value-\udbff"}]}]}',
+    br'{"id":"r","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"private-value-\udc00"}]}]}',
+    br'{"id":"r","status":"incomplete","output":[],"private-extension":{"nested":{"value":"private-value-\ud800"}}}',
+    br'{"id":"r","status":"queued","output":[],"private-extension":[[null,{"nested":["private-value-\udfff"]}]]}',
+    br'{"id":"r","status":"in_progress","output":[],"private-key-\ud800":0}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":[{"private-key-\udfff":"private-value"}]}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":"private-value-\ud800\udbff"}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":"private-value-\udc00\udfff"}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":"private-value-\udc00\ud800"}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":"private-value-\ud83d\ude80\ud800"}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":"private-value-\ud800\ud83d\ude80"}',
+    br'{"id":"r","status":"completed","output":[],"private-extension":"private-value-\ud800\u0061"}',
+    br'{"id":"r","status":"failed","output":[],"private-extension":{"nested":"private-value-\ud800"}}',
+    br'{"id":"r","status":"cancelled","output":[],"error":{"message":"private-value-\udfff"}}',
+    br'{"error":{"private-key-\ud800":"private-value"}}',
+    br'{"error":{"message":"private-value-\ud800"}}',
+    br'{"id":"r","status":"private-value-\ud800","output":[]}',
+    br'["private-value-\udfff"]',
+], ids=[
+    "id-high", "id-low", "text-high", "text-low", "nested-extension",
+    "nested-array", "root-key", "nested-key", "high-high", "low-low",
+    "low-high", "pair-high", "high-pair", "high-scalar", "failed-extension",
+    "cancelled-error", "error-key-before-envelope", "error-value-before-envelope",
+    "status-before-envelope", "nonobject-before-envelope",
+])
+def test_direct_lone_surrogates_reject_before_envelope_without_disclosure(
+    body, capsys, caplog,
+):
+    disconnected = threading.Event()
+    api_key = "fake-private-credential"
+    published = []
+
+    def respond(handler):
+        reply(handler, body)
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        with pytest.raises(ResponsesProtocolError) as caught:
+            published.append(ResponsesClient(base, api_key=api_key).create(PAYLOAD))
+        assert str(caught.value) == "Expected a UTF-8 JSON response"
+        assert disconnected.wait(3), "Rejected strings must release the HTTP socket"
+        assert len(requests) == 1
+    assert published == []
+    diagnostic = "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    for private in (body.decode("ascii"), "private-value", "private-extension",
+                    "private-key", api_key):
+        assert private not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("outcome", [
+    "completed", "incomplete", "queued", "in_progress", "failed", "cancelled", "error",
+])
+def test_direct_scalar_strings_preserve_exact_meanings_and_provider_evidence(outcome):
+    status = "completed" if outcome == "error" else outcome
+    body = (br'{"id":"resp_\ud83d\ude80","status":"' + status.encode("ascii") +
+            br'","output":[{"type":"message","content":[{"type":"output_text",'
+            br'"text":"\ud83d\ude80\ud834\udd1e"}]},{"type":"function_call",'
+            br'"arguments":"{\"unparsed\":\"\\ud800\"}"}],'
+            br'"private-extension":{"\ud834\udd1e":["","e\u0301","\\ud800",'
+            br'"\u0000\b\f\n\r\t","' + b'caf\xc3\xa9 \xe9\x9b\xaa' + br'"]},'
+            br'"error":' + (br'{"message":"\ud83d\ude80"}' if outcome == "error" else b'null') + b'}')
+    expected = {
+        "id": "resp_\U0001f680", "status": status,
+        "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "\U0001f680\U0001d11e"}]},
+            {"type": "function_call", "arguments": r'{"unparsed":"\ud800"}'},
+        ],
+        "private-extension": {"\U0001d11e": ["", "e\u0301", r"\ud800", "\x00\b\f\n\r\t", "caf\u00e9 \u96ea"]},
+        "error": {"message": "\U0001f680"} if outcome == "error" else None,
+    }
+    with provider(lambda handler: reply(handler, body)) as (base, requests):
+        client = ResponsesClient(base)
+        if outcome in ("failed", "cancelled", "error"):
+            with pytest.raises(ResponsesProviderError) as caught:
+                client.create(PAYLOAD)
+            assert caught.value.response == expected
+        else:
+            assert client.create(PAYLOAD) == expected
+        assert len(requests) == 1
+
+
+def test_deep_direct_json_fails_through_protocol_boundary_and_releases_socket(capsys, caplog):
+    # The C JSON parser's stack limit can differ from Python's recursion limit.
+    # Stay well inside the byte budget while exceeding either nesting limit.
+    depth = 100_000
+    body = (b'{"id":"r","status":"completed","output":[],"private-extension":' +
+            b'[' * depth + b'"private-value"' + b']' * depth + b'}')
+    disconnected = threading.Event()
+    api_key = "fake-private-credential"
+
+    def respond(handler):
+        reply(handler, body)
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        with pytest.raises(ResponsesProtocolError) as caught:
+            ResponsesClient(base, api_key=api_key).create(PAYLOAD)
+        assert str(caught.value) == "Expected a UTF-8 JSON response"
+        assert disconnected.wait(3), "Excessive nesting must release the HTTP socket"
+        assert len(requests) == 1
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    for private in ("RecursionError", "private-extension", "private-value", api_key):
+        assert private not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
 @pytest.mark.parametrize("change", [{"id": ""}, {"status": "invented"}, {"status": None}, {"output": {}}])
 def test_invalid_response_shape_and_status_are_rejected(change):
     with provider(json_reply({**RESULT, **change})) as (base, requests):

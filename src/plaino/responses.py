@@ -74,6 +74,25 @@ def _unique_members(pairs):
     return value
 
 
+def _validate_direct_strings(value):
+    """Check decoded scalar strings with a depth-sized stack over bounded JSON."""
+    pending = [iter((value,))]
+    while pending:
+        try:
+            member = next(pending[-1])
+        except StopIteration:
+            pending.pop()
+            continue
+        if isinstance(member, str):
+            member.encode("utf-8")
+        elif isinstance(member, dict):
+            for key in member:
+                key.encode("utf-8")
+            pending.append(iter(member.values()))
+        elif isinstance(member, list):
+            pending.append(iter(member))
+
+
 def _validate_object_keys(value, ancestors):
     """Reject lossy JSON key coercion without changing accepted containers."""
     if not isinstance(value, (dict, list, tuple)):
@@ -214,6 +233,7 @@ class ResponsesClient:
         try:
             value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant,
                                parse_float=_finite_float, object_pairs_hook=_unique_members)
+            _validate_direct_strings(value)
         except (ValueError, UnicodeError, RecursionError):
             raise ResponsesProtocolError("Expected a UTF-8 JSON response") from None
         return _response(value)
