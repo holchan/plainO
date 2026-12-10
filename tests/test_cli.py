@@ -1206,3 +1206,196 @@ def test_product_installed_cli_runs_outside_checkout_with_utf8_and_state(
     with TurnStore(state) as store:
         assert len(store.messages("chat")) == 1
     assert KEY.encode() not in state.read_bytes()
+
+
+def saved_state_snapshot(path):
+    """Read schema and all rows directly, outside the TurnStore implementation."""
+    with sqlite3.connect(path) as connection:
+        schema = connection.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
+        rows = {table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in ("sessions", "messages", "turns", "effects", "events", "sqlite_sequence")}
+    return schema, rows
+
+
+@pytest.fixture
+def saved_recovery_state(tmp_path):
+    from plaino.store import TurnStore
+
+    directory = tmp_path / "caf\u00e9 # %25 & +"
+    directory.mkdir()
+    filename = "fake-private-path#%.sqlite" if os.name == "nt" else "fake-private-path?#%.sqlite"
+    path = directory / filename
+    private = "FAKE-PRIVATE-CONVERSATION-REQUEST-TOOL-RESULT-TELEMETRY"
+    with TurnStore(path) as store:
+        for session in ("chat", "notes-\u00e9"):
+            store.create_session(session)
+            store.append_user_message(session, private)
+        for state in ("proposed", "unknown", "observed", "published"):
+            for session in ("chat", "notes-\u00e9"):
+                turn = f"{session}-{state}"
+                store.begin_turn(session, turn, {"model": private, "input": private, "telemetry": private})
+                if state != "proposed":
+                    store.record_attempt(turn, turn + "-effect", {
+                        "call_id": turn + "-call", "name": private, "arguments": {"text": private},
+                    })
+                    if state != "unknown":
+                        store.record_observation(turn, turn + "-effect", {"output": private, "telemetry": private})
+                if state == "published":
+                    store.publish_turn(turn, {"status": "completed", "output": private, "telemetry": private})
+    return path
+
+
+def expected_recovery_status(session):
+    # This is the public CLI contract, independently of recover()'s envelopes.
+    return {"session_id": session, "turns": [
+        {"turn_id": f"{session}-proposed", "status": "proposed", "effects": []},
+        {"turn_id": f"{session}-unknown", "status": "needs_reconciliation", "effects": [
+            {"effect_id": f"{session}-unknown-effect", "call_id": f"{session}-unknown-call", "status": "unknown"},
+        ]},
+        {"turn_id": f"{session}-observed", "status": "proposed", "effects": [
+            {"effect_id": f"{session}-observed-effect", "call_id": f"{session}-observed-call", "status": "observed"},
+        ]},
+        {"turn_id": f"{session}-published", "status": "published", "effects": [
+            {"effect_id": f"{session}-published-effect", "call_id": f"{session}-published-call", "status": "observed"},
+        ]},
+    ]}
+
+
+@pytest.fixture
+def status_process(tmp_path):
+    guards = tmp_path / "status-guards"
+    guards.mkdir()
+    # Enforce that inspection cannot even look up a credential or import the
+    # model runtime. Persistence and CLI code remain the shipped implementation.
+    (guards / "sitecustomize.py").write_text('''
+import os
+import sys
+original_get = os.environ.get
+def guarded_get(key, *args):
+    if key in ("OPENAI_API_KEY", "CHAT_KEY", "STATUS_FORBIDDEN_CREDENTIAL"):
+        raise AssertionError("inspection looked up a credential")
+    return original_get(key, *args)
+os.environ.get = guarded_get
+def guard(event, arguments):
+    if event == "import" and arguments[0] in (
+        "plaino.responses", "plaino.session", "plaino.tools", "plaino.streaming_turn"
+    ):
+        raise AssertionError("inspection loaded model runtime")
+sys.addaudithook(guard)
+''', encoding="utf-8")
+    environment = {name: value for name, value in os.environ.items()
+                   if name not in ("OPENAI_API_KEY", "CHAT_KEY", "STATUS_FORBIDDEN_CREDENTIAL",
+                                   "PYTHONPATH", "PLAINO_TEST_INJECT_BOUNDARIES")}
+    environment["PYTHONPATH"] = os.pathsep.join((str(guards), str(ROOT / "src")))
+
+    def start(*arguments, stdin=subprocess.PIPE):
+        return subprocess.Popen(
+            [sys.executable, "-m", "plaino.cli", *map(str, arguments)],
+            cwd=tmp_path, env=environment, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    return start
+
+
+def collect_status(process):
+    try:
+        # Keep stdin's pipe open and empty: attempting to read would block.
+        process.wait(timeout=10)
+        output, errors = process.communicate(timeout=5)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    return process.returncode, output.decode("utf-8"), errors.decode("utf-8").replace("\r\n", "\n")
+
+
+@pytest.mark.parametrize("session", [None, "notes-\u00e9", "absent"])
+@pytest.mark.parametrize("provider_options", [False, True])
+def test_state_status_exact_projection_is_read_only_and_never_sends(
+    saved_recovery_state, status_process, provider, session, provider_options,
+):
+    path = saved_recovery_state
+    before = saved_state_snapshot(path)
+    before_bytes = path.read_bytes()
+    arguments = ["--state-status", "--state", path]
+    if session is not None:
+        arguments += ["--session-id", session]
+    if provider_options:
+        arguments += ["--model", "unused", "--base-url", provider[0],
+                      "--api-key-env", "STATUS_FORBIDDEN_CREDENTIAL"]
+    code, output, errors = collect_status(status_process(*arguments))
+    assert code == 0, errors
+    expected = ({"session_id": "absent", "turns": []} if session == "absent"
+                else expected_recovery_status(session or "chat"))
+    assert json.loads(output) == expected
+    assert len(output.splitlines()) == 1
+    assert errors == ""
+    assert "FAKE-PRIVATE" not in output
+    assert provider[1] == []
+    assert saved_state_snapshot(path) == before
+    assert path.read_bytes() == before_bytes
+
+
+def test_state_status_does_not_consume_redirected_stdin(saved_recovery_state, status_process, tmp_path):
+    source = tmp_path / "stdin.bin"
+    source.write_bytes(b"FAKE-PRIVATE-UNSENT-PROMPT\n\xff\n")
+    with source.open("rb") as stream:
+        code, output, errors = collect_status(status_process(
+            "--state-status", "--state", saved_recovery_state, stdin=stream,
+        ))
+        assert stream.tell() == 0
+    assert code == 0, errors
+    assert json.loads(output) == expected_recovery_status("chat")
+
+
+@pytest.mark.parametrize("arguments", [
+    [], ["--state", ""], ["--state", "unused", "--session-id", " "],
+    ["--state", "unused", "FAKE-PRIVATE-PROMPT"],
+    ["--state", "unused", ""], ["--state", "unused", "--stream"],
+])
+def test_state_status_rejects_missing_state_and_conflicting_intent_before_io(status_process, tmp_path, arguments):
+    code, output, errors = collect_status(status_process("--state-status", *arguments))
+    assert code == 2
+    assert output == ""
+    assert errors.startswith("plaino: --state-status")
+    assert "FAKE-PRIVATE" not in errors
+    assert not (tmp_path / "unused").exists()
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "empty", "incompatible", "not-sqlite", "bad-json"])
+def test_state_status_failures_are_payload_free_and_do_not_change_files(status_process, tmp_path, kind):
+    path = tmp_path / "FAKE-PRIVATE-PATH.sqlite"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "not-sqlite":
+        path.write_bytes(b"FAKE-PRIVATE-INVALID-DATABASE")
+    elif kind in ("empty", "incompatible"):
+        with sqlite3.connect(path) as connection:
+            if kind == "incompatible":
+                connection.execute("CREATE TABLE private_data (payload TEXT)")
+                connection.execute("INSERT INTO private_data VALUES ('FAKE-PRIVATE-DATA')")
+    elif kind == "bad-json":
+        from plaino.store import TurnStore
+        with TurnStore(path) as store:
+            store.create_session("chat")
+            store.begin_turn("chat", "turn", {})
+        with sqlite3.connect(path) as connection:
+            connection.execute("UPDATE turns SET request_json = 'FAKE-PRIVATE-BAD-JSON'")
+    before = path.read_bytes() if path.is_file() else None
+    code, output, errors = collect_status(status_process("--state-status", "--state", path))
+    assert code == 1
+    assert output == ""
+    assert errors == "plaino: could not inspect saved state; check the file, schema and read permissions.\n"
+    if before is not None:
+        assert path.read_bytes() == before
+    elif kind == "missing":
+        assert not path.exists()
+    else:
+        assert list(path.iterdir()) == []
+
+
+@pytest.mark.parametrize("arguments", [[], ["--model", "unused"], ["--base-url", "http://127.0.0.1:1/v1"]])
+def test_chat_still_requires_explicit_model_and_base_url(status_process, arguments):
+    code, output, errors = collect_status(status_process(*arguments))
+    assert code == 2
+    assert output == ""
+    assert "error:" in errors

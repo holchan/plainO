@@ -49,9 +49,24 @@ class TurnStore:
     is reported by :meth:`recover`; this class never retries an external effect.
     """
 
-    def __init__(self, path: str | Path):
-        self._connection = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+    def __init__(self, path: str | Path, *, read_only: bool = False):
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool")
+        self._read_only = read_only
+        # as_uri escapes literal %, #, ? and Unicode in caller-owned paths;
+        # mode=ro never creates a missing file (including on Windows).
+        database = Path(path).resolve().as_uri() + "?mode=ro" if read_only else str(path)
+        self._connection = sqlite3.connect(
+            database, uri=read_only, timeout=5.0, isolation_level=None,
+        )
         self._connection.row_factory = sqlite3.Row
+        if read_only:
+            try:
+                self._validate_schema()
+            except BaseException:
+                self._connection.close()
+                raise
+            return
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.executescript(
@@ -91,8 +106,36 @@ class TurnStore:
             """
         )
 
+    def _validate_schema(self) -> None:
+        """Check the columns needed by the public reads without schema writes."""
+        required = {
+            "sessions": {"session_id": "TEXT"},
+            "messages": {"message_id": "INTEGER", "session_id": "TEXT", "role": "TEXT", "content": "TEXT"},
+            "turns": {"turn_id": "TEXT", "session_id": "TEXT", "request_json": "TEXT", "response_json": "TEXT"},
+            "effects": {"effect_id": "TEXT", "turn_id": "TEXT", "call_id": "TEXT",
+                        "tool_call_json": "TEXT", "result_json": "TEXT"},
+            "events": {"event_id": "INTEGER", "session_id": "TEXT", "turn_id": "TEXT",
+                       "effect_id": "TEXT", "kind": "TEXT", "payload_json": "TEXT"},
+        }
+        tables = {row[0] for row in self._connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table'"
+        )}
+        for table, columns in required.items():
+            if table not in tables:
+                raise sqlite3.DatabaseError("incompatible TurnStore schema")
+            actual = {row["name"]: row["type"].upper() for row in self._connection.execute(
+                f"PRAGMA table_info({table})"
+            )}
+            if any(actual.get(name) != kind for name, kind in columns.items()):
+                raise sqlite3.DatabaseError("incompatible TurnStore schema")
+            # Recovery orders turns/effects by rowid. WITHOUT ROWID stores are
+            # incompatible even when their declared columns have the same names.
+            self._connection.execute(f"SELECT rowid FROM {table} LIMIT 0")
+
     def _write(self):
         """Start a serializing writer transaction; always pair with commit/rollback."""
+        if self._read_only:
+            raise PermissionError("TurnStore is read-only")
         self._connection.execute("BEGIN IMMEDIATE")
 
     def create_session(self, session_id: str) -> None:
