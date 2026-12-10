@@ -94,6 +94,18 @@ item indices. Missing IDs are never invented. A supplied top-level `response_id`
 `response.id` must match the adapter. Events without response identity use the
 explicit adapter identity; this does not authenticate their source.
 
+Item IDs and output indices have a one-to-one correlation: an established item
+cannot move to another index, and another item cannot claim its index. Repeated
+evidence for the same ID/index pair is valid. The first accepted terminal
+snapshot validates every output item against both earlier evidence and the
+other items in that snapshot, including items without assistant content.
+Duplicate IDs within its output list are rejected even when their contents
+match. Snapshot correlations are committed only after the whole event validates.
+An identity conflict raises `ValueError` before returning any source or derived
+occurrence; it consumes no occurrence number, character budget, identity or
+terminal status. Previously returned output stays valid. Late and duplicate
+terminals still follow the first-terminal policy below and derive no snapshots.
+
 Terminal event type and `response.status` must agree. `failed` normalizes to
 `error`; `cancelled` normalizes to `incomplete`, while the original status stays
 in raw evidence. A completed response requires `response.output` as a list.
@@ -175,8 +187,17 @@ Hand-authored protocol-shaped dictionaries test exact Unicode/deltas, source
 paths and identities, proposal/reasoning exclusion, incomplete/error handling,
 late and duplicate terminals, terminal call-ID carry-forward and conflict
 rejection, invalid identities, atomic rejection, resource
-limits and iterator failure against the real formatter. An offline wheel build
-and temporary target installation exercise adapter imports and formatting with
+limits and iterator failure against the real formatter. Identity regressions also
+cover output-index collisions, duplicate terminal IDs, and rejection after
+staging a new correlation, followed by valid evidence using the same remaining
+budgets. Run the adapter and SSE composition regressions together with:
+
+```powershell
+python -m pytest tests/test_event_output.py tests/test_streaming_turn.py -q -o pythonpath=src
+```
+
+An offline wheel build and temporary target installation exercise adapter
+imports and formatting with
 isolated Python outside the checkout. These establish local dictionary and
 installed-package behavior, not live provider/SSE conformance or external tool
 execution. No provider SDK, browser renderer or network connection is needed.

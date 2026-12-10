@@ -38,6 +38,16 @@ dispatching them. Output text is a preview until the provider's completed
 terminal snapshot marks assistant content complete; deltas are not accumulated
 into a synthetic answer.
 
+Conflicting output-item identities are malformed events: an item cannot move
+between output indices, another item cannot reuse its index, and an accepted
+terminal snapshot cannot contain duplicate item IDs or contradict earlier
+correlations. The whole conflicting event is rejected before admission. The
+result has `status="failed"`, `error="malformed_event"` and
+`terminal_status=None`, retaining only earlier admitted raw evidence, output and
+provider telemetry. Earlier previews remain incomplete. The provider stream is
+closed exactly once; repeated `run()` or `close()` returns that failed result
+without another request. A later valid terminal cannot rescue the rejected turn.
+
 An explicit `response_id` must match provider evidence. Otherwise the first
 accepted event carrying an identity binds the turn. Earlier identity-free
 outputs are rebound to that ID without changing their source locators or
@@ -94,8 +104,11 @@ python -m pytest tests/test_package.py -q -o pythonpath=src
 ```
 
 Composition fixtures exercise the real client, SSE parser, event adapter and
-telemetry with byte splits through UTF-8 characters and frame delimiters. Real
-loopback HTTP tests observe request cardinality and peer socket release on
+telemetry with byte splits through UTF-8 characters and frame delimiters.
+SSE identity-conflict fixtures verify earlier-evidence retention, absent terminal
+completion and usage, one stream release, and one request after repeated access
+to the failed result. Real loopback HTTP tests observe request cardinality and
+peer socket release on
 completion, parser/provider failure, cancellation and budget rejection. A wheel
 is installed into a temporary target and exercised outside the checkout with
 site packages disabled. These are offline provider simulations, not live
