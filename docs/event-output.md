@@ -96,15 +96,29 @@ explicit adapter identity; this does not authenticate their source.
 
 Item IDs and output indices have a one-to-one correlation: an established item
 cannot move to another index, and another item cannot claim its index. Repeated
-evidence for the same ID/index pair is valid. The first accepted terminal
-snapshot validates every output item against both earlier evidence and the
-other items in that snapshot, including items without assistant content.
+evidence for the same ID/index pair is valid. Each supplied call ID is also bound
+to one item ID within the adapter; another item cannot claim that call ID, and
+an item cannot change its established call ID. Repeated evidence for the same
+item/call pair is valid. These checks apply to top-level identities, nested
+added/done items, and every item in the first accepted terminal snapshot,
+including function and custom tool calls. An event without an item ID may retain
+a supplied call ID as evidence, but neither invents an item nor reserves call
+ownership. Separate adapters may use the same call ID.
+
+The first accepted terminal snapshot validates every output item against both
+earlier evidence and the other items in that snapshot, including items without
+assistant content.
 Duplicate IDs within its output list are rejected even when their contents
-match. Snapshot correlations are committed only after the whole event validates.
+match. Distinct items sharing a call ID reject the entire snapshot even when
+their output positions are otherwise valid. Item, index and call ownership
+correlations are staged together and committed only after the whole event
+validates.
 An identity conflict raises `ValueError` before returning any source or derived
-occurrence; it consumes no occurrence number, character budget, identity or
-terminal status. Previously returned output stays valid. Late and duplicate
-terminals still follow the first-terminal policy below and derive no snapshots.
+occurrence; it consumes no occurrence number, character budget, item identity,
+output index, call ownership or terminal status. Valid subsequent events may
+reuse the rejected event's staged identities and exact remaining budget.
+Previously returned output stays valid. Late and duplicate terminals still
+follow the first-terminal policy below and derive no snapshots.
 
 Terminal event type and `response.status` must agree. `failed` normalizes to
 `error`; `cancelled` normalizes to `incomplete`, while the original status stays
@@ -131,6 +145,12 @@ terminal dictionaries (ignoring `sequence_number` and object-key order) are
 cannot change governing status. Thus a late completion after an error cannot
 upgrade partial output, and a repeated completion cannot repeat the final answer.
 Callers can inspect late errors without treating them as a state transition.
+Validated late source occurrences still establish item/index/call correlations
+from top-level identities or nested added/done items. A call ID first observed
+after termination therefore stays owned by that item, and later omission carries
+it forward without changing raw evidence. Rejected late occurrences commit no
+correlations or budgets. Output arrays in late or duplicate terminals are not
+revalidated or used to establish correlations; they remain raw evidence only.
 
 ## Evidence and limits
 
@@ -188,9 +208,18 @@ paths and identities, proposal/reasoning exclusion, incomplete/error handling,
 late and duplicate terminals, terminal call-ID carry-forward and conflict
 rejection, invalid identities, atomic rejection, resource
 limits and iterator failure against the real formatter. Identity regressions also
-cover output-index collisions, duplicate terminal IDs, and rejection after
-staging a new correlation, followed by valid evidence using the same remaining
-budgets. Run the adapter and SSE composition regressions together with:
+cover output-index collisions, duplicate terminal IDs, call-ID ownership
+conflicts, and rejection after staging a new correlation, followed by valid
+evidence using the same remaining budgets. Late-evidence regressions cover call
+ownership first learned after termination, conflicting claims, omitted call IDs,
+unchanged terminal publication and atomic rejection with exact remaining budgets.
+A closeable fixture stream through
+the real `StreamingTurn` verifies
+that a call ownership conflict fails local composition, retains only earlier
+admitted evidence, publishes no completion and closes the one constructed
+stream exactly once. Diagnostics omit provider content and call/argument values;
+no retry, handler dispatch or effect settlement occurs.
+Run the adapter and SSE composition regressions together with:
 
 ```powershell
 python -m pytest tests/test_event_output.py tests/test_streaming_turn.py -q -o pythonpath=src

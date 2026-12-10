@@ -12,6 +12,7 @@ from plaino.event_output import (
     EventOutputLimits, ResponsesEventAdapter, adapt_response_events,
 )
 from plaino.formatting import SourceRef, format_events
+from plaino.streaming_turn import StreamingTurn
 
 
 def terminal(status="completed", text="Store café ☕ and e\u0301."):
@@ -408,6 +409,320 @@ def test_supplied_conflicting_terminal_call_id_is_rejected_atomically():
     assert recovered[0].event.reference.source == "events/1"
     assert recovered[-1].call_id == "call_9"
     assert adapter.response_status == "completed"
+
+
+@pytest.mark.parametrize("shape", [
+    "metadata", "function_arguments", "custom_input", "function_added",
+    "function_done", "custom_added", "custom_done",
+])
+def test_call_id_cannot_be_claimed_by_another_event_item(shape):
+    first = {"type": "response.future", "item_id": "owner", "output_index": 0,
+             "call_id": "private-call-marker"}
+
+    def fixture(call_id):
+        if shape.endswith(("_added", "_done")):
+            family, phase = shape.split("_")
+            return {"type": f"response.output_item.{phase}", "output_index": 1,
+                    "item": {"id": "other", "call_id": call_id,
+                             "type": f"{family}_tool_call" if family == "custom"
+                             else "function_call", "arguments": "private-arguments-marker"}}
+        event_type = {
+            "metadata": "response.future",
+            "function_arguments": "response.function_call_arguments.delta",
+            "custom_input": "response.custom_tool_call_input.delta",
+        }[shape]
+        return {"type": event_type, "item_id": "other", "output_index": 1,
+                "call_id": call_id, "delta": "private-arguments-marker"}
+
+    repaired = fixture("call_other")
+    omitted = {"type": "response.future", "item_id": "other"}
+    valid = [first, repaired, repaired, omitted]
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=4, max_total_chars=budget,
+    ))
+    earlier = adapter.feed(first)
+    with pytest.raises(ValueError, match="call identity claimed") as failure:
+        adapter.feed(fixture("private-call-marker"))
+    assert "private-call-marker" not in str(failure.value)
+    assert "private-arguments-marker" not in str(failure.value)
+    outputs = earlier + adapter.feed(repaired) + adapter.feed(repaired) + adapter.feed(omitted)
+    assert [o.event.reference.source for o in outputs] == [
+        "events/0", "events/1", "events/2", "events/3",
+    ]
+    assert [(o.item_id, o.call_id, o.output_index) for o in outputs] == [
+        ("owner", "private-call-marker", 0), ("other", "call_other", 1),
+        ("other", "call_other", 1), ("other", "call_other", 1),
+    ]
+    assert [json.loads(o.event.raw) for o in outputs] == valid
+    assert adapter.response_status == "in_progress"
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "cancelled"])
+@pytest.mark.parametrize("conflict_source", ["earlier_event", "snapshot", "top_level"])
+def test_terminal_call_ownership_conflict_rolls_back_all_staged_correlations(status, conflict_source):
+    first = {"type": "response.future", "item_id": "owner", "output_index": 3,
+             "call_id": "call_owner"}
+    bad = {"type": f"response.{status}", "response": {
+        "id": "resp_1", "status": status, "output": [
+            {"id": "new_a", "type": "function_call", "call_id": "call_a"},
+            {"id": "new_b", "type": "custom_tool_call", "call_id": "call_b"},
+        ],
+    }}
+    if conflict_source == "top_level":
+        bad.update(item_id="intruder", output_index=2, call_id="call_b")
+    else:
+        bad["response"]["output"].append({
+            "id": "intruder", "type": "reasoning",
+            "call_id": "call_owner" if conflict_source == "earlier_event" else "call_b",
+        })
+    # Reuse the rejected batch's IDs at swapped indices and with swapped calls.
+    # A partial commit of any correlation would make these valid events fail.
+    reuse_a = {"type": "response.future", "item_id": "new_a", "output_index": 1,
+               "call_id": "call_b"}
+    reuse_b = {"type": "response.future", "item_id": "new_b", "output_index": 0,
+               "call_id": "call_a"}
+    repaired = terminal(status, "Validated answer")
+    repaired["response"]["output"] = [
+        {"id": "new_b", "type": "custom_tool_call", "status": "completed"},
+        {"id": "new_a", "type": "function_call", "status": "completed"},
+        {"id": "intruder", "type": "reasoning", "call_id": "call_fixed"},
+        {"id": "owner", "type": "function_call"},
+        repaired["response"]["output"][0],
+    ]
+    valid = [first, reuse_a, reuse_b, repaired]
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=4, max_total_chars=budget,
+    ))
+    earlier = adapter.feed(first)
+    with pytest.raises(ValueError, match="call identity claimed"):
+        adapter.feed(bad)
+    assert adapter.response_status == "in_progress"
+    outputs = earlier + adapter.feed(reuse_a) + adapter.feed(reuse_b) + adapter.feed(repaired)
+    assert [o.event.reference.source for o in outputs] == [
+        "events/0", "events/1", "events/2", "events/3",
+        "events/3/response/output/0", "events/3/response/output/1",
+        "events/3/response/output/2", "events/3/response/output/3",
+        "events/3/response/output/4", "events/3/response/output/4/content/0",
+    ]
+    assert [(o.item_id, o.call_id, o.output_index) for o in outputs] == [
+        ("owner", "call_owner", 3), ("new_a", "call_b", 1), ("new_b", "call_a", 0),
+        (None, None, None), ("new_b", "call_a", 0), ("new_a", "call_b", 1),
+        ("intruder", "call_fixed", 2), ("owner", "call_owner", 3),
+        ("msg_1", None, 4), ("msg_1", None, 4),
+    ]
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == valid
+    assert adapter.response_status == {"failed": "error", "cancelled": "incomplete"}.get(status, status)
+    assert sum(o.event.complete for o in outputs) == (1 if status == "completed" else 0)
+    assert readable(outputs).text == ("Assistant:\nValidated answer" if status == "completed" else "")
+
+
+def test_unidentified_call_evidence_does_not_claim_items_and_adapters_are_independent():
+    anonymous = {"type": "response.future", "call_id": "call_shared", "output_index": 0}
+    adapter = ResponsesEventAdapter("resp_1")
+    first = adapter.feed(anonymous)[0]
+    assert (first.item_id, first.call_id, first.output_index) == (None, "call_shared", 0)
+    claimed = adapter.feed({**anonymous, "item_id": "real_item", "output_index": 1})[0]
+    uncorrelated = adapter.feed({"type": "response.future", "call_id": "call_shared"})[0]
+    assert (uncorrelated.item_id, uncorrelated.output_index) == (None, None)
+    assert json.loads(uncorrelated.event.raw) == {"type": "response.future", "call_id": "call_shared"}
+    independent = ResponsesEventAdapter("resp_2").feed({**anonymous, "item_id": "other_item"})[0]
+    assert (claimed.item_id, claimed.call_id, claimed.output_index) == ("real_item", "call_shared", 1)
+    assert (independent.item_id, independent.call_id, independent.output_index) == (
+        "other_item", "call_shared", 0,
+    )
+
+
+@pytest.mark.parametrize("known_items", [False, True])
+@pytest.mark.parametrize("shape", [
+    "metadata", "function_arguments", "custom_input", "function_added",
+    "function_done", "custom_added", "custom_done",
+])
+def test_call_ownership_first_observed_after_terminal_is_retained(shape, known_items):
+    finished = terminal(text="Original answer")
+    if known_items:
+        finished["response"]["output"].extend([
+            {"id": "function", "type": "function_call"},
+            {"id": "custom", "type": "custom_tool_call"},
+        ])
+
+    def fixture(item_id, output_index):
+        if shape.endswith(("_added", "_done")):
+            family, phase = shape.split("_")
+            return {"type": f"response.output_item.{phase}", "output_index": output_index,
+                    "item": {"id": item_id, "call_id": "private-late-call",
+                             "type": "function_call" if family == "function" else "custom_tool_call"}}
+        event_type = {
+            "metadata": "response.future",
+            "function_arguments": "response.function_call_arguments.delta",
+            "custom_input": "response.custom_tool_call_input.delta",
+        }[shape]
+        return {"type": event_type, "item_id": item_id, "output_index": output_index,
+                "call_id": "private-late-call", "delta": "private-late-arguments"}
+
+    observed = fixture("function", 1)
+    omitted = {"type": "response.future", "item_id": "function"}
+    repaired = {"type": "response.future", "item_id": "custom", "output_index": 2,
+                "call_id": "call_custom"}
+    valid = [finished, observed, observed, omitted, repaired, finished]
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=6, max_total_chars=budget,
+    ))
+    outputs = adapter.feed(finished) + adapter.feed(observed)
+    with pytest.raises(ValueError, match="call identity claimed") as failure:
+        adapter.feed(fixture("custom", 2))
+    assert "private-late-call" not in str(failure.value)
+    assert "private-late-arguments" not in str(failure.value)
+    later = (adapter.feed(observed) + adapter.feed(omitted)
+             + adapter.feed(repaired) + adapter.feed(deepcopy(finished)))
+    assert [(o.event.reference.source, o.item_id, o.call_id, o.output_index, o.disposition)
+            for o in later] == [
+        ("events/2", "function", "private-late-call", 1, "late"),
+        ("events/3", "function", "private-late-call", 1, "late"),
+        ("events/4", "custom", "call_custom", 2, "late"),
+        ("events/5", None, None, None, "duplicate"),
+    ]
+    assert [json.loads(o.event.raw) for o in outputs + later if o.event.raw is not None] == valid
+    assert all(o.response_status == "completed" for o in outputs + later)
+    assert adapter.response_status == "completed"
+    assert sum(o.event.complete for o in outputs + later) == 1
+    assert readable(outputs + later).text == "Assistant:\nOriginal answer"
+
+
+def test_invalid_late_event_does_not_reserve_new_correlations_or_budget():
+    finished = terminal(text="Original answer")
+    bad = {"type": "response.function_call_arguments.delta", "item_id": "new_a",
+           "output_index": 1, "call_id": "call_a", "delta": None}
+    reuse_a = {"type": "response.future", "item_id": "new_a",
+               "output_index": 2, "call_id": "call_b"}
+    reuse_b = {"type": "response.future", "item_id": "new_b",
+               "output_index": 1, "call_id": "call_a"}
+    omitted = {"type": "response.future", "item_id": "new_a"}
+    valid = [finished, reuse_a, reuse_b, omitted]
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=4, max_total_chars=budget,
+    ))
+    outputs = adapter.feed(finished)
+    with pytest.raises(TypeError, match="requires a string payload"):
+        adapter.feed(bad)
+    later = adapter.feed(reuse_a) + adapter.feed(reuse_b) + adapter.feed(omitted)
+    assert [(o.event.reference.source, o.item_id, o.call_id, o.output_index)
+            for o in later] == [
+        ("events/1", "new_a", "call_b", 2),
+        ("events/2", "new_b", "call_a", 1),
+        ("events/3", "new_a", "call_b", 2),
+    ]
+    assert [json.loads(o.event.raw) for o in outputs + later if o.event.raw is not None] == valid
+    assert all(o.disposition == "late" and not o.event.complete for o in later)
+    assert adapter.response_status == "completed"
+    assert readable(outputs + later).text == "Assistant:\nOriginal answer"
+
+
+def test_snapshot_call_ownership_preserves_first_terminal_and_late_evidence_policies():
+    adapter = ResponsesEventAdapter("resp_1")
+    finished = terminal()
+    finished["response"]["output"].append({
+        "id": "tool", "type": "function_call", "call_id": "call_tool", "status": "completed",
+    })
+    outputs = adapter.feed(finished)
+    # Repeated/omitted identities stay correlated even after termination.
+    outputs += adapter.feed({"type": "response.future", "item_id": "tool", "call_id": "call_tool"})
+    late = adapter.feed({"type": "response.future", "item_id": "tool"})
+    assert (late[0].item_id, late[0].call_id, late[0].output_index) == ("tool", "call_tool", 1)
+    assert json.loads(late[0].event.raw) == {"type": "response.future", "item_id": "tool"}
+    with pytest.raises(ValueError, match="call identity claimed"):
+        adapter.feed({"type": "response.future", "item_id": "intruder", "call_id": "call_tool"})
+    duplicate = adapter.feed(deepcopy(finished))
+    conflicting = deepcopy(finished)
+    conflicting["response"]["output"].append({
+        "id": "intruder", "type": "custom_tool_call", "call_id": "call_tool",
+    })
+    late_terminal = adapter.feed(conflicting)
+    assert [(o.event.reference.source, o.disposition) for o in duplicate + late_terminal] == [
+        ("events/3", "duplicate"), ("events/4", "late"),
+    ]
+    assert adapter.response_status == "completed"
+    assert sum(o.event.complete for o in outputs + late + duplicate + late_terminal) == 1
+
+
+@pytest.mark.parametrize("conflict_shape", ["arguments", "nested_item", "terminal"])
+def test_streaming_turn_closes_on_call_ownership_conflict_without_admitting_it(conflict_shape):
+    class FixtureStream:
+        def __init__(self, events):
+            self.events = iter(events)
+            self.read_count = 0
+            self.close_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.read_count += 1
+            return next(self.events)
+
+        def close(self):
+            self.close_count += 1
+
+    class FixtureClient:
+        def __init__(self, stream):
+            self.fixture_stream = stream
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return self.fixture_stream
+
+    earlier = [delta("Admitted preview"), {
+        "type": "response.function_call_arguments.delta", "item_id": "owner",
+        "output_index": 1, "call_id": "private-call-marker", "delta": "{}",
+    }]
+    if conflict_shape == "arguments":
+        bad = {"type": "response.custom_tool_call_input.delta", "item_id": "intruder",
+               "output_index": 2, "call_id": "private-call-marker",
+               "delta": "private-arguments-marker"}
+    elif conflict_shape == "nested_item":
+        bad = {"type": "response.output_item.done", "output_index": 2, "item": {
+            "id": "intruder", "type": "custom_tool_call", "call_id": "private-call-marker",
+            "input": "private-arguments-marker",
+        }}
+    else:
+        bad = terminal(text="private-provider-content")
+        bad["response"]["output"].extend([
+            {"id": "owner", "type": "function_call", "call_id": "private-call-marker"},
+            {"id": "intruder", "type": "custom_tool_call", "call_id": "private-call-marker",
+             "input": "private-arguments-marker"},
+        ])
+    stream = FixtureStream(earlier + [bad, terminal(text="Never admitted")])
+    client = FixtureClient(stream)
+    payload = {"model": "fixture-model", "input": "Explain labels"}
+    turn = StreamingTurn(client, payload, response_id="resp_1")
+    result = turn.run()
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "malformed_event"
+    assert result.cleanup_error is None
+    assert result.terminal_status is None
+    assert result.raw_evidence == tuple(earlier)
+    assert [o.event.reference.source for o in result.output_events] == ["events/0", "events/1"]
+    assert [json.loads(o.event.raw) for o in result.output_events] == earlier
+    assert [(o.item_id, o.call_id, o.output_index) for o in result.output_events] == [
+        ("msg_1", None, 0), ("owner", "private-call-marker", 1),
+    ]
+    assert [o.event.text for o in result.output_events] == ["Admitted preview", "{}"]
+    assert not any(o.event.complete for o in result.output_events)
+    assert result.telemetry["event_count"] == 2
+    diagnostics = json.dumps({"error": result.error, "cleanup_error": result.cleanup_error,
+                              "telemetry": result.telemetry})
+    assert all(marker not in diagnostics for marker in [
+        "private-call-marker", "private-arguments-marker", "private-provider-content",
+        "Admitted preview",
+    ])
+    assert turn.run() is turn.close() is result
+    assert client.payloads == [payload]
+    assert stream.read_count == 3
+    assert stream.close_count == 1
 
 
 @pytest.mark.parametrize("limits,fixture", [

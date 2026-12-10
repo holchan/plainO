@@ -147,6 +147,7 @@ class ResponsesEventAdapter:
         self._terminal_evidence: str | None = None
         self._items: dict[str, tuple[str | None, int | None]] = {}
         self._output_items: dict[int, str] = {}
+        self._call_items: dict[str, str] = {}
 
     @property
     def response_status(self) -> str:
@@ -199,10 +200,16 @@ class ResponsesEventAdapter:
             if owner is not None and owner != item_id:
                 raise ValueError("output index claimed by another item")
         # Stage correlations for this whole occurrence, including snapshot items.
-        # A later validation failure must not reserve an ID or output position.
+        # A later validation failure must not reserve an ID, output position or call.
         pending_items: dict[str, tuple[str | None, int | None]] = {}
         pending_output_items: dict[int, str] = {}
+        pending_call_items: dict[str, str] = {}
         if item_id is not None:
+            if call_id is not None:
+                owner = self._call_items.get(call_id)
+                if owner is not None and owner != item_id:
+                    raise ValueError("call identity claimed by another item")
+                pending_call_items[call_id] = item_id
             pending_items[item_id] = (call_id, output_index)
             if output_index is not None:
                 pending_output_items[output_index] = item_id
@@ -289,6 +296,13 @@ class ResponsesEventAdapter:
                 ):
                     raise ValueError("terminal item identity does not match stream")
                 message_call = message_call if message_call is not None else previous_call
+                if message_call is not None:
+                    call_owner = pending_call_items.get(
+                        message_call, self._call_items.get(message_call),
+                    )
+                    if call_owner is not None and call_owner != message_id:
+                        raise ValueError("call identity claimed by another item")
+                    pending_call_items[message_call] = message_id
                 pending_items[message_id] = (message_call, oi)
                 pending_output_items[oi] = message_id
                 message_status = _status(message.get("status"))
@@ -318,12 +332,14 @@ class ResponsesEventAdapter:
                         call_id=None, output_index=oi, content_index=ci, status=message_status,
                     ))
 
-        # Commit only after every emitted snapshot has passed validation.
+        # Commit observed correlations even for late source occurrences, without
+        # changing the first terminal or deriving another completed snapshot.
+        # No state changes until the whole occurrence has passed validation.
         self._count += 1
         self._chars += len(raw)
-        if disposition == "accepted":
-            self._items.update(pending_items)
-            self._output_items.update(pending_output_items)
+        self._items.update(pending_items)
+        self._output_items.update(pending_output_items)
+        self._call_items.update(pending_call_items)
         if terminal and self._terminal is None:
             self._terminal = event_type
             self._terminal_evidence = terminal_evidence
