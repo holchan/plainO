@@ -35,6 +35,98 @@ def claim(store, **changes):
     return store.claim("grant-1", CALL, **values)
 
 
+@pytest.mark.parametrize("path_type", [str, Path])
+@pytest.mark.parametrize("alternate_exists", [False, True])
+def test_relative_path_keeps_authority_after_cwd_change(
+    tmp_path, monkeypatch, path_type, alternate_exists,
+):
+    original_dir = tmp_path / "original"
+    alternate_dir = tmp_path / "alternate"
+    original_dir.mkdir()
+    alternate_dir.mkdir()
+    original_path = original_dir / "authority.sqlite"
+    alternate_path = alternate_dir / "authority.sqlite"
+    if alternate_exists:
+        alternate = GrantStore(alternate_path)
+        alternate.create(grant(user_event_id="alternate-user", one_use=False))
+        claim(alternate, now=105)
+        with sqlite3.connect(alternate_path) as db:
+            alternate_before = list(db.iterdump())
+
+    monkeypatch.chdir(original_dir)
+    store = GrantStore(path_type("authority.sqlite"))
+    original = grant()
+    saved = store.create(original)
+    monkeypatch.chdir(alternate_dir)
+
+    assert store.get("grant-1") == saved
+    assert store.get_receipt("attempt-1", "call-1") is None
+    created = store.create(grant(grant_id="grant-2", user_event_id="user-13"))
+    assert created.revision == 1
+    admitted = claim(store)
+    assert (admitted.allowed, admitted.reason, admitted.revision) == (True, "granted", 2)
+    receipt = admitted.receipt
+    assert receipt.grant == replace(original, consumed_at=110)
+    assert (receipt.revision, receipt.claimed_at) == (2, 110)
+    assert store.get_receipt("attempt-1", "call-1") == receipt
+    assert store.get("grant-1").revision == 2
+    assert claim(store, expected_revision=2).reason == "already_used"
+    revoked = store.revoke("grant-1", expected_revision=2, source="user",
+                           user_event_id="rev-1", now=120)
+    assert revoked.revision == 3
+    assert revoked.grant == replace(original, consumed_at=110, revoked_at=120)
+    assert revoked.revocation_user_event_id == "rev-1"
+    assert store.get_receipt("attempt-1", "call-1") == receipt
+
+    assert store.db_path == str(original_path)
+    reopened = GrantStore(store.db_path)
+    assert reopened.get("grant-1") == revoked
+    assert reopened.get("grant-2") == created
+    assert reopened.get_receipt("attempt-1", "call-1") == receipt
+    repeated = claim(reopened, expected_revision=3, now=121)
+    assert (repeated.allowed, repeated.reason, repeated.revision) == (False, "revoked", 3)
+    assert reopened.get("grant-1") == revoked
+    with sqlite3.connect(original_path) as db:
+        assert db.execute(
+            "SELECT grant_id, revision, revocation_user_event_id FROM plaino_grants ORDER BY grant_id"
+        ).fetchall() == [("grant-1", 3, "rev-1"), ("grant-2", 1, None)]
+        payload = json.loads(db.execute(
+            "SELECT payload FROM plaino_grants WHERE grant_id = 'grant-1'"
+        ).fetchone()[0])
+        assert (payload["user_event_id"], payload["consumed_at"], payload["revoked_at"]) == (
+            "user-12", 110, 120,
+        )
+        rows = db.execute(
+            "SELECT attempt_id, call_id, grant_id, revision, claimed_at, payload "
+            "FROM plaino_grant_receipts"
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0][:5] == ("attempt-1", "call-1", "grant-1", 2, 110)
+        receipt_payload = json.loads(rows[0][5])
+        assert receipt_payload == {**payload, "revoked_at": None}
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            db.execute("UPDATE plaino_grant_receipts SET claimed_at = 121")
+    if alternate_exists:
+        with sqlite3.connect(alternate_path) as db:
+            assert list(db.iterdump()) == alternate_before
+    else:
+        assert not alternate_path.exists()
+
+
+@pytest.mark.parametrize("path", ["", ":memory:"])
+def test_nonpersistent_paths_fail_before_path_pinning(path):
+    with pytest.raises(ValueError, match="persistent"):
+        GrantStore(path)
+
+
+@pytest.mark.parametrize("path", ["missing/authority.sqlite", "."])
+def test_invalid_file_paths_fail_without_fallback(tmp_path, monkeypatch, path):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(sqlite3.OperationalError):
+        GrantStore(path)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_claim_commits_exact_real_permission_transition_and_immutable_receipt(store):
     original = grant()
     assert store.create(original).revision == 1

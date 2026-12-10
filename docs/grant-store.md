@@ -39,8 +39,17 @@ with TemporaryDirectory() as directory:
 
 Supply a real file path in an existing directory. A missing parent, unavailable
 database or SQLite failure raises an exception; no memory fallback is installed.
-`:memory:` is rejected. Each operation opens and closes a connection, so instances
-can be shared across threads and separate processes can use the same path.
+Empty paths and `:memory:` are rejected before path conversion. At construction,
+the supplied path is converted to an absolute path, available as `store.db_path`.
+A relative path such as `permissions.sqlite` is pinned against the current working
+directory at that time. Every later operation uses that pinned path even if the
+working directory changes; reopening with `GrantStore(store.db_path)` selects the
+same location. No database is discovered or created in the new working directory.
+Pinning protects against working-directory changes only; it does not protect
+against replacement of the file or changes to symlinks or their targets.
+
+Each operation opens and closes a connection, so instances can be shared across
+threads and separate processes can use the same path.
 SQLite serializes writers with a five-second busy timeout. No tool or network
 operation runs inside a transaction. The database must reside on storage with
 working SQLite locking and durability; distributed admission is not provided.
@@ -122,8 +131,13 @@ APIs is provided. Test shared-path behavior against the actual TurnStore when
 composing them; an unrelated-table test establishes namespace isolation only.
 
 With project source on `PYTHONPATH`, run
-`python -m pytest tests/test_grant_store.py -q`. Tests exercise real SQLite
-transactions, concurrent connections, CAS/revocation races, a failed receipt insert,
+`python -m pytest tests/test_grant_store.py tests/test_tool_permissions.py -q`.
+Tests exercise real SQLite transactions, concurrent connections, CAS/revocation
+races, a failed receipt insert,
 immutable evidence, and child-process termination/restart before and after a
-deterministic external boundary. They use the real permission API. These tests do
-not establish live tool/provider behavior or a combined TurnStore integration.
+deterministic external boundary. Relative-path tests change the working directory,
+verify admission/revocation and reopened evidence at the original location, and
+independently read SQLite state to check an alternate database stays unchanged
+and no alternate file is created when absent. They use the real permission API.
+These tests do not establish live tool/provider behavior or a combined TurnStore
+integration.

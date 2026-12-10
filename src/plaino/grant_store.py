@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 import json
 from math import isfinite
 from os import PathLike, fspath
+from os.path import abspath
 import sqlite3
 
 from plaino.tool_permissions import (
@@ -65,15 +66,17 @@ def _decode(payload: str) -> PermissionGrant:
 class GrantStore:
     """Persist user grants and serialize claim/revocation using local transactions.
 
-    Each operation opens and closes its own connection. Supply a real file path;
-    it may be the explicitly selected TurnStore database. No turn data is owned
-    here. Authentication and trusted scope/clock selection belong to the caller.
+    Each operation opens and closes its own connection at the path pinned during
+    construction. Supply a real file path; it may be the explicitly selected
+    TurnStore database. No turn data is owned here. Authentication and trusted
+    scope/clock selection belong to the caller.
     """
 
     def __init__(self, db_path: str | PathLike[str]) -> None:
         self.db_path = fspath(db_path)
         if not self.db_path or self.db_path == ":memory:":
             raise ValueError("db_path must name a persistent SQLite file")
+        self.db_path = abspath(self.db_path)
         with self._transaction(write=True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS plaino_grant_schema (version INTEGER NOT NULL)")
             versions = db.execute("SELECT version FROM plaino_grant_schema").fetchall()
