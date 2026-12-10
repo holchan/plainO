@@ -18,6 +18,22 @@ result = turn.run()
 print(result.status, result.telemetry["total_latency_seconds"])
 ```
 
+Construction also admits caller-supplied `response_id`, `origin` and `turn`
+before sampling the clock or calling `client.stream`. Labels must be nonempty
+strings of at most 512 code points and contain only Unicode scalar values;
+`response_id` and `turn` may instead be `None`, while `origin` is required.
+Lone high or low surrogates and adjacent Python high/low surrogate code units
+raise `ValueError("<field> must contain only Unicode scalar values")`, with
+`<field>` identifying the argument. Diagnostics omit caller labels and request
+contents and suppress any active caller exception from the formatted exception
+chain, including type and length failures. No stream is constructed, event pulled,
+stream closed or result returned on rejection. Supplementary characters,
+combining sequences and literal backslash-u text survive exactly; labels are never combined, normalized or
+replaced. This constructor boundary applies even when immediate `close()` would
+bypass event adaptation. For admitted labels, immediate close records a
+`cancelled` result with the original response ID and empty raw/output evidence;
+repeated `close()` or `run()` returns that same result.
+
 Construction admits the complete caller request before calling `client.stream`.
 Dictionary keys must be strings at every depth, including unknown extension
 fields, tool schemas and dictionaries inside lists or tuples. Nonstring keys
@@ -29,6 +45,10 @@ without constructing a stream, pulling an event, submitting a request or
 claiming a turn result. The diagnostic omits request contents; no input is
 filtered, repaired or changed. This is JSON admission, not provider schema
 validation, and applies equally to custom injected clients.
+
+Request JSON admission, constructor-label admission and per-event adapter
+admission are separate checks. Valid constructor labels do not establish the
+validity of later provider events; those are admitted during consumption.
 
 Valid string names and values survive unchanged, including numeric-looking and
 empty names, Unicode supplementary characters and literal backslash-u text.
@@ -119,6 +139,7 @@ ambiguous provider outcome before submitting it.
 Run the focused checks with:
 
 ```text
+python -m pytest tests/test_streaming_turn.py tests/test_event_output.py tests/test_formatting.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_responses.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_streaming.py tests/test_event_output.py tests/test_telemetry.py -q -o pythonpath=src
 python -m pytest tests/test_package.py -q -o pythonpath=src
@@ -127,7 +148,10 @@ python -m pytest tests/test_package.py -q -o pythonpath=src
 Composition fixtures exercise the real client, SSE parser, event adapter and
 telemetry with byte splits through UTF-8 characters and frame delimiters.
 Eager client fixtures count stream constructions separately from event pulls;
-request-rejection fixtures inspect formatted exception chains and captured
+constructor-label fixtures also count clock samples and closes, including the
+path with no event adaptation, and strictly UTF-8 encode finite-JSON results.
+Label rejection is also exercised while handling a payload-bearing caller error.
+Rejected request and label fixtures inspect formatted exception chains and captured
 output/logs for private markers. Loopback composition fixtures verify invalid
 keys never reach the real client's stream method or produce a POST.
 SSE identity-conflict fixtures verify earlier-evidence retention, absent terminal

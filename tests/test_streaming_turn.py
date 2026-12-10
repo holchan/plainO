@@ -3,6 +3,7 @@
 import copy
 import json
 from contextlib import contextmanager
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from pathlib import Path
@@ -83,6 +84,146 @@ class Client:
 
 def collector():
     return iter([10.0, 10.25, 10.5, 10.75, 11.0, 11.25]).__next__
+
+
+@pytest.mark.parametrize("field", ["response_id", "origin", "turn"])
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff", "\ud83d\ude80"],
+                         ids=["lone-high", "lone-low", "adjacent-pair"])
+@pytest.mark.parametrize("active_exception", [False, True], ids=["fresh", "handling-error"])
+def test_constructor_labels_reject_before_clock_stream_or_close_result(
+    field, surrogate, active_exception, capsys, caplog,
+):
+    private_label = "fake-private-label-marker"
+    private_payload = "fake-private-payload-marker"
+    labels = {field: private_label + surrogate}
+    payload = {"model": "m", "input": [{"role": "user", "content": private_payload}]}
+    original = copy.deepcopy(payload)
+    original_input = payload["input"]
+    stream = ProviderStream([completed()])
+    client = Client(stream)
+    clock_samples, constructed, results = [], [], []
+
+    def clock():
+        clock_samples.append(0.0)
+        return 0.0
+
+    def construct_and_close():
+        constructed.append(StreamingTurn(client, payload, clock=clock, **labels))
+        # No event adaptation: even immediate close must not publish this ID.
+        results.append(constructed[-1].close())
+
+    with pytest.raises(ValueError) as caught:
+        if active_exception:
+            try:
+                raise RuntimeError(private_payload)
+            except RuntimeError:
+                construct_and_close()
+        else:
+            construct_and_close()
+    assert str(caught.value) == f"{field} must contain only Unicode scalar values"
+    assert caught.value.__cause__ is None
+    if not active_exception:
+        assert caught.value.__context__ is None
+    assert client.stream_constructions == 0
+    assert stream.pull_count == 0
+    assert stream.close_count == 0
+    assert clock_samples == []
+    assert client.payloads == []
+    assert constructed == []
+    assert results == []
+    assert payload == original
+    assert payload["input"] is original_input
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    captured = capsys.readouterr()
+    for private in (private_label, private_payload):
+        assert private not in diagnostic
+        assert private not in captured.out + captured.err + caplog.text
+    assert captured == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("field", ["response_id", "origin", "turn"])
+@pytest.mark.parametrize("value", ["", "x" * 513, 7, False, b"label"],
+                         ids=["empty", "too-long", "integer", "bool", "bytes"])
+def test_constructor_label_type_and_length_rules_remain(field, value):
+    stream = ProviderStream([])
+    client = Client(stream)
+    with pytest.raises(ValueError) as caught:
+        try:
+            raise RuntimeError("fake-private-payload-marker")
+        except RuntimeError:
+            StreamingTurn(client, {"model": "m", "input": "x"}, **{field: value})
+    assert str(caught.value) == f"{field} must be a nonempty string of at most 512 characters"
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 0
+    assert "fake-private-payload-marker" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_constructor_origin_cannot_be_none():
+    client = Client(ProviderStream([]))
+    with pytest.raises(ValueError, match="^origin must be a nonempty string of at most 512 characters$"):
+        StreamingTurn(client, {"model": "m", "input": "x"}, origin=None)
+    assert client.stream_constructions == 0
+
+
+@pytest.mark.parametrize("label", [None, "\U0001f680", "e\u0301", r"\ud800\udfff", "x" * 512],
+                         ids=["optional-none", "supplementary", "combining", "literal-escape", "max-length"])
+def test_admitted_labels_close_without_adaptation_and_encode_result(label):
+    stream = ProviderStream([created(), completed()])
+    client = Client(stream)
+    turn = StreamingTurn(client, {"model": "m", "input": "x"},
+                         response_id=label, origin=label or "responses", turn=label,
+                         clock=iter([0.0, 1.0]).__next__)
+    assert turn.result is None
+    result = turn.close()
+    assert result.status == result.telemetry["status"] == "cancelled"
+    assert result.terminal_status is None
+    assert result.response_id == label
+    assert result.raw_evidence == ()
+    assert result.output_events == ()
+    assert result.error == "cancelled"
+    assert result.cleanup_error is None
+    assert turn.close() is turn.run() is turn.result is result
+    assert client.stream_constructions == 1
+    assert stream.close_count == 1
+    assert stream.pull_count == 0
+    encoded = json.dumps(asdict(result), ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    assert json.loads(encoded)["response_id"] == label
+
+
+@pytest.mark.parametrize("response_id,origin,turn_label", [
+    ("\U0001f680", "source-\U0001f30d", "turn-\U0001f680"),
+    ("e\u0301", "source-e\u0301", "turn-a\u0308"),
+    (r"\ud800\udfff", r"source-\ud800", r"turn-\udfff"),
+    ("r" * 512, "o" * 512, "t" * 512),
+], ids=["supplementary", "combining", "literal-escape", "max-length"])
+def test_admitted_labels_preserve_completed_identity_provenance_and_raw_events(
+    response_id, origin, turn_label,
+):
+    events = [created(), delta("Preview"), completed("Answer")]
+    events[0]["response"]["id"] = response_id
+    events[2]["response"]["id"] = response_id
+    original = copy.deepcopy(events)
+    stream = ProviderStream(events)
+    client = Client(stream)
+    turn = StreamingTurn(client, {"model": "m", "input": "x"},
+                         response_id=response_id, origin=origin, turn=turn_label, clock=collector())
+    result = turn.run()
+    assert result.status == result.terminal_status == "completed"
+    assert result.response_id == response_id
+    assert [item.response_id for item in result.output_events] == [response_id] * 5
+    assert [item.event.reference.origin for item in result.output_events] == [origin] * 5
+    assert [item.event.reference.turn for item in result.output_events] == [turn_label] * 5
+    assert [item.input_index for item in result.output_events] == [0, 1, 2, 2, 2]
+    assert [item.event.reference.source for item in result.output_events] == [
+        "events/0", "events/1", "events/2", "events/2/response/output/0",
+        "events/2/response/output/0/content/0",
+    ]
+    assert result.raw_evidence == tuple(original)
+    assert events == original
+    assert turn.close() is turn.run() is result
+    assert client.stream_constructions == stream.close_count == 1
+    assert stream.pull_count == 3
+    json.dumps(asdict(result), ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
 
 
 def test_arrival_order_provenance_tool_unknown_usage_and_terminal_are_retained():

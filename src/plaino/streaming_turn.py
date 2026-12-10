@@ -187,8 +187,9 @@ def _error_category(error: BaseException) -> str:
 class StreamingTurn:
     """Own one explicit closeable stream and compose its accepted events.
 
-    The request is validated and detached before ``client.stream(payload)`` is
-    called once during construction, while the provider's iterator remains lazy.
+    The request is validated and detached, and provenance labels are admitted,
+    before the clock is sampled or ``client.stream(payload)`` is called once
+    during construction, while the provider's iterator remains lazy.
     ``run`` closes that iterator on every
     exit, including adapter failure and local cancellation. ``run`` returns a
     detached result by default; ``raise_errors=True`` also re-raises the original
@@ -218,7 +219,11 @@ class StreamingTurn:
             if value is None and name != "origin":
                 continue
             if not isinstance(value, str) or not value or len(value) > 512:
-                raise ValueError(f"{name} must be a nonempty string of at most 512 characters")
+                raise ValueError(
+                    f"{name} must be a nonempty string of at most 512 characters"
+                ) from None
+            if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+                raise ValueError(f"{name} must contain only Unicode scalar values") from None
         if not isinstance(limits, StreamingTurnLimits):
             raise TypeError("limits must be StreamingTurnLimits")
         if not callable(clock):
