@@ -161,6 +161,45 @@ observations for unknown attempts, an attempt after an unobserved attempt,
 publication without a matching latest observation, wrong-turn data, stale turn
 revisions, and mismatched or stale readback.
 
+## Construct plans directly
+
+`RecoveryPlan(...)` and `dataclasses.replace(plan, ...)` re-admit and detach their
+typed record children before checking disposition coherence. Supply
+`EffectClassification`, `RecoveryDecision` and an ordered tuple of
+`RecoveryAction` members. Strings, lists and unsupported disposition values are
+rejected with fixed, payload-free errors. A contradictory disposition raises
+`ValueError`; construction never substitutes a different plan.
+
+Without readback, only these combinations are admitted:
+
+| Classification | Decision | Complete ordered actions |
+| --- | --- | --- |
+| `proposed_only` | `dispatch_proposal` | `(dispatch,)` |
+| `attempted_outcome_unknown` | `await_readback` | `(await_readback,)` |
+| `observed_success` | `publish_observed` | `(publish_success,)` |
+| `observed_failure` | `publish_observed` | `(publish_failure,)` |
+| `published` | `already_published` | `(already_published,)` |
+
+The classification must follow from the retained effect, whose owning turn and
+every attempt revision must match the supplied turn. Neither `readback` nor
+`reconciled_observation` may accompany these dispositions.
+
+For `reconcile_readback`, the original effect must have an unknown latest attempt.
+Both readback and reconciled observation are required. Readback must match the
+owning turn, effect and latest attempt, including its optional revision and
+sequence constraints. The proposed observation must retain exactly the readback's
+attempt ID, outcome, evidence and readback ID (as `observation_id`). JSON scalar
+types in that evidence must also match; a boolean cannot replace a number.
+The classification is `observed_success` or `observed_failure` according to that
+readback, and the complete ordered actions are `record_readback` followed by
+`publish_success` or `publish_failure`, respectively. Empty, extra or reordered
+actions are rejected.
+
+The retained proposal, attempts and original observations remain unchanged.
+Reconciliation proposes an appended observation; it never rewrites the original
+effect snapshot. After rejected construction, the caller can deliberately invoke
+`plan_recovery` on the unchanged inputs to obtain the safe disposition.
+
 The caller remains responsible for evidence authenticity and sufficiency; scalar
 admission does not establish either. The store owns durable I/O, transactions,
 effect admission, any external readback and durable observation/publication.
@@ -197,3 +236,8 @@ They also check rejection preserves original snapshots and the unknown-effect
 fence, followed by deliberate success/failure reconciliation with valid evidence.
 They are pure boundary tests; they do not establish a store transaction or a real
 external system's readback semantics.
+Direct-construction and dataclass-replacement tests independently specify complete
+valid mappings, reject dispositions that contradict retained evidence, and check
+readback/observation identities, exact evidence and action order. They inspect
+formatted diagnostics and captured output for fake private markers and preserve
+the unknown-attempt fence after rejection.
