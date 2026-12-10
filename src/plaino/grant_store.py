@@ -88,7 +88,11 @@ def _decode(payload: bytes) -> PermissionGrant:
         fields = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_members)
         _validate_value(fields)
         fields["proposal"] = PermissionProposal(**fields["proposal"])
-        return PermissionGrant(**fields)
+        grant = PermissionGrant(**fields)
+        if (grant.one_use and grant.consumed_at is not None
+                and not grant.granted_at <= grant.consumed_at < grant.expires_at):
+            raise ValueError("consumption outside original grant window")
+        return grant
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         # Encoding, JSON and dataclass errors can contain payloads or member names.
         raise ValueError("inconsistent grant store record") from None
