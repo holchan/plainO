@@ -1,6 +1,7 @@
 """Caller-owned, content-free measurements for one Responses turn."""
 
 from collections.abc import Callable, Mapping
+from fractions import Fraction
 import math
 from typing import Literal
 
@@ -66,7 +67,7 @@ class TurnTelemetry:
     callers serialize access and route only this turn's events here.
     """
 
-    def __init__(self, *, clock: Callable[[], float],
+    def __init__(self, *, clock: Callable[[], int | float],
                  include_usage_details: bool = False) -> None:
         if not callable(clock):
             raise TypeError("clock must be callable")
@@ -74,8 +75,8 @@ class TurnTelemetry:
             raise TypeError("include_usage_details must be a bool")
         self._include_usage_details = include_usage_details
         self._clock = clock
-        self._last_time: float | None = None
-        self._started = self._sample_time()
+        self._last_time: int | float | None = None
+        self._started, _ = self._sample_time()
         self._last_time = self._started
         self._first_event: float | None = None
         self._first_text: float | None = None
@@ -87,7 +88,7 @@ class TurnTelemetry:
         self._event_count = 0
         self._event_counts: dict[str, int] = {}
 
-    def _sample_time(self) -> float:
+    def _sample_time(self) -> tuple[int | float, float]:
         value = self._clock()
         if type(value) not in (int, float):
             raise ValueError("clock must return finite monotonic seconds")
@@ -97,11 +98,21 @@ class TurnTelemetry:
             raise ValueError("clock must return finite monotonic seconds") from None
         if not math.isfinite(now):
             raise ValueError("clock must return finite monotonic seconds")
-        if self._last_time is not None and (
-            now < self._last_time or not math.isfinite(now - self._started)
-        ):
-            raise ValueError("clock must return nondecreasing finite elapsed seconds")
-        return now
+        elapsed = 0.0
+        if self._last_time is not None:
+            if value < self._last_time:
+                raise ValueError("clock must return nondecreasing finite elapsed seconds")
+            # Subtract before float conversion. Mixed arithmetic otherwise rounds
+            # the integer operand; Fraction preserves only the supplied float bits.
+            difference = (value - self._started if type(value) is type(self._started)
+                          else Fraction(value) - Fraction(self._started))
+            try:
+                elapsed = float(difference)
+            except OverflowError:
+                raise ValueError("clock must return nondecreasing finite elapsed seconds") from None
+            if not math.isfinite(elapsed):
+                raise ValueError("clock must return nondecreasing finite elapsed seconds")
+        return value, elapsed
 
     def record(self, event: Mapping[str, object]) -> None:
         """Observe an event without retaining its contents or arbitrary names.
@@ -134,8 +145,7 @@ class TurnTelemetry:
             delta = event.get("delta")
             first_text = isinstance(delta, str) and bool(delta)
         bucket = event_type if event_type in _EVENT_TYPES else "other"
-        now = self._sample_time()
-        elapsed = now - self._started
+        now, elapsed = self._sample_time()
         self._last_time = now
         self._event_count += 1
         self._event_counts[bucket] = self._event_counts.get(bucket, 0) + 1
@@ -159,10 +169,10 @@ class TurnTelemetry:
             raise ValueError("status must be completed, failed, cancelled or incomplete")
         if self._status != "in_progress":
             return
-        now = self._sample_time()
+        now, elapsed = self._sample_time()
         self._last_time = now
         self._status = status
-        self._total = now - self._started
+        self._total = elapsed
 
     def snapshot(self) -> dict[str, object]:
         """Return a detached JSON-compatible measurement, without reading time."""
