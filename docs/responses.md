@@ -37,7 +37,23 @@ them or publish tool outcomes.
 `base_url` is an absolute HTTP or HTTPS URL such as `https://provider.example/v1`.
 The client appends `/responses`, or uses an existing final `/responses` path.
 Trailing slashes are accepted. URL credentials, queries and fragments are
-rejected. HTTPS uses the standard library's certificate verification. HTTP is
+rejected. The constructor rejects surrogate code points, HTTP-disallowed control
+characters (including DEL), hostnames the standard library cannot encode and
+non-ASCII request paths before constructing an HTTP connection. Local URL failures
+raise a fixed-category `ValueError` without displaying the rejected endpoint or
+chained parser/encoding details, including when called while handling an exception.
+
+Supply percent-escaped ASCII path spellings, such as
+`https://provider.example/caf%C3%A9/space%20here/percent%25`. Raw Unicode path text
+is rejected at construction; the client does not percent-encode, decode or double
+escape paths. Accepted path spelling is preserved through the existing
+`/responses` assembly and trailing-slash handling. Internationalized hostnames
+supported by the standard library's IDNA transport remain accepted, as do IPv4
+and bracketed IPv6 configuration. Admission does not resolve DNS or impose an
+additional hostname policy. The caller continues to own the explicit endpoint;
+the client does not repair a rejected URL or choose an alternate endpoint.
+
+HTTPS uses the standard library's certificate verification. HTTP is
 available for loopback simulations and explicitly configured endpoints.
 Redirects are errors and never forward credentials to another location. The
 client connects directly and does not discover proxy settings.
@@ -210,6 +226,9 @@ retries, direct-body byte limits (with declared length, EOF framing and chunked
 transfer), rejection of negative chunk sizes before chunk data arrives and of
 encountered non-CRLF chunk-data separators before the next size line, strict
 direct JSON decoding, recursive request-key rejection before any connection,
+constructor endpoint rejection without HTTP construction, DNS/socket access or
+submission, exact percent-escaped ASCII request targets over direct and streamed
+loopback HTTP, IDNA/IPv6 construction compatibility and local diagnostic secrecy,
 decoded scalar validation before envelope interpretation, exact Unicode and
 provider-error evidence preservation, excessive nesting, incremental delivery,
 interruption and socket release.

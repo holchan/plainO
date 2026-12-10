@@ -5,6 +5,7 @@ for the separate parser's UTF-8, framing, bounds or provider-error behavior.
 """
 
 import copy
+import http.client
 import json
 import socket
 import sys
@@ -65,6 +66,7 @@ def provider(respond, *, traffic=None):
                 traffic["bodies"].append(body)
             requests.append({
                 "path": self.path,
+                "request_line": self.raw_requestline,
                 "headers": self.headers,
                 "body": body,
             })
@@ -658,6 +660,176 @@ def test_request_value_failure_boundaries_remain_presubmission(stream, invalid, 
 def test_invalid_configuration_is_rejected(kwargs):
     with pytest.raises(ValueError):
         ResponsesClient(**{"base_url": "http://127.0.0.1:1", **kwargs})
+
+
+@pytest.fixture
+def endpoint_transport_guard(monkeypatch):
+    """Observe HTTP construction/submission; forbid all DNS and socket access."""
+    traffic = {"connections": 0, "dns": 0, "sockets": 0, "posts": 0, "bodies": []}
+    initialize = http.client.HTTPConnection.__init__
+
+    def connection_init(self, *args, **kwargs):
+        traffic["connections"] += 1
+        initialize(self, *args, **kwargs)
+
+    def request(self, method, url, body=None, headers=None, **kwargs):
+        if method == "POST":
+            traffic["posts"] += 1
+        traffic["bodies"].append(body)
+        raise AssertionError("Unexpected HTTP submission")
+
+    def forbid(boundary):
+        def access(*args, **kwargs):
+            traffic[boundary] += 1
+            raise AssertionError("Unexpected network access")
+        return access
+
+    monkeypatch.setattr(http.client.HTTPConnection, "__init__", connection_init)
+    monkeypatch.setattr(http.client.HTTPConnection, "request", request)
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, name, forbid("dns"))
+    for name in ("socket", "create_connection"):
+        monkeypatch.setattr(socket, name, forbid("sockets"))
+    return traffic
+
+
+@pytest.mark.parametrize("handling_exception", [False, True], ids=["normal", "caller-exception"])
+@pytest.mark.parametrize("base_url", [
+    pytest.param("http://fake-private-endpoint.invalid/private-path-\u00e9", id="raw-two-byte-path"),
+    pytest.param("https://fake-private-endpoint.invalid/private-path-\U0001f680", id="raw-supplementary-path"),
+    *[
+        pytest.param(url, id=f"{location}-{name}")
+        for name, text in [
+            ("high-start", "\ud800"), ("high-end", "\udbff"),
+            ("low-start", "\udc00"), ("low-end", "\udfff"),
+            ("adjacent-pair", "\ud83d\ude80"), ("high-high", "\ud800\ud800"),
+            ("low-low", "\udc00\udc00"), ("low-high", "\udc00\ud800"),
+        ]
+        for location, url in [
+            ("host", f"http://fake-private-endpoint{text}.invalid/private-path"),
+            ("path", f"https://fake-private-endpoint.invalid/private-path-{text}"),
+        ]
+    ],
+    *[
+        pytest.param(url, id=f"{location}-control-{code:02x}")
+        for code in [*range(33), 127]
+        for location, url in [
+            ("host", f"https://fake-private-endpoint{chr(code)}.invalid/private-path"),
+            ("path", f"http://fake-private-endpoint.invalid/private-path-{chr(code)}"),
+        ]
+    ],
+    pytest.param("http://fake-private-endpoint.\u200d.invalid/private-path", id="idna-empty-label"),
+    pytest.param("https://fake-private-endpoint.\ue000.invalid/private-path", id="idna-prohibited"),
+    pytest.param("http://fake-private-endpoint." + "\u00e9" * 64 + ".invalid/private-path", id="idna-long-label"),
+])
+def test_unusable_endpoint_rejects_before_transport_without_disclosure(
+    base_url, handling_exception, endpoint_transport_guard, capsys, caplog,
+):
+    assert_endpoint_rejection(
+        base_url, "base_url must be an absolute HTTP(S) URL", handling_exception,
+        endpoint_transport_guard, capsys, caplog,
+    )
+
+
+def assert_endpoint_rejection(base_url, message, handling_exception, traffic, capsys, caplog):
+    api_key = "fake-private-credential"
+    caller_detail = "fake-private-caller-detail"
+    returned = []
+
+    def construct():
+        if handling_exception:
+            try:
+                raise RuntimeError(caller_detail)
+            except RuntimeError:
+                return ResponsesClient(base_url, api_key=api_key)
+        return ResponsesClient(base_url, api_key=api_key)
+
+    with pytest.raises(ValueError) as caught:
+        returned.append(construct())
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == message
+    assert returned == []
+    assert traffic == {"connections": 0, "dns": 0, "sockets": 0, "posts": 0, "bodies": []}
+    diagnostic = str(caught.value) + repr(caught.value) + "".join(traceback.format_exception(caught.value))
+    stdout, stderr = capsys.readouterr()
+    for private in (base_url, "fake-private-endpoint", "private-path", api_key, caller_detail):
+        assert private not in diagnostic + stdout + stderr + caplog.text
+    assert (stdout, stderr) == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("handling_exception", [False, True], ids=["normal", "caller-exception"])
+@pytest.mark.parametrize("base_url,semantic_error", [
+    ("file://fake-private-endpoint/private-path", True),
+    ("http://fake-private-credential@fake-private-endpoint.invalid/private-path", True),
+    ("http://fake-private-endpoint.invalid/private-path?fake-private-credential", True),
+    ("http://fake-private-endpoint.invalid/private-path#fake-private-credential", True),
+    ("http://fake-private-endpoint.invalid:private-path", False),
+    ("http://fake-private-endpoint.invalid:65536/private-path", False),
+    ("http://[fake-private-endpoint/private-path", False),
+    ("http://fake-private-endpoint\uff0f.invalid/private-path", False),
+])
+def test_existing_endpoint_rejections_keep_categories_without_disclosure(
+    base_url, semantic_error, handling_exception, endpoint_transport_guard, capsys, caplog,
+):
+    message = ("base_url must be HTTP(S), without credentials, query or fragment" if semantic_error
+               else "base_url must be an absolute HTTP(S) URL")
+    assert_endpoint_rejection(
+        base_url, message, handling_exception, endpoint_transport_guard, capsys, caplog,
+    )
+
+
+@pytest.mark.parametrize("base_url", [
+    "http://127.0.0.1:8080/v1", "https://[::1]:8443/v1/",
+    "https://b\u00fccher.invalid/v1", "http://\u4f8b\u3048.\u30c6\u30b9\u30c8/v1",
+    "http://" + "a" * 64 + ".invalid/v1",
+])
+def test_endpoint_construction_keeps_ip_idna_and_ascii_host_compatibility(base_url, endpoint_transport_guard):
+    assert isinstance(ResponsesClient(base_url), ResponsesClient)
+    assert endpoint_transport_guard == {"connections": 0, "dns": 0, "sockets": 0, "posts": 0, "bodies": []}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["create", "stream"])
+@pytest.mark.parametrize("suffix,target", [
+    ("", b"/responses"), ("/v1///", b"/v1/responses"),
+    ("/v1/responses/", b"/v1/responses"),
+    ("/caf%C3%A9/%F0%9F%9A%80/space%20here/percent%25/", b"/caf%C3%A9/%F0%9F%9A%80/space%20here/percent%25/responses"),
+    ("/caf%c3%a9/%f0%9f%9a%80/%20/%25/responses", b"/caf%c3%a9/%f0%9f%9a%80/%20/%25/responses"),
+])
+def test_valid_endpoint_targets_reach_peer_exactly_and_release_resources(stream, suffix, target):
+    disconnected = threading.Event()
+    first = {"type": "response.output_text.delta", "delta": "caf\u00e9 \U0001f680"}
+    terminal = {"type": "response.completed", "response": RESULT}
+    payload = copy.deepcopy(PAYLOAD)
+    original = copy.deepcopy(payload)
+
+    def respond(handler):
+        if stream:
+            reply(handler, frame(first) + frame(terminal), media_type="text/event-stream")
+        else:
+            reply(handler, json.dumps(RESULT).encode("utf-8"))
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base + suffix)
+        unstarted = client.stream(payload)
+        unstarted.close()
+        assert requests == []
+        if stream:
+            events = client.stream(payload)
+            assert requests == []
+            assert list(events) == [first, terminal]
+            assert list(events) == []
+        else:
+            assert client.create(payload) == RESULT
+        assert disconnected.wait(3), "Each invocation must release the peer socket"
+        assert len(requests) == 1
+        assert requests[0]["request_line"] == b"POST " + target + b" HTTP/1.1\r\n"
+        assert requests[0]["path"].encode("ascii") == target
+        assert json.loads(requests[0]["body"]) == {**original, "stream": stream}
+        assert int(requests[0]["headers"]["Content-Length"]) == len(requests[0]["body"])
+        assert requests[0]["headers"]["Accept"] == ("text/event-stream" if stream else "application/json")
+    assert payload == original
 
 
 def test_connection_refusal_is_a_transport_error():

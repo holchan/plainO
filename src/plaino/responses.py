@@ -146,17 +146,33 @@ class ResponsesClient:
     """Synchronous standard-library HTTP client for a configured API base URL."""
 
     def __init__(self, base_url, api_key=None, timeout=60):
-        if not isinstance(base_url, str) or any(ord(c) <= 32 for c in base_url):
-            raise ValueError("base_url must be an absolute HTTP(S) URL")
+        if not isinstance(base_url, str) or any(
+            ord(c) <= 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF
+            for c in base_url
+        ):
+            raise ValueError("base_url must be an absolute HTTP(S) URL") from None
         try:
             url = urlsplit(base_url)
             port = url.port
+            host = url.hostname
         except ValueError:
             raise ValueError("base_url must be an absolute HTTP(S) URL") from None
-        if (url.scheme not in ("http", "https") or not url.hostname
+        if (url.scheme not in ("http", "https") or not host
                 or url.username is not None or url.password is not None
                 or url.query or url.fragment):
-            raise ValueError("base_url must be HTTP(S), without credentials, query or fragment")
+            raise ValueError("base_url must be HTTP(S), without credentials, query or fragment") from None
+        path = url.path.rstrip("/")
+        path = path if path.endswith("/responses") else path + "/responses"
+        try:
+            # Match http.client's Host encoding without changing the configured
+            # hostname or constructing a connection. ASCII hosts bypass IDNA.
+            try:
+                host.encode("ascii")
+            except UnicodeEncodeError:
+                host.encode("idna")
+            path.encode("ascii")
+        except UnicodeError:
+            raise ValueError("base_url must be an absolute HTTP(S) URL") from None
         if api_key is not None and (
             not isinstance(api_key, str) or not api_key
             or any(ord(c) < 33 or ord(c) > 126 for c in api_key)
@@ -166,10 +182,9 @@ class ResponsesClient:
                 or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be a finite positive number of seconds")
         self._scheme = url.scheme
-        self._host = url.hostname
+        self._host = host
         self._port = port
-        path = url.path.rstrip("/")
-        self._path = path if path.endswith("/responses") else path + "/responses"
+        self._path = path
         self._api_key = api_key
         self._timeout = timeout
 
