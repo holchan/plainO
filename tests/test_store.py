@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import closing
 
 import pytest
 
@@ -306,6 +307,268 @@ def database_snapshot(path):
         rows = {table: connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
                 for table in tables}
         return schema, rows
+
+
+@pytest.fixture
+def publication_recovery_states():
+    """Expected projections on either side of the atomic stream publication."""
+    return ([{
+        "turn_id": "turn-1", "session_id": "chat", "status": "needs_reconciliation",
+        "request": {"input": ["question"]}, "response": None,
+        "effects": [{
+            "effect_id": "publication", "call_id": "publish-1", "status": "unknown",
+            "tool_call": {"type": "stream_publication", "call_id": "publish-1",
+                          "name": "stream.publish", "arguments": {}},
+            "result": None,
+        }],
+    }], [{
+        "turn_id": "turn-1", "session_id": "chat", "status": "published",
+        "request": {"input": ["question"]}, "response": {"output": ["answer"]},
+        "effects": [{
+            "effect_id": "publication", "call_id": "publish-1", "status": "observed",
+            "tool_call": {"type": "stream_publication", "call_id": "publish-1",
+                          "name": "stream.publish", "arguments": {}},
+            "result": {"type": "stream_publication_recorded"},
+        }],
+    }])
+
+
+def recover_across_commit(path, reader, writer, session_id, turn_id):
+    """Commit an independent WAL writer after the turn row, before its effects."""
+    boundary = []
+    committed = []
+    errors = []
+    writer_statements = []
+    writer.set_trace_callback(writer_statements.append)
+
+    def before_effects(statement):
+        if f"FROM effects WHERE turn_id = '{turn_id}'" in statement and not boundary:
+            boundary.append(statement)
+            # sqlite3 suppresses trace callback exceptions, so retain them for
+            # an explicit assertion outside the callback.
+            try:
+                writer.commit()
+                committed.append(database_snapshot(path))
+            except BaseException as error:
+                errors.append(error)
+
+    changes = reader._connection.total_changes
+    reader._connection.set_trace_callback(before_effects)
+    try:
+        recovered = reader.recover(session_id)
+    finally:
+        reader._connection.set_trace_callback(None)
+    assert not errors
+    assert len(boundary) == len(committed) == 1
+    assert writer_statements.count("COMMIT") == 1
+    assert not writer.in_transaction
+    assert not reader._connection.in_transaction
+    assert reader._connection.total_changes == changes
+    assert database_snapshot(path) == committed[0]
+    return recovered
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("session_id", ["chat", None], ids=["selected-session", "all-sessions"])
+@pytest.mark.parametrize("multiple", [False, True], ids=["single-turn", "last-of-many"])
+def test_recovery_keeps_atomic_publication_in_one_snapshot(
+    tmp_path, publication_recovery_states, read_only, session_id, multiple,
+):
+    old, new = publication_recovery_states
+    path = tmp_path / "publication.sqlite"
+    prefix = []
+    with TurnStore(path) as setup:
+        assert setup._connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+        setup.create_session("chat")
+        setup.create_session("other")
+        if multiple:
+            setup.begin_turn("chat", "earlier", {"input": "earlier"})
+            prefix.append({"turn_id": "earlier", "session_id": "chat", "status": "proposed",
+                           "request": {"input": "earlier"}, "response": None, "effects": []})
+        if multiple or session_id is not None:
+            setup.begin_turn("other", "other-turn", {"input": "other"})
+            if session_id is None:
+                prefix.append({"turn_id": "other-turn", "session_id": "other", "status": "proposed",
+                               "request": {"input": "other"}, "response": None, "effects": []})
+        setup.begin_turn("chat", "turn-1", {"input": ["question"]})
+        setup.record_attempt("turn-1", "publication", {
+            "type": "stream_publication", "call_id": "publish-1",
+            "name": "stream.publish", "arguments": {},
+        })
+
+    with TurnStore(path, read_only=read_only) as reader, closing(sqlite3.connect(path)) as writer:
+        # Match DurableStreamingTurnRunner._publish's single durable boundary:
+        # receipt, observation, response, assistant message and publication.
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE effects SET result_json = ? WHERE effect_id = 'publication'",
+                       ('{"type":"stream_publication_recorded"}',))
+        writer.execute("INSERT INTO events(session_id, turn_id, effect_id, kind, payload_json) "
+                       "VALUES ('chat', 'turn-1', 'publication', 'observation', ?)",
+                       ('{"type":"stream_publication_recorded"}',))
+        writer.execute("UPDATE turns SET response_json = ? WHERE turn_id = 'turn-1'",
+                       ('{"output":["answer"]}',))
+        writer.execute("INSERT INTO messages(session_id, role, content) VALUES ('chat', 'assistant', ?)",
+                       ('{"output":["answer"]}',))
+        writer.execute("INSERT INTO events(session_id, turn_id, kind, payload_json) "
+                       "VALUES ('chat', 'turn-1', 'published', ?)", ('{"output":["answer"]}',))
+        assert recover_across_commit(path, reader, writer, session_id, "turn-1") == prefix + old
+        after = database_snapshot(path)
+        for _ in range(2):
+            detached = reader.recover(session_id)
+            assert detached == prefix + new
+            detached[-1]["request"]["input"].clear()
+            detached[-1]["response"]["output"].clear()
+            detached[-1]["effects"][0]["tool_call"]["arguments"]["changed"] = True
+            detached[-1]["effects"][0]["result"].clear()
+        assert reader.recover("missing") == []
+        assert not reader._connection.in_transaction
+        assert database_snapshot(path) == after
+        with sqlite3.connect(path) as check:
+            assert check.execute("SELECT kind, count(*) FROM events GROUP BY kind ORDER BY kind").fetchall() == [
+                ("attempt", 1), ("observation", 1), ("proposal", len(after[1]["turns"])), ("published", 1),
+            ]
+            assert check.execute("SELECT content FROM messages").fetchall() == [('{"output":["answer"]}',)]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("session_id", ["chat", None], ids=["selected-session", "all-sessions"])
+def test_recovery_excludes_turns_and_effects_inserted_after_snapshot(tmp_path, read_only, session_id):
+    path = tmp_path / "inserts.sqlite"
+    with TurnStore(path) as setup:
+        assert setup._connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+        setup.create_session("chat")
+        setup.create_session("other")
+        setup.begin_turn("chat", "first", {"input": "first"})
+        setup.begin_turn("other", "last", {"input": "last"})
+    old = [
+        {"turn_id": "first", "session_id": "chat", "status": "proposed",
+         "request": {"input": "first"}, "response": None, "effects": []},
+        {"turn_id": "last", "session_id": "other", "status": "proposed",
+         "request": {"input": "last"}, "response": None, "effects": []},
+    ]
+    new = [
+        {"turn_id": "first", "session_id": "chat", "status": "needs_reconciliation",
+         "request": {"input": "first"}, "response": None, "effects": [{
+             "effect_id": "new-effect", "call_id": "new-call", "status": "unknown",
+             "tool_call": {"call_id": "new-call", "name": "lookup", "arguments": {}}, "result": None,
+         }]},
+        {"turn_id": "last", "session_id": "other", "status": "proposed",
+         "request": {"input": "last"}, "response": None, "effects": []},
+        {"turn_id": "inserted", "session_id": "chat", "status": "proposed",
+         "request": {"input": "inserted"}, "response": None, "effects": []},
+    ]
+    with TurnStore(path, read_only=read_only) as reader, closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO turns(turn_id, session_id, request_json) VALUES ('inserted', 'chat', ?)",
+                       ('{"input":"inserted"}',))
+        writer.execute("INSERT INTO effects(effect_id, turn_id, call_id, tool_call_json) "
+                       "VALUES ('new-effect', 'first', 'new-call', ?)",
+                       ('{"call_id":"new-call","name":"lookup","arguments":{}}',))
+        expected_old = old if session_id is None else [old[0]]
+        expected_new = new if session_id is None else [new[0], new[2]]
+        assert recover_across_commit(path, reader, writer, session_id, "first") == expected_old
+        after = database_snapshot(path)
+        assert reader.recover(session_id) == expected_new
+        assert reader.recover(session_id) == expected_new
+        assert database_snapshot(path) == after
+        assert len(after[1]["turns"]) == 3
+        assert len(after[1]["effects"]) == 1
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("failure", ["request_json", "response_json", "tool_call_json", "result_json",
+                                   "turn-query", "effect-query"])
+def test_recovery_releases_owned_snapshot_after_decode_or_query_failure(tmp_path, read_only, failure):
+    path = tmp_path / "failed-read.sqlite"
+    with TurnStore(path) as setup:
+        setup.create_session("chat")
+        setup.begin_turn("chat", "first", {"input": "question"})
+        setup.record_attempt("first", "effect", tool_call())
+        setup.record_observation("first", "effect", {"output": "answer"})
+        setup.publish_turn("first", {"output": "answer"})
+        # Leave another turn pending on the cursor when decoding the first fails.
+        setup.begin_turn("chat", "last", {})
+        if failure.endswith("_json"):
+            table = "turns" if failure in ("request_json", "response_json") else "effects"
+            setup._connection.execute(f"UPDATE {table} SET {failure} = '{{'")
+
+    with TurnStore(path, read_only=read_only) as reader:
+        if failure.endswith("query"):
+            denied_table = "turns" if failure == "turn-query" else "effects"
+
+            def deny_read(action, table, column, database, trigger):
+                return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == denied_table else sqlite3.SQLITE_OK
+
+            reader._connection.set_authorizer(deny_read)
+        before = database_snapshot(path)
+        error = sqlite3.DatabaseError if failure.endswith("query") else json.JSONDecodeError
+        try:
+            with pytest.raises(error):
+                reader.recover()
+        finally:
+            reader._connection.set_authorizer(None)
+        assert not reader._connection.in_transaction
+        assert database_snapshot(path) == before
+        assert len(reader.messages("chat")) == 1
+        # In rollback-journal mode a leaked cursor/read lock blocks this real
+        # independent commit. Repair JSON too so recovery can run again.
+        with closing(sqlite3.connect(path, timeout=0)) as repair:
+            if failure.endswith("_json"):
+                repair.execute(f"UPDATE {table} SET {failure} = '{{}}'")
+            repair.execute("INSERT INTO sessions VALUES ('external-write')")
+            repair.commit()
+        assert len(reader.recover()) == 2
+        assert not reader._connection.in_transaction
+        if not read_only:
+            reader.begin_turn("chat", "after-failure", {})
+            assert reader.recover()[-1]["turn_id"] == "after-failure"
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "decode-failure", "query-failure"])
+def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, read_only, outcome):
+    path = tmp_path / "caller-transaction.sqlite"
+    with TurnStore(path) as setup:
+        assert setup._connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+        setup.create_session("chat")
+        setup.begin_turn("chat", "turn", {})
+        if outcome == "decode-failure":
+            setup._connection.execute("UPDATE turns SET request_json = '{'")
+    before = database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        connection = reader._connection
+        connection.execute("BEGIN")
+        if not read_only:
+            connection.execute("INSERT INTO sessions VALUES ('caller-owned')")
+        statements = []
+        connection.set_trace_callback(statements.append)
+        if outcome == "query-failure":
+            connection.set_authorizer(lambda action, table, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "effects" else sqlite3.SQLITE_OK
+            ))
+        try:
+            if outcome == "success":
+                assert reader.recover() == [{
+                    "turn_id": "turn", "session_id": "chat", "status": "proposed",
+                    "request": {}, "response": None, "effects": [],
+                }]
+            else:
+                error = json.JSONDecodeError if outcome == "decode-failure" else sqlite3.DatabaseError
+                with pytest.raises(error):
+                    reader.recover()
+        finally:
+            connection.set_authorizer(None)
+            connection.set_trace_callback(None)
+        assert connection.in_transaction
+        assert not any(sql.split()[0] in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+                       for sql in statements)
+        if not read_only:
+            assert connection.execute("SELECT session_id FROM sessions WHERE session_id = 'caller-owned'").fetchone()
+        # This is the caller's decision; recovery must neither publish nor
+        # discard the pending marker. Independent readers see no marker.
+        assert database_snapshot(path) == before
+        connection.rollback()
+        assert database_snapshot(path) == before
 
 
 @pytest.fixture
