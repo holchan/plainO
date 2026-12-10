@@ -38,6 +38,389 @@ def readable(outputs, view="messages"):
     return format_events([output.event for output in outputs], view=view)
 
 
+def item_evidence(item_type=None, *, item_id="msg_1", output_index=0,
+                  event_type="response.output_item.added", call_id=None):
+    item = {"id": item_id}
+    if item_type is not None:
+        item["type"] = item_type
+    if call_id is not None:
+        item["call_id"] = call_id
+    return {"type": event_type, "output_index": output_index, "item": item}
+
+
+_TYPE_CHANGES = [
+    ("function_call", "message"), ("custom_tool_call", "message"),
+    ("reasoning", "message"), ("message", "function_call"),
+    ("message", "custom_tool_call"), ("message", "reasoning"),
+    ("function_call", "custom_tool_call"), ("custom_tool_call", "function_call"),
+    ("future_kind", "message"), ("message", "future_kind"),
+]
+_TYPED_EVENTS = [
+    ("response.output_text.delta", "delta", "message"),
+    ("response.output_text.done", "text", "message"),
+    ("response.refusal.delta", "delta", "message"),
+    ("response.refusal.done", "refusal", "message"),
+    ("response.function_call_arguments.delta", "delta", "function_call"),
+    ("response.function_call_arguments.done", "arguments", "function_call"),
+    ("response.custom_tool_call_input.delta", "delta", "custom_tool_call"),
+    ("response.custom_tool_call_input.done", "input", "custom_tool_call"),
+]
+
+
+def assert_type_conflict(action):
+    with pytest.raises(ValueError) as failure:
+        action()
+    assert type(failure.value) is ValueError
+    assert failure.value.args == ("item type changed",)
+    assert failure.value.__cause__ is None
+    assert failure.value.__suppress_context__
+    return failure.value
+
+
+@pytest.mark.parametrize("old_type,new_type", _TYPE_CHANGES)
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "cancelled"])
+def test_terminal_cannot_change_established_item_type(old_type, new_type, status):
+    adapter = ResponsesEventAdapter("resp_1")
+    earlier = adapter.feed(item_evidence(old_type, call_id="fake-private-call-marker"))
+    bad = terminal(status, text="fake-private-body-marker")
+    bad["response"]["output"][0]["type"] = new_type
+    before = deepcopy(bad)
+    assert_type_conflict(lambda: adapter.feed(bad))
+    assert bad == before
+    assert adapter.response_status == "in_progress"
+    assert readable(earlier).text == ""
+    valid = terminal(text="Accepted answer")
+    valid["response"]["output"][0]["type"] = old_type
+    finished = adapter.feed(valid)
+    assert finished[0].event.reference.source == "events/1"
+    assert finished[1].call_id == "fake-private-call-marker"
+    assert readable(earlier + finished).text == (
+        "Assistant:\nAccepted answer" if old_type == "message" else ""
+    )
+
+
+@pytest.mark.parametrize("old_type,new_type", _TYPE_CHANGES)
+@pytest.mark.parametrize("first,last", [("added", "done"), ("done", "added")])
+def test_added_and_done_item_types_must_agree(old_type, new_type, first, last):
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed(item_evidence(old_type, event_type=f"response.output_item.{first}"))
+    assert_type_conflict(lambda: adapter.feed(item_evidence(
+        new_type, event_type=f"response.output_item.{last}",
+    )))
+    accepted, = adapter.feed(item_evidence(old_type, event_type=f"response.output_item.{last}"))
+    assert accepted.event.reference.source == "events/1"
+    assert not accepted.event.complete
+
+
+@pytest.mark.parametrize("event_type,field,implied", _TYPED_EVENTS)
+@pytest.mark.parametrize("established", ["message", "function_call", "custom_tool_call",
+                                         "reasoning", "future_kind"])
+def test_typed_payload_families_check_and_establish_item_type(event_type, field, implied, established):
+    fixture = {"type": event_type, "item_id": "msg_1", "output_index": 0,
+               "content_index": 0, field: "Exact \U0001f680 e\u0301"}
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed(item_evidence(established))
+    if established != implied:
+        assert_type_conflict(lambda: adapter.feed(fixture))
+    else:
+        output, = adapter.feed(fixture)
+        assert (output.event.text, output.event.kind, output.event.complete) == (
+            "Exact \U0001f680 e\u0301", "assistant" if implied == "message" else "tool_proposal", False,
+        )
+    # The same family also establishes its type when no declaration preceded it.
+    fresh = ResponsesEventAdapter("resp_1")
+    fresh.feed(fixture)
+    different = "reasoning" if implied == "message" else "message"
+    assert_type_conflict(lambda: fresh.feed(item_evidence(different)))
+    same, = fresh.feed(item_evidence(implied, event_type="response.output_item.done"))
+    assert same.event.reference.source == "events/1"
+    assert fixture[field] == "Exact \U0001f680 e\u0301"
+
+
+@pytest.mark.parametrize("first_type,first_field,first_kind", _TYPED_EVENTS)
+@pytest.mark.parametrize("last_type,last_field,last_kind", _TYPED_EVENTS)
+def test_payload_families_cannot_change_each_others_implied_type(
+    first_type, first_field, first_kind, last_type, last_field, last_kind,
+):
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed({"type": first_type, "item_id": "msg_1", "output_index": 0,
+                  "content_index": 0, first_field: "Earlier preview"})
+    last = {"type": last_type, "item_id": "msg_1", "content_index": 0,
+            last_field: "Later evidence"}  # carry forward the output index
+    if first_kind != last_kind:
+        assert_type_conflict(lambda: adapter.feed(last))
+    else:
+        output, = adapter.feed(last)
+        assert output.event.text == "Later evidence"
+        assert output.event.reference.source == "events/1"
+        assert not output.event.complete
+
+
+@pytest.mark.parametrize("boundary", ["events", "characters"])
+def test_terminal_type_conflict_rolls_back_snapshot_prefix_and_exact_budgets(boundary):
+    prefix = [delta("Earlier \U0001f680 e\u0301 preview"), item_evidence(
+        "reasoning", item_id="established", output_index=3,
+    )]
+    bad = terminal(text="fake-private-body-marker")
+    bad["response"]["output"].extend([
+        {"id": "new_a", "type": "function_call", "call_id": "call_a"},
+        {"id": "new_b", "type": "custom_tool_call", "call_id": "call_b"},
+        {"id": "established", "type": "message"},
+    ])
+    bad_before = deepcopy(bad)
+    # Contradict every staged type, call and position from the rejected batch.
+    reuse_a = item_evidence("reasoning", item_id="new_a", output_index=2, call_id="call_b")
+    reuse_b = item_evidence("message", item_id="new_b", output_index=1, call_id="call_a")
+    omitted = {"type": "response.future", "item_id": "new_a"}
+    final = terminal(text="Final answer differs from preview \U0001f680 e\u0301")
+    final["response"]["output"].extend([
+        {"id": "new_b", "type": "message"}, {"id": "new_a", "type": "reasoning"},
+        {"id": "established", "type": "reasoning"},
+    ])
+    # A non-assistant message is opaque; no content list is required.
+    valid = prefix + [reuse_a, reuse_b, omitted, final]
+    before = deepcopy(valid)
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=len(valid) + (boundary == "characters"), max_total_chars=budget,
+    ))
+    outputs = tuple(o for e in prefix for o in adapter.feed(e))
+    earlier, earlier_raw = outputs, tuple(o.event.raw for o in outputs)
+    assert len(json.dumps(bad, separators=(",", ":"))) < budget
+    assert_type_conflict(lambda: adapter.feed(bad))
+    assert outputs == earlier and bad == bad_before
+    assert adapter.response_status == "in_progress"
+    later = adapter.feed(reuse_a) + adapter.feed(reuse_b) + adapter.feed(omitted)
+    assert [(o.event.reference.source, o.item_id, o.call_id, o.output_index) for o in later] == [
+        ("events/2", "new_a", "call_b", 2), ("events/3", "new_b", "call_a", 1),
+        ("events/4", "new_a", "call_b", 2),
+    ]
+    finished = adapter.feed(final)
+    assert [o.event.reference.source for o in finished] == [
+        "events/5", "events/5/response/output/0", "events/5/response/output/0/content/0",
+        "events/5/response/output/1", "events/5/response/output/2", "events/5/response/output/3",
+    ]
+    assert [(o.item_id, o.call_id, o.output_index) for o in finished[-3:]] == [
+        ("new_b", "call_a", 1), ("new_a", "call_b", 2), ("established", None, 3),
+    ]
+    outputs += later + finished
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+    assert valid == before
+    assert tuple(o.event.raw for o in earlier) == earlier_raw
+    assert readable(earlier).text == ""
+    assert readable(outputs).text == "Assistant:\nFinal answer differs from preview \U0001f680 e\u0301"
+    assert sum(o.event.complete for o in outputs) == 1
+    with pytest.raises(ValueError) as failure:
+        adapter.feed({"type": "new"})
+    assert str(failure.value) == ("stream exceeds event budget" if boundary == "events"
+                                  else "stream exceeds total character budget")
+
+
+@pytest.mark.parametrize("item_type,kind", [
+    ("message", "metadata"), ("function_call", "tool_proposal"),
+    ("custom_tool_call", "tool_proposal"), ("reasoning", "reasoning"),
+    ("future_kind", "metadata"),
+])
+@pytest.mark.parametrize("learn_at", ["added", "done", "terminal"])
+def test_same_kind_and_types_first_learned_late_preserve_exact_occurrences(item_type, kind, learn_at):
+    first = item_evidence(item_type if learn_at == "added" else None, call_id="call_9")
+    done = item_evidence(item_type if learn_at != "terminal" else None,
+                         event_type="response.output_item.done")
+    final = terminal(text="Exact \U0001f680 e\u0301 answer")
+    final["response"]["output"][0]["type"] = item_type
+    fixtures = [first, done, final]
+    before = deepcopy(fixtures)
+    adapter = ResponsesEventAdapter("resp_1", origin="fixture", turn="turn-2")
+    outputs = tuple(o for e in fixtures for o in adapter.feed(e))
+    assert [o.event.reference.source for o in outputs] == [
+        "events/0", "events/1", "events/2", "events/2/response/output/0",
+    ] + (["events/2/response/output/0/content/0"] if item_type == "message" else [])
+    assert [o.event.kind for o in outputs[:4]] == [
+        kind if learn_at == "added" else "metadata",
+        kind if learn_at != "terminal" else "metadata", "metadata", kind,
+    ]
+    assert [o.call_id for o in outputs[:4]] == ["call_9", "call_9", None, "call_9"]
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+    assert fixtures == before
+    assert readable(outputs).text == ("Assistant:\nExact \U0001f680 e\u0301 answer"
+                                      if item_type == "message" else "")
+    assert sum(o.event.complete for o in outputs) == int(item_type == "message")
+    late, = adapter.feed(item_evidence(item_type, event_type="response.output_item.done"))
+    omitted, = adapter.feed(item_evidence())
+    assert (late.disposition, late.event.kind, late.call_id) == ("late", kind, "call_9")
+    assert (omitted.disposition, omitted.event.kind, omitted.call_id) == ("late", "metadata", "call_9")
+    assert_type_conflict(lambda: adapter.feed(item_evidence(
+        "reasoning" if item_type != "reasoning" else "message",
+    )))
+    # Later terminal arrays do not revalidate or establish semantic correlations.
+    duplicate, = adapter.feed(deepcopy(final))
+    changed = deepcopy(final)
+    changed["response"]["output"][0]["type"] = "late_opaque_type"
+    late_terminal, = adapter.feed(changed)
+    assert [(o.event.reference.source, o.disposition) for o in (duplicate, late_terminal)] == [
+        ("events/5", "duplicate"), ("events/6", "late"),
+    ]
+    retained, = adapter.feed(item_evidence(item_type))
+    assert (retained.event.reference.source, retained.disposition, retained.event.kind) == (
+        "events/7", "late", kind,
+    )
+    assert adapter.response_status == "completed"
+    assert readable(outputs + (late, omitted, duplicate, late_terminal)).text == readable(outputs).text
+    assert all(o.event.reference.origin == "fixture" and o.event.reference.turn == "turn-2"
+               for o in outputs)
+
+
+def test_missing_terminal_types_do_not_clear_semantics_or_gain_assistant_content():
+    adapter = ResponsesEventAdapter("resp_1")
+    outputs = adapter.feed(item_evidence("message"))
+    final = terminal(text="Unselected content")
+    del final["response"]["output"][0]["type"]
+    finished = adapter.feed(final)
+    assert len(finished) == 2 and not any(o.event.complete for o in finished)
+    assert json.loads(finished[0].event.raw) == final
+    assert readable(outputs + finished).text == ""
+    assert_type_conflict(lambda: adapter.feed(item_evidence("function_call")))
+
+
+def test_unknown_extension_fields_do_not_infer_semantics_and_adapters_are_independent():
+    for event_type in ("response.future", "response.content_part.added", "response.reasoning_text.delta"):
+        adapter = ResponsesEventAdapter("resp_1")
+        extension = {"type": event_type, "output_index": 0, "item_type": "reasoning", "call_id": "call_9",
+                     "item": {"id": "msg_1", "type": "function_call"},
+                     "part": {"type": "custom_tool_call"}}
+        before = deepcopy(extension)
+        earlier = adapter.feed(extension)
+        finished = adapter.feed(terminal(text="Independent answer"))
+        assert readable(earlier + finished).text == "Assistant:\nIndependent answer"
+        assert extension == before and json.loads(earlier[0].event.raw) == before
+    # The same response/item/call may have a different kind in another adapter.
+    separate = ResponsesEventAdapter("resp_1")
+    proposal, = separate.feed(item_evidence("custom_tool_call", call_id="call_9"))
+    assert (proposal.event.kind, proposal.event.complete, proposal.call_id) == ("tool_proposal", False, "call_9")
+
+
+def test_terminal_only_stream_preserves_distinct_item_kinds_and_exact_answer():
+    fixture = terminal(text="Terminal only \U0001f680 e\u0301")
+    fixture["response"]["output"].extend([
+        {"id": "fc", "type": "function_call", "call_id": "call_f"},
+        {"id": "cc", "type": "custom_tool_call", "call_id": "call_c"},
+        {"id": "rs", "type": "reasoning"}, {"id": "future", "type": "future_kind"},
+        {"id": "untyped"},
+    ])
+    before = deepcopy(fixture)
+    adapter = ResponsesEventAdapter("resp_1")
+    outputs = adapter.feed(fixture)
+    assert [(o.event.reference.source, o.event.kind, o.item_id, o.call_id) for o in outputs] == [
+        ("events/0", "metadata", None, None),
+        ("events/0/response/output/0", "metadata", "msg_1", None),
+        ("events/0/response/output/0/content/0", "assistant", "msg_1", None),
+        ("events/0/response/output/1", "tool_proposal", "fc", "call_f"),
+        ("events/0/response/output/2", "tool_proposal", "cc", "call_c"),
+        ("events/0/response/output/3", "reasoning", "rs", None),
+        ("events/0/response/output/4", "metadata", "future", None),
+        ("events/0/response/output/5", "metadata", "untyped", None),
+    ]
+    assert readable(outputs).text == "Assistant:\nTerminal only \U0001f680 e\u0301"
+    assert sum(o.event.complete for o in outputs) == 1
+    assert fixture == before and json.loads(outputs[0].event.raw) == before
+    assert_type_conflict(lambda: adapter.feed(item_evidence("message", item_id="fc", output_index=1)))
+    late, = adapter.feed(item_evidence("message", item_id="untyped", output_index=5))
+    assert late.disposition == "late" and late.event.reference.source == "events/1"
+
+
+@pytest.mark.parametrize("raise_errors", [False, True])
+@pytest.mark.parametrize("shape", ["item", "payload", "terminal"])
+def test_streaming_turn_fails_and_closes_once_on_semantic_conflict(shape, raise_errors, capsys, caplog):
+    private_item, private_call, private_body = (
+        "fake-private-item-marker", "fake-private-call-marker", "fake-private-body-marker",
+    )
+    prefix = [delta("Admitted \U0001f680 e\u0301 preview"), item_evidence(
+        "function_call", item_id=private_item, output_index=1, call_id=private_call,
+    )]
+    if shape == "item":
+        bad = item_evidence("message", item_id=private_item, output_index=1)
+        bad["item"]["body"] = private_body
+    elif shape == "payload":
+        bad = {"type": "response.output_text.done", "item_id": private_item,
+               "output_index": 1, "content_index": 0, "text": private_body}
+    else:
+        bad = terminal(text=private_body)
+        bad["response"]["output"].append({"id": private_item, "type": "message"})
+    fixtures = prefix + [bad, terminal(text="Must not be pulled")]
+    before = deepcopy(fixtures)
+
+    class DictionaryStream:
+        def __init__(self):
+            self.read_count = self.close_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            assert self.read_count < 3, "must stop before pulling the later terminal"
+            event = fixtures[self.read_count]
+            self.read_count += 1
+            return event
+
+        def close(self):
+            self.close_count += 1
+
+    class DictionaryClient:
+        def __init__(self):
+            self.stream_object = DictionaryStream()
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return self.stream_object
+
+    client = DictionaryClient()
+    samples = iter([10.0, 10.25, 10.5, 10.75])
+    payload = {"model": "fixture-model", "input": "Explain labels"}
+    turn = StreamingTurn(client, payload, response_id="resp_1", origin="dictionary-stream",
+                         turn="turn-7", clock=samples.__next__)
+    if raise_errors:
+        error = assert_type_conflict(lambda: turn.run(raise_errors=True))
+        diagnostics = str(error) + repr(error) + "".join(traceback.format_exception(error))
+        result = turn.result
+    else:
+        result = turn.run()
+        diagnostics = ""
+    assert result.status == "failed" and result.error == "malformed_event"
+    assert result.terminal_status is result.cleanup_error is None
+    assert result.raw_evidence == tuple(before[:2])
+    assert [json.loads(o.event.raw) for o in result.output_events] == before[:2]
+    assert [o.event.reference for o in result.output_events] == [
+        SourceRef("dictionary-stream", "events/0", "turn-7", 3),
+        SourceRef("dictionary-stream", "events/1", "turn-7", None),
+    ]
+    assert [(o.input_index, o.event_type, o.event.kind, o.event.text, o.item_id,
+             o.call_id, o.output_index, o.content_index, o.status) for o in result.output_events] == [
+        (0, "response.output_text.delta", "assistant", "Admitted \U0001f680 e\u0301 preview",
+         "msg_1", None, 0, 0, "in_progress"),
+        (1, "response.output_item.added", "tool_proposal", None, private_item, private_call, 1, None, "unknown"),
+    ]
+    assert all(not o.event.complete and o.response_id == "resp_1" and o.response_status == "in_progress"
+               and o.disposition == "accepted" for o in result.output_events)
+    assert readable(result.output_events).text == ""
+    assert result.telemetry == {
+        "status": "failed", "time_to_first_event_seconds": 0.25,
+        "time_to_first_text_seconds": 0.25, "total_latency_seconds": 0.75,
+        "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+        "event_count": 2, "event_counts": {"response.output_text.delta": 1, "response.output_item.added": 1},
+    }
+    assert turn.run() is turn.run(raise_errors=True) is turn.close() is result
+    assert client.payloads == [payload]
+    assert client.stream_object.read_count == 3 and client.stream_object.close_count == 1
+    assert fixtures == before
+    diagnostics += json.dumps({"error": result.error, "cleanup_error": result.cleanup_error,
+                               "telemetry": result.telemetry})
+    captured = capsys.readouterr()
+    diagnostics += captured.out + captured.err + caplog.text
+    assert all(marker not in diagnostics for marker in (private_item, private_call, private_body))
+    assert captured.out == captured.err == caplog.text == ""
+
+
 def test_unicode_deltas_snapshots_and_source_order_reach_real_formatter():
     fixtures = [
         {"type": "response.created", "sequence_number": 0,
@@ -671,7 +1054,9 @@ def test_call_ownership_first_observed_after_terminal_is_retained(shape, known_i
     finished = terminal(text="Original answer")
     if known_items:
         finished["response"]["output"].extend([
-            {"id": "function", "type": "function_call"},
+            # Keep the observed item's kind compatible with the late family;
+            # this test isolates call ownership, not a semantic-kind conflict.
+            {"id": "function", "type": "custom_tool_call" if shape.startswith("custom") else "function_call"},
             {"id": "custom", "type": "custom_tool_call"},
         ])
 

@@ -162,6 +162,7 @@ class ResponsesEventAdapter:
         self._items: dict[str, tuple[str | None, int | None]] = {}
         self._output_items: dict[int, str] = {}
         self._call_items: dict[str, str] = {}
+        self._item_types: dict[str, str] = {}
 
     @property
     def response_status(self) -> str:
@@ -221,6 +222,17 @@ class ResponsesEventAdapter:
         pending_items: dict[str, tuple[str | None, int | None]] = {}
         pending_output_items: dict[int, str] = {}
         pending_call_items: dict[str, str] = {}
+        pending_item_types: dict[str, str] = {}
+
+        def correlate_type(identity: str, item_type: object) -> None:
+            # Only recognized declarations and payload families supply types.
+            # Missing declarations never erase an earlier explicit/implied type.
+            if isinstance(item_type, str):
+                previous = pending_item_types.get(identity, self._item_types.get(identity))
+                if previous is not None and previous != item_type:
+                    raise ValueError("item type changed") from None
+                pending_item_types[identity] = item_type
+
         if item_id is not None:
             if call_id is not None:
                 owner = self._call_items.get(call_id)
@@ -262,11 +274,19 @@ class ResponsesEventAdapter:
                 raise ValueError("text or argument event requires item_id and output_index")
             if event_type in _TEXT and content_index is None:
                 raise ValueError("text event requires content_index")
+            if event_type in _TEXT:
+                implied_type = "message"
+            elif event_type.startswith("response.function_call_arguments."):
+                implied_type = "function_call"
+            else:
+                implied_type = "custom_tool_call"
+            correlate_type(item_id, implied_type)
             kind = "assistant" if event_type in _TEXT else "tool_proposal"
             status = "completed" if event_type.endswith(".done") else "in_progress"
         elif event_type in ("response.output_item.added", "response.output_item.done"):
             if item_id is None or output_index is None:
                 raise ValueError("output item event requires item identity and output_index")
+            correlate_type(item_id, item.get("type"))
             kind = "reasoning" if item.get("type") == "reasoning" else "metadata"
             if item.get("type") in ("function_call", "custom_tool_call"):
                 kind = "tool_proposal"
@@ -325,6 +345,7 @@ class ResponsesEventAdapter:
                     pending_call_items[message_call] = message_id
                 pending_items[message_id] = (message_call, oi)
                 pending_output_items[oi] = message_id
+                correlate_type(message_id, message.get("type"))
                 message_status = _status(message.get("status"))
                 item_kind = {"function_call": "tool_proposal", "custom_tool_call": "tool_proposal",
                              "reasoning": "reasoning"}.get(message.get("type"), "metadata")
@@ -360,6 +381,7 @@ class ResponsesEventAdapter:
         self._items.update(pending_items)
         self._output_items.update(pending_output_items)
         self._call_items.update(pending_call_items)
+        self._item_types.update(pending_item_types)
         if terminal and self._terminal is None:
             self._terminal = event_type
             self._terminal_evidence = terminal_evidence
