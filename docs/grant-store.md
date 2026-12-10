@@ -133,6 +133,9 @@ excludes payload text and unknown member names.
 Both queries fetch payload bytes and decode UTF-8 inside this error boundary,
 including malformed UTF-8 retained in SQLite TEXT by an external writer. SQLite
 I/O and transaction errors remain visible as SQLite errors.
+Numeric metadata queries check SQLite storage types before returning values to
+Python. Invalid TEXT revisions or claim timestamps, including malformed UTF-8,
+raise the same fixed `ValueError` without decoding or exposing their contents.
 
 Writes enforce the same Unicode scalar and finite-number constraints on retained
 grant fields before insertion or mutation. Supplied indexed grant, event, attempt
@@ -146,19 +149,36 @@ unchanged.
 Within each existing read or write transaction, grant readback checks that decoded
 `grant_id`, `proposal.conversation_id` and `user_event_id` exactly match the indexed
 row fields. A revocation timestamp must be present if and only if
-`revocation_user_event_id` is present. These checks apply to `get`, `claim` and
+`revocation_user_event_id` is present. Stored grant revisions must be integers at
+least 1, and a present revocation event must be a nonblank Unicode scalar string.
+Revocation event TEXT is decoded as UTF-8 inside the fixed-error boundary; BLOB
+values and malformed text are rejected. These checks apply to `get`, `claim` and
 `revoke` before returning or using the stored grant. Receipt reconstruction checks
-the decoded grant ID against the receipt row's grant ID, both for `get_receipt`
-and duplicate-claim handling. Any such mismatch raises
+the decoded grant ID against the receipt row's grant ID, requires an integer
+revision at least 2 and a finite numeric `claimed_at`, both for `get_receipt`
+and duplicate-claim handling. SQLite affinity and NOT NULL constraints alone do
+not establish these types. Any such inconsistency raises
 `ValueError("inconsistent grant store record")`, without including identities or
 payload values. Rejection does not change rows, revisions or receipts; the store
 does not repair inconsistent records. Existing CAS and permission-check ordering
 is preserved.
 
-Receipts retain historical snapshots. Readback does not compare their payloads
-with current grant authority or reinterpret timestamp precision. Later legitimate
-consumption, expiry or revocation does not invalidate a saved receipt or make it
-fresh authority.
+Receipts retain historical admission snapshots. Their own decoded grant must be
+unrevoked. A one-use snapshot must contain `consumed_at` agreeing with its own
+`claimed_at`; a reusable snapshot must retain `consumed_at=None`. Readback never
+compares receipt payloads or revisions with current grant authority. Later
+legitimate consumption, expiry or revocation does not invalidate a saved receipt
+or make it fresh authority. Stale-revision and permission denials still precede
+duplicate-receipt lookup, so those denials do not return invalid receipt evidence.
+
+The existing `claimed_at REAL` column stores binary64 timestamps. JSON snapshots
+retain the original integer or float values, and the immediate claim result keeps
+the caller's timestamp. Readback compares one-use consumption with `claimed_at`
+using that existing REAL representation, without rounding to a new precision.
+For example, an admitted integer timestamp `9007199254740993` remains exact in
+the JSON snapshot but reads back as `9007199254740992.0` in `claimed_at`. Exactly
+representable fractional timestamps such as `110.125` remain exact. This is the
+existing storage representation, not row repair or coercion of malformed metadata.
 
 These structural checks do not authenticate the source user event or detect
 coordinated rewriting of indexed fields and payloads. Database administrators can
@@ -195,5 +215,12 @@ leave grants, revisions and receipts unchanged. Unicode tests cover rejected
 surrogates, raw malformed UTF-8 TEXT payloads and successful supplementary-character
 readback after reopening. Raw-byte snapshots also verify that malformed stored
 text remains unchanged after rejection.
+Metadata fixtures independently insert or alter fractional, text and BLOB
+revisions, malformed revocation events, invalid claim timestamps and contradictory
+admission snapshots. They keep foreign keys and receipt immutability active,
+verify unchanged rows after rejection, check complete formatted exception chains
+and captured output for private fixture markers, and retain usable unrelated
+authority. Fractional and large integer lifecycles verify the REAL timestamp
+representation through later claims, expiry, revocation and reopen.
 These tests do not establish live tool/provider behavior or a combined TurnStore
 integration.
