@@ -132,6 +132,13 @@ and invalid limit values raise `ValueError`. Filesystem and caller-iterator erro
 propagate. JSON integer conversion is also subject to Python's configured digit
 limit.
 
+Export makes the destination absolute before iterating caller-supplied records.
+Relative paths, including subdirectories and custom `PathLike` inputs, select a
+location using the working directory at invocation. Staging, replacement and
+cleanup stay anchored there even if the records iterator changes the working
+directory. This pins path selection across working-directory changes; it does
+not protect against symlink changes or filesystem entries being replaced.
+
 Export stages in the existing destination directory, flushes and `fsync`s the
 temporary file, closes it, then calls `os.replace`. Validation, iterator and write
 failures leave the prior destination untouched and remove the staged file. The

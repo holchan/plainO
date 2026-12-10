@@ -3,6 +3,8 @@
 from dataclasses import replace
 import json
 import math
+import os
+from pathlib import Path
 
 import pytest
 
@@ -230,6 +232,100 @@ def test_iterator_failure_preserves_previous_destination_and_is_visible(tmp_path
         export_jsonl(originals(), path, limits=LIMITS)
     assert path.read_bytes() == b"previous"
     assert [item.name for item in tmp_path.iterdir()] == ["out.jsonl"]
+
+
+class RelativeArchivePath:
+    def __fspath__(self):
+        return "nested/archive.jsonl"
+
+
+@pytest.fixture(params=[False, True], ids=["alternate-absent", "alternate-exists"])
+def cwd_export_locations(tmp_path, monkeypatch, request):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory in (first, second):
+        (directory / "nested").mkdir(parents=True)
+        (directory / "keep.txt").write_bytes(b"unrelated root file")
+        (directory / "nested" / "keep.txt").write_bytes(b"unrelated nested file")
+    # monkeypatch restores the invocation cwd even if a generator/test fails.
+    monkeypatch.chdir(first)
+    return first, second, request.param
+
+
+@pytest.mark.parametrize("path", ["archive.jsonl", "nested/archive.jsonl", RelativeArchivePath()],
+                         ids=["relative", "subdirectory", "custom-pathlike"])
+def test_export_pins_relative_destination_before_caller_changes_cwd(cwd_export_locations, path):
+    first, second, alternate_exists = cwd_export_locations
+    destination, alternate = first / Path(path), second / Path(path)
+    destination.write_bytes(b"original destination")
+    if alternate_exists:
+        alternate.write_bytes(b"independent alternate")
+    before = {file: file.read_bytes() for file in first.parent.rglob("*") if file.is_file()}
+
+    def originals():
+        yield message()
+        os.chdir(second)
+        # Staging belongs to the selected parent, regardless of the current cwd.
+        assert len(list(destination.parent.glob(".transcript-*"))) == 1
+        assert not list(second.rglob(".transcript-*"))
+        yield message(identity="m2")
+
+    assert export_jsonl(originals(), path, limits=LIMITS, include_hashes=True) == 2
+    canonical = ORIGINAL.replace(b'"state":', b'"sha256":"' + DIGEST.encode() + b'","state":')
+    # Independently pinned SHA-256 for the same original with identity m2.
+    second_digest = "c8653d67299858e1b066c52c97279bc2a0b5491569954cfed543222b12385e9a"
+    expected = HEADER + canonical + canonical.replace(b'"m1"', b'"m2"').replace(
+        DIGEST.encode(), second_digest.encode())
+    assert destination.read_bytes() == expected
+    assert import_jsonl(destination, limits=LIMITS) == (
+        message(sha256=DIGEST),
+        message(identity="m2", sha256=second_digest),
+    )
+    # Independent byte reads cover both sentinels, unrelated files and staging cleanup.
+    before[destination] = expected
+    assert {file: file.read_bytes() for file in first.parent.rglob("*") if file.is_file()} == before
+    assert alternate.exists() == alternate_exists
+
+
+@pytest.mark.parametrize("failure", ["iterator", "max_records", "max_bytes", "max_record_bytes",
+                                     "directory"])
+def test_cwd_change_failures_preserve_selected_and_alternate_targets(cwd_export_locations, failure):
+    first, second, alternate_exists = cwd_export_locations
+    path = RelativeArchivePath()
+    destination, alternate = first / Path(path), second / Path(path)
+    if failure == "directory":
+        destination.mkdir()
+        (destination / "keep.txt").write_bytes(b"original directory contents")
+    else:
+        destination.write_bytes(b"original destination")
+    if alternate_exists:
+        alternate.write_bytes(b"independent alternate")
+    before = {file: file.read_bytes() for file in first.parent.rglob("*") if file.is_file()}
+    limits = LIMITS
+    if failure == "max_records":
+        limits = replace(limits, max_records=1)
+    elif failure == "max_bytes":
+        limits = replace(limits, max_bytes=300)
+    elif failure == "max_record_bytes":
+        limits = replace(limits, max_record_bytes=300)
+
+    def originals():
+        yield message()
+        os.chdir(second)
+        if failure == "iterator":
+            raise RuntimeError("caller iterator failed after cwd change")
+        yield message(identity="m2", content="x" * 400 if failure.startswith("max_") else "caf\u00e9")
+
+    if failure == "iterator":
+        error, match = RuntimeError, "caller iterator failed"
+    elif failure == "directory":
+        error, match = OSError, None
+    else:
+        error, match = TranscriptError, failure
+    with pytest.raises(error, match=match):
+        export_jsonl(originals(), path, limits=limits, include_hashes=True)
+    assert {file: file.read_bytes() for file in first.parent.rglob("*") if file.is_file()} == before
+    assert destination.is_dir() == (failure == "directory")
+    assert alternate.exists() == alternate_exists
 
 
 def test_replace_failure_preserves_destination_and_removes_staged_file(tmp_path):
