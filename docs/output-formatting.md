@@ -91,8 +91,20 @@ Always consume the full `FormattedOutput`, including `mappings` and
 reference, kind and completion flag and has half-open Python string offsets
 `[start:end]` into the returned text. A shown span includes its generated label
 and excludes the preceding inter-event separator. It maps a whole derived event,
-not individual characters. Reference strings are opaque and never interpolated
-into output. Missing turn/sequence values stay `None`.
+not individual characters. Reference strings are opaque locators, never interpreted
+as paths. Reference and kind strings are retained exactly in mappings, never
+interpolated into display text. Missing turn/sequence values stay `None`.
+
+`SourceRef.origin`, `source`, a supplied `turn`, and `FormatEvent.kind` must be
+nonempty strings of at most 512 Python code points containing only Unicode
+scalar values. Lone high/low surrogates and adjacent Python surrogate code units
+are rejected at construction with a fixed field-category `ValueError`, without
+payload-bearing exception chains. Supplementary characters, combining sequences,
+scalar controls and literal backslash-u text are retained unchanged: labels are
+never repaired, normalized or dropped to accept invalid evidence. The `kinds`
+filter applies the same scalar requirement before opening the events iterator;
+invalid selection raises the fixed `kinds must be ...` error. Valid unknown kind
+names keep the unsupported/filtered behavior described above.
 
 Omitted events have an empty span at the current output position and an explicit
 `omission`: `filtered`, `unsupported_kind`, `incomplete`, `missing_text`,
@@ -103,11 +115,18 @@ omissions; it must not be presented as a complete archive.
 ## Text safety and limits
 
 Plain/raw output is text for a text widget, not HTML. Use a text API such as DOM
-`textContent`; interpolating it into HTML would be unsafe. C0/C1 controls except
-line feed, unpaired surrogates and bidi controls are replaced with visible
-`\uNNNN` escapes. This includes tabs, carriage returns and terminal escape bytes.
+`textContent`; interpolating it into HTML would be unsafe. Readable `text` and
+original serialized `raw` bodies may contain surrogate code units, including
+adjacent pairs; the scalar restriction applies to retained labels only. In body
+views, C0/C1 controls except line feed, all surrogate code units and bidi controls
+are replaced with visible `\uNNNN` escapes. This includes tabs, carriage returns
+and terminal escape bytes.
 Ordinary Unicode, combining marks and emoji joiners remain intact. Mappings flag
 this transformation as `controls_escaped`; the originals are unchanged.
+The complete derived `FormattedOutput`, including mapping metadata, can be
+serialized with `json.dumps(dataclasses.asdict(result), ensure_ascii=False,
+allow_nan=False).encode("utf-8", errors="strict")`. This does not require original
+bodies to be Unicode-scalar documents or make `raw_format="json"` validated JSON.
 
 AsciiDoc output encodes all caller-supplied punctuation and spaces as decimal
 character references and emits its own hard line breaks. Thus supplied includes,
@@ -154,6 +173,7 @@ From the repository root, using the installed environment above:
 
 ```powershell
 .venv/Scripts/python -m pytest tests/test_formatting.py tests/test_context.py tests/test_package.py -q
+.venv/Scripts/python -m pytest tests/test_formatting.py tests/test_event_output.py tests/test_streaming_turn.py -q -o pythonpath=src
 ```
 
 Tests use independent expected text and spans, interleaved sources/turns, repeated
@@ -161,6 +181,11 @@ events, partial/unknown input, Unicode, malicious markup, invalid boundaries,
 iterator failure, explicit truncation and bounded stream consumption. These are
 local callable tests; they establish neither actual provider pairing nor rich
 browser rendering.
+
+Unicode checks cover constructor/filter admission, exact retained mappings and
+duplicate spans across all views, and strict UTF-8 serialization of derived
+results with visibly escaped surrogate bodies. Event-output and streaming tests
+exercise compatibility consumers of the formatter.
 
 Package checks build wheel and source archives, verify their contents and install
 the wheel into a fresh environment. Formatting checks exercise the standalone
