@@ -32,7 +32,10 @@ def _json_object(name: str, value: Any) -> tuple[str, dict[str, Any]]:
     try:
         _validate_json_keys(value)
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        encoded.encode("utf-8", errors="strict")
         decoded = json.loads(encoded)
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{name} must contain only valid Unicode scalar values") from error
     except (TypeError, ValueError, RecursionError) as error:
         raise ValueError(f"{name} must contain only JSON values") from error
     return encoded, decoded

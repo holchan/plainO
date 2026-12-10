@@ -221,10 +221,12 @@ def test_non_string_keys_are_rejected_without_durable_mutation(tmp_path, boundar
 
 def test_json_values_and_string_keys_survive_all_boundaries_unchanged(tmp_path):
     path = tmp_path / "json-values.sqlite"
+    supplementary = chr(0x1F9EA)
     expected = {
         "1": "integer spelling", "true": "boolean spelling", "null": "null spelling",
         "": {"café": [None, True, False, 0, -2, 1.5, "text", [], {}]},
     }
+    expected[supplementary] = supplementary
     request = {"input": expected}
     call = {**tool_call(), "arguments": expected}
     result = {"output": expected}
@@ -241,6 +243,7 @@ def test_json_values_and_string_keys_survive_all_boundaries_unchanged(tmp_path):
         "1": "integer spelling", "true": "boolean spelling", "null": "null spelling",
         "": {"café": [None, True, False, 0, -2, 1.5, "text", [], {}]},
     }
+    originals[supplementary] = supplementary
     with TurnStore(path) as reopened:
         turn = reopened.recover()[0]
         assert turn["request"] == {"input": originals}
@@ -252,3 +255,42 @@ def test_json_values_and_string_keys_survive_all_boundaries_unchanged(tmp_path):
             {"output": originals}, {"output": [originals]},
         ]
         assert json.loads(reopened.messages("chat")[0]["content"]) == {"output": [originals]}
+
+
+@pytest.mark.parametrize("boundary", ["request", "tool_call", "result", "response"])
+@pytest.mark.parametrize("location", ["string", "object-key"])
+@pytest.mark.parametrize("codepoint", [0xD800, 0xDFFF], ids=["high-surrogate", "low-surrogate"])
+def test_invalid_unicode_is_rejected_before_transaction_without_durable_mutation(
+    tmp_path, boundary, location, codepoint
+):
+    path = tmp_path / f"invalid-unicode-{boundary}-{location}-{codepoint:x}.sqlite"
+    invalid_character = chr(codepoint)
+    invalid = {"nested": [{"value": invalid_character}]} if location == "string" else {
+        "nested": [{invalid_character: "value"}]
+    }
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.append_user_message("chat", "Keep the original message")
+        if boundary != "request":
+            store.begin_turn("chat", "turn-1", {"input": "original"})
+        if boundary in ("result", "response"):
+            store.record_attempt("turn-1", "effect-1", tool_call())
+            if boundary == "response":
+                store.record_observation("turn-1", "effect-1", {"value": "original"})
+
+        before = (store.recover(), store.events("chat"), store.messages("chat"))
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        with pytest.raises(ValueError, match="Unicode scalar"):
+            if boundary == "request":
+                store.begin_turn("chat", "turn-invalid", invalid)
+            elif boundary == "tool_call":
+                store.record_attempt("turn-1", "effect-invalid", {**tool_call(), **invalid})
+            elif boundary == "result":
+                store.record_observation("turn-1", "effect-1", invalid)
+            else:
+                store.publish_turn("turn-1", invalid)
+        assert not any(statement.strip().upper().startswith("BEGIN") for statement in statements)
+
+    with TurnStore(path) as reopened:
+        assert (reopened.recover(), reopened.events("chat"), reopened.messages("chat")) == before
