@@ -42,9 +42,12 @@ def _bounded_text(value: object, name: str, max_bytes: int) -> str:
 
 def _bounded_name(value: object, name: str, *, max_chars: int = MAX_REFERENCE_CHARS) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a nonempty string")
+        raise ValueError(f"{name} must be a nonempty string") from None
     if len(value) > max_chars:
-        raise ValueError(f"{name} exceeds {max_chars} characters")
+        raise ValueError(f"{name} exceeds {max_chars} characters") from None
+    # Check code points directly so no encoding exception can retain the value.
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values") from None
     return value
 
 
@@ -274,7 +277,7 @@ def to_responses_input(
         elif message.role == "assistant" and isinstance(message.content[0], FunctionCallPart):
             call = message.content[0]
             if call.call_id in calls:
-                raise ValueError(f"duplicate function call id {call.call_id!r}")
+                raise ValueError("duplicate function call id") from None
             calls.add(call.call_id)
             result.append({
                 "type": "function_call",
@@ -292,9 +295,9 @@ def to_responses_input(
             call_id = message.tool_call_id
             assert call_id is not None and isinstance(part, TextPart)
             if call_id not in calls:
-                raise ValueError(f"tool result has no preceding function call {call_id!r}")
+                raise ValueError("tool result has no preceding function call") from None
             if call_id in results:
-                raise ValueError(f"duplicate tool result for function call {call_id!r}")
+                raise ValueError("duplicate tool result for function call") from None
             results.add(call_id)
             result.append({
                 "type": "function_call_output",
@@ -309,5 +312,5 @@ def to_responses_input(
 
     missing_results = calls - results
     if missing_results:
-        raise ValueError(f"function calls are missing results: {', '.join(sorted(missing_results))}")
+        raise ValueError("function calls are missing results") from None
     return result
