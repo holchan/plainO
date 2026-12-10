@@ -184,12 +184,23 @@ class ScopedFiles:
                 raise _FileError("stale_revision", "Source revision differs; inspect again before selecting text.")
             if end > len(text):
                 raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
-            selected = text[start:end]
-            selected_bytes = len(selected.encode("utf-8"))
-            if selected_bytes > max_bytes:
-                raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
+            # The complete source was strictly decoded. Count scalar UTF-8 widths
+            # with constant scratch, without slicing or encoding rejected text.
+            selected_bytes = 0
+            for index in range(start, end):
+                scalar = ord(text[index])
+                if scalar < 0x80:
+                    selected_bytes += 1
+                elif scalar < 0x800:
+                    selected_bytes += 2
+                elif scalar < 0x10000:
+                    selected_bytes += 3
+                else:
+                    selected_bytes += 4
+                if selected_bytes > max_bytes:
+                    raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
             return {"kind": "evidence", "source": source, "start": start, "end": end,
-                    "text": selected, "selected_bytes": selected_bytes}
+                    "text": text[start:end], "selected_bytes": selected_bytes}
         except _FileError as error:
             return {"error": {"code": error.code, "message": error.message}}
         except FileNotFoundError:
