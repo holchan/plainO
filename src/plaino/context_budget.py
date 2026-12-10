@@ -69,6 +69,17 @@ def _count_tokens(tokenizer: Callable[[str], int], passages: Iterable[Passage]) 
     return count
 
 
+def _optional_text_bytes(text: str) -> int:
+    """Count strict UTF-8 bytes with fixed-size encoding scratch storage."""
+    count = 0
+    # Each Python character needs at most four UTF-8 bytes, so only one
+    # encoding of at most 32 KiB is live. Do not stop at byte overflow: an
+    # invalid Unicode tail must still fail, even for an omitted passage.
+    for start in range(0, len(text), 8192):
+        count += len(text[start:start + 8192].encode("utf-8", errors="strict"))
+    return count
+
+
 def plan_context(
     scope: str,
     *,
@@ -144,7 +155,7 @@ def plan_context(
         if len(required) + len(accepted) >= max_items:
             omitted[index] = OmittedEvidence(candidate, "item_limit")
             continue
-        passage_bytes = len(candidate.passage.text.encode("utf-8"))
+        passage_bytes = _optional_text_bytes(candidate.passage.text)
         if used_bytes + passage_bytes > max_bytes:
             omitted[index] = OmittedEvidence(candidate, "byte_limit")
             continue
@@ -164,10 +175,13 @@ def plan_context(
 
     ordered = tuple(accepted[index] for index in sorted(accepted))
     final_passages = instruction_passages + tuple(item.passage for item in ordered) + message_passages
-    items = assemble(
-        scope, instructions=instruction_passages,
-        selected=(item.passage for item in ordered), messages=message_passages,
-        max_items=max_items, max_bytes=max_bytes,
+    # Required inputs were assembled above; optional inputs have now passed
+    # all admission checks. Preserve those exact passages without re-encoding
+    # admitted evidence into an unbounded temporary buffer in assemble.
+    items = (
+        tuple(item for item in required if item.kind == "instruction")
+        + tuple(ContextItem("evidence", item.passage) for item in ordered)
+        + tuple(item for item in required if item.kind == "message")
     )
     token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
     return ContextPlan(items, tuple(omitted[index] for index in sorted(omitted)), used_bytes, token_count)
