@@ -186,7 +186,15 @@ def _redact(value, secret: str):
     if isinstance(value, list):
         return [_redact(item, secret) for item in value]
     if isinstance(value, dict):
-        return {_redact(key, secret): _redact(item, secret) for key, item in value.items()}
+        redacted = {}
+        for key, item in value.items():
+            name = _redact(key, secret)
+            if name in redacted:
+                # Neither member is authoritative. Keep names and values out of
+                # the failure, including a caught provider's displayed context.
+                raise ValueError("credential redaction would merge JSON members") from None
+            redacted[name] = _redact(item, secret)
+        return redacted
     return value
 
 
@@ -271,10 +279,14 @@ class _ReplyClient:
             # TurnRunner records provider-declared failures from .response.
             # Redact before that evidence crosses into runner-owned storage,
             # while preserving the exception type and the failed outcome.
+            replacements = {}
             for field in ("response", "event"):
                 evidence = getattr(error, field, None)
                 if isinstance(evidence, dict):
-                    setattr(error, field, _safe_redact(evidence, self.secret))
+                    replacements[field] = _safe_redact(evidence, self.secret)
+            # Admit all evidence before replacing any caller-owned fields.
+            for field, evidence in replacements.items():
+                setattr(error, field, evidence)
             raise
         self.response = _safe_redact(response, self.secret)
         return self.response

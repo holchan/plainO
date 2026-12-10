@@ -225,9 +225,33 @@ including a credential split across assistant text blocks or messages, echoed in
 successful provider response or structured provider failure
 (`ResponsesProviderError.response` and `.event`) are replaced with `[redacted]`
 before response text is joined for display or durable publication. These are
-explicitly redacted observations;
-failures retain their exception type, status and error category and are never
-turned into successful replies or automatically retried.
+explicitly redacted observations. When redaction succeeds, provider failures
+retain their exception type, status and error category and are never turned into
+successful replies or automatically retried.
+
+Redaction rejects a snapshot if distinct JSON member names would become the
+same name, even when their values are equal. For example, a credential-bearing
+name and an existing literal `[redacted]` name cannot both be retained under
+`[redacted]`. This check covers nested objects, arrays and unknown extension
+fields in direct responses, provider-failure response/event evidence and
+completed or incomplete streamed terminal responses. Unique resulting names
+retain their members and values with the usual credential replacement.
+Caller-owned dictionaries stay unchanged; provider-failure fields are replaced
+only after all applicable evidence passes admission.
+
+A returned provider response is not yet locally admitted redacted evidence.
+On a collision, the client boundary raises the payload-free local `ValueError`
+`credential redaction would merge JSON members`, suppressing displayed provider
+exception context and attaching no response or event evidence. The CLI exits 1
+with its ordinary turn-failure diagnostic, stops reading further prompts and
+does not retain a collapsed observation or publish the rejected response.
+Earlier safe streaming previews may remain visible without a success newline.
+With `--state`, the attempted model request remains unknown and earlier
+published history stays unchanged. The existing caller-owned reconciliation
+fence blocks another request or proposal, including from a later invocation.
+Use `--state-status` to inspect recovery records; the CLI does not reconcile or
+retry automatically.
+
 Parser diagnostics retain option names and error categories without echoing
 supplied values, including invalid explicit values for `--help` and `-h`.
 Redaction preserves content types, block boundaries and unrelated metadata;
@@ -304,6 +328,12 @@ reader beneath real buffering and decoding also rejects acquisition past the
 admission frontier; malformed bytes after overflow must remain unread.
 They also check fragmented credential redaction before successful publication,
 including reopened messages, events and raw SQLite bytes.
+Collision cases cover both member orders, equal and unequal values, nested
+extension fields and atomic provider-failure field replacement. Real direct and
+streamed subprocess cases independently inspect SQLite turns, effects, events
+and messages for absent observations/publications, preserved prior history and
+the later recovery fence. Noncolliding metadata cases assert every retained
+member and exact Unicode values after publication in both modes.
 The provider-failure cases continue an explicitly initialized session and reopen
 the real store to inspect observations, publications and database bytes after
 child exit.

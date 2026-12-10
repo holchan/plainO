@@ -6,6 +6,7 @@ Separate product checks below run without any injected runtime components.
 """
 
 from collections import deque
+from copy import deepcopy
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -426,6 +428,7 @@ def test_provider_error_evidence_is_redacted_before_crossing_client_boundary(sta
     class ProviderError(Exception):
         def __init__(self):
             self.response, self.event = response, event
+            self.status_code, self.category = 429, "provider_error"
             super().__init__("provider failure")
 
     failure = ProviderError()
@@ -438,6 +441,9 @@ def test_provider_error_evidence_is_redacted_before_crossing_client_boundary(sta
     with pytest.raises(ProviderError) as caught:
         client.create({"model": "fixture-model", "input": "Question"})
     assert caught.value is failure
+    assert caught.value.status_code == 429
+    assert caught.value.category == "provider_error"
+    assert caught.value.args == ("provider failure",)
     assert caught.value.response == {
         "id": "resp_error", "status": status, "output": [] if not fragmented else [{
             "id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
@@ -449,6 +455,97 @@ def test_provider_error_evidence_is_redacted_before_crossing_client_boundary(sta
     assert KEY not in json.dumps(caught.value.event)
     assert caught.value.event["details"] == [{"[redacted]": "Echo: [redacted]"}]
     assert client.response is None
+
+
+@pytest.fixture(params=["bare", "affixed"])
+def colliding_members(request):
+    # Distinct original JSON names, independently specified expected collision.
+    names = (KEY, "[redacted]") if request.param == "bare" else (
+        "member-marker:" + KEY + ":suffix", "member-marker:[redacted]:suffix",
+    )
+    return names
+
+
+def collision_evidence(names, location, equal, reverse):
+    pairs = [(names[0], "payload-marker-left"),
+             (names[1], "payload-marker-left" if equal else "payload-marker-right")]
+    members = dict(reversed(pairs) if reverse else pairs)
+    if location == "object":
+        return {"future_extension": members}
+    if location == "array":
+        return {"future_extension": [{"safe": True}, members]}
+    return members
+
+
+def assert_local_collision(error):
+    assert type(error) is ValueError
+    assert str(error) == "credential redaction would merge JSON members"
+    assert getattr(error, "response", None) is None
+    assert getattr(error, "event", None) is None
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+    diagnostic = str(error) + repr(error) + "".join(traceback.format_exception(error))
+    for marker in (KEY, "[redacted]", "member-marker", "payload-marker", "provider-marker"):
+        assert marker not in diagnostic
+
+
+@pytest.mark.parametrize("location", ["root", "object", "array"])
+@pytest.mark.parametrize("equal", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_response_redaction_rejects_member_collisions_without_mutating_caller(
+    colliding_members, location, equal, reverse, caplog,
+):
+    response = completed("Otherwise valid assistant text.")
+    response.update(collision_evidence(colliding_members, location, equal, reverse))
+    original = deepcopy(response)
+
+    class Client:
+        def create(self, payload):
+            return response
+
+    client = _ReplyClient(Client(), KEY)
+    with pytest.raises(ValueError) as caught:
+        client.create({"input": "Question"})
+    assert_local_collision(caught.value)
+    assert client.response is None
+    assert response == original
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("field", ["response", "event"])
+@pytest.mark.parametrize("location", ["root", "object", "array"])
+@pytest.mark.parametrize("equal", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_provider_error_collision_rejects_all_replacements_atomically(
+    colliding_members, field, location, equal, reverse, caplog,
+):
+    from plaino.responses import ResponsesProviderError
+
+    response = completed("Echo " + KEY)
+    response.update(status="failed", error={"message": "payload-marker " + KEY})
+    event = {"type": "response.failed", "response": response, "echo": KEY}
+    target = response if field == "response" else event
+    target.update(collision_evidence(colliding_members, location, equal, reverse))
+    original_response, original_event = deepcopy(response), deepcopy(event)
+    failure = ResponsesProviderError(response=response, event=event)
+    # The provider's message must not appear as displayed exception context.
+    failure.args = ("provider-marker " + KEY + " member-marker payload-marker",)
+
+    class Client:
+        def create(self, payload):
+            raise failure
+
+    client = _ReplyClient(Client(), KEY)
+    with pytest.raises(ValueError) as caught:
+        client.create({"input": "Question"})
+    assert_local_collision(caught.value)
+    assert client.response is None
+    assert failure.response is response and failure.event is event
+    assert failure.args == ("provider-marker " + KEY + " member-marker payload-marker",)
+    assert response == original_response
+    assert event == original_event
+    assert failure.response["status"] == "failed"
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize("status", ["failed", "completed"])
@@ -836,6 +933,175 @@ def sse_reply(wire, *, before_terminal=None):
         finally:
             handler.close_connection = True
     return send
+
+
+@pytest.mark.parametrize("mode,status", [
+    ("direct", "completed"), ("direct", "failed"),
+    ("stream", "completed"), ("stream", "incomplete"),
+])
+def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
+    streaming_components, command, provider, tmp_path, colliding_members, mode, status, caplog,
+):
+    state = tmp_path / "collision.sqlite3"
+    provider[2].append(completed("Earlier answer."))
+    first = command("--state", state, "Earlier question?", inject=False)
+    assert first.returncode == 0, first.stderr
+    with sqlite3.connect(state) as connection:
+        before = {
+            table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in ("turns", "effects", "events", "messages")
+        }
+    earlier = json.loads(before["messages"][0][-1])
+    assert earlier["messages"] == [
+        {"role": "user", "content": "Earlier question?"},
+        {"role": "assistant", "content": "Earlier answer."},
+    ]
+
+    # A real completed response with valid text would otherwise be publishable.
+    # The direct provider-error variant must reject its observation as well.
+    response = completed("Safe preview.")
+    response["status"] = status
+    response.update(collision_evidence(colliding_members, "array", False, False))
+    if status == "failed":
+        response["error"] = {"code": "provider_error", "message": "payload-marker " + KEY}
+    options = ["--stream"] if mode == "stream" else []
+    if mode == "stream":
+        events = stream_events("Safe preview.", status=status)
+        events[-1]["response"] = response
+        provider[2].append(sse_reply(sse_wire(events)))
+    else:
+        provider[2].append(response)
+    posts_before = len(provider[1])
+    result = command(*options, "--state", state, input="Rejected question?\nDo not submit\n", inject=False)
+    assert result.returncode == 1
+    assert result.stdout == ("Safe preview." if mode == "stream" else "")
+    assert result.stderr == (
+        "plaino: stream failed; displayed text is partial. Check provider availability and local state. "
+        "No automatic retry.\n" if mode == "stream" else
+        "plaino: turn failed; check provider availability and local state. No automatic retry.\n"
+    )
+    assert len(provider[1]) == posts_before + 1
+    assert provider[1][-1]["body"]["input"] == [
+        {"role": "user", "content": "Earlier question?"},
+        {"role": "assistant", "content": "Earlier answer."},
+        {"role": "user", "content": "Rejected question?"},
+    ]
+
+    # Independent SQL readback after process exit, without TurnStore's recovery
+    # or projection helpers: no accepted observation or publication exists.
+    with sqlite3.connect(state) as connection:
+        after = {
+            table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in ("turns", "effects", "events", "messages")
+        }
+    assert after["messages"] == before["messages"]
+    assert after["turns"][:-1] == before["turns"]
+    assert after["effects"][:-1] == before["effects"]
+    assert after["events"][:-2] == before["events"]
+    assert after["turns"][-1][-1] is None  # No response_json publication.
+    assert after["effects"][-1][-1] is None  # No result_json observation: unknown.
+    assert after["effects"][-1][1] == after["turns"][-1][0]
+    attempt = json.loads(after["effects"][-1][-2])
+    assert attempt["type"] == "model_request" and attempt["name"] == "responses.create"
+    assert [row[-2] for row in after["events"][-2:]] == ["proposal", "attempt"]
+    assert all(row[2] == after["turns"][-1][0] for row in after["events"][-2:])
+
+    fenced = command(*options, "--state", state, "Explicit later invocation", inject=False)
+    assert fenced.returncode == 1
+    assert fenced.stdout == ""
+    assert "No automatic retry." in fenced.stderr
+    assert len(provider[1]) == posts_before + 1
+    with sqlite3.connect(state) as connection:
+        for table, rows in after.items():
+            assert connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows
+    retained = json.dumps(after, ensure_ascii=False)
+    displayed = result.stdout + result.stderr + fenced.stdout + fenced.stderr + caplog.text
+    for marker in (KEY, "member-marker", "payload-marker"):
+        assert marker not in retained + displayed
+        assert marker.encode() not in state.read_bytes()
+    assert "Do not submit" not in retained and "Explicit later invocation" not in retained
+    assert caplog.text == ""
+
+
+@pytest.fixture
+def unique_metadata():
+    return ({
+        KEY: "Echo " + KEY,
+        "prefix:" + KEY + ":suffix": {"literal": "[redacted]", "echo": KEY},
+        "\u00e9": "composed \u00e9", "e\u0301": "decomposed e\u0301",
+        "\u4e16\u754c\U0001f642": [{"count": 2, "enabled": True, "absent": None}, "\U0001f680"],
+    }, {
+        "[redacted]": "Echo [redacted]",
+        "prefix:[redacted]:suffix": {"literal": "[redacted]", "echo": "[redacted]"},
+        "\u00e9": "composed \u00e9", "e\u0301": "decomposed e\u0301",
+        "\u4e16\u754c\U0001f642": [{"count": 2, "enabled": True, "absent": None}, "\U0001f680"],
+    })
+
+
+def test_unique_redaction_returns_detached_metadata(unique_metadata):
+    metadata, expected = unique_metadata
+    response = completed()
+    response["future_extension"] = metadata
+    original = deepcopy(response)
+
+    class Client:
+        def create(self, payload):
+            return response
+
+    client = _ReplyClient(Client(), KEY)
+    redacted = client.create({"input": "Question"})
+    assert client.response is redacted
+    assert redacted["future_extension"] == expected
+    redacted["future_extension"]["prefix:[redacted]:suffix"]["echo"] = "Changed"
+    assert response == original
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_product_unique_redaction_preserves_exact_metadata_after_publication(
+    streaming_components, command, provider, tmp_path, unique_metadata, stream, caplog,
+):
+    metadata, expected = unique_metadata
+    state = tmp_path / "unique.sqlite3"
+    response = completed()
+    response["future_extension"] = metadata
+    response["output"][0]["content"] = [
+        {"type": "output_text", "text": "Ol\u00e1 " + KEY[:8], "annotations": []},
+        {"type": "output_text", "text": KEY[8:] + " \u4e16\u754c", "annotations": []},
+    ]
+    if stream:
+        events = stream_events("Ol\u00e1 " + KEY[:8], KEY[8:17], KEY[17:] + " \u4e16\u754c")
+        events[-1]["response"] = response
+        provider[2].append(sse_reply(sse_wire(events)))
+    else:
+        provider[2].append(response)
+    result = command(*(["--stream"] if stream else []), "--state", state, "Question", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Ol\u00e1 [redacted] \u4e16\u754c\n"
+    assert result.stderr == ""
+    assert len(provider[1]) == 1
+    with sqlite3.connect(state) as connection:
+        publication = json.loads(connection.execute("SELECT response_json FROM turns").fetchone()[0])
+        observation = json.loads(connection.execute("SELECT result_json FROM effects").fetchone()[0])
+        events = connection.execute("SELECT kind, payload_json FROM events ORDER BY event_id").fetchall()
+        message = json.loads(connection.execute("SELECT content FROM messages").fetchone()[0])
+    assert publication["responses"][0]["future_extension"] == expected
+    assert observation["response"]["future_extension"] == expected
+    assert message == publication
+    assert [kind for kind, _ in events] == ["proposal", "attempt", "observation", "published"]
+    assert json.loads(events[2][1])["response"]["future_extension"] == expected
+    assert json.loads(events[3][1])["responses"][0]["future_extension"] == expected
+    assert publication["messages"] == [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "content": "Ol\u00e1 [redacted] \u4e16\u754c"},
+    ]
+    assert publication["responses"][0]["output"][0]["content"] == [
+        {"type": "output_text", "text": "Ol\u00e1 [redacted]", "annotations": []},
+        {"type": "output_text", "text": " \u4e16\u754c", "annotations": []},
+    ]
+    assert KEY not in json.dumps([publication, observation, events, message])
+    assert KEY not in result.stdout + result.stderr + caplog.text
+    assert KEY.encode() not in state.read_bytes()
+    assert caplog.text == ""
 
 
 def test_stream_option_help_and_empty_input_do_not_send(command, provider):
