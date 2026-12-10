@@ -117,8 +117,11 @@ then conversation (`message` kind), with any group optionally absent. Unknown
 kinds and out-of-order groups fail rather than being reclassified or sorted.
 Supply an ordered iterable; strings, bytes, mappings and sets are rejected.
 Input iteration consumes at most `max_items + 1` occurrences and fails on the
-first excess occurrence. A failing iterator propagates its failure. No partial
-prepared result is returned on any failure.
+first excess occurrence. A known capacity failure stops preparation before the
+next occurrence is requested. A source failure encountered before any known
+limit violation propagates unchanged; an unreachable later source failure
+cannot replace a limit error. No partial prepared result is returned and no
+provider is called on any failure.
 
 Both limits must be nonnegative integers, excluding booleans. Scope and model
 must be nonempty strings. Text and all source fields, including local-only
@@ -146,11 +149,34 @@ excluded. A later transport's encoding may differ; this is the specified local
 compact representation, not a provider token estimate. `assemble`'s text byte
 budget remains separate and does not account for these request bytes.
 
+After configuration validation, preparation checks the complete empty request
+with the supplied model, empty instructions and an empty input array. If that
+already exceeds `max_bytes`, it raises `ValueError("request exceeds max_bytes")`
+without opening the items iterator. Each valid occurrence then adds its exact
+compact wire contribution, including escaped joining LFs, message framing and
+commas, and evidence metadata and double escaping. The first accumulated
+overrun raises the same request-byte error before another occurrence is pulled.
+Counting never serializes the entire growing prefix, and instructions are joined
+only after every occurrence fits.
+
 The messages value layer's additional limits remain enforced: at most 1,000
 evidence/conversation messages, 262,144 UTF-8 bytes per text part (including an
 evidence envelope), and 1,000,000 bytes for the compact input array. Raising the
-request limits does not disable those limits. Preparation does not choose which
-passages to drop or take ownership of [context budget policy](context-budget.md).
+request limits does not disable those limits. These are checked while preparing
+each message, before requesting another occurrence. Message validation, count
+and input-array errors remain visible, taking precedence over the full-request
+byte check on the same occurrence. The item bound and structural/Unicode
+validation precede serialization of that occurrence; the existing obvious text
+length rejection may detect request overflow before message validation.
+
+This is a compact wire capacity, not a bound on all memory use or execution
+time. The caller owns existing strings, metadata and collections. Preparation
+validates and encodes the current occurrence (including its evidence envelope),
+which can allocate temporary representations larger than the remaining wire
+capacity. Iterator execution can perform arbitrary work before yielding; this
+API neither limits that work nor interrupts a blocked iterator. Preparation
+does not choose which passages to drop or take ownership of
+[context budget policy](context-budget.md).
 
 From the checkout root, verify with:
 

@@ -8,7 +8,7 @@ from plaino.authority import Authority, adopt, propose
 from plaino.context import ContextItem, Record, Source, assemble, select
 from plaino.context_request import prepare_context_request
 from plaino.context_selection import RecordSelection, select_records
-from plaino.messages import MAX_TEXT_BYTES
+from plaino.messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
 
 
 def record(text, *, scope="chat", key="note", revision="1", role="user"):
@@ -34,6 +34,13 @@ def target_text(payload, entry):
     for component in entry.request_path:
         value = value[component]
     return value[entry.request_start:entry.request_end]
+
+
+def guarded_items(items, visited):
+    for index, occurrence in enumerate(items):
+        visited.append(index)
+        yield occurrence
+    raise RuntimeError("unreachable source tail")
 
 
 def test_authority_correction_selected_archive_and_history_prepare_exact_request():
@@ -187,6 +194,97 @@ def test_empty_request_still_needs_all_wire_framing_bytes():
         prepare(model="m", max_items=0, max_bytes=size - 1)
 
 
+@pytest.mark.parametrize("model, wire", [
+    ("m", b'{"model":"m","instructions":"","input":[]}'),
+    ('m\U0001f642"\n', r'{"model":"m🙂\"\n","instructions":"","input":[]}'.encode("utf-8")),
+])
+def test_empty_request_overflow_does_not_open_items(model, wire):
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("an impossible empty request opened its items")
+
+    expected = {"model": model, "instructions": "", "input": []}
+    assert json.dumps(expected, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") == wire
+    assert prepare(model=model, max_bytes=len(wire)).payload == expected
+    with pytest.raises(ValueError, match="request exceeds max_bytes"):
+        prepare(Unopened(), model=model, max_bytes=len(wire) - 1)
+
+
+def test_first_message_wire_overflow_stops_before_failing_source_tail():
+    expected = {"model": "m", "instructions": "", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "x"}]},
+    ]}
+    wire = b'{"model":"m","instructions":"","input":[{"role":"user","content":[{"type":"input_text","text":"x"}]}]}'
+    assert len(wire) == 102
+    assert json.dumps(expected, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") == wire
+    occurrences = (item("message", "x"),)
+    assert prepare(occurrences, model="m", max_bytes=102).payload == expected
+    for limit in (45, 101):
+        visited = []
+        published = []
+        with pytest.raises(ValueError, match="request exceeds max_bytes"):
+            published.append(prepare(guarded_items(occurrences, visited), model="m", max_bytes=limit))
+        assert visited == [0]
+        assert published == []
+
+
+@pytest.mark.parametrize("occurrences, expected", [
+    pytest.param(
+        (item("message", '"\n\U0001f642'), item("message", "", role="assistant")),
+        {"model": "m", "instructions": "", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": '"\n\U0001f642'}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+        ]}, id="message-framing-and-comma",
+    ),
+    pytest.param(
+        (item("instruction"), item("instruction")),
+        {"model": "m", "instructions": "\n\n", "input": []}, id="empty-instruction-separator",
+    ),
+    pytest.param(
+        (item("instruction", '\U0001f642"\n'), item("instruction", "\\\x00")),
+        {"model": "m", "instructions": '\U0001f642"\n\n\n\\\x00', "input": []},
+        id="escaped-instructions",
+    ),
+    pytest.param(
+        (item("evidence", '\u00e9\\\x00', scope="archive", key='q"'), item("evidence")),
+        {"model": "m", "instructions": "", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text":
+                '{"kind":"evidence","source":{"scope":"archive","key":"q\\\"",'
+                '"revision":"1","role":"user"},"start":0,"end":3,"text":"\u00e9\\\\\\u0000"}'}]},
+            {"role": "user", "content": [{"type": "input_text", "text":
+                '{"kind":"evidence","source":{"scope":"chat","key":"note",'
+                '"revision":"1","role":"user"},"start":0,"end":0,"text":""}'}]},
+        ]}, id="cumulative-evidence-metadata-and-double-escaping",
+    ),
+    pytest.param(
+        (item("evidence", key="k" * 5000),),
+        {"model": "m", "instructions": "", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text":
+                '{"kind":"evidence","source":{"scope":"chat","key":"' + "k" * 5000 + '",'
+                '"revision":"1","role":"user"},"start":0,"end":0,"text":""}'}]},
+        ]}, id="huge-source-key-with-empty-text",
+    ),
+    pytest.param(
+        (item("instruction", "rule"), item("evidence"), item("message", "reply", role="assistant")),
+        {"model": "m", "instructions": "rule", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text":
+                '{"kind":"evidence","source":{"scope":"chat","key":"note",'
+                '"revision":"1","role":"user"},"start":0,"end":0,"text":""}'}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": "reply"}]},
+        ]}, id="all-groups-share-request-capacity",
+    ),
+])
+def test_cumulative_wire_overflow_stops_at_the_first_impossible_occurrence(occurrences, expected):
+    wire = json.dumps(expected, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    prepared = prepare(occurrences, model="m", max_bytes=len(wire))
+    assert prepared.payload == expected
+    assert len(prepared.provenance) == len(occurrences)
+    visited = []
+    with pytest.raises(ValueError, match="request exceeds max_bytes"):
+        prepare(guarded_items(occurrences, visited), model="m", max_bytes=len(wire) - 1)
+    assert visited == list(range(len(occurrences)))
+
+
 @pytest.mark.parametrize("kind", ["instruction", "message"])
 def test_foreign_governing_passages_and_messages_fail(kind):
     with pytest.raises(ValueError, match="scope must match"):
@@ -291,9 +389,41 @@ def test_ambiguous_collections_and_non_context_items_fail(items):
         prepare(items)
 
 
-def test_messages_value_layer_limits_remain_visible():
+@pytest.mark.parametrize("occurrence", [
+    item("message", "x" * (MAX_TEXT_BYTES + 1)),
+    item("evidence", key="k" * (MAX_TEXT_BYTES + 1)),
+])
+def test_messages_text_limit_stops_before_failing_source_tail(occurrence):
+    visited = []
     with pytest.raises(ValueError, match="text exceeds"):
-        prepare((item("message", "x" * (MAX_TEXT_BYTES + 1)),), max_bytes=1_000_000)
+        prepare(guarded_items((occurrence,), visited), max_bytes=2_000_000)
+    assert visited == [0]
+
+
+def test_messages_count_limit_stops_before_failing_source_tail():
+    occurrences = (item("message"),) * (MAX_MESSAGES + 1)
+    admitted = prepare(occurrences[:-1], max_items=MAX_MESSAGES, max_bytes=2_000_000)
+    assert len(admitted.payload["input"]) == MAX_MESSAGES
+    assert len(admitted.provenance) == MAX_MESSAGES
+    visited = []
+    with pytest.raises(ValueError, match="input exceeds max_messages"):
+        prepare(guarded_items(occurrences, visited), max_items=MAX_MESSAGES + 1, max_bytes=2_000_000)
+    assert visited == list(range(MAX_MESSAGES + 1))
+
+
+def test_messages_input_array_limit_stops_before_failing_source_tail():
+    text = "x" * 250_000
+    message = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    # Every text fits independently; the fourth message exceeds the array cap.
+    assert len(text.encode("utf-8")) < MAX_TEXT_BYTES
+    assert len(json.dumps([message] * 3, separators=(",", ":")).encode("utf-8")) < MAX_INPUT_BYTES
+    assert len(json.dumps([message] * 4, separators=(",", ":")).encode("utf-8")) > MAX_INPUT_BYTES
+    occurrences = (item("message", text),) * 4
+    assert prepare(occurrences[:3], max_bytes=2_000_000).payload["input"] == [message] * 3
+    visited = []
+    with pytest.raises(ValueError, match="input exceeds max_bytes"):
+        prepare(guarded_items(occurrences, visited), max_bytes=2_000_000)
+    assert visited == [0, 1, 2, 3]
 
 
 def test_source_keys_remain_opaque_and_do_not_trigger_filesystem_reads(tmp_path):
