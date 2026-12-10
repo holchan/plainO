@@ -31,7 +31,8 @@ of record collection order. Repeating a selection repeats its passage. Duplicate
 input records with the same scope, key and revision fail as ambiguous rather
 than selecting whichever appeared first.
 
-`select_records(records, selections)` returns an immutable tuple of existing
+`select_records(records, selections, *, max_records=1000, max_selections=1000,
+max_selected_bytes=1000000)` returns an immutable tuple of existing
 `Passage` values. Each passage retains the matched record's original `Source`
 (including its role) and exact offsets; the record and its text are not changed.
 Out-of-bounds ranges raise `ValueError` and are never clamped. Invalid collection
@@ -41,6 +42,69 @@ entries raise `TypeError`. If the collection has no matching scope and key,
 switches to a newer record. Repeated revision labels in the same scope and key
 are ambiguous even if their origin roles differ.
 
+Both collections may be generators. The keyword limits accept nonnegative
+integers, excluding booleans; invalid limits raise `ValueError` before either
+input is opened. Callers may explicitly choose other finite limits. Counters are:
+
+- `max_records`: all input record entries scanned to build the index, including
+  unselected sources and distinct revisions. The full admitted collection is
+  indexed before selections are read, so unselected duplicate identities still
+  fail as ambiguous.
+- `max_selections`: all selection entries, including repeated and empty ranges.
+- `max_selected_bytes`: the aggregate strict UTF-8 bytes of the selected ranges,
+  counting repeated occurrences separately. Offsets remain character indices.
+  Empty ranges cost zero bytes; unselected text is neither copied nor charged.
+  Source metadata and later provider framing are excluded.
+
+Count overflow raises `ValueError` upon receiving the first excess entry:
+at most `max_records + 1` records or `max_selections + 1` selection entries are
+consumed. The excess entry is not indexed or materialized, and nothing after it
+is requested. Record overflow does not open or consume the selections input.
+With a zero count limit, an empty collection succeeds and its first entry fails.
+Determining that a generator ends at an exact limit still requires its normal
+end-of-iteration probe; iterator failures propagate unchanged.
+
+Byte overflow raises `ValueError` without truncating text. The range's character
+length is checked against the remaining byte allowance before slicing or
+encoding; admitted ranges are then charged by their actual strict UTF-8 bytes.
+Invalid selected Unicode raises `UnicodeEncodeError` (a `ValueError` subclass).
+An exact aggregate byte limit succeeds, including for multibyte characters.
+Every failure returns no partial tuple. Inputs are not modified, but already
+consumed generator entries cannot be restored; retry with fresh inputs and an
+appropriate explicit limit or a smaller caller-selected collection.
+
+For example, this generator-backed selection preserves an archive quote and
+an explicit empty occurrence within an exact six-byte allowance. Run the Python
+examples from the repository root with `src` on `PYTHONPATH`, or with the package
+installed:
+
+```python
+from plaino.context import Record, Source, assemble
+from plaino.context_selection import RecordSelection, select_records
+
+def records():
+    yield Record(Source("archive", "notes", "3", "assistant"), "prefix|\u00e9\U0001f642|tail")
+
+def selections():
+    yield RecordSelection("archive", "notes", "3", 7, 9)
+    yield RecordSelection("archive", "notes", "3", 9, 9)
+
+passages = select_records(
+    records(), selections(), max_records=1, max_selections=2, max_selected_bytes=6,
+)
+assert [p.text for p in passages] == ["\u00e9\U0001f642", ""]
+context = assemble("chat", selected=passages, max_items=2, max_bytes=6)
+assert context[0].kind == "evidence"
+assert context[0].passage.source.role == "assistant"
+
+try:
+    select_records(records(), selections(), max_selected_bytes=5)
+except ValueError as error:
+    assert "max_selected_bytes" in str(error)
+else:
+    raise AssertionError("the six-byte quote must exceed a five-byte allowance")
+```
+
 Selection criteria are the caller's allowlist, not a search query. The selector
 does not rank records or inspect their contents. An assistant-origin passage
 remains assistant-origin evidence; pass it through `assemble(..., selected=...)`
@@ -49,7 +113,8 @@ does not acquire instruction authority through selection.
 
 These operations are deterministic local transformations. They do not
 authenticate archive revision claims, establish instruction currentness, resolve
-conflicts, enforce an overall context budget or call a model. Apply
+conflicts, enforce an overall context budget or call a model. Selection admission
+limits do not authorize cross-scope instructions or replace that final budget. Apply
 `assemble`'s item and UTF-8 byte bounds after selection. The caller remains
 responsible for supplying a current instruction snapshot and intentionally
 choosing any evidence to include.

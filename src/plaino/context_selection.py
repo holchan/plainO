@@ -40,6 +40,10 @@ class StaleSourceError(LookupError):
 def select_records(
     records: Iterable[Record],
     selections: Iterable[RecordSelection],
+    *,
+    max_records: int = 1000,
+    max_selections: int = 1000,
+    max_selected_bytes: int = 1_000_000,
 ) -> tuple[Passage, ...]:
     """Return explicitly allowlisted ranges in selection order.
 
@@ -49,10 +53,25 @@ def select_records(
     iteration order. Repeated selections are preserved. Duplicate records with
     the same pinned identity are rejected as ambiguous. Nothing is read from the
     filesystem and record contents never affect selection or authority.
+
+    Limits count source entries, selection entries (including empty ranges),
+    and aggregate strict UTF-8 passage bytes (including repeated ranges).
+    Invalid limits fail before opening either input. Count overflow consumes
+    only the first excess entry; any failure raises without a partial result.
     """
+    for name, value in (
+        ("max_records", max_records),
+        ("max_selections", max_selections),
+        ("max_selected_bytes", max_selected_bytes),
+    ):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+
     by_identity: dict[tuple[str, str, str], Record] = {}
     revisions_by_source: dict[tuple[str, str], set[str]] = {}
-    for record in records:
+    for index, record in enumerate(records):
+        if index >= max_records:
+            raise ValueError("source scan exceeds max_records; supply fewer records")
         if not isinstance(record, Record):
             raise TypeError("records must contain Record values")
         source = record.source
@@ -64,7 +83,10 @@ def select_records(
         revisions_by_source.setdefault(source_identity, set()).add(source.revision)
 
     passages: list[Passage] = []
-    for selection in selections:
+    selected_bytes = 0
+    for index, selection in enumerate(selections):
+        if index >= max_selections:
+            raise ValueError("selection exceeds max_selections; select fewer passages")
         if not isinstance(selection, RecordSelection):
             raise TypeError("selections must contain RecordSelection values")
         source_identity = (selection.scope, selection.key)
@@ -77,5 +99,14 @@ def select_records(
             raise StaleSourceError(
                 f"requested revision is unavailable; supplied revisions: {available}"
             )
-        passages.append(select(record, start=selection.start, end=selection.end))
+        # Every valid UTF-8 character needs at least one byte. Reject obvious
+        # overflow before select copies the range or encoding allocates bytes.
+        remaining = max_selected_bytes - selected_bytes
+        if selection.end - selection.start > remaining:
+            raise ValueError("selection exceeds max_selected_bytes; select less text")
+        passage = select(record, start=selection.start, end=selection.end)
+        selected_bytes += len(passage.text.encode("utf-8", errors="strict"))
+        if selected_bytes > max_selected_bytes:
+            raise ValueError("selection exceeds max_selected_bytes; select less text")
+        passages.append(passage)
     return tuple(passages)
