@@ -117,6 +117,10 @@ names are not case-folded or Unicode-normalized.
 Malformed or ambiguous JSON raises a fixed, payload-free `ValueError`:
 `stored governing JSON must be valid and have unique object members`.
 Payload-bearing decoder context is suppressed in formatted exception chains.
+The same diagnostic contains `RecursionError` from the shared JSON decoder,
+including excessive array or object nesting in proposal passages, original
+records and accepted decisions. Runtime recursion settings are unchanged; no
+additional nesting limit is imposed on JSON the decoder otherwise accepts.
 This check precedes proposal consistency and retained-string validation; those
 checks keep their existing diagnostics for unambiguous, syntactically valid JSON.
 `proposal` and `proposals` check the evidence they return. `load`, `adopt` and
@@ -127,6 +131,19 @@ proposals are not scanned by `load`, and corruption in another scope does not
 block a valid scope. Rejected reads and mutations preserve all stored text,
 accepted changes and revisions, including after reopen; schema version 1 is
 unchanged.
+
+Syntactically valid accepted decisions must reconstruct a `Passage` and its
+`Source`. Non-object roots, missing source/text/range or source identity fields,
+non-object sources, unexpected Source/Passage member names and invalid field
+types or ranges raise the fixed, payload-free `ValueError`
+`stored governing decision must be a valid passage`. Displayed constructor
+context is suppressed, including private unexpected member names. No authority
+or partial history is returned and no stored evidence is repaired. Validly
+shaped decisions still undergo the existing Unicode and authority checks,
+including explicit user role and local scope, with their existing diagnostics.
+This boundary applies to stored readback; caller-owned input exceptions are not
+recategorized. Corrupt accepted history fails before mutation revision checks;
+a stale revision still fails before decoding an unaccepted adoption target.
 
 Every retained string must contain only Unicode scalar values: proposal and
 original-record text (including text outside the selected range), all `Source`
@@ -196,7 +213,11 @@ archive, authenticate provenance or infer permission from text.
 
 Readback checks structural consistency, not database or source authenticity.
 Duplicate rejection does not interpret or authenticate extension fields, impose
-a closed JSON schema, or validate the meaning of a unique member's value.
+a closed schema on original-record extensions, or validate their meaning.
+Decision reconstruction does require the Source/Passage constructor fields.
+Decoder exhaustion containment is not a general resource budget: it provides
+no byte, memory, time or history-size bound and does not contain other resource
+failures such as `MemoryError`.
 These checks do not detect coordinated rewriting of mutually consistent, valid
 proposal and original records or decisions, or otherwise valid changes to
 original text outside the selected range. Unicode validation establishes
@@ -233,6 +254,12 @@ original records and adoption/revocation decisions, including superseded and
 revoked history. Tests inspect full formatted exception chains and captured
 output for fake private keys/text and independently snapshot every owned table's
 exact stored text before and after rejected operations and reopen.
+Malformed decision shapes cover active, superseded and revoked history after a
+valid earlier change. Isolated subprocesses establish standard-decoder
+`RecursionError` as a required prerequisite with nested array and object fixtures
+below 256 KB at unchanged recursion settings, then check real SQLite readback
+and mutation failures. A missing decoder-exhaustion prerequisite fails the test
+rather than skipping it.
 Unicode checks include a real competing writer to prove rejection before write
 transactions, escaped-surrogate fixtures, unchanged stored bytes after reopen,
 and loaded valid instructions composed through `assemble` and

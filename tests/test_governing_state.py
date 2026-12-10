@@ -1,7 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
+from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from threading import Barrier
 import traceback
 
@@ -1176,3 +1179,252 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
     assert reopened.proposals(scope) == (saved, second_evidence)
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT schema_version FROM plaino_governing_meta").fetchone() == (1,)
+
+
+# Author these shapes independently of the product serializer and constructors.
+_PRIVATE_DECISION_SOURCE = ('"source":{"scope":"catalogue","key":"private-identity-marker",'
+                            '"revision":"private-identity-marker","role":"user"}')
+_PRIVATE_DECISION = ('{' + _PRIVATE_DECISION_SOURCE +
+                     ',"text":"private-body-marker","start":0,"end":19}')
+_MALFORMED_DECISIONS = [
+    pytest.param(encoded, id=name) for name, encoded in [
+        ("null-root", "null"), ("array-root", "[]"), ("string-root", '"private-body-marker"'),
+        ("number-root", "1"), ("boolean-root", "true"), ("empty-object", "{}"),
+        ("missing-source", _PRIVATE_DECISION.replace(_PRIVATE_DECISION_SOURCE + ",", "")),
+        ("missing-text", _PRIVATE_DECISION.replace(',"text":"private-body-marker"', "")),
+        ("missing-start", _PRIVATE_DECISION.replace(',"start":0', "")),
+        ("missing-end", _PRIVATE_DECISION.replace(',"end":19', "")),
+        ("private-source-member", _PRIVATE_DECISION.replace(
+            '"role":"user"', '"role":"user","private-source-member-marker":"private-body-marker"')),
+        ("private-passage-member", _PRIVATE_DECISION[:-1] + ',"private-passage-member-marker":1}'),
+        ("negative-start", _PRIVATE_DECISION.replace('"start":0', '"start":-1')),
+        ("reversed-range", _PRIVATE_DECISION.replace('"start":0', '"start":20')),
+        ("wrong-length", _PRIVATE_DECISION.replace('"end":19', '"end":18')),
+    ]
+] + [
+    pytest.param(_PRIVATE_DECISION.replace(_PRIVATE_DECISION_SOURCE, '"source":' + value),
+                 id="source-" + name)
+    for name, value in [("null", "null"), ("array", "[]"), ("string", '"private-body-marker"'),
+                        ("number", "1"), ("boolean", "true")]
+] + [
+    pytest.param(_PRIVATE_DECISION.replace(member + ",", ""), id="missing-source-" + name)
+    for name, member in [("scope", '"scope":"catalogue"'),
+                         ("key", '"key":"private-identity-marker"'),
+                         ("revision", '"revision":"private-identity-marker"')]
+] + [
+    pytest.param(_PRIVATE_DECISION.replace(',"role":"user"', ""), id="missing-source-role")
+] + [
+    pytest.param(_PRIVATE_DECISION.replace(member, '"' + name + '":' + value),
+                 id=name + "-" + kind)
+    for name, member in [
+        ("scope", '"scope":"catalogue"'), ("key", '"key":"private-identity-marker"'),
+        ("revision", '"revision":"private-identity-marker"'), ("role", '"role":"user"'),
+        ("text", '"text":"private-body-marker"'), ("start", '"start":0'), ("end", '"end":19'),
+    ]
+    for kind, value in [("null", "null"), ("array", "[]"), ("object", "{}"),
+                        ("boolean", "true"), ("float", "1.5")]
+] + [
+    pytest.param(_PRIVATE_DECISION.replace('"' + name + '":' + old, '"' + name + '":' + value),
+                 id=name + "-" + kind)
+    for name, old in [("scope", '"catalogue"'), ("key", '"private-identity-marker"'),
+                      ("revision", '"private-identity-marker"'), ("role", '"user"'),
+                      ("text", '"private-body-marker"'), ("start", "0"), ("end", "19")]
+    for kind, value in ([("string", '"private-body-marker"')] if name in ("start", "end") else
+                         [("integer", "1")])
+]
+_PRIVATE_READBACK_MARKERS = (
+    "private-source-member-marker", "private-passage-member-marker", "private-body-marker",
+    "private-identity-marker", "private-json-key-marker", "private-json-text-marker",
+)
+
+
+def later_decision_history(tmp_path, status):
+    """Publish a valid earlier change before the decision to be corrupted."""
+    path = tmp_path / "later-decision.sqlite"
+    store = GoverningStore(path)
+    original = record("Keep local.")
+    for proposal_id, key in (("earlier", "earlier"), ("candidate", "storage")):
+        archive(store, original, proposal_id=proposal_id, key=key)
+        if proposal_id == "candidate" and status == "unaccepted":
+            continue
+        store.adopt("catalogue", proposal_id, expected_revision=store.load("catalogue").revision,
+                    decision=decision(), current_record=original)
+    if status in ("revoked", "revocation-decision"):
+        store.revoke("catalogue", "storage", expected_revision=2, decision=decision())
+    if status == "superseded":
+        archive(store, original, proposal_id="replacement")
+        store.adopt("catalogue", "replacement", expected_revision=2,
+                    decision=decision(), current_record=original)
+    archive(store, original, proposal_id="next")
+    other = record("Keep unrelated scope usable.", scope="other")
+    archive(store, other, proposal_id="other")
+    unrelated = store.adopt("other", "other", expected_revision=0,
+                            decision=decision(scope="other"), current_record=other)
+    authority = store.load("catalogue")
+    assert authority.history[0].key == "earlier"
+    return path, original, authority, unrelated
+
+
+def history_operations(store, original, revision):
+    return (
+        lambda: store.load("catalogue"),
+        lambda: store.adopt("catalogue", "next", expected_revision=revision,
+                            decision=decision(), current_record=original),
+        lambda: store.revoke("catalogue", "storage", expected_revision=revision,
+                             decision=decision()),
+    )
+
+
+def assert_private_stored_failure(operation, diagnostic):
+    # An exception must replace the whole result, never return a partial Authority.
+    with pytest.raises(ValueError) as caught:
+        operation()
+    error = caught.value
+    assert type(error) is ValueError
+    assert str(error) == diagnostic
+    assert error.__suppress_context__
+    assert error.__cause__ is None
+    outputs = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    for output in outputs:
+        assert all(marker not in output for marker in _PRIVATE_READBACK_MARKERS)
+        assert "During handling of the above exception" not in output
+        assert "The above exception was the direct cause" not in output
+        assert "RecursionError" not in output
+
+
+@pytest.mark.parametrize("encoded", _MALFORMED_DECISIONS)
+@pytest.mark.parametrize("status", ["active", "superseded", "revoked", "revocation-decision"])
+def test_malformed_decision_shapes_block_full_history_without_repair(tmp_path, capsys, encoded, status):
+    json.loads(encoded)  # Syntactically valid JSON is a prerequisite for this test.
+    path, original, authority, unrelated = later_decision_history(tmp_path, status)
+    replace_stored_json(path, "decision", encoded, revision=3 if status == "revocation-decision" else 2)
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    assert database_snapshot(path) == before
+    # Check fresh and stale mutations: corrupt accepted history precedes CAS.
+    for revision in (authority.revision, 0):
+        for operation in history_operations(reopened, original, revision):
+            assert_private_stored_failure(operation, "stored governing decision must be a valid passage")
+            assert database_snapshot(path) == before
+    assert reopened.load("other") == unrelated
+    assert reopened.proposal("catalogue", "candidate").original_record == original
+    assert database_snapshot(path) == before
+    captured = capsys.readouterr()
+    assert all(marker not in captured.out + captured.err for marker in _PRIVATE_READBACK_MARKERS)
+
+
+@pytest.mark.parametrize("member,replacement,diagnostic", [
+    ('"role":"user"', '"role":"assistant"', "decision must record an explicit user action"),
+    ('"scope":"catalogue"', '"scope":"foreign"', "proposal scope must match decision scope"),
+    ('"text":"Approve."', '"text":"        "', "instruction and decision passages must be nonempty"),
+])
+def test_validly_shaped_stored_decisions_keep_authority_diagnostics(
+    tmp_path, member, replacement, diagnostic,
+):
+    path, original, authority, unrelated = later_decision_history(tmp_path, "active")
+    replace_stored_json(path, "decision", _STORED_DECISION.replace(member, replacement), revision=2)
+    before = database_snapshot(path)
+    for operation in history_operations(GoverningStore(path), original, authority.revision):
+        with pytest.raises(ValueError) as error:
+            operation()
+        assert str(error.value) == diagnostic
+        assert database_snapshot(path) == before
+    assert GoverningStore(path).load("other") == unrelated
+
+
+@pytest.mark.parametrize("operation", ["adopt", "revoke"])
+def test_caller_owned_source_exceptions_are_not_stored_readback_failures(tmp_path, operation):
+    path, original, authority, _ = later_decision_history(tmp_path, "active")
+    caller_error = ValueError("caller-owned-source-error")
+
+    class CallerIdentity(str):
+        def __iter__(self):
+            raise caller_error
+
+    approval = replace(decision(), source=replace(decision().source, key=CallerIdentity("decision")))
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    with pytest.raises(ValueError) as error:
+        if operation == "adopt":
+            reopened.adopt("catalogue", "next", expected_revision=authority.revision,
+                           decision=approval, current_record=original)
+        else:
+            reopened.revoke("catalogue", "storage", expected_revision=authority.revision,
+                            decision=approval)
+    assert error.value is caller_error
+    assert database_snapshot(path) == before
+    assert reopened.load("catalogue") == authority
+
+
+def exercise_decoder_exhaustion(tmp_path, kind, column, status):
+    """Run in a fresh process at its unmodified runtime recursion setting."""
+    recursion_limit = sys.getrecursionlimit()
+    # The C decoder's recursion threshold can differ from the Python limit.
+    # Keep a finite fixture without changing either runtime's settings.
+    depth = 8192
+    opening, closing = ("[", "]") if kind == "array" else ('{"private-json-key-marker":', "}")
+    encoded = opening * depth + '"private-json-text-marker"' + closing * depth
+    assert len(encoded.encode("utf-8")) < 256_000, "decoder fixture must remain finite and practical"
+    # No skip and no lowered recursion setting: establish the real prerequisite
+    # using the standard decoder, independently of the product's decoder hook.
+    with pytest.raises(RecursionError):
+        json.loads(encoded)
+    path, original, authority, unrelated = later_decision_history(tmp_path, status)
+    revision = authority.revision
+    replace_stored_json(path, column, encoded, revision=3 if status == "revocation-decision" else 2)
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    assert database_snapshot(path) == before
+    if status == "unaccepted":
+        assert reopened.load("catalogue") == authority
+        assert authority.revision == 1
+        with pytest.raises(RevisionConflict) as conflict:
+            reopened.adopt("catalogue", "candidate", expected_revision=0,
+                           decision=decision(), current_record=original)
+        assert (conflict.value.expected, conflict.value.actual) == (0, 1)
+        assert database_snapshot(path) == before
+        operations = (lambda: reopened.adopt("catalogue", "candidate", expected_revision=1,
+                                             decision=decision(), current_record=original),)
+    else:
+        operations = (*history_operations(reopened, original, revision),
+                      *history_operations(reopened, original, 0))
+    if column != "decision":
+        operations += (lambda: reopened.proposal("catalogue", "candidate"),
+                       lambda: reopened.proposals("catalogue"))
+    for operation in operations:
+        assert_private_stored_failure(
+            operation, "stored governing JSON must be valid and have unique object members",
+        )
+        assert database_snapshot(path) == before
+    assert reopened.load("other") == unrelated
+    assert database_snapshot(path) == before
+    assert sys.getrecursionlimit() == recursion_limit
+    print("decoder prerequisite reproduced; public readback rejected; stored bytes unchanged")
+
+
+@pytest.mark.parametrize("kind", ["array", "object"])
+@pytest.mark.parametrize("column,status", [
+    (column, status)
+    for column in ("passage", "original_record", "decision")
+    for status in ("active", "superseded", "revoked", "revocation-decision")
+] + [(column, "unaccepted") for column in ("passage", "original_record")])
+def test_decoder_exhaustion_is_contained_in_isolated_process(tmp_path, kind, column, status):
+    script = """
+import runpy
+import sys
+from pathlib import Path
+test_file = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(test_file.parents[1] / "src"))
+namespace = runpy.run_path(str(test_file))
+namespace["exercise_decoder_exhaustion"](Path(sys.argv[2]), *sys.argv[3:])
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(Path(__file__).resolve()), str(tmp_path), kind, column, status],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == (
+        "decoder prerequisite reproduced; public readback rejected; stored bytes unchanged"
+    )
+    assert result.stderr == ""
+    assert all(marker not in result.stdout + result.stderr for marker in _PRIVATE_READBACK_MARKERS)
