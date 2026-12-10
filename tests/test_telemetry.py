@@ -1,5 +1,8 @@
 import json
+from collections import UserDict
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -8,6 +11,183 @@ from plaino.telemetry import TurnTelemetry
 
 def collector(*times):
     return TurnTelemetry(clock=iter(times).__next__)
+
+
+class RecordingClock:
+    def __init__(self, *times):
+        self.times = iter(times)
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return next(self.times)
+
+
+class ObservedDeltaMapping(Mapping):
+    """Expose lookup callbacks and traversal without replacing Mapping.get."""
+
+    def __init__(self, contents, *, on_delta=None, error=None):
+        self.contents = contents
+        self.on_delta = on_delta
+        self.error = error
+        self.reads = []
+        self.iterations = 0
+        self.length_reads = 0
+
+    def __getitem__(self, key):
+        self.reads.append(key)
+        if key == "delta":
+            if self.on_delta is not None:
+                self.on_delta()
+            if self.error is not None:
+                raise self.error
+        return self.contents[key]
+
+    def __iter__(self):
+        self.iterations += 1
+        return iter(self.contents)
+
+    def __len__(self):
+        self.length_reads += 1
+        return len(self.contents)
+
+
+@pytest.mark.parametrize("options", [{}, {"include_usage_details": True}])
+@pytest.mark.parametrize("accepted_prefix", [False, True])
+@pytest.mark.parametrize("recovery", ["terminal", "local"])
+def test_failed_delta_lookup_preserves_state_and_clock_for_exact_continuation(
+        options, accepted_prefix, recovery):
+    clock = RecordingClock(10, 10.25, 10.5, 11)
+    turn = TurnTelemetry(clock=clock, **options)
+    unknown_usage = {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+    if options:
+        unknown_usage.update(total_tokens=None, reasoning_tokens=None)
+    if accepted_prefix:
+        turn.record({"type": "response.created"})
+    preceding = {
+        "status": "in_progress",
+        "time_to_first_event_seconds": 0.25 if accepted_prefix else None,
+        "time_to_first_text_seconds": None, "total_latency_seconds": None,
+        "usage": unknown_usage, "event_count": 1 if accepted_prefix else 0,
+        "event_counts": {"response.created": 1} if accepted_prefix else {},
+    }
+    assert turn.snapshot() == preceding
+    observed = []
+    sentinel = LookupError("delta lookup unavailable")
+    contents = {"type": "response.output_text.delta", "delta": "private text",
+                "unrelated": {"private": "metadata"}}
+    event = ObservedDeltaMapping(
+        contents, error=sentinel,
+        on_delta=lambda: observed.append((turn.snapshot(), clock.calls)),
+    )
+    with pytest.raises(LookupError) as caught:
+        turn.record(event)
+    assert caught.value is sentinel
+    assert turn.snapshot() == preceding
+    assert clock.calls == 1 + accepted_prefix
+    assert observed == [(preceding, 1 + accepted_prefix)]
+    assert event.reads == ["type", "delta"]
+    assert event.iterations == event.length_reads == 0
+    assert contents == {"type": "response.output_text.delta", "delta": "private text",
+                        "unrelated": {"private": "metadata"}}
+
+    if not accepted_prefix:
+        turn.record({"type": "response.created"})
+    before_text = {
+        "status": "in_progress", "time_to_first_event_seconds": 0.25,
+        "time_to_first_text_seconds": None, "total_latency_seconds": None,
+        "usage": unknown_usage, "event_count": 1,
+        "event_counts": {"response.created": 1},
+    }
+    observed_text = []
+    valid_contents = {"type": "response.output_text.delta", "delta": "accepted text",
+                      "unrelated": "private metadata"}
+    valid = ObservedDeltaMapping(
+        valid_contents,
+        on_delta=lambda: observed_text.append((turn.snapshot(), clock.calls)),
+    )
+    turn.record(valid)
+    assert observed_text == [(before_text, 2)]
+    assert valid.reads == ["type", "delta"]
+    assert valid.iterations == valid.length_reads == 0
+    assert valid_contents == {"type": "response.output_text.delta", "delta": "accepted text",
+                              "unrelated": "private metadata"}
+    counts = {"response.created": 1, "response.output_text.delta": 1}
+    if recovery == "terminal":
+        turn.record({"type": "response.completed", "response": {"usage": {
+            "input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+            "output_tokens_details": {"reasoning_tokens": 2},
+        }}})
+        expected_usage = {"input_tokens": 5, "output_tokens": 3, "cached_tokens": None}
+        if options:
+            expected_usage.update(total_tokens=8, reasoning_tokens=2)
+        counts["response.completed"] = 1
+    else:
+        turn.finish("failed")
+        expected_usage = unknown_usage
+    assert turn.snapshot() == {
+        "status": "completed" if recovery == "terminal" else "failed",
+        "time_to_first_event_seconds": 0.25, "time_to_first_text_seconds": 0.5,
+        "total_latency_seconds": 1, "usage": expected_usage,
+        "event_count": 3 if recovery == "terminal" else 2, "event_counts": counts,
+    }
+    assert clock.calls == 4
+    assert "private" not in json.dumps(turn.snapshot(), allow_nan=False)
+
+
+@pytest.mark.parametrize("mapping_type", [MappingProxyType, UserDict])
+@pytest.mark.parametrize("options", [{}, {"include_usage_details": True}])
+def test_standard_mapping_events_and_nested_usage_remain_supported(mapping_type, options):
+    turn = TurnTelemetry(clock=iter([10, 10.25, 10.5, 11]).__next__, **options)
+    turn.record(mapping_type({"type": "response.created"}))
+    turn.record(mapping_type({"type": "response.output_text.delta", "delta": "text"}))
+    turn.record(mapping_type({"type": "response.completed", "response": mapping_type({
+        "usage": mapping_type({
+            "input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+            "output_tokens_details": mapping_type({"reasoning_tokens": 2}),
+        }),
+    })}))
+    usage = {"input_tokens": 5, "output_tokens": 3, "cached_tokens": None}
+    if options:
+        usage.update(total_tokens=8, reasoning_tokens=2)
+    assert turn.snapshot() == {
+        "status": "completed", "time_to_first_event_seconds": 0.25,
+        "time_to_first_text_seconds": 0.5, "total_latency_seconds": 1,
+        "usage": usage, "event_count": 3,
+        "event_counts": {"response.created": 1, "response.output_text.delta": 1,
+                         "response.completed": 1},
+    }
+
+
+@pytest.mark.parametrize("options", [{}, {"include_usage_details": True}])
+@pytest.mark.parametrize("finalization", ["terminal", "local"])
+def test_finalized_deliveries_read_only_type_and_keep_first_outcome(options, finalization):
+    turn = TurnTelemetry(clock=iter([10, 10.25, 10.5, 11]).__next__, **options)
+    if finalization == "terminal":
+        turn.record({"type": "response.completed"})
+    else:
+        turn.finish("cancelled")
+    usage = {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+    if options:
+        usage.update(total_tokens=None, reasoning_tokens=None)
+    for event_type in ["response.output_text.delta", "response.failed"]:
+        event = ObservedDeltaMapping(
+            {"type": event_type, "delta": "ignored", "response": "ignored"},
+            error=LookupError("ignored delta must not be read"),
+        )
+        turn.record(event)
+        assert event.reads == ["type"]
+        assert event.iterations == event.length_reads == 0
+    counts = {"response.output_text.delta": 1, "response.failed": 1}
+    if finalization == "terminal":
+        counts["response.completed"] = 1
+    assert turn.snapshot() == {
+        "status": "completed" if finalization == "terminal" else "cancelled",
+        "time_to_first_event_seconds": 0.25 if finalization == "terminal" else None,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 0.25,
+        "usage": usage, "event_count": 3 if finalization == "terminal" else 2,
+        "event_counts": counts,
+    }
 
 
 def test_exact_stream_timings_counts_and_reported_usage():
@@ -50,9 +230,10 @@ def test_unused_and_in_progress_snapshots_do_not_read_clock_or_invent_completion
     assert turn.snapshot()["status"] == "in_progress"
 
 
-def test_only_nonempty_output_text_deltas_establish_first_text():
+@pytest.mark.parametrize("ignored_delta", [None, "", 7, False, [], {}])
+def test_only_nonempty_output_text_deltas_establish_first_text(ignored_delta):
     turn = collector(0, 1, 2, 3, 4, 5)
-    turn.record({"type": "response.output_text.delta", "delta": None})
+    turn.record({"type": "response.output_text.delta", "delta": ignored_delta})
     turn.record({"type": "response.output_text.done", "text": "full text"})
     turn.record({"type": "response.refusal.delta", "delta": "refusal"})
     turn.record({"type": "response.reasoning_summary_text.delta", "delta": "summary"})

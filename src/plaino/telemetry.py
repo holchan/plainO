@@ -108,7 +108,8 @@ class TurnTelemetry:
 
         Counts include duplicates and late deliveries. Once terminal, later
         events cannot change latency, text timing, usage or status.
-        Invalid measurement inputs raise ValueError before any state changes.
+        Required mapping reads and validation precede clock sampling and state
+        changes. Lookup exceptions propagate; invalid measurements raise ValueError.
         """
         if not isinstance(event, Mapping):
             raise TypeError("event must be a mapping")
@@ -128,18 +129,20 @@ class TurnTelemetry:
             usage = _usage(
                 event.get("response"), include_usage_details=self._include_usage_details,
             )
+        first_text = False
+        if active and self._first_text is None and event_type == "response.output_text.delta":
+            delta = event.get("delta")
+            first_text = isinstance(delta, str) and bool(delta)
+        bucket = event_type if event_type in _EVENT_TYPES else "other"
         now = self._sample_time()
         elapsed = now - self._started
-        bucket = event_type if event_type in _EVENT_TYPES else "other"
         self._last_time = now
         self._event_count += 1
         self._event_counts[bucket] = self._event_counts.get(bucket, 0) + 1
         if active:
             if self._first_event is None:
                 self._first_event = elapsed
-            delta = event.get("delta")
-            if (self._first_text is None and event_type == "response.output_text.delta"
-                    and isinstance(delta, str) and delta):
+            if first_text:
                 self._first_text = elapsed
             if status is not None:
                 self._status = status

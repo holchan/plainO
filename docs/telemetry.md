@@ -3,7 +3,7 @@
 `plaino.telemetry.TurnTelemetry` collects content-free measurements for one
 Responses turn. Create an instance immediately before submission, inject a
 monotonic clock returning seconds, and deliver that turn's decoded event
-dictionaries in receipt order. The collector makes no network calls and starts
+mappings in receipt order. The collector makes no network calls and starts
 no work. It uses only the standard library.
 
 ```python
@@ -32,7 +32,8 @@ json.dumps(metrics, allow_nan=False)
   clock at construction. `include_usage_details` accepts only `bool` values;
   other values raise `TypeError` before clock sampling. There is no global
   collector, default clock, reset, or shared turn state.
-- `record(event)` samples receipt time and increments `event_count` and
+- `record(event)` admits the required mapping reads and validates measurements,
+  then samples receipt time and increments `event_count` and
   `event_counts`. Counts represent deliveries, including duplicates and events
   arriving after termination; they do not deduplicate by sequence number or ID.
 - `finish(status)` explicitly records a local outcome when no provider terminal
@@ -110,7 +111,18 @@ finite, nondecreasing integer or float seconds with finite elapsed durations;
 booleans are rejected. Invalid measurement inputs leave collector state
 unchanged. Non-mapping events and non-callable clocks raise `TypeError`.
 Clock exceptions propagate. Error messages do not interpolate event values.
-After finalization, terminal usage is ignored, including malformed late usage.
+After finalization, usage and delta contents are ignored, including malformed
+late usage; only the event type is read for counting.
+
+Before sampling the clock or changing collector state, `record` completes the
+mapping lookups needed for that delivery: the event type, usage for an active
+terminal event, and delta when it can establish first-text timing. Each required
+field is read once. Unrelated fields are not copied, traversed or retained.
+If a required lookup raises, the original exception propagates unchanged. The
+entire previous snapshot and last accepted clock boundary remain unchanged,
+and no clock sample is consumed. A lookup that calls `snapshot()` observes the
+preceding complete state. The caller can subsequently record another event or
+finish locally; the rejected delivery contributes no count or timing observation.
 
 In the opt-in mode, `total_tokens` and `reasoning_tokens` must also be
 nonnegative integers excluding booleans, or `None`. `output_tokens_details`
@@ -137,7 +149,11 @@ handling and snapshot persistence. A collector represents one turn/request;
 create another for a retry or another request in a tool continuation. There is
 no automatic provider adapter registration, thread synchronization, persistence,
 pricing calculation, wall-clock timestamp, request identity or request dispatch.
-Only dictionary fixtures are verified here; live provider behavior, billing,
+Mapping and clock implementations are caller-owned code: their own side effects
+are outside collector rollback. Recursive mutation of the same collector from
+a mapping lookup or clock callback is unsupported; callers serialize access.
+Dictionary, `MappingProxyType`, `UserDict` and custom `Mapping` fixtures are
+verified here; live provider behavior, billing,
 transport integration and remote cancellation require separate evidence.
 
 From the repository root with the source directory on `PYTHONPATH`, run:
