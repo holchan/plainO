@@ -109,14 +109,23 @@ of `Content-Length`, including chunked responses and responses without a declare
 length. Overflow raises `ResponsesProtocolError` while reading, without waiting
 for the remaining body or returning a partial response.
 
-For both `create` and `stream`, negative HTTP transfer-chunk sizes raise
-`ResponsesProtocolError("Invalid negative HTTP chunk size")` before reading any
-data belonging to that chunk. This applies to successful bodies and non-success
+For both `create` and `stream`, each encountered HTTP transfer chunk-size token
+must contain one or more ASCII hexadecimal digits before conversion. Signs,
+underscores, `0x` prefixes and leading/trailing whitespace are rejected, including
+whitespace before an optional semicolon extension. Invalid tokens raise
+`ResponsesProtocolError("Invalid HTTP chunk size token")`; negative spellings
+retain `ResponsesProtocolError("Invalid negative HTTP chunk size")`. Rejection
+occurs before reading data belonging to that chunk or accepting a malformed zero
+terminator such as `+0` or `0_0`. This applies to successful bodies and non-success
 HTTP-error evidence reads, so malformed framing cannot turn a bounded read into
 a read until EOF. The fixed diagnostic omits body data, chunk extensions and
 credentials. Rejection releases the HTTP response and connection without waiting
 for chunk data or retrying, even after a complete direct JSON value was received.
-Valid HTTP-error bodies retain their existing 64 KiB evidence limit.
+Mixed-case hexadecimal digits, leading zeroes, zero termination and existing
+positive chunk extensions remain accepted; extension parsing is unchanged.
+Size-line acquisition keeps the standard library's finite bound, and truncated
+size lines remain transport failures. Valid HTTP-error bodies retain their
+existing 64 KiB evidence limit.
 
 When consumption reaches the boundary after a positive-sized HTTP transfer
 chunk, its two-byte chunk-data separator must be CRLF. A fully read separator
@@ -164,7 +173,7 @@ All client errors inherit from `ResponsesError`:
 | --- | --- |
 | `ResponsesHTTPError` | Non-success status, including redirects. `status_code` and up to 64 KiB of raw `body` bytes are retained. |
 | `ResponsesTransportError` | Connection failure, timeout or interrupted HTTP message. The remote turn may already have been accepted. |
-| `ResponsesProtocolError` | Negative HTTP transfer-chunk size, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
+| `ResponsesProtocolError` | Invalid HTTP transfer-chunk token or separator, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
 | `ResponsesProviderError` | Provider-declared failure or cancellation. Original `response` and/or `event` are retained. |
 
 Invalid local configuration/payloads raise `ValueError` or `TypeError` before
@@ -186,7 +195,7 @@ nonempty string `type`. Text, tool, usage and unfamiliar typed events retain
 their original dictionaries and order. Nothing aggregates deltas or executes
 tool calls.
 
-If consumption encounters a negative HTTP transfer chunk or a malformed
+If consumption encounters an invalid HTTP transfer chunk-size token or a malformed
 chunk-data separator, earlier valid events
 remain delivered once and unchanged, and iteration fails visibly before any data
 from the rejected or following chunk can reach the SSE parser. A later terminal
@@ -223,7 +232,7 @@ python -m pytest tests/test_responses.py tests/test_streaming.py tests/test_stre
 The tests use an explicit provider simulation on real ephemeral loopback HTTP
 sockets. They verify headers, payloads, status/error handling, no redirects or
 retries, direct-body byte limits (with declared length, EOF framing and chunked
-transfer), rejection of negative chunk sizes before chunk data arrives and of
+transfer), rejection of invalid chunk-size spellings before chunk data arrives and of
 encountered non-CRLF chunk-data separators before the next size line, strict
 direct JSON decoding, recursive request-key rejection before any connection,
 constructor endpoint rejection without HTTP construction, DNS/socket access or
@@ -232,7 +241,7 @@ loopback HTTP, IDNA/IPv6 construction compatibility and local diagnostic secrecy
 decoded scalar validation before envelope interpretation, exact Unicode and
 provider-error evidence preservation, excessive nesting, incremental delivery,
 interruption and socket release.
-Streaming tests for negative transfer chunks, corrupt chunk-data separators and
+Streaming tests for invalid transfer chunk tokens, corrupt chunk-data separators and
 valid chunked Unicode events use the real SSE parser, including success/error
 reads held open without subsequent data or EOF, earlier-event preservation,
 rejection of a later completion after framing failure, truncated separators,
