@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -156,6 +159,27 @@ class TurnError(RuntimeError):
 _TURN_SCHEMA = "plaino.session.turn/1"
 
 
+def _reported_usage(response):
+    """Copy only provider counters, without coercion or arbitrary metadata."""
+    usage = response.get("usage") if isinstance(response, dict) else None
+    if usage is None:
+        usage = {}
+    if type(usage) is not dict:
+        raise TurnError("usage must be an object or null", code="invalid_usage")
+    details = usage.get("input_tokens_details")
+    if details is None:
+        details = {}
+    if type(details) is not dict:
+        raise TurnError("input_tokens_details must be an object or null", code="invalid_usage")
+    counters = {"input_tokens": usage.get("input_tokens"),
+                "output_tokens": usage.get("output_tokens"),
+                "cached_tokens": details.get("cached_tokens")}
+    if any(value is not None and (type(value) is not int or value < 0)
+           for value in counters.values()):
+        raise TurnError("token counts must be nonnegative integers or null", code="invalid_usage")
+    return counters
+
+
 def _history(rows):
     """Read the store's message envelopes without sending IDs or raw receipts."""
     messages = []
@@ -182,16 +206,20 @@ class TurnRunner:
 
     def __init__(self, client: ResponsesClient, tools: ToolRegistry | None = None,
                  store: TurnStore | None = None, *,
-                 tool_observations: ToolObservations | None = None):
+                 tool_observations: ToolObservations | None = None,
+                 clock: Callable[[], float] = time.monotonic):
         if not callable(getattr(client, "create", None)):
             raise TypeError("client must provide create(payload)")
         if tools is not None and any(not callable(getattr(tools, name, None))
                                      for name in ("specifications", "dispatch")):
             raise TypeError("tools must provide specifications() and dispatch(call)")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
         self.client = client
         self.tools = tools
         self.store = store if store is not None else MemoryTurnStore()
         self.tool_observations = tool_observations
+        self.clock = clock
 
     def run(self, session_id: str, user_input: str, *, model: str = "gpt-4.1",
             max_tool_rounds: int = 8, cancel: threading.Event | None = None) -> TurnResult:
@@ -206,8 +234,39 @@ class TurnRunner:
 
         turn_id = uuid.uuid4().hex
         responses, output, ids, messages = [], [], [], []
-        telemetry = {"model": model, "tool_calls": 0, "response_count": 0, "status": "running"}
+        telemetry = {"model": model, "tool_calls": 0, "response_count": 0, "status": "running",
+                     "response_ids": [], "time_to_first_response_seconds": None,
+                     "total_latency_seconds": None, "timing_error": None,
+                     "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None}}
         pending = None
+        started = last_time = None
+        failure_status = "unknown"
+
+        def elapsed():
+            nonlocal started, last_time
+            if telemetry["timing_error"] is not None:
+                return None
+            try:
+                value = self.clock()
+                if type(value) not in (int, float):
+                    raise ValueError("invalid clock")
+                now = float(value)
+                if (not math.isfinite(now) or (last_time is not None and now < last_time)
+                        or (started is not None and not math.isfinite(now - started))):
+                    raise ValueError("invalid clock")
+            except Exception:
+                # Instrumentation must not discard a returned provider receipt or
+                # mask a failed effect boundary with a second clock exception.
+                telemetry["timing_error"] = "invalid_clock"
+                return None
+            if started is None:
+                started = now
+            last_time = now
+            return now - started
+
+        def check_clock():
+            if telemetry["timing_error"] is not None:
+                raise TurnError("clock must return finite nondecreasing seconds", code="invalid_clock")
 
         def result():
             return TurnResult(turn_id, tuple(ids), tuple(_snapshot(output)),
@@ -220,6 +279,7 @@ class TurnRunner:
 
         def observe_response(effect_id, raw):
             nonlocal pending
+            received_at = elapsed()
             response = _snapshot(raw)
             responses.append(response)
             if isinstance(response, dict):
@@ -228,12 +288,26 @@ class TurnRunner:
                 if isinstance(response.get("output"), list):
                     output.extend(response["output"])
             telemetry["response_count"] = len(responses)
+            if len(responses) == 1:
+                telemetry["time_to_first_response_seconds"] = received_at
             pending = {"effect_id": effect_id, "result": {"type": "model_response", "response": response}}
             self.store.record_observation(turn_id, effect_id, _snapshot(pending["result"]))
             pending = None
+            # Validate measurements after preserving original evidence, before
+            # admitting any tool or continuation. Unknowns stay unknown in sums.
+            usage = _reported_usage(response)
+            telemetry["usage"] = {
+                key: value if len(responses) == 1 else
+                None if value is None or telemetry["usage"][key] is None else
+                telemetry["usage"][key] + value
+                for key, value in usage.items()
+            }
+            check_clock()
             return response
 
         try:
+            elapsed()
+            check_clock()
             # The event log is the store's public durable boundary. An unresolved
             # attempt fences a new run even if the provider changes its call ID.
             unresolved = set()
@@ -269,6 +343,11 @@ class TurnRunner:
                     # The public client retains provider-declared failures here.
                     if isinstance(getattr(error, "response", None), dict):
                         observe_response(effect_id, error.response)
+                        # Classify the provider outcome only after its response
+                        # observation is durable. A failed observation is a local
+                        # boundary failure and therefore remains ambiguous.
+                        failure_status = ("cancelled" if error.response.get("status") == "cancelled"
+                                          else "provider_error")
                     raise
                 response = observe_response(effect_id, raw)
                 if (not isinstance(response, dict) or not isinstance(response.get("id"), str)
@@ -276,6 +355,11 @@ class TurnRunner:
                         or any(type(item) is not dict for item in response["output"])):
                     raise TurnError("invalid Responses envelope", code="invalid_response")
                 if response.get("status") != "completed" or response.get("error") is not None:
+                    failure_status = ("provider_error" if response.get("error") is not None
+                                      or response.get("status") == "failed" else
+                                      "cancelled" if response.get("status") == "cancelled" else
+                                      "incomplete" if response.get("status") in
+                                      ("incomplete", "queued", "in_progress") else "invalid_response")
                     raise TurnError("provider response is not completed; inspect retained evidence",
                                     code="unfinished_response")
                 check_cancel()
@@ -359,16 +443,27 @@ class TurnRunner:
                                    else "" for part in content)
                     messages.append({"role": "assistant", "content": text})
             check_cancel()
+            telemetry["total_latency_seconds"] = elapsed()
+            check_clock()
             telemetry["status"] = "completed"
             telemetry["response_ids"] = list(ids)
             publication = {"schema": _TURN_SCHEMA, "messages": messages, "responses": responses,
                            "output": output, "telemetry": telemetry}
             pending = {"publication": _snapshot(publication)}
             self.store.publish_turn(turn_id, _snapshot(publication))
+            # The durable receipt measures up to publication submission. The
+            # returned measurement additionally includes its acknowledgement.
+            telemetry["total_latency_seconds"] = elapsed()
             return result()
         except BaseException as error:
             messages.clear()
-            telemetry["status"] = "cancelled" if isinstance(error, TurnError) and error.code == "cancelled" else "unknown"
+            telemetry["total_latency_seconds"] = elapsed()
+            if isinstance(error, TurnError):
+                failure_status = (error.code if error.code in
+                                  ("cancelled", "invalid_response", "invalid_usage", "invalid_clock",
+                                   "needs_reconciliation") else
+                                  failure_status if error.code == "unfinished_response" else "failed")
+            telemetry["status"] = failure_status
             telemetry["response_ids"] = list(ids)
             if not isinstance(error, Exception):
                 # Preserve interrupts as interrupts; durable attempts remain available.

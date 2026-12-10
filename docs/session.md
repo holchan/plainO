@@ -1,6 +1,7 @@
 # Direct conversational turns
 
-`plaino.session.TurnRunner(client, tools=None, store=None, *, tool_observations=None)`
+`plaino.session.TurnRunner(client, tools=None, store=None, *, tool_observations=None,
+clock=time.monotonic)`
 owns one synchronous model/tool continuation. `run(session_id, user_input, model="gpt-4.1",
 max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
 request. It does not construct a workflow or extract memory. Construction and
@@ -162,9 +163,71 @@ model responses and admitted dispatches, records the requested model separately
 from provider evidence, and reports completion only after publication returns.
 Returned nested values and store reads are detached from retained records.
 
+## Direct turn measurements
+
+Inject a callable `clock` returning finite, nondecreasing seconds for deterministic
+measurements. The default is `time.monotonic`. Timing starts after argument
+validation, before history/admission checks and the proposal. No provider timestamp
+or wall clock is used.
+
+| Telemetry field | Meaning |
+| --- | --- |
+| `model` | Requested model; the observed model stays in original response evidence |
+| `response_ids` | Original IDs of observed responses, in receipt order |
+| `response_count` | JSON responses retained locally, including incomplete/invalid envelopes and responses carried by client exceptions |
+| `tool_calls` | Dispatch invocations admitted after recording their attempts, including dispatches that fail |
+| `time_to_first_response_seconds` | Elapsed time when the first `create` returns a response or raises with a response dictionary; `None` if none is received |
+| `total_latency_seconds` | Elapsed time at local completion or failure, including tool continuations |
+| `usage` | Independently reported `input_tokens`, `output_tokens`, and `cached_tokens`; each is an integer or explicit unknown (`None`) |
+| `status` | Local terminal category described below |
+| `timing_error` | `None`, or the fixed category `invalid_clock` |
+
+The returned total includes the publication acknowledgement. The durable
+publication's telemetry measures through publication submission, so it excludes
+the write/acknowledgement itself. Neither measurement claims provider compute time
+or time to first token: the direct API receives whole responses. Durations are
+finite and nonnegative with a valid clock; zero is valid. A broken clock produces
+`None` for the affected timing, never a fabricated zero or non-finite JSON value.
+Clock exceptions and invalid samples are visible as `timing_error="invalid_clock"`;
+clock values and exception text are not copied. Before publication this stops the
+turn with `TurnError.code="invalid_clock"`, after retaining any returned response.
+If only the acknowledgement sample fails, publication has already succeeded: the
+result stays completed with unknown total latency and the timing error.
+
+Usage reads only `response.usage.input_tokens`, `output_tokens`, and
+`input_tokens_details.cached_tokens`. Missing/null containers or counters remain
+unknown. Zero stays zero. Booleans, strings, floats, negative integers and malformed
+containers stop the turn with `invalid_usage`, after the original JSON response is
+observed, before tools, continuation or publication. Non-JSON/non-finite responses
+fail at the existing snapshot boundary and can leave an unobserved attempt.
+Unrecognized usage metadata is retained only in raw evidence.
+
+For tool continuations, usage sums each counter over responses with validated
+usage. If any such response omits a counter, that aggregate stays unknown; it is
+never presented as a partial sum. Cached tokens are a reported subset of input
+tokens, not additional input. A request that raises without a response adds no
+usage: after a continuation timeout, retained usage describes received responses
+only, not the unobserved request or billed turn total. No estimates, pricing or
+tokenization are performed. The metrics have a fixed set of keys; content, tool
+arguments/results, arbitrary metadata and provider error text are never copied
+into telemetry. Requested model and response identities retain their existing
+provenance fields.
+
+`status="completed"` requires publication acknowledgement. Local cancellation
+or a provider-cancelled response yields `cancelled`; this does not prove remote
+quiescence. Incomplete, queued and in-progress responses yield `incomplete` with
+no polling. Provider-declared errors yield `provider_error`. Invalid response
+envelopes/statuses yield `invalid_response`; malformed usage and invalid clocks
+have their own categories above. Explicit reconciliation fences yield
+`needs_reconciliation`; other runner rejections (such as tool limits) yield
+`failed`. Request exceptions without a response and failed store boundaries retain
+`unknown` because the attempted consequence may have happened. A terminal category
+is a local observation, not effect settlement or permission to retry. Existing
+`TurnError.code` values and publication/recovery boundaries are preserved.
+
 Ordinary boundary failures raise `TurnError`, chained from the boundary exception.
 Its `code` categorizes runner rejections; `result` retains local response evidence
-and unknown/cancelled telemetry, with no claimed published messages.
+and terminal telemetry, with no claimed published messages.
 `pending_observation` holds an unwritten observation or publication when that
 store call failed. For an ambiguous dispatch it instead holds the original
 `effect_id`, correlated `result`, terminal `dispatch` fact and
@@ -193,7 +256,7 @@ handler, undo effects, or prove remote quiescence. An already-recorded attempt
 may remain unknown when cancellation is noticed before dispatch. Provider socket
 timeouts and handler deadlines belong to those boundaries.
 
-This API uses `create`, not `stream`: telemetry is retained per completed request,
+This API uses `create`, not `stream`: telemetry is retained for the direct turn,
 without live deltas or stream aggregation. Tests simulate a provider and do not
 claim live-provider conformance. Run from the repository root with `PYTHONPATH=src`:
 
