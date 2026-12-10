@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,6 +22,20 @@ from plaino.session import TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner, _snapshot
 from plaino.streaming_turn import StreamingTurnLimits
+
+
+class InstructionRule(StrEnum):
+    EMPTY = ""
+    CURRENT = " \tRule A: e\u0301 \U0001f680\x00\nLiteral \\ud800\r "
+    INVALID = "private-pair-\ud83d\ude80"
+
+
+class InstructionText(str):
+    def __str__(self):
+        return "Display label, not instruction contents"
+
+    def __iter__(self):
+        return iter(())
 
 
 def events(identity="resp-1", text="Compare café labels."):
@@ -105,6 +120,152 @@ def remove_write_failure(path):
 
 def runner(store, base, **kwargs):
     return DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), store, **kwargs)
+
+
+@pytest.mark.parametrize("instruction_type", [str, InstructionRule, InstructionText])
+def test_explicit_instruction_replacement_omission_and_isolation_survive_streamed_reopen(tmp_path, instruction_type):
+    path = tmp_path / "instruction-history.sqlite"
+    create_database(path, "chat", "other", "default")
+    rule_a = " \tRule A: e\u0301 \U0001f680\x00\nLiteral \\ud800\r "
+    answer = 'Answer quotes "Rule A" as ordinary content.'
+    history = [
+        {"role": "user", "content": 'Document quotes "Rule A".'},
+        {"role": "assistant", "content": answer},
+        {"role": "user", "content": "Correct it."},
+        {"role": "assistant", "content": answer},
+        {"role": "user", "content": "Continue."},
+        {"role": "assistant", "content": answer},
+        {"role": "user", "content": "Empty rule."},
+        {"role": "assistant", "content": answer},
+    ]
+    expected = [
+        {"model": "gpt-4.1", "stream": True, "instructions": rule_a, "input": history[:1]},
+        {"model": "gpt-4.1", "stream": True, "instructions": "Rule B", "input": history[:3]},
+        {"model": "gpt-4.1", "stream": True, "input": history[:5]},
+        {"model": "gpt-4.1", "stream": True, "instructions": "", "input": history[:7]},
+        {"model": "gpt-4.1", "stream": True, "input": [{"role": "user", "content": "Separate."}]},
+        {"model": "gpt-4.1", "stream": True, "input": [{"role": "user", "content": "Default."}]},
+    ]
+    with provider(wire(events(text=answer))) as (base, requests):
+        for session, text, kwargs in [
+            ("chat", history[0]["content"], {"instructions": instruction_type(rule_a)}),
+            ("chat", "Correct it.", {"instructions": "Rule B"}),
+            ("chat", "Continue.", {"instructions": None}),
+            ("chat", "Empty rule.", {"instructions": instruction_type("")}),
+            ("other", "Separate.", {"instructions": None}),
+            ("default", "Default.", {}),
+        ]:
+            with TurnStore(path) as store:
+                result = runner(store, base).run(session, text, **kwargs)
+                assert result.publication["messages"] == [{"role": "user", "content": text},
+                                                           {"role": "assistant", "content": answer}]
+        assert requests == expected
+    # Independent JSON readback after closing all runner-owned connections.
+    with sqlite3.connect(path) as connection:
+        proposals = [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
+        assert [proposal["request"] for proposal in proposals] == expected
+        calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
+        assert [call["arguments"] for call in calls if call["type"] == "model_request"] == expected
+        publications = [json.loads(row[0]) for row in connection.execute(
+            "SELECT content FROM messages WHERE session_id = 'chat' ORDER BY message_id")]
+        assert [message for receipt in publications for message in receipt["messages"]] == history
+        other = json.loads(connection.execute("SELECT content FROM messages WHERE session_id = 'other'").fetchone()[0])
+        assert other["messages"] == [{"role": "user", "content": "Separate."}, {"role": "assistant", "content": answer}]
+
+
+@pytest.mark.parametrize("invalid", [False, 7, b"private-input", ["private-input"], {"private-input": 1},
+                                     "private-high-\ud800", "private-low-\udfff", "private-pair-\ud83d\ude80",
+                                     InstructionRule.INVALID, InstructionText("private-pair-\ud83d\ude80")])
+def test_invalid_instructions_precede_every_stream_boundary(tmp_path, invalid, caplog, capsys):
+    path = tmp_path / "invalid-instructions.sqlite"
+    create_database(path)
+    with TurnStore(path) as store:
+        store.append_user_message("chat", "Existing history quotes a rule.")
+    before = durable_rows(path)
+    touched = []
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base, clock=lambda: touched.append("clock") or 0)
+            statements, results = [], []
+            store._connection.set_trace_callback(statements.append)
+            category = ValueError if isinstance(invalid, str) else TypeError
+            with pytest.raises(category) as caught:
+                results.append(durable.run("chat", "Compare", instructions=invalid))
+            assert type(caught.value) is category
+            assert str(caught.value) == ("strings must contain only Unicode scalar values" if category is ValueError
+                                         else "instructions must be a string or None")
+            captured = capsys.readouterr()
+            assert "private-" not in ("".join(traceback.format_exception(caught.value))
+                                      + caplog.text + captured.out + captured.err)
+            assert results == statements == touched == requests == []
+        assert durable_rows(path) == before
+    with TurnStore(path) as store:
+        assert store.recover("chat") == []
+        assert store.messages("chat")[0]["content"] == "Existing history quotes a rule."
+
+
+@pytest.mark.parametrize("failure", ["partial-stream", "publication"])
+def test_instruction_evidence_and_recovery_fences_survive_stream_failure(tmp_path, failure):
+    path = tmp_path / "instruction-recovery.sqlite"
+    create_database(path)
+    if failure == "publication":
+        fail_write(path, "NEW.kind = 'published'")
+    first_events = events("earlier", "Earlier answer must remain unpublished.")
+    body = wire(first_events[:2] if failure == "partial-stream" else first_events)
+    original = {"model": "gpt-4.1", "stream": True, "instructions": "Rule A",
+                "input": [{"role": "user", "content": "Earlier request"}]}
+    with provider(body) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", "Earlier request", instructions="Rule A")
+            assert caught.value.code == ("stream_unknown" if failure == "partial-stream" else "publication_write_failed")
+        if failure == "publication":
+            remove_write_failure(path)
+        before = durable_rows(path)
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            original_turn, = durable.recover("chat")
+            assert original_turn["request"]["request"] == original
+            model_effect = original_turn["effects"][0]
+            assert model_effect["tool_call"]["arguments"] == original
+            assert model_effect["status"] == ("unknown" if failure == "partial-stream" else "observed")
+            if failure == "partial-stream":
+                assert stream_diagnostics(original_turn)["raw_evidence"] == first_events[:2]
+            else:
+                assert model_effect["result"]["raw_evidence"] == first_events
+            assert original_turn["status"] == "needs_reconciliation"
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Blocked", instructions="Rule B")
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Blocked", instructions="Rule B")
+            assert blocked.value.code == "needs_reconciliation"
+            assert durable_rows(path) == before
+            assert requests == [original]
+            durable.reconcile("chat", original_turn["turn_id"], {
+                "caller_lookup": "Earlier provider outcome established; no local publication",
+                "decision": "Abandon earlier answer; permit a deliberate new invocation",
+            })
+            assert durable.recover("chat")[0]["status"] == "reconciled"
+            assert store.messages("chat") == []
+            assert requests == [original]
+    later = {"model": "gpt-4.1", "stream": True, "instructions": "Rule B",
+             "input": [{"role": "user", "content": "Deliberate new request"}]}
+    with provider(wire(events("new", "Fresh answer"))) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base).run("chat", "Deliberate new request", instructions="Rule B")
+            assert result.publication["messages"] == [{"role": "user", "content": "Deliberate new request"},
+                                                       {"role": "assistant", "content": "Fresh answer"}]
+            assert store.recover("chat")[0]["response"] is None
+        assert requests == [later]
+    with sqlite3.connect(path) as connection:
+        proposals = [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
+        assert [proposal["request"] for proposal in proposals] == [original, later]
+        calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
+        assert [call["arguments"] for call in calls if call["type"] == "model_request"] == [original, later]
+        publications = [json.loads(row[0]) for row in connection.execute("SELECT content FROM messages")]
+        assert len(publications) == 1
+        assert publications[0]["messages"] == [{"role": "user", "content": "Deliberate new request"},
+                                               {"role": "assistant", "content": "Fresh answer"}]
 
 
 def stream_diagnostics(turn):

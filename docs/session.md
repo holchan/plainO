@@ -2,8 +2,8 @@
 
 `plaino.session.TurnRunner(client, tools=None, store=None, *, tool_observations=None,
 clock=time.monotonic)`
-owns one synchronous model/tool continuation. `run(session_id, user_input, model="gpt-4.1",
-max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
+owns one synchronous model/tool continuation. `run(session_id, user_input, *, model="gpt-4.1",
+instructions=None, max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
 request. It does not construct a workflow or extract memory. Construction and
 obtaining tool definitions do not execute work; calling `run` does.
 
@@ -26,6 +26,83 @@ result = runner.run("chat", "Hi", model="example-model")
 assert result.messages[-1] == {"role": "assistant", "content": "Hello"}
 assert result.telemetry["response_count"] == 1
 ```
+
+## Explicit current instructions
+
+Pass `instructions: str | None = None` separately from ordinary user text:
+
+```python
+runner.run("chat", "Where do drafts go?", instructions="Keep drafts private.")
+runner.run("chat", "Apply the correction.", instructions="Keep drafts in the review folder.")
+runner.run("chat", "Continue.")  # instructions omitted, even after earlier rules
+```
+
+`None` preserves the default request shape: there is no `instructions` field.
+An empty string explicitly sends `instructions=""`. Every supplied string is sent
+exactly in the separate Responses field, with no normalization or synthesized
+system/developer message. The value belongs to this invocation and is resubmitted
+in **every** model request within it, including tool continuations using
+`previous_response_id`. A later invocation must explicitly supply its current
+instructions again; it may replace or omit them.
+
+String subclasses, including `enum.StrEnum` constants, are captured once as
+built-in text at admission, before validation or clock/store access. Their exact
+string contents are used; overridden display and iteration methods are not called.
+
+The proposal and every model attempt's `arguments` retain the exact submitted
+field as original request evidence. This adds no canonical conversation message.
+Earlier receipts and user/assistant text quoting a rule are ordinary history,
+never a source of current instructions. The caller owns the authenticity and
+currentness of the supplied rule; wire submission does not establish that a model
+followed it. Editing or preparing a rule alone submits nothing.
+
+For example, compose explicit adoption and correction locally, then pass only the
+prepared instruction string into the existing runner:
+
+```python
+from plaino.authority import Authority, adopt, propose
+from plaino.context import Record, Source, assemble, select
+from plaino.context_request import prepare_context_request
+
+former = Record(Source("chat", "policy", "1", "user"), "Publish drafts.")
+corrected = Record(Source("chat", "policy", "2", "user"), "Keep drafts private.")
+decision_record = Record(Source("chat", "decision", "1", "user"), "Adopt this rule.")
+decision = select(decision_record, start=0, end=len(decision_record.text))
+authority = Authority("chat")
+for original in (former, corrected):
+    passage = select(original, start=0, end=len(original.text))
+    authority = adopt(authority, propose(authority, "storage", passage),
+                      decision=decision, current_record=original)
+
+items = assemble("chat", instructions=authority.instructions, max_items=1, max_bytes=100)
+prepared = prepare_context_request("chat", items, model="example-model",
+                                   max_items=1, max_bytes=1000)
+assert prepared.payload == {"model": "example-model", "instructions": "Keep drafts private.", "input": []}
+assert prepared.provenance[0].source == corrected.source
+# Everything above is local preparation. This call explicitly submits a new turn.
+result = runner.run("chat", "Where do drafts go?", model="example-model",
+                    instructions=prepared.payload["instructions"])
+```
+
+Original records, authority decision history and `prepared.provenance` remain
+caller-owned. The runner accepts the instruction string, not the builder's entire
+prepared request, and does not adopt evidence or persist that local provenance
+automatically. Keep those originals and provenance when the application needs them.
+
+Instructions are validated before a clock sample, store access, tool definitions
+or provider call. Nonstrings other than `None` raise a fixed, payload-free
+`TypeError`; any surrogate code point, including adjacent Python high/low units,
+raises a fixed, payload-free `ValueError` without displayed payload-bearing
+exception context. Rejection creates no proposal, attempt or observation,
+consumes no tool identity and leaves prior history intact. Empty text, whitespace,
+controls, supplementary characters, combining sequences and literal backslash-u
+text are preserved exactly.
+
+An ambiguous request retains its original instructions and blocks a later run,
+even one supplying a different rule. Caller-owned reconciliation establishes the
+earlier outcome; it never resends the old request, publishes an unaccepted answer,
+or settles tool effects automatically. Only a deliberate later `run` submits its
+newly supplied instructions.
 
 ## Public boundaries
 
@@ -339,7 +416,7 @@ claim live-provider conformance. Run the session and compatibility suites from
 the repository root:
 
 ```powershell
-python -m pytest tests/test_session.py tests/test_cli.py tests/test_streaming_store.py -q -o pythonpath=src
+python -m pytest tests/test_session.py tests/test_streaming_store.py tests/test_cli.py tests/test_context_request.py -q -o pythonpath=src
 ```
 
 The suite uses the real tool registry and explicit malformed/custom boundary controls.
@@ -348,4 +425,8 @@ store, including reopen and
 abrupt child-process termination. They explicitly skip if those prerequisite
 modules are absent; such skips are pending integration evidence, not passing
 checks. Immutable prerequisite snapshots can be used for diagnostic runs outside
-the checkout, but combined merged-tree verification remains required.
+the checkout, but combined merged-tree verification remains required. Instruction
+submission tests require the actual client, registry and SQLite store and use
+loopback HTTP, complete request oracles, independent effect counts and reopened
+JSON evidence. They cover correction, omission, empty strings, session isolation,
+tool continuation, ambiguous-request fences and explicit reconciliation.
