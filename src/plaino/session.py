@@ -201,6 +201,26 @@ def _history(rows):
     return messages
 
 
+def _validate_messages(output):
+    """Validate the whole response before admitting any of its consequences."""
+    for item in output:
+        if item.get("type") != "message":
+            continue
+        if item.get("role") != "assistant":
+            raise TurnError("message requires assistant role", code="invalid_response")
+        if item.get("status", "completed") != "completed":
+            raise TurnError("assistant message must be completed", code="invalid_response")
+        content = item.get("content")
+        if not isinstance(content, list) or any(type(part) is not dict for part in content):
+            raise TurnError("assistant message requires a list of content objects",
+                            code="invalid_response")
+        for part in content:
+            if part.get("type") == "output_text" and not isinstance(part.get("text"), str):
+                raise TurnError("output_text requires string text", code="invalid_response")
+            if part.get("type") == "refusal" and not isinstance(part.get("refusal"), str):
+                raise TurnError("refusal requires a string refusal", code="invalid_response")
+
+
 class TurnRunner:
     """One continuation owner. Inject client/registry/store public atomic APIs."""
 
@@ -362,6 +382,7 @@ class TurnRunner:
                                       ("incomplete", "queued", "in_progress") else "invalid_response")
                     raise TurnError("provider response is not completed; inspect retained evidence",
                                     code="unfinished_response")
+                _validate_messages(response["output"])
                 check_cancel()
                 calls = [item for item in response["output"] if item.get("type") == "function_call"]
                 if not calls:
@@ -435,13 +456,10 @@ class TurnRunner:
             messages.append({"role": "user", "content": user_input})
             for item in output:
                 if item.get("type") == "message":
-                    content = item.get("content", [])
-                    if not isinstance(content, list) or any(type(part) is not dict for part in content):
-                        raise TurnError("invalid assistant message content", code="invalid_response")
-                    text = "".join(part.get("text", "") if part.get("type") == "output_text"
-                                   else part.get("refusal", "") if part.get("type") == "refusal"
-                                   else "" for part in content)
-                    messages.append({"role": "assistant", "content": text})
+                    parts = [part["text"] if part.get("type") == "output_text" else part["refusal"]
+                             for part in item["content"] if part.get("type") in ("output_text", "refusal")]
+                    if parts:
+                        messages.append({"role": "assistant", "content": "".join(parts)})
             check_cancel()
             telemetry["total_latency_seconds"] = elapsed()
             check_clock()

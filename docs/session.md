@@ -143,7 +143,24 @@ dispatcher error as effect settlement. The runner does not reconcile automatical
 
 Only an actually `completed` response can dispatch tools or publish completion.
 Incomplete, queued, running, failed, cancelled or malformed responses remain
-evidence and stop the turn. No status polling occurs. `max_tool_rounds` counts
+evidence and stop the turn. After `record_observation` retains the original response,
+the runner validates every `type="message"` item before admitting any function
+call or continuation from that response. Each message requires `role="assistant"`
+and a `content` list of dictionaries. Recognized `output_text.text` and
+`refusal.refusal` payloads must be strings, including empty strings. An explicitly
+supplied message status must be `completed`; omitted item status remains supported
+for direct-response compatibility. Missing or foreign roles, unfinished item
+statuses and malformed supported content raise `TurnError.code="invalid_response"`
+with diagnostics that contain no provider content.
+
+A rejected message stops the entire response, even when a valid function call
+precedes it. No tool attempt, continuation, derived message or publication is
+created for that response. Original response observations remain retained,
+including after SQLite reopen. Effects already attempted and observed in earlier
+response rounds also remain evidence; rejection does not undo them. A later turn
+uses only previously published conversation history.
+
+No status polling occurs. `max_tool_rounds` counts
 responses containing function calls; zero forbids all tool dispatch, while still
 allowing one ordinary model request. There are at most `max_tool_rounds + 1` model
 requests. The limit does not cap the number of calls in one response; provider
@@ -153,9 +170,12 @@ The publication is a JSON object with `schema: "plaino.session.turn/1"`,
 `messages`, `responses`, `output` and `telemetry`. The store's assistant record
 contains that serialized envelope. On later turns, the runner expands its
 `messages` into ordinary user/assistant text inputs; raw provider receipts do not
-become instructions or prompt history. Text and refusal parts form the derived
-assistant text view; other provider output is retained in evidence. Multimedia
-conversation reconstruction is not supported.
+become instructions or prompt history. Validated text and refusal parts form the
+derived assistant text view, preserving their order and empty strings. Unknown
+content kinds and non-message output remain original evidence without implicit
+dispatch or a derived assistant role. A message with no recognized text/refusal
+parts produces no assistant history entry. Multimedia conversation reconstruction
+is not supported.
 
 `TurnResult` exposes `turn_id`, all `response_ids`, concatenated original `output`,
 published `messages`, full original `responses`, and `telemetry`. Telemetry counts
