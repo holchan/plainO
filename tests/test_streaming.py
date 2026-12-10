@@ -1,10 +1,13 @@
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import subprocess
 import sys
+import threading
 
 import pytest
 
+from plaino.responses import ResponsesClient
 from plaino.streaming import (
     MAX_FRAME_BYTES,
     IncompleteSSEFrameError,
@@ -224,6 +227,118 @@ def test_truncated_utf8_at_eof_is_not_silently_discarded():
 def test_nonstandard_json_constants_are_rejected(constant):
     with pytest.raises(ValueError, match="valid JSON"):
         list(iter_sse((b'data: {"usage":' + constant + b'}\n\n',)))
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"type":"response.failed","type":"response.completed"}',
+    b'{"type":"response.completed","response":{"status":"failed"},"response":{"status":"completed"}}',
+    b'{"type":"response.completed","response":{"status":"failed","status":"completed"}}',
+    b'{"type":"response.completed","response":{"usage":{"output_tokens":1,"output_tokens":2}}}',
+    b'{"opaque":[{"nested":{"private-member":"private-first","private-member":"private-last"}}]}',
+    br'{"type":"response.failed","\u0074ype":"response.completed"}',
+    br'{"response":{"status":"failed","sta\u0074us":"completed"}}',
+    br'{"opaque":{"\u00e9":1,"\u00E9":2}}',
+    b'{"opaque":{"":null,"":null}}',
+])
+@pytest.mark.parametrize("ending", [b"\n\n", b"\r\n\r\n", b"\r\r"])
+def test_duplicate_members_fail_after_earlier_events_at_every_byte_split(payload, ending):
+    wire = (
+        b'data: {"type":"response.created"}' + ending
+        + b'data: {"type":"response.output_text.delta","delta":"caf\xc3\xa9"}' + ending
+        + b'data: ' + payload + ending
+        + b'data: {"type":"response.completed","response":{"status":"completed"}}' + ending
+        + b'data: [DONE]' + ending
+    )
+
+    def check(chunks):
+        events = iter_sse(chunks)
+        assert next(events) == {"type": "response.created"}
+        assert next(events) == {"type": "response.output_text.delta", "delta": "caf\u00e9"}
+        with pytest.raises(ValueError) as caught:
+            next(events)
+        assert str(caught.value) == "SSE data event is not valid JSON"
+        assert repr(caught.value) == "ValueError('SSE data event is not valid JSON')"
+        with pytest.raises(StopIteration):
+            next(events)
+
+    for split in range(len(wire) + 1):
+        check((wire[:split], b"", wire[split:]))
+    check(bytes([byte]) for byte in wire)
+
+
+def test_member_names_can_recur_in_separate_objects_and_json_strings():
+    wire = (
+        br'data: {"items":[{"status":"first"},{"status":"second"}],'
+        br'"arguments":"{\"x\":1,\"x\":2}"}' + b"\n\n"
+    )
+
+    assert list(iter_sse((wire,))) == [{
+        "items": [{"status": "first"}, {"status": "second"}],
+        "arguments": '{"x":1,"x":2}',
+    }]
+
+
+def test_client_rejects_duplicate_terminal_evidence_and_releases_http(capsys, caplog):
+    wire = (
+        b'data: {"type":"response.output_text.delta","delta":"Partial text"}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"private-response",'
+        b'"status":"failed","status":"completed","output":[]}}\n\n'
+    )
+    requests, errors = [], []
+    peer_closed = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            try:
+                requests.append((self.path, json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(wire)
+                self.wfile.flush()
+                # Leave the response open: EOF must come from client cleanup.
+                self.connection.settimeout(3)
+                assert self.rfile.read(1) == b""
+                peer_closed.set()
+            except ConnectionResetError:
+                peer_closed.set()
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                self.close_connection = True
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        events = ResponsesClient(f"http://127.0.0.1:{server.server_port}", timeout=3).stream(
+            {"model": "explicit-test-model", "input": "Compare labels."}
+        )
+        try:
+            assert next(events) == {"type": "response.output_text.delta", "delta": "Partial text"}
+            with pytest.raises(ValueError) as caught:
+                next(events)
+            assert str(caught.value) == "SSE data event is not valid JSON"
+            assert repr(caught.value) == "ValueError('SSE data event is not valid JSON')"
+            assert peer_closed.wait(3), "The failed stream must release its HTTP socket"
+            assert list(events) == []
+            assert requests == [("/responses", {
+                "model": "explicit-test-model", "input": "Compare labels.", "stream": True,
+            })]
+        finally:
+            events.close()
+            server.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+    assert not errors, errors
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize("number", [
