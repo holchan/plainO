@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 
@@ -230,7 +231,11 @@ def import_jsonl(path: str | os.PathLike[str], *, limits: Limits) -> tuple[Evide
     with open(path, "rb") as stream:
         line_number = 0
         while True:
-            line = stream.readline(min(limits.max_record_bytes, limits.max_bytes - total) + 1)
+            # Allowances are mathematical integers; readline requires an index-
+            # sized request, including when the overflow byte exceeds that size.
+            read_size = min(limits.max_record_bytes + 1, limits.max_bytes - total + 1,
+                            sys.maxsize)
+            line = stream.readline(read_size)
             if not line:
                 break
             line_number += 1

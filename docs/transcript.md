@@ -109,17 +109,24 @@ missing its final LF, is rejected rather than silently discarded or repaired.
 ## Limits and failures
 
 Both APIs require a `Limits` instance. Every limit is a nonnegative integer;
-booleans are rejected. `max_records` counts evidence records, excluding the header.
+booleans are rejected. Byte allowances are mathematical integers with no platform
+maximum: values such as `sys.maxsize`, `sys.maxsize + 1` and `10**100` are accepted.
+`max_records` counts evidence records, excluding the header.
 `max_bytes` counts every on-disk byte, including the header and line terminators.
 `max_record_bytes` bounds each complete line, including its LF/CRLF, metadata and
 digest; it also applies to the header and canonical hash encoding. Limits never
 truncate or drop records. A zero-record budget permits a header-only archive if
 the byte budgets fit. UTF-8 multibyte characters count their actual bytes.
 
-Reads request at most the remaining byte/line budget plus one overflow byte.
-Import retains the bounded result and a bounded line; export retains at most one
-encoded record and a set of bounded identities. JSON parsing/encoding and decoded
-Python values add proportional overhead. Nesting is limited to 64 levels measured
+Each read requests a positive integer no larger than `sys.maxsize` or the remaining
+byte/line budget plus one overflow byte, whichever is smaller. This caps the
+individual platform read size without changing the configured allowances or exact
+byte counters. Small archives can therefore be imported under very large finite
+allowances. Import still validates the full file before returning its tuple.
+It retains the bounded result and a bounded line; export retains at most one
+encoded record and a set of bounded identities. Large configured allowances are
+not a total-memory guarantee: JSON parsing/encoding and decoded Python values add
+proportional overhead. Nesting is limited to 64 levels measured
 from the record object. Caller-owned preexisting inputs and time spent inside a
 caller iterator are outside these bounds. No transcript directory scan occurs.
 
