@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
 import sqlite3
 from threading import Barrier
 
@@ -26,6 +27,233 @@ def archive(store, original, *, proposal_id="suggestion-1", key="storage"):
     candidate = propose(store.load(original.source.scope), key, whole(original))
     store.record_proposal(proposal_id, candidate, original_record=original)
     return candidate
+
+
+def corrupt_evidence(path, column, mismatch, *, proposal_id="candidate"):
+    assert column in ("passage", "original_record")
+    with sqlite3.connect(path) as connection:
+        encoded, = connection.execute(
+            f"SELECT {column} FROM plaino_governing_proposals WHERE proposal_id = ?",
+            (proposal_id,),
+        ).fetchone()
+        value = json.loads(encoded)
+        if mismatch == "text":
+            value["text"] = value["text"].replace("Keep", "Send")
+        elif mismatch == "offsets":
+            if column == "passage":
+                value["start"] += 1000
+                value["end"] += 1000
+            else:
+                value["text"] = "truncated-original-marker"
+        else:
+            value["source"][mismatch] += "-changed-marker"
+        assert connection.execute(
+            f"UPDATE plaino_governing_proposals SET {column} = ? WHERE proposal_id = ?",
+            (json.dumps(value), proposal_id),
+        ).rowcount == 1
+
+
+def database_snapshot(path):
+    # Read every owned row independently, including the revisions in history.
+    with sqlite3.connect(path) as connection:
+        return tuple(connection.execute(query).fetchall() for query in (
+            "SELECT * FROM plaino_governing_meta ORDER BY singleton",
+            "SELECT * FROM plaino_governing_proposals ORDER BY scope, proposal_id",
+            "SELECT * FROM plaino_governing_changes ORDER BY scope, revision",
+        ))
+
+
+def marked_original():
+    return record("private-prefix-marker|Keep café labels offline. 🗃|private-tail-marker",
+                  key="source-key-marker", revision="source-revision-marker")
+
+
+def archive_selection(store, original, *, proposal_id="candidate"):
+    passage = select(original, start=22, end=49)
+    candidate = propose(store.load("catalogue"), "storage", passage)
+    return store.record_proposal(proposal_id, candidate, original_record=original)
+
+
+@pytest.mark.parametrize("column", ["passage", "original_record"])
+@pytest.mark.parametrize("mismatch", ["text", "revision", "role", "key", "scope", "offsets"])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_inconsistent_archived_evidence_is_rejected_on_readback(tmp_path, column, mismatch, accepted):
+    path = tmp_path / "state.sqlite"
+    store = GoverningStore(path)
+    original = marked_original()
+    archive_selection(store, original)
+    if accepted:
+        store.adopt("catalogue", "candidate", expected_revision=0,
+                    decision=decision(), current_record=original)
+    other = record("Keep unrelated scope valid.", scope="other")
+    archive(store, other, proposal_id="other")
+    unrelated = store.adopt("other", "other", expected_revision=0,
+                            decision=decision(scope="other"), current_record=other)
+    unrelated_evidence = store.proposal("other", "other")
+
+    corrupt_evidence(path, column, mismatch)
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    reads = [lambda: reopened.proposal("catalogue", "candidate"),
+             lambda: reopened.proposals("catalogue")]
+    if accepted:
+        reads.append(lambda: reopened.load("catalogue"))
+    for read in reads:
+        with pytest.raises(ValueError) as error:
+            read()
+        assert str(error.value) == "proposal passage must match the original record"
+    assert reopened.load("other") == unrelated
+    assert reopened.proposal("other", "other") == unrelated_evidence
+    assert reopened.proposals("other") == (unrelated_evidence,)
+    assert database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("column", ["passage", "original_record"])
+@pytest.mark.parametrize("mismatch", ["text", "revision", "role", "key"])
+def test_inconsistent_unaccepted_proposal_cannot_be_adopted_with_matching_current_record(
+    tmp_path, column, mismatch,
+):
+    path = tmp_path / "state.sqlite"
+    store = GoverningStore(path)
+    archive_selection(store, marked_original())
+    corrupt_evidence(path, column, mismatch)
+    with sqlite3.connect(path) as connection:
+        encoded, = connection.execute(
+            "SELECT passage FROM plaino_governing_proposals WHERE proposal_id = 'candidate'"
+        ).fetchone()
+    passage = json.loads(encoded)
+    # A fresh caller supplies a record matching the stored passage exactly,
+    # independently of the retained original that it now contradicts.
+    current = Record(Source(**passage["source"]), " " * passage["start"] + passage["text"])
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    assert reopened.load("catalogue").revision == 0
+    with pytest.raises(ValueError) as error:
+        reopened.adopt("catalogue", "candidate", expected_revision=0,
+                       decision=decision(), current_record=current)
+    assert str(error.value) == "proposal passage must match the original record"
+    assert database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("column", ["passage", "original_record"])
+@pytest.mark.parametrize("mismatch", ["text", "revision", "role", "key", "scope", "offsets"])
+@pytest.mark.parametrize("status", ["active", "superseded", "revoked"])
+def test_inconsistent_accepted_history_cannot_be_loaded_or_extended(tmp_path, column, mismatch, status):
+    path = tmp_path / "state.sqlite"
+    store = GoverningStore(path)
+    original = marked_original()
+    archive_selection(store, original)
+    state = store.adopt("catalogue", "candidate", expected_revision=0,
+                        decision=decision(), current_record=original)
+    if status == "revoked":
+        state = store.revoke("catalogue", "storage", expected_revision=1, decision=decision())
+    if status != "active":
+        replacement = record("Use the replacement instruction.")
+        archive(store, replacement, proposal_id="replacement")
+        state = store.adopt("catalogue", "replacement", expected_revision=state.revision,
+                            decision=decision(), current_record=replacement)
+    next_record = record("Use the next instruction.")
+    archive(store, next_record, proposal_id="next")
+    corrupt_evidence(path, column, mismatch)
+    reopened = GoverningStore(path)
+
+    for operation in (
+        lambda: reopened.load("catalogue"),
+        lambda: reopened.adopt("catalogue", "next", expected_revision=state.revision,
+                               decision=decision(), current_record=next_record),
+        lambda: reopened.revoke("catalogue", "storage", expected_revision=state.revision,
+                                decision=decision()),
+    ):
+        before = database_snapshot(path)
+        with pytest.raises(ValueError) as error:
+            operation()
+        assert str(error.value) == "proposal passage must match the original record"
+        assert database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("start,end", [(-1, 26), (50, 49), (22, 50), (True, 28), (22, "49")],
+                         ids=["negative", "reversed", "wrong-length", "boolean", "string"])
+def test_malformed_stored_offsets_have_the_same_fixed_diagnostic(tmp_path, start, end):
+    path = tmp_path / "state.sqlite"
+    store = GoverningStore(path)
+    original = marked_original()
+    archive_selection(store, original)
+    store.adopt("catalogue", "candidate", expected_revision=0,
+                decision=decision(), current_record=original)
+    next_record = record("Use the next instruction.")
+    archive(store, next_record, proposal_id="next")
+    with sqlite3.connect(path) as connection:
+        encoded, = connection.execute(
+            "SELECT passage FROM plaino_governing_proposals WHERE proposal_id = 'candidate'"
+        ).fetchone()
+        passage = json.loads(encoded)
+        passage.update(start=start, end=end)
+        connection.execute(
+            "UPDATE plaino_governing_proposals SET passage = ? WHERE proposal_id = 'candidate'",
+            (json.dumps(passage),),
+        )
+    reopened = GoverningStore(path)
+    for operation in (
+        lambda: reopened.proposal("catalogue", "candidate"),
+        lambda: reopened.proposals("catalogue"),
+        lambda: reopened.load("catalogue"),
+        lambda: reopened.adopt("catalogue", "next", expected_revision=1,
+                               decision=decision(), current_record=next_record),
+        lambda: reopened.revoke("catalogue", "storage", expected_revision=1, decision=decision()),
+    ):
+        before = database_snapshot(path)
+        with pytest.raises(ValueError) as error:
+            operation()
+        assert str(error.value) == "proposal passage must match the original record"
+        assert database_snapshot(path) == before
+
+
+def test_consistent_partial_evidence_supports_the_full_lifecycle_after_reopen(tmp_path):
+    path = tmp_path / "state.sqlite"
+    original = marked_original()
+    saved = archive_selection(GoverningStore(path), original)
+    # Changes outside the selected range do not contradict the passage. This
+    # check is structural consistency, not authentication of the whole record.
+    retained = replace(original, text=original.text.replace("private", "outside"))
+    with sqlite3.connect(path) as connection:
+        encoded, = connection.execute(
+            "SELECT original_record FROM plaino_governing_proposals WHERE proposal_id = 'candidate'"
+        ).fetchone()
+        value = json.loads(encoded)
+        value["text"] = retained.text
+        connection.execute(
+            "UPDATE plaino_governing_proposals SET original_record = ? WHERE proposal_id = 'candidate'",
+            (json.dumps(value),),
+        )
+    reopened = GoverningStore(path)
+    assert reopened.proposal("catalogue", "candidate") == replace(saved, original_record=retained)
+    first = reopened.adopt("catalogue", "candidate", expected_revision=0,
+                           decision=decision(), current_record=original)
+    assert first.instructions == (saved.proposal.passage,)
+    assert GoverningStore(path).load("catalogue") == first
+
+    replacement = replace(original, text=original.text.replace("Keep", "Send"))
+    second_evidence = archive_selection(GoverningStore(path), replacement, proposal_id="replacement")
+    second = GoverningStore(path).adopt("catalogue", "replacement", expected_revision=1,
+                                       decision=decision(), current_record=replacement)
+    assert second.instructions == (second_evidence.proposal.passage,)
+    assert GoverningStore(path).load("catalogue") == second
+    removed = GoverningStore(path).revoke("catalogue", "storage", expected_revision=2, decision=decision())
+    assert removed.instructions == ()
+    assert GoverningStore(path).load("catalogue") == removed
+    last_evidence = archive_selection(GoverningStore(path), replacement, proposal_id="readoption")
+    restored = GoverningStore(path).adopt("catalogue", "readoption", expected_revision=3,
+                                         decision=decision(), current_record=replacement)
+    assert restored.revision == 4
+    assert restored.instructions == (last_evidence.proposal.passage,)
+    assert [change.proposal for change in restored.history] == [
+        saved.proposal, second_evidence.proposal, None, last_evidence.proposal,
+    ]
+    reopened = GoverningStore(path)
+    assert reopened.load("catalogue") == restored
+    assert [evidence.original_record for evidence in reopened.proposals("catalogue")] == [
+        retained, replacement, replacement,
+    ]
 
 
 def test_proposal_is_only_evidence_and_survives_reopen_with_full_original(tmp_path):

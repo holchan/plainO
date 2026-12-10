@@ -93,6 +93,18 @@ with TemporaryDirectory() as directory:
   already revoked keys fail. Revocation never revives a superseded instruction;
   explicitly adopting that key again places it last.
 
+On insertion and readback, each reconstructed proposal's passage must equal the
+selection at its stored offsets from its retained `original_record`. Equality
+includes source scope, key, revision and role, offsets and text. `proposal` and
+`proposals` check the evidence they return; `load`, `adopt` and `revoke` check
+every accepted proposal in the scope's full history, including superseded and
+revoked instructions. Adoption also checks its target proposal before accepting
+it, even if a fresh caller-supplied current record matches an altered passage.
+Mismatches and invalid ranges raise `ValueError` with the fixed message
+`proposal passage must match the original record`, without source identities or
+original text. Rejection does not repair evidence, publish changes or advance
+revisions. Inconsistent evidence in another scope does not block a valid scope.
+
 Only successful adoption/revocation advances the scope's authority revision, by
 one. Revisions are nonnegative integers, excluding booleans. They are independent
 of opaque source revision strings and proposal IDs. Scopes are independent; there
@@ -138,6 +150,12 @@ assistant passage retains its assistant origin; acceptance is a separate fact.
 The store trusts caller-supplied records and decisions and does not consult an
 archive, authenticate provenance or infer permission from text.
 
+Readback checks structural consistency, not database or source authenticity.
+They do not detect coordinated rewriting of mutually consistent proposal and
+original records, or changes to original text outside the selected range.
+Authenticating sources, protecting the database and checking current external
+source state remain caller responsibilities.
+
 Source acquisition and user interaction happen before calling the API; there are
 no supplied callbacks, tools, network requests or model calls inside transactions.
 Current-source validation covers the record supplied at that boundary; it cannot
@@ -153,9 +171,12 @@ stream. It provides no provider integration, model runtime, semantic conflict
 resolution between keys, or external-effect recovery.
 
 Run behavioral checks with the configured Python environment from the repository
-root: `python -m pytest tests/test_governing_state.py tests/test_authority.py tests/test_context.py`.
+root: `python -m pytest tests/test_governing_state.py tests/test_authority.py tests/test_context.py -q -o pythonpath=src`.
 The authority prerequisite must be present. Tests use real SQLite files, independent
 connections competing at a synchronization barrier, reopen, and an injected SQL
-trigger failure after an insert to verify rollback. Namespace isolation is tested
+trigger failure after an insert to verify rollback. Independent connections alter
+only an archived passage or its retained original to test readback rejection;
+independent reads verify failed mutations leave all owned rows unchanged.
+Namespace isolation is tested
 against an independent SQLite table; combined TurnStore integration must also be
 qualified when that implementation is available.

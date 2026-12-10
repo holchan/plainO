@@ -10,6 +10,8 @@ import sqlite3
 from plaino.authority import Authority, Change, Proposal, adopt, revoke
 from plaino.context import Passage, Record, Source, select
 
+_INVALID_EVIDENCE = "proposal passage must match the original record"
+
 
 class RevisionConflict(ValueError):
     """The persisted authority changed after the caller inspected it."""
@@ -51,6 +53,28 @@ def _passage(encoded: str) -> Passage:
 def _record(encoded: str) -> Record:
     value = json.loads(encoded)
     return Record(Source(**value["source"]), value["text"])
+
+
+def _validate_original(passage: Passage, original: Record) -> None:
+    try:
+        matches = select(original, start=passage.start, end=passage.end) == passage
+    except ValueError:
+        matches = False
+    if not matches:
+        raise ValueError(_INVALID_EVIDENCE) from None
+
+
+def _evidence(
+    scope: str, proposal_id: str, revision: int, key: str, passage: str, original: str,
+) -> ProposalEvidence:
+    try:
+        selected, retained = _passage(passage), _record(original)
+        _validate_original(selected, retained)
+    except (KeyError, TypeError, ValueError):
+        # Stored offsets can fail Passage construction before selection. Keep
+        # the diagnostic fixed and omit payload-bearing deserialization errors.
+        raise ValueError(_INVALID_EVIDENCE) from None
+    return ProposalEvidence(proposal_id, Proposal(scope, revision, key, selected), retained)
 
 
 class GoverningStore:
@@ -128,15 +152,13 @@ class GoverningStore:
         if row is None:
             raise KeyError((scope, proposal_id))
         revision, key, passage, original = row
-        return ProposalEvidence(
-            proposal_id, Proposal(scope, revision, key, _passage(passage)), _record(original)
-        )
+        return _evidence(scope, proposal_id, revision, key, passage, original)
 
     @staticmethod
     def _load(connection: sqlite3.Connection, scope: str) -> Authority:
         rows = connection.execute("""
             SELECT c.revision, c.instruction_key, c.decision, c.proposal_id,
-                   p.authority_revision, p.instruction_key, p.passage
+                   p.authority_revision, p.instruction_key, p.passage, p.original_record
             FROM plaino_governing_changes AS c
             LEFT JOIN plaino_governing_proposals AS p
               ON p.scope = c.scope AND p.proposal_id = c.proposal_id
@@ -145,8 +167,10 @@ class GoverningStore:
         history = tuple(
             Change(revision, key, _passage(decision),
                    None if proposal_id is None else
-                   Proposal(scope, proposal_revision, proposal_key, _passage(passage)))
-            for revision, key, decision, proposal_id, proposal_revision, proposal_key, passage in rows
+                   _evidence(scope, proposal_id, proposal_revision, proposal_key,
+                             passage, original).proposal)
+            for revision, key, decision, proposal_id, proposal_revision, proposal_key,
+                passage, original in rows
         )
         return Authority(scope, history)
 
@@ -169,9 +193,7 @@ class GoverningStore:
             raise TypeError("proposal must be a Proposal")
         if not isinstance(original_record, Record):
             raise TypeError("original_record must be a Record")
-        if select(original_record, start=proposal.passage.start,
-                  end=proposal.passage.end) != proposal.passage:
-            raise ValueError("proposal passage must match the original record")
+        _validate_original(proposal.passage, original_record)
         passage, original = _dump(proposal.passage), _dump(original_record)
         with self._transaction(write=True) as connection:
             connection.execute("""
