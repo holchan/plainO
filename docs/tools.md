@@ -48,6 +48,23 @@ they receive decoded arguments as keyword arguments. Signature binding occurs
 before invoking the handler. No positional calling convention or asynchronous
 execution is provided.
 
+Registration rejects coroutine, async-generator and generator functions with
+`TypeError("handler must be a synchronous callable")`. The same check applies to
+callable instances whose type defines a deferred `__call__`, bound methods and
+`functools.partial` forms recognized by standard-library inspection. These checks
+inspect definitions without invoking a handler or creating or advancing its
+deferred execution. A rejected definition is never advertised; a batch containing
+one publishes none of its new definitions. Synchronous functions (including one
+named `__call__`), bound methods, callable instances and builtins with supported
+inspectable signatures remain usable.
+
+For a `functools.partial` subclass that overrides `__call__` (including an
+inherited override), registration inspects that effective method instead of the
+wrapped function. A synchronous override can therefore materialize a generator
+into a supported JSON value, while a deferred override is rejected even when its
+wrapped function is synchronous. Partials using the standard `__call__` are
+inspected through their wrapped callable.
+
 `register_many(definitions)` accepts an iterable of
 `(name, description, parameters, handler)` tuples and returns `None`. It validates
 and snapshots the entire batch before publication. Invalid definitions, an error
@@ -127,6 +144,15 @@ recursively. All result strings and keys must contain only Unicode scalar values
 Tuples, sets, cycles, custom objects, non-finite numbers and lone surrogates produce
 an `invalid_result` failure. JSON strings continue to use ASCII escapes, preserving
 Unicode values without requiring a particular output encoding.
+
+Definition inspection cannot predict arbitrary synchronous wrappers. A synchronous
+handler may perform an effect and then return a coroutine, async generator,
+generator or another unsupported value. Dispatch reports `invalid_result` after
+handler entry, with attempted then failed observations and `handler_started: true`.
+It does not run the returned deferred value; a returned native coroutine is closed
+without being awaited. Existing effects remain, the call ID is consumed, and the
+registry performs no retry or rollback. Reconcile those effects before authorizing
+a new call.
 
 Failures with a valid call ID return the same correlated output record containing
 `{"error":{"code":"...","message":"..."}}`. Codes are `invalid_call`,

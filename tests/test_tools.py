@@ -2,6 +2,7 @@ import json
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from functools import partial
 from threading import Event
 
 import pytest
@@ -601,6 +602,181 @@ def test_async_handlers_are_not_advertised():
     assert registry.specifications() == []
 
 
+@pytest.fixture(params=["coroutine", "async_generator", "generator"])
+def deferred_handlers(request):
+    effects = []
+
+    async def coroutine(amount):
+        effects.append(amount)
+        return amount
+
+    async def async_generator(amount):
+        effects.append(amount)
+        yield amount
+
+    def generator(amount):
+        effects.append(amount)
+        yield amount
+
+    class Coroutine:
+        async def __call__(self, amount):
+            effects.append(amount)
+            return amount
+
+    class AsyncGenerator:
+        async def __call__(self, amount):
+            effects.append(amount)
+            yield amount
+
+    class Generator:
+        def __call__(self, amount):
+            effects.append(amount)
+            yield amount
+
+    functions = {"coroutine": coroutine, "async_generator": async_generator, "generator": generator}
+    instances = {"coroutine": Coroutine(), "async_generator": AsyncGenerator(), "generator": Generator()}
+    return functions[request.param], instances[request.param], effects
+
+
+@pytest.mark.parametrize("form", [
+    "function", "bound_method", "instance", "partial_function", "partial_bound_method", "partial_instance",
+    "subclass", "subclass_bound_method", "partial_subclass", "inherited_subclass",
+    "transparent_subclass",
+])
+@pytest.mark.parametrize("registration", ["single", "batch_first", "batch_last"])
+def test_deferred_definitions_are_rejected_without_publication_or_execution(
+    deferred_handlers, form, registration,
+):
+    function, instance, deferred_effects = deferred_handlers
+    marker = "FAKE_PRIVATE_HANDLER_MARKER"
+    function.__name__ = function.__qualname__ = marker
+    instance.private = marker
+    type(instance).__repr__ = lambda self: self.private
+    def wrapped(amount):
+        deferred_effects.append(("wrapped", amount))
+        return amount
+
+    class DeferredPartial(partial):
+        __call__ = type(instance).__call__
+
+    class InheritedPartial(DeferredPartial):
+        pass
+
+    class TransparentPartial(partial):
+        pass
+
+    subclass = DeferredPartial(wrapped)
+    subclass.private = marker
+    DeferredPartial.__repr__ = lambda self: self.private
+    handlers = {
+        "function": function, "bound_method": instance.__call__, "instance": instance,
+        "subclass": subclass, "subclass_bound_method": subclass.__call__,
+        "inherited_subclass": InheritedPartial(wrapped),
+        "transparent_subclass": TransparentPartial(function),
+    }
+    handler = handlers[form.removeprefix("partial_")]
+    if form.startswith("partial_"):
+        handler = partial(handler, amount=2)
+
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("existing", "Existing", parameters(), lambda amount: effects.append(("existing", amount)))
+    before = registry.specifications()
+    invalid = ("deferred", "Deferred", parameters(), handler)
+    valid = ("new", "New", parameters(), lambda amount: effects.append(("new", amount)))
+    with pytest.raises(TypeError) as failure:
+        if registration == "single":
+            registry.register(*invalid)
+        else:
+            registry.register_many([invalid, valid] if registration == "batch_first" else [valid, invalid])
+    assert str(failure.value) == "handler must be a synchronous callable"
+    assert marker not in "".join(traceback.format_exception(failure.value))
+    assert registry.specifications() == before == [{
+        "type": "function", "name": "existing", "description": "Existing",
+        "parameters": parameters(), "strict": False,
+    }]
+    assert deferred_effects == effects == observations == []
+    assert json.loads(registry.dispatch(call(name="existing"))["output"]) is None
+    assert effects == [("existing", 2)]
+    assert deferred_effects == []
+    assert [event["phase"] for event in observations] == ["attempted", "completed"]
+
+
+@pytest.mark.parametrize("form", [
+    "function", "bound_method", "instance", "partial_instance", "transparent_subclass", "builtin",
+])
+def test_synchronous_handler_forms_remain_usable(form):
+    effects, observations = [], []
+
+    def __call__(amount):
+        effects.append(amount)
+        return amount * 2
+
+    class Handler:
+        def __call__(self, amount):
+            return __call__(amount)
+
+    class TransparentPartial(partial):
+        pass
+
+    instance = Handler()
+    handlers = {
+        "function": __call__, "bound_method": instance.__call__, "instance": instance,
+        "partial_instance": partial(instance, amount=2), "builtin": pow,
+        "transparent_subclass": TransparentPartial(__call__),
+    }
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("increment", "Increment", {"type": "object"}, handlers[form])
+    assert [tool["name"] for tool in registry.specifications()] == ["increment"]
+    assert effects == observations == []
+    arguments = '{"base":2,"exp":2}' if form == "builtin" else '{"amount":2}'
+    assert json.loads(registry.dispatch(call(arguments=arguments))["output"]) == 4
+    assert effects == ([] if form == "builtin" else [2])
+    assert [event["phase"] for event in observations] == ["attempted", "completed"]
+
+
+@pytest.mark.parametrize("form", ["instance", "bound_method", "partial_instance", "inherited_instance"])
+@pytest.mark.parametrize("registration", ["single", "batch"])
+def test_synchronous_partial_override_can_materialize_generator_results(form, registration):
+    effects, observations = [], []
+
+    def rows(amount):
+        effects.append(("row", amount))
+        yield {"amount": amount}
+
+    class CollectRows(partial):
+        def __call__(self, amount):
+            effects.append(("collect", amount))
+            return list(super().__call__(amount=amount))
+
+    class InheritedCollectRows(CollectRows):
+        pass
+
+    instance = CollectRows(rows)
+    # Keep the instance state so partial() preserves this callable rather than
+    # flattening it to rows and discarding the materializing override.
+    instance.description = "Collect rows"
+    handlers = {
+        "instance": instance, "bound_method": instance.__call__,
+        "partial_instance": partial(instance, amount=2),
+        "inherited_instance": InheritedCollectRows(rows),
+    }
+    registry = ToolRegistry(observe=observations.append)
+    definition = ("increment", instance.description, parameters(), handlers[form])
+    if registration == "single":
+        registry.register(*definition)
+    else:
+        registry.register_many([definition])
+    assert registry.specifications() == [{
+        "type": "function", "name": "increment", "description": "Collect rows",
+        "parameters": parameters(), "strict": False,
+    }]
+    assert effects == observations == []
+    assert json.loads(registry.dispatch(call())["output"]) == [{"amount": 2}]
+    assert effects == [("collect", 2), ("row", 2)]
+    assert [event["phase"] for event in observations] == ["attempted", "completed"]
+
+
 def test_caller_can_retain_attempt_and_failed_outcome_in_real_json_lines(tmp_path):
     journal = tmp_path / "observations.jsonl"
     effect_file = tmp_path / "effect.txt"
@@ -665,6 +841,35 @@ def test_coroutine_returned_by_sync_handler_is_rejected_without_running_it():
     registry.register("increment", "Increment", parameters(), lambda amount: deferred(amount))
     assert error_code(registry.dispatch(call())) == "invalid_result"
     assert effects == []
+
+
+@pytest.mark.parametrize("deferred_handlers", ["coroutine", "async_generator", "generator"], indirect=True)
+def test_sync_wrapper_keeps_its_effect_when_deferred_result_is_rejected(deferred_handlers, tmp_path):
+    deferred, _, deferred_effects = deferred_handlers
+    effect_file = tmp_path / "effects.txt"
+    observations = []
+
+    def increment(amount):
+        with effect_file.open("a", encoding="utf-8") as stream:
+            stream.write(f"{amount}\n")
+        return deferred(amount)
+
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("increment", "Increment", parameters(), increment)
+    assert not effect_file.exists()
+    assert observations == []
+    result = registry.dispatch(call())
+    assert error_code(result) == "invalid_result"
+    assert effect_file.read_text(encoding="utf-8") == "2\n"
+    assert deferred_effects == []
+    assert [event["phase"] for event in observations] == ["attempted", "failed"]
+    assert observations[-1]["handler_started"] is True
+    assert observations[-1]["result"] == result
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(call(arguments='{"amount":9}'))) == "duplicate_call"
+    assert observations == retained
+    assert effect_file.read_text(encoding="utf-8") == "2\n"
+    assert deferred_effects == []
 
 
 def test_async_callable_observer_cannot_silently_skip_retention():
