@@ -10,6 +10,7 @@ from threading import Event
 
 import pytest
 
+import plaino.tools
 from plaino.tools import ObservationError, ToolRegistry
 from plaino.session import MemoryTurnStore, ToolObservations, TurnRunner
 
@@ -294,13 +295,15 @@ def test_argument_admission_diagnostics_do_not_disclose_private_payloads(capsys,
     assert effects == []
 
 
-def test_argument_byte_admission_has_bounded_allocation_in_isolated_process():
+def test_argument_byte_admission_has_bounded_allocation_in_isolated_process(tmp_path):
     script = r'''
 import json
+from pathlib import Path
 import sys
 import tracemalloc
 sys.path.insert(0, sys.argv[1])
 from plaino.tools import ToolRegistry
+assert Path(sys.modules["plaino.tools"].__file__).resolve() == Path(sys.argv[2])
 
 effects, observations = [], []
 arguments = '{"value":"' + "\U0001f642" * 2000000 + '"}'
@@ -335,8 +338,10 @@ assert effects == [{}]
 print(json.dumps({"peak_additional_bytes": peak}))
 '''
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", script, str(Path(__file__).resolve().parents[1] / "src")],
-        capture_output=True, text=True, timeout=60,
+        [sys.executable, "-I", "-c", script,
+         str(Path(plaino.tools.__file__).resolve().parents[1]),
+         str(Path(plaino.tools.__file__).resolve())],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert completed.stderr == ""
