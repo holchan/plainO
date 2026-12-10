@@ -71,6 +71,12 @@ end-of-iteration probe; iterator failures propagate unchanged.
 Byte overflow raises `ValueError` without truncating text. The range's character
 length is checked against the remaining byte allowance before slicing or
 encoding; admitted ranges are then charged by their actual strict UTF-8 bytes.
+Accounting uses fixed-size strict encoding chunks with at most 64 KiB of live
+encoding/counting scratch, independently of selected passage length. This bound
+excludes caller-owned strings and input containers, actual selected substring
+and output storage, source indexes, result bookkeeping, iterator execution and
+total process memory. Selection still materializes the requested substring;
+the scratch bound does not bound that substring or the returned passages.
 An otherwise admitted selected range containing surrogate code points raises
 `ValueError` with the fixed diagnostic `selected text must be valid UTF-8`.
 The underlying `UnicodeEncodeError` is not exposed as the selection error, and
@@ -80,6 +86,11 @@ never normalized, combined or repaired, and invalid unselected text is not
 scanned. Selection does not add encoding admission for source metadata.
 Item limits, range validation and the obvious byte-overflow precheck keep their
 existing order; `assemble` retains its separately owned encoding behavior.
+Once a candidate reaches strict UTF-8 admission, its entire selected text is
+validated before reporting byte overflow. A surrogate near its end therefore
+still raises the invalid-text diagnostic even when an earlier valid prefix
+already exceeds the byte allowance. An obvious character overrun fails at the
+precheck without inspecting an invalid tail.
 An exact aggregate byte limit succeeds, including for multibyte characters.
 Every failure returns no partial tuple. Inputs are not modified, but already
 consumed generator entries cannot be restored; retry with fresh inputs and an
