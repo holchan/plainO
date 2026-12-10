@@ -88,6 +88,31 @@ is returned and previous values remain unchanged. Unknown or repeated revocation
 fail. These operations perform no I/O, persistence, model call or external effect.
 They do not record failed attempts; callers may retain those separately.
 
+## Retained text boundary
+
+Authority scope, proposal scope and key, change key, instruction and decision
+text, and every retained `Source` field must contain only Unicode scalar values.
+Constructors, proposal/adoption/revocation operations and history reconstruction
+reject surrogate code units with the fixed, payload-free `ValueError` diagnostic
+`authority strings must contain only Unicode scalar values`. No encoding error
+containing caller text is chained. Rejection returns no new value and leaves the
+previous revision, instructions and complete history unchanged. A valid action
+can still use that original authority revision, subject to the usual freshness
+and explicit user decision checks.
+
+Validation preserves supplementary characters, combining sequences and literal
+backslash-u text exactly; it does not normalize, replace or repair text. History
+reconstruction checks superseded and revoked passages as well as current ones.
+These checks make retained text portable to `context.assemble` and
+`prepare_context_request`; their independent budgets and request rules still apply.
+
+Only retained text is validated here. An otherwise valid selected passage can be
+proposed and adopted even if its `current_record` contains surrogate code units
+outside that selection. Adoption still checks the exact source identity, offsets
+and selected text against that record. The full original remains caller-owned
+and is never rewritten. An archive that stores full originals may impose a
+stricter boundary of its own.
+
 ## Caller responsibilities and limits
 
 The caller owns original evidence, source freshness, user authentication, and the
@@ -122,4 +147,5 @@ their existing boundaries; this API does not create a provider request or promis
 that a model will obey the distinction.
 
 Run the focused behavioral checks from the repository root with the configured
-Python test environment: `python -m pytest tests/test_authority.py tests/test_context.py`.
+Python test environment:
+`python -m pytest tests/test_authority.py tests/test_context.py tests/test_context_request.py tests/test_governing_state.py -q -o pythonpath=src`.

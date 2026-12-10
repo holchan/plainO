@@ -7,7 +7,7 @@ import traceback
 
 import pytest
 
-from plaino.authority import Authority, adopt, propose, revoke
+from plaino.authority import Authority, Proposal, adopt, propose, revoke
 from plaino.context import Record, Source, assemble, select
 from plaino.context_request import prepare_context_request
 from plaino.governing_state import GoverningStore, RevisionConflict
@@ -637,6 +637,16 @@ def reject_before_write(path, operation):
     assert database_snapshot(path) == before
 
 
+def unchecked_proposal(scope, revision, key, passage):
+    """Model restored input that bypasses pure constructor validation."""
+    restored = object.__new__(Proposal)
+    for name, value in (
+        ("scope", scope), ("revision", revision), ("key", key), ("passage", passage),
+    ):
+        object.__setattr__(restored, name, value)
+    return restored
+
+
 @pytest.mark.parametrize("invalid", ["\ud800", "\udfff"], ids=["high", "low"])
 @pytest.mark.parametrize("field", [
     "selected-text", "unselected-prefix", "unselected-suffix",
@@ -662,7 +672,7 @@ def test_invalid_proposal_strings_never_enter_write_transaction(governing_databa
             passage = replace(passage, source=replace(passage.source, **{name: bad}))
         else:
             original = replace(original, source=replace(original.source, **{name: bad}))
-    candidate = propose(Authority(passage.source.scope), "storage", passage)
+    candidate = unchecked_proposal(passage.source.scope, 0, "storage", passage)
     reject_before_write(path, lambda: store.record_proposal("invalid", candidate, original_record=original))
     reopened = GoverningStore(path)
     assert reopened.load("catalogue") == accepted
@@ -709,7 +719,7 @@ def test_invalid_identifiers_fail_before_sql(governing_database, operation, fiel
     def act():
         if operation == "record_proposal":
             original = replace(pending, source=replace(pending.source, scope=scope))
-            candidate = propose(Authority(scope), key, whole(original))
+            candidate = unchecked_proposal(scope, 0, key, whole(original))
             return store.record_proposal(proposal_id, candidate, original_record=original)
         if operation == "adopt":
             return store.adopt(scope, proposal_id, expected_revision=1,

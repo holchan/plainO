@@ -5,9 +5,16 @@ from dataclasses import dataclass
 from plaino.context import Passage, Record, select
 
 
+def _unicode(value: str) -> None:
+    # Check directly so encoding errors cannot retain caller text in a cause.
+    if any("\ud800" <= character <= "\udfff" for character in value):
+        raise ValueError("authority strings must contain only Unicode scalar values")
+
+
 def _name(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
+    _unicode(value)
 
 
 def _revision(value: int) -> None:
@@ -18,6 +25,9 @@ def _revision(value: int) -> None:
 def _local_passage(scope: str, passage: Passage) -> None:
     if not isinstance(passage, Passage):
         raise TypeError("expected a Passage")
+    _unicode(passage.text)
+    for name in ("scope", "key", "revision", "role"):
+        _name(f"source {name}", getattr(passage.source, name))
     if passage.source.scope != scope:
         raise ValueError("passage scope must match authority scope")
     if not passage.text.strip():
@@ -64,6 +74,7 @@ class Change:
         if self.proposal is not None:
             if not isinstance(self.proposal, Proposal):
                 raise TypeError("proposal must be a Proposal or None")
+            Proposal.__post_init__(self.proposal)
             if self.proposal.key != self.key:
                 raise ValueError("proposal key must match change key")
             if self.proposal.scope != self.decision.source.scope:
@@ -87,6 +98,8 @@ class Authority:
         for revision, change in enumerate(self.history, start=1):
             if not isinstance(change, Change):
                 raise TypeError("history must contain Change values")
+            # Recheck every retained value, including superseded instructions.
+            Change.__post_init__(change)
             if change.revision != revision:
                 raise ValueError("history revisions must be contiguous starting at 1")
             _user_decision(self.scope, change.decision)
@@ -144,6 +157,7 @@ def adopt(
     _authority(authority)
     if not isinstance(proposal, Proposal):
         raise TypeError("expected a Proposal")
+    Proposal.__post_init__(proposal)
     if proposal.scope != authority.scope:
         raise ValueError("proposal scope must match authority scope")
     if proposal.revision != authority.revision:
