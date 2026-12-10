@@ -130,13 +130,24 @@ runner.reconcile("chat", pending["turn_id"], {
 # Only an explicit later run sends another request.
 ```
 
-`reconcile` requires a nonempty JSON evidence object. It explicitly records
-an unobserved `stream_reconciliation` marker before recording caller-owned
-observations for unknown attempts. Its final observation has schema
+`reconcile` requires a nonempty JSON evidence object. Before any write or writer
+transaction, it validates every retained string and dictionary key as Unicode
+scalar text, including nested evidence. Invalid text raises the fixed,
+payload-free `ValueError` message
+`stored evidence must contain only valid Unicode scalar values`, suppressing the
+encoding exception context. Rejection leaves the
+original attempts and recovery fence unchanged and admits no marker.
+
+After validation, it explicitly records an unobserved `stream_reconciliation`
+marker before recording caller-owned observations for unknown attempts. Its final
+observation has schema
 `plaino.streaming.reconciliation/1`. Only that durable marker, with no unknown
 attempts remaining, discharges the unpublished-turn fence. The marker remains
 unobserved throughout intermediate writes, keeping ordinary runner admission
-blocked too. A failed intermediate write leaves the fence in place.
+blocked too. Unlike invalid evidence rejected before admission, a failed write
+after valid reconciliation begins can leave a committed marker and earlier
+observations. The marker stays unobserved until its final observation commits,
+so the recovery fence remains in place.
 Reconciliation does not publish the earlier turn, invent an assistant answer,
 verify remote quiescence, or automatically
 continue. The caller is responsible for the truth of the supplied facts.
@@ -159,9 +170,18 @@ raw characters, derived output events, selected output characters, and per-event
 structure. Defaults come from the composition. `max_request_chars` defaults to
 1,000,000 and bounds requests and reconciliation observations.
 `max_stored_chars` defaults to 8,000,000 and bounds each proposal, detached stream
-observation and publication envelope before writing. JSON is compact with ASCII
-escaping; budgets count those characters, not wire bytes. Validation also limits
-each storage snapshot to depth 64 and 200,000 nodes. Small fixed attempt/log
+observation and publication envelope before writing. All these snapshots apply
+the same scalar-text validation to every string and key before ASCII escaping.
+Lone high/low surrogates and explicit surrogate pairs are rejected; no text is
+normalized, replaced, dropped or repaired by escaping. Supplementary characters,
+combining text, empty payload strings and literal backslash-u text are retained
+exactly. Invalid caller input fails before proposal creation. Invalid returned
+evidence cannot settle the model attempt or produce a successful publication;
+the attempt remains unknown when its observation cannot be admitted.
+
+JSON is compact with ASCII escaping; budgets count those characters, not wire
+bytes. Validation also limits each storage snapshot to depth 64 and 200,000 nodes.
+Small fixed attempt/log
 envelopes and TurnStore's duplicate event rows add storage overhead. History
 retention across turns is caller-owned; this is a per-turn admission bound, not
 a database size limit. Over-limit values fail visibly rather than truncating
@@ -184,8 +204,10 @@ triggers to reject writes, loopback HTTP with the real client/parser/composition
 and abrupt child-process exits before network I/O, after delivery, after terminal
 observation, and inside publication. It checks rollback at each publication write,
 late cancellation through all supported token forms, switching to ordinary chat
-after failed publication, and admission during incomplete reconciliation. It also
-checks concurrent session isolation, bounded evidence, source paths, explicit
+after failed publication, and admission during incomplete reconciliation. SQL row
+snapshots and writer traces check that invalid reconciliation text changes no
+durable facts and starts no writer transaction, with recovery read again after
+reopen. It also checks concurrent session isolation, bounded evidence, source paths, explicit
 reconciliation, ordinary continuation after successful publication or explicit
 reconciliation, and absence of automatic replay, tool dispatch or publication.
 These are deterministic provider simulations, not live-provider conformance.

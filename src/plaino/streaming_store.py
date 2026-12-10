@@ -42,6 +42,14 @@ def _snapshot(value, max_chars):
             raise ValueError("stored evidence exceeds structure budget")
         if type(item) is str:
             chars += len(item)
+            if chars > max_chars:
+                raise ValueError("stored evidence exceeds character budget")
+            # ASCII escaping must not admit surrogates that TurnStore rejects,
+            # or turn an explicit surrogate pair into different retained text.
+            try:
+                item.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                raise ValueError("stored evidence must contain only valid Unicode scalar values") from None
         elif item is None or type(item) is bool:
             pass
         elif type(item) is int:
