@@ -1905,6 +1905,8 @@ def test_state_status_does_not_consume_redirected_stdin(saved_recovery_state, st
     [], ["--state", ""], ["--state", "unused", "--session-id", " "],
     ["--state", "unused", "FAKE-PRIVATE-PROMPT"],
     ["--state", "unused", ""], ["--state", "unused", "--stream"],
+    ["--state", "unused", "--instructions", ""],
+    ["--state", "unused", "--instructions", "FAKE-PRIVATE-INSTRUCTIONS"],
 ])
 def test_state_status_rejects_missing_state_and_conflicting_intent_before_io(status_process, tmp_path, arguments):
     code, output, errors = collect_status(status_process("--state-status", *arguments))
@@ -2281,3 +2283,261 @@ def test_product_prompt_limit_does_not_bound_history_or_reply(command, provider,
         {"role": "user", "content": "First"}, {"role": "assistant", "content": reply},
         {"role": "user", "content": "Again"},
     ]
+
+
+def assert_instruction_evidence(path, session, requests, conversations):
+    """Read original requests and published text independently after CLI exit."""
+    with sqlite3.connect(path) as connection:
+        turns = connection.execute(
+            "SELECT turn_id, request_json FROM turns WHERE session_id = ? ORDER BY rowid", (session,),
+        ).fetchall()
+        assert [json.loads(request) for _, request in turns] == requests
+        publications = connection.execute(
+            "SELECT content FROM messages WHERE session_id = ? ORDER BY message_id", (session,),
+        ).fetchall()
+        assert [json.loads(content)["messages"] for content, in publications] == conversations
+        for (turn_id, _), request in zip(turns, requests):
+            events = connection.execute(
+                "SELECT kind, payload_json FROM events WHERE turn_id = ? ORDER BY event_id", (turn_id,),
+            ).fetchall()
+            assert [kind for kind, _ in events] == ["proposal", "attempt", "observation", "published"]
+            assert json.loads(events[0][1]) == request
+            effect, = connection.execute(
+                "SELECT call_id, tool_call_json, result_json FROM effects WHERE turn_id = ?", (turn_id,),
+            ).fetchall()
+            call_id, encoded, observed = effect
+            attempt = {"type": "model_request", "call_id": call_id,
+                       "name": "responses.create", "arguments": request}
+            assert json.loads(encoded) == json.loads(events[1][1]) == attempt
+            assert observed is not None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("instructions", [
+    None, "", " \t\r\n", "  Keep e\u0301, \u00e9 and \U0001f680.\r\nLiteral \\ud800 stays text.\n  ",
+], ids=["omitted", "empty", "whitespace", "unicode-and-literal-escape"])
+def test_product_current_instructions_apply_to_each_piped_prompt_without_entering_history(
+    command, provider, tmp_path, stream, instructions,
+):
+    state = tmp_path / "instructions.sqlite3"
+    provider[2].extend([
+        sse_reply(sse_wire(stream_events(answer))) if stream else completed(answer)
+        for answer in ("First answer.", "Second answer.")
+    ])
+    options = [] if instructions is None else ["--instructions", instructions]
+    result = command(*(["--stream"] if stream else []), *options, "--state", state,
+                     input="First?\n\nSecond?\n", inject=False)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "First answer.\nSecond answer.\n", "")
+    requests = [
+        {"model": "fixture-model", "input": [{"role": "user", "content": "First?"}]},
+        {"model": "fixture-model", "input": [
+            {"role": "user", "content": "First?"},
+            {"role": "assistant", "content": "First answer."},
+            {"role": "user", "content": "Second?"},
+        ]},
+    ]
+    if instructions is not None:
+        for request in requests:
+            request["instructions"] = instructions
+    assert provider[1] == [
+        {"path": "/v1/responses", "authorization": "Bearer " + KEY,
+         "content_type": "application/json", "body": {**request, "stream": stream}}
+        for request in requests
+    ]
+    assert_instruction_evidence(state, "chat", requests, [
+        [{"role": "user", "content": "First?"}, {"role": "assistant", "content": "First answer."}],
+        [{"role": "user", "content": "Second?"}, {"role": "assistant", "content": "Second answer."}],
+    ])
+
+
+@pytest.mark.parametrize("first_stream", [False, True])
+def test_product_instructions_are_replaced_or_omitted_explicitly_after_process_reopen(
+    command, provider, tmp_path, first_stream,
+):
+    state = tmp_path / "reopened-instructions.sqlite3"
+    # These fixtures establish submitted values, not model instruction-following.
+    modes = [first_stream, not first_stream, first_stream, not first_stream]
+    answers = ["Answer one.", "Answer two.", "Answer three.", "Separate answer."]
+    for stream, answer in zip(modes, answers):
+        provider[2].append(sse_reply(sse_wire(stream_events(answer))) if stream else completed(answer))
+    results = []
+    for stream, rule, prompt in zip(modes, ["Rule A: use blue.", "Corrected rule B: use green.", None],
+                                    ["First?", "Second?", "Third?"]):
+        results.append(command(
+            *(["--stream"] if stream else []), "--state", state, "--session-id", "notes",
+            *([] if rule is None else ["--instructions", rule]), prompt, inject=False,
+        ))
+    results.append(command(*(["--stream"] if modes[3] else []), "--state", state,
+                           "--session-id", "other", "Separate?", inject=False))
+    assert [(r.returncode, r.stdout, r.stderr) for r in results] == [
+        (0, answer + "\n", "") for answer in answers
+    ]
+    requests = [
+        {"model": "fixture-model", "instructions": "Rule A: use blue.",
+         "input": [{"role": "user", "content": "First?"}]},
+        {"model": "fixture-model", "instructions": "Corrected rule B: use green.", "input": [
+            {"role": "user", "content": "First?"}, {"role": "assistant", "content": "Answer one."},
+            {"role": "user", "content": "Second?"},
+        ]},
+        {"model": "fixture-model", "input": [
+            {"role": "user", "content": "First?"}, {"role": "assistant", "content": "Answer one."},
+            {"role": "user", "content": "Second?"}, {"role": "assistant", "content": "Answer two."},
+            {"role": "user", "content": "Third?"},
+        ]},
+        {"model": "fixture-model", "input": [{"role": "user", "content": "Separate?"}]},
+    ]
+    assert [post["body"] for post in provider[1]] == [
+        {**request, "stream": stream} for request, stream in zip(requests, modes)
+    ]
+    assert_instruction_evidence(state, "notes", requests[:3], [
+        [{"role": "user", "content": "First?"}, {"role": "assistant", "content": "Answer one."}],
+        [{"role": "user", "content": "Second?"}, {"role": "assistant", "content": "Answer two."}],
+        [{"role": "user", "content": "Third?"}, {"role": "assistant", "content": "Answer three."}],
+    ])
+    assert_instruction_evidence(state, "other", requests[3:], [[
+        {"role": "user", "content": "Separate?"}, {"role": "assistant", "content": "Separate answer."},
+    ]])
+
+
+@pytest.fixture
+def forbid_credential_lookup(monkeypatch):
+    original_get = os.environ.get
+
+    def guarded_get(key, *args):
+        if key in ("OPENAI_API_KEY", "CHAT_KEY"):
+            pytest.fail("looked up credentials")
+        return original_get(key, *args)
+
+    monkeypatch.setattr(os.environ, "get", guarded_get)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("text", ["\ud800", "\udfff", "\ud83d\ude80", "\udfff\ud800"])
+def test_instruction_surrogate_code_units_are_invalid_usage_before_any_io(
+    monkeypatch, capsys, tmp_path, forbid_credential_lookup, stream, text,
+):
+    source = AdmissionInput("Never read", 0)
+    monkeypatch.setattr(sys, "stdin", source)
+    state = tmp_path / "not-created.sqlite3"
+    result = main([
+        "--model", "unused", "--base-url", "http://127.0.0.1:1/v1", "--state", str(state),
+        *(["--stream"] if stream else []), "--instructions", "PRIVATE-MARKER" + text,
+    ], components=lambda state: pytest.fail("constructed runtime"))
+    output = capsys.readouterr()
+    assert result == 2
+    assert output.out == "" and output.err == "plaino: --instructions must contain Unicode scalar text.\n"
+    assert source.consumed == 0 and source.violation is None
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+def test_product_credential_in_instructions_is_rejected_before_state_access(
+    command, provider, tmp_path, stream, existing,
+):
+    state = tmp_path / "private.sqlite3"
+    if existing:
+        from plaino.store import TurnStore
+        with TurnStore(state) as store:
+            store.create_session("untouched")
+    before = state.read_bytes() if existing else None
+    result = command(*(["--stream"] if stream else []), "--state", state,
+                     "--instructions", "Never retain " + KEY, "Question?", inject=False)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        2, "", "plaino: credential material is only accepted through the transport environment.\n",
+    )
+    assert provider[1] == []
+    if existing:
+        assert state.read_bytes() == before
+        assert KEY.encode() not in state.read_bytes()
+    else:
+        assert not state.exists()
+
+
+@pytest.mark.parametrize("text", ["", "PRIVATE-MARKER", "\ud800"])
+def test_state_status_rejects_even_empty_instructions_before_all_io(
+    monkeypatch, capsys, tmp_path, forbid_credential_lookup, text,
+):
+    source = AdmissionInput("Never read", 0)
+    monkeypatch.setattr(sys, "stdin", source)
+    import plaino.cli as cli
+    monkeypatch.setattr(cli, "_state_status", lambda *args: pytest.fail("accessed state"))
+    result = main(["--state-status", "--state", str(tmp_path / "absent.sqlite3"),
+                   "--instructions", text], components=lambda state: pytest.fail("constructed runtime"))
+    output = capsys.readouterr()
+    assert result == 2
+    assert output.out == "" and output.err == "plaino: --state-status cannot be combined with --instructions.\n"
+    assert source.consumed == 0 and source.violation is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("text", ["", "PRIVATE-MARKER"])
+def test_product_help_and_eof_with_instructions_submit_nothing(command, provider, tmp_path, text):
+    state = tmp_path / "not-created.sqlite3"
+    for stream in (False, True):
+        options = [*(["--stream"] if stream else []), "--instructions", text, "--state", state]
+        eof = command(*options, credential=None, inject=False)
+        assert (eof.returncode, eof.stdout, eof.stderr) == (0, "", "")
+        help_result = command(*options, "--help", credential=None, inject=False)
+        assert help_result.returncode == 0 and help_result.stderr == ""
+        assert "--instructions TEXT" in help_result.stdout
+    assert not state.exists() and provider[1] == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["disconnect", "redaction-collision", "observation-write", "publication-write"])
+def test_product_instructed_failures_preserve_evidence_and_recovery_boundaries(
+    command, provider, tmp_path, stream, failure,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "failed-instructions.sqlite3"
+    with TurnStore(state) as store:
+        store.create_session("chat")
+    if failure in ("observation-write", "publication-write"):
+        kind = "observation" if failure == "observation-write" else "published"
+        with sqlite3.connect(state) as connection:
+            connection.executescript(f"""
+                CREATE TRIGGER reject_write BEFORE INSERT ON events
+                WHEN NEW.kind = '{kind}'
+                BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+            """)
+    response = completed("Unpublished answer.")
+    if failure == "redaction-collision":
+        response["metadata"] = {KEY: "private-marker", "[redacted]": "other"}
+    if failure == "disconnect":
+        provider[2].append("disconnect")
+    elif stream:
+        provider[2].append(sse_reply(sse_wire([{"type": "response.completed", "response": response}])))
+    else:
+        provider[2].append(response)
+    result = command(*(["--stream"] if stream else []), "--state", state,
+                     "--instructions", "Rule A.", input="First?\nNever submit\n", inject=False)
+    diagnostic = ("plaino: stream failed; displayed text is partial. Check provider availability and local state. "
+                  "No automatic retry.\n" if stream else
+                  "plaino: turn failed; check provider availability and local state. No automatic retry.\n")
+    assert (result.returncode, result.stdout, result.stderr) == (1, "", diagnostic)
+    request = {"model": "fixture-model", "input": [{"role": "user", "content": "First?"}],
+               "instructions": "Rule A."}
+    assert [post["body"] for post in provider[1]] == [{**request, "stream": stream}]
+    before = saved_state_snapshot(state)
+    rows = before[1]
+    assert len(rows["turns"]) == len(rows["effects"]) == 1
+    assert json.loads(rows["turns"][0][-2]) == request
+    assert json.loads(rows["effects"][0][-2])["arguments"] == request
+    assert rows["turns"][0][-1] is None and rows["messages"] == []
+    observed = failure == "publication-write"
+    assert (rows["effects"][0][-1] is not None) == observed
+    assert [row[-2] for row in rows["events"]] == ["proposal", "attempt"] + (["observation"] if observed else [])
+    if not observed:
+        fenced = command(*([] if stream else ["--stream"]), "--state", state,
+                         "--instructions", "Corrected rule B.", "Later?", inject=False)
+        later_diagnostic = ("plaino: turn failed; check provider availability and local state. No automatic retry.\n"
+                            if stream else
+                            "plaino: stream failed; displayed text is partial. Check provider availability and local state. "
+                            "No automatic retry.\n")
+        assert (fenced.returncode, fenced.stdout, fenced.stderr) == (1, "", later_diagnostic)
+        assert len(provider[1]) == 1
+        assert saved_state_snapshot(state) == before
+    assert KEY.encode() not in state.read_bytes()
+    assert "private-marker" not in json.dumps(rows)

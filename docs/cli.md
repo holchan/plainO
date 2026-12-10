@@ -80,6 +80,34 @@ history, the complete provider request, assistant replies or streaming output;
 those retain their existing independent limits. It does not change the request,
 session or store APIs.
 
+Supply `--instructions TEXT` for current instructions separate from the user's
+prompt. The exact string is sent as the Responses `instructions` field for every
+prompt submitted by that process, in direct and `--stream` modes. It is never
+prepended to a prompt or inserted as a system, developer or conversation message.
+Whitespace, line breaks, Unicode and literal backslash-u spellings are preserved
+without trimming or normalization. Invalid Unicode scalar text exits 2 before
+stdin or state access. Credential-bearing instructions are rejected before
+opening the state file, creating a session or proposing a turn.
+
+For example, deliberately replace a rule when continuing a saved conversation:
+
+```console
+python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY --state chat.sqlite3 --session-id notes --instructions "Use short sentences." "Explain context managers."
+python -m plaino.cli --stream --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY --state chat.sqlite3 --session-id notes --instructions "Corrected rule: include a worked example." "Explain another use."
+python -m plaino.cli --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY --state chat.sqlite3 --session-id notes "What else?"
+```
+
+The third process omits the field entirely. `--instructions=""` instead sends an
+explicitly empty string. Both choices are deliberate: each invocation owns its
+current instructions, and omission never reloads an earlier rule. With `--state`,
+the original instructions remain in proposal and attempted-request evidence;
+canonical conversation history contains the original prompts and assistant text
+only. Saved evidence is not adopted as current authority. There is no instruction
+file loader or hidden cache. EOF without a prompt still submits nothing, even
+when instructions are supplied. These guarantees concern submitted and retained
+values, not whether a model follows a rule. Changing instructions does not bypass
+the existing recovery fence after an unknown attempt.
+
 Add `--stream` to receive assistant text as it arrives:
 
 ```console
@@ -155,8 +183,9 @@ python -m plaino.cli --state-status --state chat.sqlite3 --session-id notes
 This mode requires an existing compatible state file. It opens SQLite in
 read-only mode, calls `TurnStore.recover`, and prints one JSON object. It needs
 no model, base URL, credential or stdin input and does not load the model runtime.
-A positional prompt or `--stream` is rejected with exit code 2. The default
-session is `chat`; a session with no saved turns returns an empty `turns` list
+A positional prompt, `--stream` or `--instructions` (including explicitly empty
+text) is rejected with exit code 2 before state access, stdin or credential
+lookup. The default session is `chat`; a session with no saved turns returns an empty `turns` list
 without creating a session.
 
 To try interruption and inspection entirely offline, run these commands once in
@@ -294,7 +323,10 @@ tools = ToolRegistry()  # no implicit registrations
 store = TurnStore(path)  # optional; CLI closes it on every exit path
 store.create_session(session_id)  # on first use; existing primary key means continue
 runner = TurnRunner(client, tools=tools, store=store)
-runner.run(session_id, user_input, model=model)
+if instructions is None:  # --instructions omitted
+    runner.run(session_id, user_input, model=model)
+else:  # supplied, including empty text
+    runner.run(session_id, user_input, model=model, instructions=instructions)
 ```
 
 The runner owns all progression and persistence. The CLI decorates the client's
@@ -341,6 +373,12 @@ it does not prove product store transactions, recovery, or runner integration.
 The `product` cases use the real component modules without injected
 substitutes and verify direct chat, piped conversation, database reopen/history,
 HTTP failure, and provider-declared failures that echo a fake credential.
+Instruction cases assert complete direct and streamed POST bodies, per-prompt
+process ownership, empty versus omitted text, and explicit replacement across
+three processes over one session. Independent SQLite reads check proposal and
+attempt evidence against published conversation text, session isolation and
+the reopened unknown-attempt fence. Surrogate and credential admission checks
+exercise payload-free diagnostics before state or provider work.
 Prompt admission cases check exact UTF-8 limits, first and later overflows,
 long unterminated pipes, and inherited stdin file positions. A controlled raw
 reader beneath real buffering and decoding also rejects acquisition past the

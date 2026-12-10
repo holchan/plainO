@@ -87,6 +87,8 @@ def _parser() -> argparse.ArgumentParser:
                         metavar="BYTES", help="positive UTF-8 byte limit per new prompt (default: 1048576)")
     parser.add_argument("--stream", action="store_true",
                         help="opt in to bounded streaming assistant text previews")
+    parser.add_argument("--instructions", metavar="TEXT",
+                        help="current instructions for every prompt in this process (not conversation history)")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
                         help="environment variable containing the credential (default: OPENAI_API_KEY)")
     parser.add_argument("--state", metavar="FILE", help="optional local TurnStore database")
@@ -444,7 +446,16 @@ def main(argv=None, *, components=None) -> int:
         if args.prompt is not None or args.stream:
             print("plaino: --state-status cannot be combined with a prompt or --stream.", file=sys.stderr)
             return 2
+        if args.instructions is not None:
+            print("plaino: --state-status cannot be combined with --instructions.", file=sys.stderr)
+            return 2
         return _state_status(args.state, args.session_id)
+    if args.instructions is not None:
+        try:
+            args.instructions.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            print("plaino: --instructions must contain Unicode scalar text.", file=sys.stderr)
+            return 2
     if args.model is None or args.base_url is None:
         parser.error("chat requires --model and --base-url")
     if not args.model.strip() or not args.session_id.strip() or not args.api_key_env.strip():
@@ -465,7 +476,8 @@ def main(argv=None, *, components=None) -> int:
                               file=sys.stderr)
                         return 2
                     if any(secret in value for value in (
-                        args.model, args.base_url, args.session_id, args.state or "", prompt
+                        args.model, args.base_url, args.session_id, args.state or "", prompt,
+                        args.instructions or "",
                     )):
                         print("plaino: credential material is only accepted through the transport environment.",
                               file=sys.stderr)
@@ -495,7 +507,9 @@ def main(argv=None, *, components=None) -> int:
                 stage = "turn"
                 client.response = None
                 try:
-                    runner.run(args.session_id, prompt, model=args.model)
+                    # Omission retains the original injected runner contract.
+                    options = {} if args.instructions is None else {"instructions": args.instructions}
+                    runner.run(args.session_id, prompt, model=args.model, **options)
                 except Exception as error:
                     if args.stream and isinstance(error.__cause__, _IncompleteStream):
                         print(flush=True)
