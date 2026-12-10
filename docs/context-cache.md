@@ -58,6 +58,16 @@ endpoints participate in equality. Strings are opaque: there is no Unicode
 normalization, path resolution or revision ordering. Instructions and messages
 must have the key's scope; deliberately selected evidence may cross scopes.
 
+Key labels must contain Unicode scalar values. `ContextKey` validates `scope`
+and `instruction_revision` before opening any supplied group iterator.
+`PassageRevision` validates every source label (scope, key, revision and role)
+before returning a reusable reference. Both factory methods apply the same
+admission rules. Surrogate code points raise a payload-free `ValueError`,
+including adjacent Python surrogate code units. Supplementary characters,
+combining characters and literal backslash-u text remain exact; no normalization
+or escape decoding occurs. These rules belong to cache admission and do not
+change the original context value constructors.
+
 `instruction_revision` is a required nonempty caller-owned revision for the
 governing instruction snapshot, including an explicitly empty instruction set.
 Use a new revision when the accepted governing state changes. Individual
@@ -78,9 +88,16 @@ values. Recheck material authority at a consequential boundary.
 - `put(key, context)` copies the iterable to a tuple and validates its count,
   kinds, source identities and ranges against the key. A mismatch raises
   `ValueError`; unsupported types raise `TypeError`. It consumes at most the
-  expected item count plus one, then rejects excess. Iterator and encoding
-  failures propagate before any cache mutation. It cannot verify the text against
-  an external original or validate the caller's instruction revision.
+  expected item count plus one, then rejects excess. Body text containing
+  surrogate code points raises the fixed `ValueError` message
+  `context body must contain only Unicode scalar values`, without retaining or
+  displaying a payload-bearing `UnicodeEncodeError` chain. This also applies to
+  directly supplied `ContextItem` values and when retention is disabled. Invalid
+  input raises rather than returning the capacity-only result `False`. Iterator
+  failures propagate; all validation and accounting finish before any cache
+  mutation. A failed replacement preserves its previous value and LRU position.
+  The cache cannot verify the text against an external original or validate the
+  caller's instruction revision.
 - Successful insertion or replacement returns `True`, marks the entry most
   recently used and evicts least recently used entries until both bounds hold.
   Replacement releases the previous byte charge. No clock or randomness affects
@@ -102,10 +119,11 @@ the strict UTF-8 encoding of compact JSON with `ensure_ascii=False` and separato
  [[kind, source.scope, source.key, source.revision, source.role, start, end, text], ...]]
 ```
 
-JSON escaping and punctuation count. Invalid Unicode raises `UnicodeEncodeError`.
-The charge is a deterministic payload budget, not a measurement of Python heap
-usage. Object/container overhead, temporary validation/encoding allocations and
-caller-owned inputs are excluded. Entry count additionally bounds fixed entry
+JSON escaping and punctuation count. Invalid Unicode is rejected at key or body
+admission before encoding. The charge is a deterministic payload budget, not a
+measurement of Python heap usage. Object/container overhead, temporary
+validation/encoding allocations and caller-owned inputs are excluded. Entry count
+additionally bounds fixed entry
 overhead. Key construction consumes caller iterables; callers must bound those
 iterables and metadata themselves.
 
@@ -125,11 +143,13 @@ automatic use by `assemble` or any other API.
 From the checkout root with the project's test dependencies available:
 
 ```powershell
-$env:PYTHONPATH = "src"
-python -m pytest tests/test_context_cache.py tests/test_context.py -q
+python -m pytest tests/test_context_cache.py tests/test_context.py tests/test_context_request.py -q -o pythonpath=src
 ```
 
 The tests use real `Source`, `Record`, `Passage`, `select` and `assemble` values.
 They cover stale and mismatched revisions, instruction corrections, independent
 scopes, changed/deleted caller-owned files, mutable containers, Unicode ranges
-and bytes, failed insertions, explicit invalidation and deterministic eviction.
+and bytes, early key admission, payload-free invalid-body diagnostics, failed
+insertions, explicit invalidation and deterministic eviction. They also exercise
+cache-to-request composition and the documented example from an installed wheel
+in an isolated temporary target.

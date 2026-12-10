@@ -3,11 +3,13 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import traceback
 
 import pytest
 
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
 from plaino.context_cache import ContextCache, ContextKey, PassageRevision
+from plaino.context_request import prepare_context_request
 
 
 def passage(text="quote", *, scope="archive", key="note", revision="r1", role="document"):
@@ -199,6 +201,58 @@ def test_opaque_unicode_revisions_and_scope_are_not_normalized():
     assert cache.get(replace(key, selected=[ref])) is None
 
 
+@pytest.mark.parametrize("label", ["\U0001f642e\u0301", r"\ud83d\ude42"])
+def test_unicode_labels_round_trip_with_exact_bytes_and_request_provenance(label):
+    scope = f"chat-{label}"
+    source = Source(f"archive-{label}", f"note-{label}", f"revision-{label}", f"role-{label}")
+    original = Record(source, "xKeep \U0001f642e\u0301.z")
+    selected = select(original, start=1, end=10)
+    key = ContextKey.from_passages(
+        scope, instruction_revision=f"rules-{label}", selected=[selected, selected],
+    )
+    direct = ContextKey(
+        scope, f"rules-{label}", selected=[PassageRevision(source, 1, 10)] * 2,
+    )
+    assert key == direct
+    context = assemble(scope, selected=[selected, selected], max_items=2, max_bytes=100)
+    expected = (ContextItem("evidence", Passage(source, 1, 10, "Keep \U0001f642e\u0301.")),) * 2
+    # Explicit JSON framing keeps the accounting oracle separate from the cache.
+    encoded_label = label.replace("\\", "\\\\")
+    row = (
+        f'["evidence","archive-{encoded_label}","note-{encoded_label}",'
+        f'"revision-{encoded_label}","role-{encoded_label}",1,10,"Keep \U0001f642e\u0301."]'
+    )
+    size = len(f'["chat-{encoded_label}","rules-{encoded_label}",[{row},{row}]]'.encode("utf-8"))
+    cache = ContextCache(max_entries=1, max_bytes=size)
+    assert cache.put(key, context)
+    assert cache.size_bytes == size
+    assert cache.get(direct) == expected
+    too_small = ContextCache(max_entries=1, max_bytes=size - 1)
+    assert too_small.put(key, context) is False
+    assert len(too_small) == too_small.size_bytes == 0
+
+    request = prepare_context_request(
+        scope, cache.get(direct), model="example-model", max_items=2, max_bytes=10_000,
+    )
+    envelope = (
+        f'{{"kind":"evidence","source":{{"scope":"archive-{encoded_label}",'
+        f'"key":"note-{encoded_label}","revision":"revision-{encoded_label}",'
+        f'"role":"role-{encoded_label}"}},"start":1,"end":10,"text":"Keep \U0001f642e\u0301."}}'
+    )
+    assert request.payload == {
+        "model": "example-model", "instructions": "",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": envelope}]}] * 2,
+    }
+    assert [
+        (ref.item_index, ref.kind, ref.source, ref.start, ref.end,
+         ref.request_path, ref.request_start, ref.request_end)
+        for ref in request.provenance
+    ] == [
+        (index, "evidence", source, 1, 10, ("input", index, "content", 0, "text"), 0, len(envelope))
+        for index in (0, 1)
+    ]
+
+
 def test_lru_eviction_get_and_replacement_have_deterministic_order():
     a, b, c, d = [entry(revision=revision) for revision in ("a", "b", "c", "d")]
     cache = ContextCache(max_entries=2, max_bytes=1000)
@@ -317,21 +371,127 @@ def test_failing_and_unbounded_input_iterators_do_not_mutate_cache():
     assert cache.get(key) == context
 
 
-@pytest.mark.parametrize("field", ["text", "scope", "revision", "instruction_revision"])
-def test_invalid_unicode_raises_before_mutation(field):
+@pytest.fixture
+def populated_cache():
+    cache = ContextCache(max_entries=2, max_bytes=1000)
+    candidates = [entry(revision=revision) for revision in ("a", "b", "c")]
+    expected = [
+        (ContextItem("evidence", Passage(
+            Source("archive", "note", revision, "document"), 0, 5, "quote",
+        )),)
+        for revision in ("a", "b", "c")
+    ]
+    size = len(b'["chat","rules-1",[["evidence","archive","note","a","document",0,5,"quote"]]]')
+    for (key, context), value in zip(candidates[:2], expected[:2]):
+        assert context == value
+        assert cache.put(key, context)
+        assert cache.get(key) == value
+    assert len(cache) == 2
+    assert cache.size_bytes == 2 * size
+    # Public operations above establish a, b as the independent LRU order.
+    return cache, candidates, expected, size
+
+
+def assert_next_insertion_evicts_a(state):
+    cache, candidates, expected, size = state
+    assert len(cache) == 2
+    assert cache.size_bytes == 2 * size
+    # Do not read any cached values before insertion: get would change the order.
+    assert cache.put(*candidates[2])
+    assert cache.get(candidates[0][0]) is None
+    assert cache.get(candidates[1][0]) == expected[1]
+    assert cache.get(candidates[2][0]) == expected[2]
+    assert len(cache) == 2
+    assert cache.size_bytes == 2 * size
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude42"])
+@pytest.mark.parametrize("field", ["scope", "instruction_revision"])
+@pytest.mark.parametrize("factory", [False, True], ids=["direct", "from_passages"])
+def test_key_labels_reject_surrogates_before_opening_any_group(
+    populated_cache, bad, field, factory,
+):
+    class Unreadable:
+        def __iter__(self):
+            pytest.fail("key labels must be admitted before opening any group")
+
+    labels = dict(scope="chat", instruction_revision="rules-1")
+    labels[field] = f"private-label-{bad}"
+    groups = {name: Unreadable() for name in ("instructions", "selected", "messages")}
+    construct = ContextKey.from_passages if factory else ContextKey
+    with pytest.raises(ValueError) as caught:
+        construct(**labels, **groups)
+    assert str(caught.value) == f"{field} must contain only Unicode scalar values"
+    assert caught.value.__context__ is None
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude42"])
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+@pytest.mark.parametrize("boundary", ["direct", "from_passage", "instructions", "selected", "messages"])
+def test_source_labels_reject_surrogates_at_reusable_reference_boundaries(
+    populated_cache, bad, field, boundary,
+):
+    source = replace(Source("chat", "note", "r1", "document"), **{field: f"private-label-{bad}"})
+    # Original value constructors remain usable; cache admission owns this rule.
+    original = Passage(source, 0, 5, "quote")
+    with pytest.raises(ValueError) as caught:
+        if boundary == "direct":
+            PassageRevision(source, 0, 5)
+        elif boundary == "from_passage":
+            PassageRevision.from_passage(original)
+        else:
+            ContextKey.from_passages(
+                "chat", instruction_revision="rules-1", **{boundary: [original]},
+            )
+    assert str(caught.value) == f"source {field} must contain only Unicode scalar values"
+    assert caught.value.__context__ is None
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude42"])
+@pytest.mark.parametrize("replacement", [False, True], ids=["insertion", "replacement"])
+def test_invalid_body_is_payload_free_and_preserves_size_and_lru(
+    populated_cache, bad, replacement,
+):
+    cache, candidates, _, _ = populated_cache
+    key = candidates[0 if replacement else 2][0]
+    ref = key.selected[0]
+    # Supply ContextItem directly so assembly validation cannot hide cache defects.
+    body = f"x{bad}".ljust(5, "!")
+    item = ContextItem("evidence", Passage(ref.source, ref.start, ref.end, body))
+    with pytest.raises(ValueError) as caught:
+        cache.put(key, [item])
+    assert type(caught.value) is ValueError
+    assert caught.value.args == ("context body must contain only Unicode scalar values",)
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    assert "UnicodeEncodeError" not in "".join(traceback.format_exception(caught.value))
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+def test_invalid_body_replacement_keeps_previous_value(populated_cache):
+    cache, candidates, expected, size = populated_cache
+    key = candidates[0][0]
+    ref = key.selected[0]
+    invalid = ContextItem("evidence", Passage(ref.source, 0, 5, "x\ud800!!!"))
+    with pytest.raises(ValueError, match="^context body must contain only Unicode scalar values$"):
+        cache.put(key, [invalid])
+    assert cache.get(key) == expected[0]
+    assert cache.get(candidates[1][0]) == expected[1]
+    assert len(cache) == 2
+    assert cache.size_bytes == 2 * size
+
+
+@pytest.mark.parametrize("limits", [
+    dict(max_entries=0, max_bytes=1000), dict(max_entries=2, max_bytes=0),
+])
+def test_invalid_body_is_not_a_capacity_rejection(limits):
+    cache = ContextCache(**limits)
     key, context = entry()
-    if field == "instruction_revision":
-        key = replace(key, instruction_revision="\ud800")
-    elif field == "scope":
-        key = replace(key, scope="\ud800")
-    else:
-        bad = passage("\ud800" if field == "text" else "quote",
-                      revision="\ud800" if field == "revision" else "r1")
-        key = ContextKey.from_passages("chat", instruction_revision="1", selected=[bad])
-        context = (ContextItem("evidence", bad),)
-    cache = ContextCache(max_entries=1, max_bytes=1000)
-    with pytest.raises(UnicodeEncodeError):
-        cache.put(key, context)
+    invalid = replace(context[0], passage=replace(context[0].passage, text="x\ud800!!!"))
+    with pytest.raises(ValueError, match="^context body must contain only Unicode scalar values$"):
+        cache.put(key, [invalid])
+    assert cache.put(key, context) is False
     assert len(cache) == cache.size_bytes == 0
 
 
