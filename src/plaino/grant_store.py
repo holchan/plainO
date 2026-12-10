@@ -155,32 +155,56 @@ class GrantStore:
 
     @staticmethod
     def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
+        # Gate numeric storage types before sqlite3 can decode malformed TEXT.
         row = db.execute(
-            """SELECT CAST(payload AS BLOB), revision, revocation_user_event_id,
-                      grant_id, conversation_id, user_event_id
+            """SELECT CAST(payload AS BLOB),
+                      CASE WHEN typeof(revision) = 'integer' THEN revision END,
+                      CAST(revocation_user_event_id AS BLOB),
+                      grant_id, conversation_id, user_event_id, typeof(revocation_user_event_id)
                FROM plaino_grants WHERE grant_id = ?""",
             (grant_id,),
         ).fetchone()
         if row is None:
             raise KeyError(grant_id)
         grant = _decode(row[0])
-        if (grant.grant_id != row[3]
+        if (type(row[1]) is not int or row[1] < 1
+                or grant.grant_id != row[3]
                 or grant.proposal.conversation_id != row[4]
                 or grant.user_event_id != row[5]
                 or (grant.revoked_at is None) != (row[2] is None)):
             raise ValueError("inconsistent grant store record")
-        return StoredGrant(grant, row[1], row[2])
+        revocation_event = None
+        if row[2] is not None:
+            if row[6] != "text":
+                raise ValueError("inconsistent grant store record")
+            try:
+                # Decode here so malformed SQLite TEXT cannot escape with metadata.
+                revocation_event = row[2].decode("utf-8")
+                _name("revocation_user_event_id", revocation_event)
+            except ValueError:
+                raise ValueError("inconsistent grant store record") from None
+        return StoredGrant(grant, row[1], revocation_event)
 
     @staticmethod
     def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
+        # Invalid numeric metadata must reach validation without TEXT decoding.
         row = db.execute(
-            """SELECT CAST(payload AS BLOB), revision, claimed_at, grant_id FROM plaino_grant_receipts
+            """SELECT CAST(payload AS BLOB),
+                      CASE WHEN typeof(revision) = 'integer' THEN revision END,
+                      CASE WHEN typeof(claimed_at) IN ('integer', 'real') THEN claimed_at END,
+                      grant_id FROM plaino_grant_receipts
                WHERE attempt_id = ? AND call_id = ?""", (attempt_id, call_id),
         ).fetchone()
         if row is None:
             return None
         grant = _decode(row[0])
-        if grant.grant_id != row[3]:
+        if (type(row[1]) is not int or row[1] < 2
+                or type(row[2]) not in (int, float) or not isfinite(row[2])
+                or grant.grant_id != row[3]
+                or grant.revoked_at is not None
+                or grant.one_use and (grant.consumed_at is None
+                                      # REAL affinity converts integer timestamps to binary64.
+                                      or float(grant.consumed_at) != row[2])):
             raise ValueError("inconsistent grant store record")
         return ConsumptionReceipt(attempt_id, call_id, grant, row[1], row[2])
 
