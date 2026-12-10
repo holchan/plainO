@@ -299,7 +299,11 @@ Malformed decision shapes cover active, superseded and revoked history after a
 valid earlier change. Hand-authored malformed proposal passage and original-record
 shapes cover unaccepted targets and those same accepted histories, with a valid
 earlier archive to detect partial lists. Scalar `null` passage coverage detects
-the former `AttributeError`. Tests compare raw rows, storage classes and schema
+the former `AttributeError`. Each history is built through public APIs once and
+copied with SQLite backup into a separate real file for every malformed-shape
+case. Independent raw snapshots verify the complete copy and unchanged template;
+reconstruction, transactions and reopen run against each case's own database.
+Tests compare raw rows, storage classes and schema
 after every rejected operation and reopen, including stale mutation revisions,
 and inspect diagnostics, tracebacks, captured output and logs while handling a
 caller exception. Valid extension fields and full adoption, correction,

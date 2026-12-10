@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -1574,14 +1575,29 @@ _MALFORMED_EVIDENCE = [
 ]
 
 
+@pytest.fixture(scope="module")
+def proposal_shape_histories(tmp_path_factory):
+    # Build each valid history through public APIs once. Every corruption case
+    # receives its own on-disk SQLite backup, with real reads and transactions.
+    return {
+        status: stored_text_history(tmp_path_factory.mktemp("proposal-shapes-" + status), status)
+        for status in ("unaccepted", "active", "superseded", "revoked")
+    }
+
+
 @pytest.mark.parametrize("column,encoded", _MALFORMED_EVIDENCE)
 @pytest.mark.parametrize("status", ["unaccepted", "active", "superseded", "revoked"])
 def test_malformed_proposal_shapes_cannot_return_evidence_or_extend_history(
-    tmp_path, capsys, caplog, column, encoded, status,
+    tmp_path, capsys, caplog, proposal_shape_histories, column, encoded, status,
 ):
     caplog.set_level("DEBUG")
     json.loads(encoded)  # Shape failures must reach reconstruction, not JSON rejection.
-    path, original, authority, unrelated = stored_text_history(tmp_path, status)
+    template, original, authority, unrelated = proposal_shape_histories[status]
+    path = tmp_path / "proposal-shapes.sqlite"
+    with closing(sqlite3.connect(template)) as source, closing(sqlite3.connect(path)) as destination:
+        source.backup(destination)
+    pristine = stored_text_snapshot(template)
+    assert stored_text_snapshot(path) == pristine
     replace_stored_json(path, column, encoded)
     before = stored_text_snapshot(path)
     for _ in range(2):
@@ -1618,6 +1634,7 @@ def test_malformed_proposal_shapes_cannot_return_evidence_or_extend_history(
         assert store.load("other") == unrelated
         assert store.proposals("other")[0].original_record.text == "Keep unrelated scope usable."
         assert stored_text_snapshot(path) == before
+    assert stored_text_snapshot(template) == pristine
 
 
 def replace_stored_cell(path, table, column, storage, suffix, *, revision=2):
