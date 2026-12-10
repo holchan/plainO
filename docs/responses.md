@@ -246,6 +246,9 @@ valid chunked Unicode events use the real SSE parser, including success/error
 reads held open without subsequent data or EOF, earlier-event preservation,
 rejection of a later completion after framing failure, truncated separators,
 incremental large chunks and accepted-terminal/early-close stopping.
+Chunk-size matrices report each spelling and read path as a pytest subtest;
+each scenario owns a fresh loopback peer and retains its protocol, cleanup,
+request-count and diagnostic assertions.
 Tests explicitly named `with_injected_parser` inject a small parser boundary
 for their LF-delimited fixtures; those cases do not establish real parser
 behavior. `tests/test_streaming_turn.py` also exercises the real client/parser
