@@ -105,6 +105,29 @@ Mismatches and invalid ranges raise `ValueError` with the fixed message
 original text. Rejection does not repair evidence, publish changes or advance
 revisions. Inconsistent evidence in another scope does not block a valid scope.
 
+Stored proposal passages, retained original records and accepted adoption or
+revocation decisions are decoded with recursive duplicate-member rejection
+before reconstructing their `Source`, `Passage` or `Record` values. Both equal
+and conflicting duplicates fail, including names equal after JSON escape
+decoding and duplicates inside otherwise uninterpreted original-record extension
+objects or arrays. No member is selected, no name is normalized and no row is
+repaired. Valid JSON whitespace and escapes remain supported; distinct decoded
+names are not case-folded or Unicode-normalized.
+
+Malformed or ambiguous JSON raises a fixed, payload-free `ValueError`:
+`stored governing JSON must be valid and have unique object members`.
+Payload-bearing decoder context is suppressed in formatted exception chains.
+This check precedes proposal consistency and retained-string validation; those
+checks keep their existing diagnostics for unambiguous, syntactically valid JSON.
+`proposal` and `proposals` check the evidence they return. `load`, `adopt` and
+`revoke` check accepted decisions and proposals throughout the scope's full
+history, including superseded and revoked instructions. Adoption also checks its
+unaccepted target, after checking the persisted authority revision. Unaccepted
+proposals are not scanned by `load`, and corruption in another scope does not
+block a valid scope. Rejected reads and mutations preserve all stored text,
+accepted changes and revisions, including after reopen; schema version 1 is
+unchanged.
+
 Every retained string must contain only Unicode scalar values: proposal and
 original-record text (including text outside the selected range), all `Source`
 fields, and adoption/revocation decision text and provenance. Supplied scope,
@@ -172,10 +195,13 @@ The store trusts caller-supplied records and decisions and does not consult an
 archive, authenticate provenance or infer permission from text.
 
 Readback checks structural consistency, not database or source authenticity.
-They do not detect coordinated rewriting of mutually consistent, valid proposal
-and original records, or otherwise valid changes to original text outside the
-selected range. Unicode validation establishes encodability, not authenticity,
-semantic safety or compliance with a consumer's size limits. The current record
+Duplicate rejection does not interpret or authenticate extension fields, impose
+a closed JSON schema, or validate the meaning of a unique member's value.
+These checks do not detect coordinated rewriting of mutually consistent, valid
+proposal and original records or decisions, or otherwise valid changes to
+original text outside the selected range. Unicode validation establishes
+encodability, not authenticity, semantic safety or compliance with a consumer's
+size limits. The current record
 supplied to adoption is compared with the selected evidence; it is not archived
 again, and its unselected text is outside the retained-string check.
 Authenticating sources, protecting the database and checking current external
@@ -202,6 +228,11 @@ connections competing at a synchronization barrier, reopen, and an injected SQL
 trigger failure after an insert to verify rollback. Independent connections alter
 only an archived passage or its retained original to test readback rejection;
 independent reads verify failed mutations leave all owned rows unchanged.
+Hand-authored duplicate-member and malformed JSON fixtures cover proposals,
+original records and adoption/revocation decisions, including superseded and
+revoked history. Tests inspect full formatted exception chains and captured
+output for fake private keys/text and independently snapshot every owned table's
+exact stored text before and after rejected operations and reopen.
 Unicode checks include a real competing writer to prove rejection before write
 transactions, escaped-surrogate fixtures, unchanged stored bytes after reopen,
 and loaded valid instructions composed through `assemble` and
