@@ -1,13 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import sqlite3
 from threading import Barrier
+import traceback
 
 import pytest
 
 from plaino.authority import Authority, adopt, propose, revoke
 from plaino.context import Record, Source, assemble, select
+from plaino.context_request import prepare_context_request
 from plaino.governing_state import GoverningStore, RevisionConflict
 
 
@@ -56,6 +58,7 @@ def corrupt_evidence(path, column, mismatch, *, proposal_id="candidate"):
 def database_snapshot(path):
     # Read every owned row independently, including the revisions in history.
     with sqlite3.connect(path) as connection:
+        connection.text_factory = bytes
         return tuple(connection.execute(query).fetchall() for query in (
             "SELECT * FROM plaino_governing_meta ORDER BY singleton",
             "SELECT * FROM plaino_governing_proposals ORDER BY scope, proposal_id",
@@ -590,3 +593,306 @@ def test_unsupported_schema_fails_without_overwriting_or_creating_other_tables(t
 def test_store_requires_explicit_file_database(invalid):
     with pytest.raises(ValueError, match="db_path"):
         GoverningStore(invalid)
+
+
+@pytest.fixture
+def governing_database(tmp_path):
+    path = tmp_path / "unicode.sqlite"
+    store = GoverningStore(path)
+    original = record("Keep local.")
+    archive(store, original, proposal_id="accepted")
+    accepted = store.adopt("catalogue", "accepted", expected_revision=0,
+                           decision=decision(), current_record=original)
+    pending = record("Keep private.")
+    archive(store, pending, proposal_id="pending")
+    other = record("Keep unrelated scope usable.", scope="other")
+    archive(store, other, proposal_id="other")
+    store.adopt("other", "other", expected_revision=0,
+                decision=decision(scope="other"), current_record=other)
+    return path, store, accepted, pending
+
+
+def assert_payload_free_rejection(operation, diagnostic):
+    with pytest.raises(ValueError) as error:
+        operation()
+    assert type(error.value) is ValueError
+    assert str(error.value) == diagnostic
+    formatted = "".join(traceback.format_exception(error.value))
+    assert "private-unicode-marker" not in formatted
+    assert "UnicodeEncodeError" not in formatted
+    assert "UnicodeDecodeError" not in formatted
+    assert "During handling of the above exception" not in formatted
+    assert "The above exception was the direct cause" not in formatted
+
+
+def reject_before_write(path, operation):
+    before = database_snapshot(path)
+    # A real competing writer makes BEGIN IMMEDIATE fail if validation is late.
+    # Reads still work. No transaction or persistence behavior is mocked away.
+    with sqlite3.connect(path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert_payload_free_rejection(
+            operation, "governing strings must contain only Unicode scalar values",
+        )
+    assert database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff"], ids=["high", "low"])
+@pytest.mark.parametrize("field", [
+    "selected-text", "unselected-prefix", "unselected-suffix",
+    *[f"{owner}-{name}" for owner in ("passage", "original")
+      for name in ("scope", "key", "revision", "role")],
+])
+def test_invalid_proposal_strings_never_enter_write_transaction(governing_database, invalid, field):
+    path, store, accepted, pending = governing_database
+    bad = "private-unicode-marker" + invalid
+    original = record("Keep local.")
+    passage = whole(original)
+    if field == "selected-text":
+        original = replace(original, text=bad)
+        passage = whole(original)
+    elif field == "unselected-prefix":
+        original = replace(original, text=bad + original.text)
+        passage = select(original, start=len(bad), end=len(original.text))
+    elif field == "unselected-suffix":
+        original = replace(original, text=original.text + bad)
+    else:
+        owner, name = field.split("-")
+        if owner == "passage":
+            passage = replace(passage, source=replace(passage.source, **{name: bad}))
+        else:
+            original = replace(original, source=replace(original.source, **{name: bad}))
+    candidate = propose(Authority(passage.source.scope), "storage", passage)
+    reject_before_write(path, lambda: store.record_proposal("invalid", candidate, original_record=original))
+    reopened = GoverningStore(path)
+    assert reopened.load("catalogue") == accepted
+    valid = propose(accepted, "storage", whole(pending))
+    reopened.record_proposal("valid-after-rejection", valid, original_record=pending)
+    assert reopened.adopt("catalogue", "valid-after-rejection", expected_revision=1,
+                          decision=decision(), current_record=pending).revision == 2
+
+
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff"], ids=["high", "low"])
+@pytest.mark.parametrize("field", ["text", "scope", "key", "revision", "role"])
+@pytest.mark.parametrize("operation", ["adopt", "revoke"])
+def test_invalid_decisions_never_enter_write_transaction(governing_database, invalid, field, operation):
+    path, store, accepted, pending = governing_database
+    bad = "private-unicode-marker" + invalid
+    approval = decision(bad) if field == "text" else replace(
+        decision(), source=replace(decision().source, **{field: bad}),
+    )
+
+    def act(target, approval):
+        if operation == "adopt":
+            return target.adopt("catalogue", "pending", expected_revision=1,
+                                decision=approval, current_record=pending)
+        return target.revoke("catalogue", "storage", expected_revision=1, decision=approval)
+
+    reject_before_write(path, lambda: act(store, approval))
+    reopened = GoverningStore(path)
+    assert reopened.load("catalogue") == accepted
+    assert act(reopened, decision()).revision == 2
+
+
+@pytest.mark.parametrize("operation,field", [
+    ("record_proposal", "scope"), ("record_proposal", "key"), ("record_proposal", "proposal_id"),
+    ("adopt", "scope"), ("adopt", "proposal_id"),
+    ("revoke", "scope"), ("revoke", "key"),
+    ("load", "scope"), ("proposal", "scope"), ("proposal", "proposal_id"), ("proposals", "scope"),
+])
+def test_invalid_identifiers_fail_before_sql(governing_database, operation, field):
+    path, store, accepted, pending = governing_database
+    values = dict(scope="catalogue", key="storage", proposal_id="pending")
+    values[field] = "private-unicode-marker\ud800"
+    scope, key, proposal_id = values["scope"], values["key"], values["proposal_id"]
+
+    def act():
+        if operation == "record_proposal":
+            original = replace(pending, source=replace(pending.source, scope=scope))
+            candidate = propose(Authority(scope), key, whole(original))
+            return store.record_proposal(proposal_id, candidate, original_record=original)
+        if operation == "adopt":
+            return store.adopt(scope, proposal_id, expected_revision=1,
+                               decision=decision(), current_record=pending)
+        if operation == "revoke":
+            return store.revoke(scope, key, expected_revision=1, decision=decision())
+        if operation == "proposal":
+            return store.proposal(scope, proposal_id)
+        return getattr(store, operation)(scope)
+
+    reject_before_write(path, act)
+    reopened = GoverningStore(path)
+    assert reopened.load("catalogue") == accepted
+    assert reopened.adopt("catalogue", "pending", expected_revision=1,
+                          decision=decision(), current_record=pending).revision == 2
+
+
+def corrupt_unicode(path, table, column, identity, field, invalid):
+    assert (table, column) in (
+        ("plaino_governing_proposals", "passage"),
+        ("plaino_governing_proposals", "original_record"),
+        ("plaino_governing_changes", "decision"),
+    )
+    identity_column = "revision" if column == "decision" else "proposal_id"
+    with sqlite3.connect(path) as connection:
+        encoded, = connection.execute(
+            f"SELECT {column} FROM {table} WHERE scope = 'catalogue' AND {identity_column} = ?",
+            (identity,),
+        ).fetchone()
+        value = json.loads(encoded)
+        if field == "text":
+            # Preserve offsets, including when both original and passage change.
+            value["text"] = invalid + value["text"][1:]
+        elif field == "unselected-text":
+            value["text"] += "private-unicode-marker" + invalid
+        else:
+            value["source"][field] = "private-unicode-marker" + invalid
+        encoded = json.dumps(value, ensure_ascii=True)
+        assert "\\u" in encoded
+        assert connection.execute(
+            f"UPDATE {table} SET {column} = ? WHERE scope = 'catalogue' AND {identity_column} = ?",
+            (encoded, identity),
+        ).rowcount == 1
+
+
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff"], ids=["high", "low"])
+@pytest.mark.parametrize("column,field", [
+    ("both", "text"), ("passage", "text"), ("original_record", "unselected-text"),
+    *[(column, field) for column in ("passage", "original_record")
+      for field in ("scope", "key", "revision", "role")],
+])
+@pytest.mark.parametrize("status", ["unaccepted", "active", "superseded", "revoked"])
+def test_stored_invalid_proposals_cannot_be_read_or_govern(
+    governing_database, invalid, column, field, status,
+):
+    path, store, _, pending = governing_database
+    target = "pending" if status == "unaccepted" else "accepted"
+    revision = 1
+    if status == "superseded":
+        store.adopt("catalogue", "pending", expected_revision=1,
+                    decision=decision(), current_record=pending)
+        revision = 2
+    elif status == "revoked":
+        store.revoke("catalogue", "storage", expected_revision=1, decision=decision())
+        revision = 2
+    next_record = record("Use the next instruction.")
+    archive(store, next_record, proposal_id="next")
+    unrelated = store.load("other")
+    for retained_column in ("passage", "original_record") if column == "both" else (column,):
+        corrupt_unicode(path, "plaino_governing_proposals", retained_column, target, field, invalid)
+    if column == "both":
+        with sqlite3.connect(path) as connection:
+            passage_json, original_json = connection.execute(
+                "SELECT passage, original_record FROM plaino_governing_proposals WHERE proposal_id = ?",
+                (target,),
+            ).fetchone()
+        passage, original = json.loads(passage_json), json.loads(original_json)
+        # An independent equality oracle accepts this fixture: only scalar
+        # validation can distinguish it from consistent usable evidence.
+        assert passage["source"] == original["source"]
+        assert passage["text"] == original["text"][passage["start"]:passage["end"]]
+        assert passage["text"][0] == invalid
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    operations = [lambda: reopened.proposal("catalogue", target), lambda: reopened.proposals("catalogue")]
+    if status == "unaccepted":
+        assert reopened.load("catalogue").revision == 1
+        operations.append(lambda: reopened.adopt("catalogue", target, expected_revision=1,
+                                                  decision=decision(), current_record=pending))
+    else:
+        operations.extend([
+            lambda: reopened.load("catalogue"),
+            lambda: reopened.adopt("catalogue", "next", expected_revision=revision,
+                                   decision=decision(), current_record=next_record),
+            lambda: reopened.revoke("catalogue", "storage", expected_revision=revision, decision=decision()),
+        ])
+    for operation in operations:
+        assert_payload_free_rejection(operation, "proposal passage must match the original record")
+        assert database_snapshot(path) == before
+    assert GoverningStore(path).load("other") == unrelated
+
+
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff"], ids=["high", "low"])
+@pytest.mark.parametrize("field", ["text", "scope", "key", "revision", "role"])
+@pytest.mark.parametrize("status", ["active", "superseded", "revoked", "revocation-decision"])
+def test_stored_invalid_decisions_block_full_history_without_repair(
+    governing_database, invalid, field, status,
+):
+    path, store, _, pending = governing_database
+    revision = 1
+    if status == "superseded":
+        store.adopt("catalogue", "pending", expected_revision=1,
+                    decision=decision(), current_record=pending)
+        revision = 2
+    elif status in ("revoked", "revocation-decision"):
+        store.revoke("catalogue", "storage", expected_revision=1, decision=decision())
+        revision = 2
+    original_evidence = store.proposal("catalogue", "accepted")
+    next_record = record("Use the next instruction.")
+    archive(store, next_record, proposal_id="next")
+    unrelated = store.load("other")
+    corrupt_unicode(path, "plaino_governing_changes", "decision",
+                    2 if status == "revocation-decision" else 1, field, invalid)
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    for operation in (
+        lambda: reopened.load("catalogue"),
+        lambda: reopened.adopt("catalogue", "next", expected_revision=revision,
+                               decision=decision(), current_record=next_record),
+        lambda: reopened.revoke("catalogue", "storage", expected_revision=revision, decision=decision()),
+    ):
+        assert_payload_free_rejection(operation, "governing strings must contain only Unicode scalar values")
+        assert database_snapshot(path) == before
+    assert reopened.proposal("catalogue", "accepted") == original_evidence
+    assert GoverningStore(path).load("other") == unrelated
+
+
+def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_path):
+    path = tmp_path / "unicode.sqlite"
+    suffix = "\U0001f5c3 e\u0301 literal \\ud800"
+    scope, key, proposal_id = (name + suffix for name in ("scope-", "key-", "proposal-"))
+    source = Source(scope, "source-" + suffix, "revision-" + suffix, "assistant-" + suffix)
+    text = "Keep " + suffix + " offline."
+    original = Record(source, "prefix|" + text + "|tail")
+    selected = select(original, start=7, end=7 + len(text))
+    approval = whole(Record(Source(scope, "decision-" + suffix, "revision-" + suffix, "user"),
+                            "Adopt " + suffix))
+    store = GoverningStore(path)
+    candidate = propose(Authority(scope), key, selected)
+    saved = store.record_proposal(proposal_id, candidate, original_record=original)
+    assert GoverningStore(path).proposal(scope, proposal_id) == saved
+    accepted = store.adopt(scope, proposal_id, expected_revision=0,
+                           decision=approval, current_record=original)
+    loaded = GoverningStore(path).load(scope)
+    assert loaded == accepted
+    assembled = assemble(scope, instructions=loaded.instructions, max_items=1, max_bytes=1000)
+    prepared = prepare_context_request(scope, assembled, model="example-model", max_items=1, max_bytes=4000)
+    assert prepared.payload == {"model": "example-model", "instructions": text, "input": []}
+    assert [asdict(entry) for entry in prepared.provenance] == [{
+        "item_index": 0, "kind": "instruction", "source": {
+            "scope": scope, "key": "source-" + suffix,
+            "revision": "revision-" + suffix, "role": "assistant-" + suffix,
+        },
+        "start": 7, "end": 7 + len(text), "request_path": ("instructions",),
+        "request_start": 0, "request_end": len(text),
+    }]
+    json.dumps(prepared.payload, ensure_ascii=False).encode("utf-8", errors="strict")
+
+    replacement = replace(original, text=original.text.replace("Keep", "Send"))
+    second = propose(loaded, key, select(replacement, start=7, end=7 + len(text)))
+    second_evidence = store.record_proposal("replacement-" + suffix, second, original_record=replacement)
+    corrected = store.adopt(scope, second_evidence.proposal_id, expected_revision=1,
+                            decision=approval, current_record=replacement)
+    assert GoverningStore(path).load(scope) == corrected
+    assert corrected.instructions[0].text == "Send " + suffix + " offline."
+    removal = replace(approval, text="Revoke " + suffix, end=len("Revoke " + suffix))
+    removed = store.revoke(scope, key, expected_revision=2, decision=removal)
+    reopened = GoverningStore(path)
+    assert reopened.load(scope) == removed
+    assert removed.instructions == ()
+    assert [change.decision.text for change in removed.history] == [
+        "Adopt " + suffix, "Adopt " + suffix, "Revoke " + suffix,
+    ]
+    assert reopened.proposals(scope) == (saved, second_evidence)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT schema_version FROM plaino_governing_meta").fetchone() == (1,)
