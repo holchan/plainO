@@ -38,9 +38,13 @@ max_selected_bytes=1000000)` returns an immutable tuple of existing
 Out-of-bounds ranges raise `ValueError` and are never clamped. Invalid collection
 entries raise `TypeError`. If the collection has no matching scope and key,
 `MissingSourceError` is raised; if it has that source at a different revision,
-`StaleSourceError` reports the available revisions. Neither error silently
-switches to a newer record. Repeated revision labels in the same scope and key
-are ambiguous even if their origin roles differ.
+`StaleSourceError` raises the fixed diagnostic `requested pinned revision is
+unavailable`. Both remain distinct `LookupError` subclasses. The stale diagnostic
+intentionally no longer enumerates revisions; neither error includes supplied or
+requested revisions, scopes, keys, roles or text. Callers can inspect their own
+original records to choose an available pin. Neither error silently switches to a
+newer record. Repeated revision labels in the same scope and key are ambiguous
+even if their origin roles differ.
 
 Both collections may be generators. The keyword limits accept nonnegative
 integers, excluding booleans; invalid limits raise `ValueError` before either
@@ -67,11 +71,22 @@ end-of-iteration probe; iterator failures propagate unchanged.
 Byte overflow raises `ValueError` without truncating text. The range's character
 length is checked against the remaining byte allowance before slicing or
 encoding; admitted ranges are then charged by their actual strict UTF-8 bytes.
-Invalid selected Unicode raises `UnicodeEncodeError` (a `ValueError` subclass).
+An otherwise admitted selected range containing surrogate code points raises
+`ValueError` with the fixed diagnostic `selected text must be valid UTF-8`.
+The underlying `UnicodeEncodeError` is not exposed as the selection error, and
+its displayed exception context is suppressed so ordinary exception strings,
+representations and formatted tracebacks contain no selected payload. Text is
+never normalized, combined or repaired, and invalid unselected text is not
+scanned. Selection does not add encoding admission for source metadata.
+Item limits, range validation and the obvious byte-overflow precheck keep their
+existing order; `assemble` retains its separately owned encoding behavior.
 An exact aggregate byte limit succeeds, including for multibyte characters.
 Every failure returns no partial tuple. Inputs are not modified, but already
 consumed generator entries cannot be restored; retry with fresh inputs and an
 appropriate explicit limit or a smaller caller-selected collection.
+Stale and invalid-text failures request no later selections. Caller iterator
+exceptions still propagate as the original exception objects; their diagnostics
+are caller-owned and are not sanitized by this API.
 
 For example, this generator-backed selection preserves an archive quote and
 an explicit empty occurrence within an exact six-byte allowance. Run the Python

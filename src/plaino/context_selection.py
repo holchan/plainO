@@ -95,17 +95,18 @@ def select_records(
             revisions = revisions_by_source.get(source_identity)
             if revisions is None:
                 raise MissingSourceError("no caller-supplied record matches the requested scope and key")
-            available = ", ".join(sorted(revisions))
-            raise StaleSourceError(
-                f"requested revision is unavailable; supplied revisions: {available}"
-            )
+            raise StaleSourceError("requested pinned revision is unavailable")
         # Every valid UTF-8 character needs at least one byte. Reject obvious
         # overflow before select copies the range or encoding allocates bytes.
         remaining = max_selected_bytes - selected_bytes
         if selection.end - selection.start > remaining:
             raise ValueError("selection exceeds max_selected_bytes; select less text")
         passage = select(record, start=selection.start, end=selection.end)
-        selected_bytes += len(passage.text.encode("utf-8", errors="strict"))
+        try:
+            selected_bytes += len(passage.text.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError:
+            # The encoding exception retains selected text in its repr.
+            raise ValueError("selected text must be valid UTF-8") from None
         if selected_bytes > max_selected_bytes:
             raise ValueError("selection exceeds max_selected_bytes; select less text")
         passages.append(passage)
