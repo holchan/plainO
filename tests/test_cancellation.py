@@ -406,18 +406,132 @@ def test_wait_timeout_and_turn_scopes_are_independent_even_with_same_label():
     second.subscribe(lambda reason: None)()
 
 
-@pytest.mark.parametrize("reason", [None, "", "  ", 1])
-def test_invalid_reason_does_not_change_state(reason):
-    token = CancellationToken()
-    with pytest.raises(ValueError, match="reason"):
+@pytest.mark.parametrize("reason", [
+    None, "", "  ", 1,
+    pytest.param("private-reason\ud800", id="high-surrogate"),
+    pytest.param("private-reason\udfff", id="low-surrogate"),
+    pytest.param("private-reason\ud83d\ude00", id="adjacent-surrogate-pair"),
+])
+@pytest.mark.parametrize("closed", [False, True])
+def test_invalid_reason_does_not_change_state(reason, closed):
+    token = CancellationToken(turn_id="turn-7")
+    seen = []
+    token.subscribe(seen.append)
+    if closed:
+        token.close()
+    before = token.snapshot()
+    with pytest.raises(ValueError) as error:
         token.request(reason)
-    assert token.snapshot().requested is False
+    expected_error = (
+        "cancellation reason must contain only Unicode scalar values"
+        if isinstance(reason, str) and reason.startswith("private-reason")
+        else "cancellation reason must be a nonempty string"
+    )
+    assert str(error.value) == expected_error
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    assert token.snapshot() == before
+    assert seen == []
+    assert token.wait(timeout=0) is False
+    token.checkpoint()
+
+    assert token.request("first valid reason") is True
+    assert seen == ([] if closed else ["first valid reason"])
+    assert token.reason == "first valid reason"
+    assert token.wait(timeout=0) is True
+    with pytest.raises(CancellationRequested) as checkpoint:
+        token.checkpoint()
+    assert checkpoint.value.reason == "first valid reason"
+    assert checkpoint.value.turn_id == "turn-7"
+    requested = token.snapshot()
+    # Invalid input is still rejected before the already-requested shortcut.
+    with pytest.raises(ValueError) as later_error:
+        token.request(reason)
+    assert str(later_error.value) == expected_error
+    assert token.snapshot() == requested
+    assert token.request("second valid reason") is False
+    assert token.snapshot() == requested
+    assert seen == ([] if closed else ["first valid reason"])
+    token.close()
 
 
-@pytest.mark.parametrize("turn_id", ["", "  ", 1, False])
+@pytest.mark.parametrize("turn_id", [
+    "", "  ", 1, False,
+    pytest.param("private-turn\ud800", id="high-surrogate"),
+    pytest.param("private-turn\udfff", id="low-surrogate"),
+    pytest.param("private-turn\ud83d\ude00", id="adjacent-surrogate-pair"),
+])
 def test_invalid_turn_identity_is_rejected(turn_id):
-    with pytest.raises(ValueError, match="turn_id"):
+    with pytest.raises(ValueError) as error:
         CancellationToken(turn_id=turn_id)
+    expected_error = (
+        "turn_id must contain only Unicode scalar values"
+        if isinstance(turn_id, str) and turn_id.startswith("private-turn")
+        else "turn_id must be a nonempty string or None"
+    )
+    assert str(error.value) == expected_error
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("turn_id,reason", [
+    ("  turn-\U0001f600  ", "  stop-\U0001f30d  "),
+    ("turn-e\u0301", "stop-a\u0308"),
+    (r"turn-\ud83d\ude00", r"stop-\ud800\udfff"),
+    (None, "cancelled"),
+])
+@pytest.mark.parametrize("first_observation", ["mark_stopped", "mark_unknown"])
+def test_scalar_labels_remain_exact_through_notifications_and_lifecycle(
+    turn_id, reason, first_observation,
+):
+    token = CancellationToken(turn_id=turn_id)
+    expected = {
+        "turn_id": turn_id, "requested": False, "reason": None,
+        "stopped": False, "external_outcome_unknown": False, "closed": False,
+    }
+
+    def assert_mapping():
+        mapping = token.snapshot().to_mapping()
+        assert mapping == expected
+        encoded = json.dumps(mapping, ensure_ascii=False, allow_nan=False).encode(
+            "utf-8", errors="strict",
+        )
+        assert json.loads(encoded.decode("utf-8", errors="strict")) == expected
+
+    assert_mapping()
+    seen, late = [], []
+    token.subscribe(seen.append)
+    assert token.request(reason) is True
+    assert token.request("ignored reason") is False
+    token.subscribe(late.append)
+    assert seen == [reason]
+    assert late == [reason]
+    assert token.turn_id == turn_id
+    assert token.reason == reason
+    with pytest.raises(CancellationRequested) as checkpoint:
+        token.checkpoint()
+    assert checkpoint.value.reason == reason
+    assert checkpoint.value.turn_id == turn_id
+    expected.update(requested=True, reason=reason)
+    assert_mapping()
+
+    assert getattr(token, first_observation)() is True
+    assert getattr(token, first_observation)() is False
+    expected["stopped" if first_observation == "mark_stopped"
+             else "external_outcome_unknown"] = True
+    assert_mapping()
+    token.close()
+    token.close()
+    expected["closed"] = True
+    assert_mapping()
+    assert token.mark_stopped() is (first_observation != "mark_stopped")
+    assert token.mark_unknown() is (first_observation != "mark_unknown")
+    expected.update(stopped=True, external_outcome_unknown=True)
+    assert_mapping()
+    assert token.mark_stopped() is False
+    assert token.mark_unknown() is False
+    assert seen == [reason]
+    assert late == [reason]
 
 
 @pytest.mark.parametrize("timeout", [-1, True, "1", float("nan"), float("inf"),

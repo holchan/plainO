@@ -44,6 +44,12 @@ def _invoke(callback: Callable[[str], object], reason: str) -> None:
         raise TypeError("cancellation callbacks must be synchronous")
 
 
+def _validate_unicode_scalars(value: str, *, name: str) -> None:
+    # Avoid an encoding exception that could expose caller text in its chain.
+    if any("\ud800" <= character <= "\udfff" for character in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values")
+
+
 class CancellationToken:
     """One independent, thread-safe scope; no threads or I/O are started.
 
@@ -55,6 +61,8 @@ class CancellationToken:
     def __init__(self, *, turn_id: str | None = None) -> None:
         if turn_id is not None and (not isinstance(turn_id, str) or not turn_id.strip()):
             raise ValueError("turn_id must be a nonempty string or None")
+        if turn_id is not None:
+            _validate_unicode_scalars(turn_id, name="turn_id")
         self._turn_id = turn_id
         self._condition = threading.Condition(threading.Lock())
         self._requested = False
@@ -88,6 +96,7 @@ class CancellationToken:
         """
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("cancellation reason must be a nonempty string")
+        _validate_unicode_scalars(reason, name="cancellation reason")
         with self._condition:
             if self._requested:
                 return False

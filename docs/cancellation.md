@@ -7,12 +7,25 @@ They start no threads and require no workflow or transport.
 
 ## Request and observe
 
-`request(reason="cancelled")` stores the first nonempty string reason and returns
+`request(reason="cancelled")` stores the first nonblank string reason and returns
 `True`; later valid requests return `False` without replacing the reason or
 repeating notifications. `requested`, `reason` and `turn_id` are read-only.
 `checkpoint()` returns while active and raises `CancellationRequested` after a
 request. The exception carries `reason` and `turn_id`. Catching this exception
 alone does not prove the operation has stopped: release owned resources first.
+
+The optional `turn_id` must be `None` or a nonblank string. Both labels must
+contain only Unicode scalar values. Surrogate code points are rejected, including
+adjacent high/low Python surrogate code units; supply the actual supplementary
+character instead. Rejection raises a payload-free `ValueError` with the fixed
+message `turn_id must contain only Unicode scalar values` or
+`cancellation reason must contain only Unicode scalar values`. Reasons are
+validated on every request, including after an earlier request or `close()`,
+before retaining a reason, changing request state, waking request waiters or
+invoking callbacks. Invalid input leaves existing facts unchanged. Valid labels
+are preserved exactly, including supplementary characters, combining text,
+surrounding whitespace and literal backslash-u text; no normalization or escape
+decoding occurs.
 
 This complete stream example preserves partial output and stops before accepting
 the next item. A real adapter also checks before opening a request and arranges
@@ -65,6 +78,13 @@ assert cancel.snapshot().external_outcome_unknown is False
 | `stopped` | The owner called `mark_stopped()` after observing local exit |
 | `external_outcome_unknown` | The owner called `mark_unknown()` for an ambiguous attempted effect |
 | `closed` | Subscription teardown occurred |
+
+Mappings from token-produced snapshots can be serialized with
+`json.dumps(mapping, ensure_ascii=False, allow_nan=False)` and encoded as strict
+UTF-8 without replacement, preserving the exact labels on JSON round-trip. This
+guarantee applies to snapshots returned by `CancellationToken.snapshot()`; the
+public `CancellationSnapshot` dataclass does not validate caller-constructed
+instances, and callers can modify detached mappings themselves.
 
 `mark_stopped()` and `mark_unknown()` require a prior request. Each returns `True`
 for its first observation and `False` on repetition. These are independent facts:
@@ -165,13 +185,13 @@ after close. Tokens cannot be reset or reopened; allocate a new token for a new 
 From the repository root with the test dependencies available:
 
 ```powershell
-$env:PYTHONPATH = "src"
-python -m pytest tests/test_cancellation.py -q
+python -m pytest tests/test_cancellation.py tests/test_streaming_turn.py tests/test_session.py -q -o pythonpath=src
 ```
 
 The suite exercises real threads, concurrent requests/subscriptions, callbacks
 outside locks, teardown, callback resource release, stream wakeup, independent
-turn scopes, and filesystem effects after a passed checkpoint. It executes both
+turn scopes, scalar-label admission, exact UTF-8 JSON round-trips, and filesystem
+effects after a passed checkpoint. It executes both
 guide examples and imports the API from a wheel installed into a temporary target
 outside the checkout, with source paths and site packages disabled.
 
