@@ -1,0 +1,287 @@
+# Explicit model provider capabilities
+
+Import `plaino.providers` to adapt a provider at the existing client injection
+boundary. `ResponsesProvider` wraps an existing `ResponsesClient` (or another
+client with that public shape). `FixtureProvider` converts an independently
+shaped, injected fixture protocol. Neither adapter selects a provider from a
+model ID, changes an endpoint, retries a request, dispatches tools, or owns a
+conversation. Existing clients and runners continue to work without an adapter.
+
+Use [TurnRunner](session.md) for direct chat and tool continuation,
+[StreamingTurn](streaming-turn.md) for one bounded stream, or
+[DurableStreamingTurnRunner](streaming-store.md) for durable stream publication.
+HTTP and SSE remain in [ResponsesClient](responses.md). Stream validation,
+telemetry, continuation, persistence and recovery remain in their existing APIs.
+There are no new dependencies or automatic provider registrations.
+
+## Configure and check support
+
+Capabilities describe the configured provider/protocol combination. Declare
+support from its documented contract and conformance evidence; a model name or
+Responses-looking endpoint is insufficient evidence. All capability flags
+default to false and the role set defaults to empty.
+
+```python
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner
+
+supported = ProviderCapabilities(
+    message_roles={"user", "assistant"},
+    instructions=True,
+    function_calls=True,
+    streaming=True,
+    usage=True,
+)
+client = ResponsesProvider(
+    ResponsesClient("https://provider.example/v1"),
+    capabilities=supported,
+)
+client.require(ProviderCapabilities(
+    message_roles={"user", "assistant"}, instructions=True,
+))
+# This is the explicit submission action; construction/checks above do no I/O.
+result = TurnRunner(client).run(
+    "chat", 'The archived note says "Publish drafts." What is the current rule?',
+    model="YOUR_CONFIGURED_MODEL", instructions="Keep drafts private.",
+)
+```
+
+The URL/model above are placeholders, not a verified service configuration.
+Supply credentials to `ResponsesClient` deliberately when required; never put
+them in source or retained evidence.
+
+| Capability | Meaning |
+| --- | --- |
+| `message_roles` | Exact input roles: `user`, `assistant`, `system`, `developer`. Missing roles are rejected, never renamed. |
+| `instructions` | A separate current-instruction channel, independent of message roles and evidence text. |
+| `function_calls` | Function definitions, explicit calls/results and correlated continuation; no flattening into chat text. |
+| `streaming` | A closeable event stream suitable for the existing streaming composition. |
+| `usage` | Provider-reported counters are available. A particular reply can still omit a counter. |
+| `cancellation` | An explicitly injected remote cancellation request operation. Local iterator closure is separate. |
+| `outcome_inspection` | An explicitly injected lookup of an existing response, without resubmission. |
+
+`client.require(ProviderCapabilities(...))` checks workflow requirements before
+any runner is invoked. For example, require `usage=True` if unknown counters
+cannot satisfy the caller, or `outcome_inspection=True` if that workflow needs
+remote reconciliation. A mismatch raises `UnsupportedCapability`, whose
+`capability` identifies the unavailable feature without including input text.
+The capability value is immutable; the adapter exposes it as `capabilities`.
+
+`client.validate_request(payload, streaming=False)` validates and returns a
+detached finite JSON copy without I/O. `create` and `stream` also run this check
+before calling the injected client. Stream admission is eager even when actual
+submission is lazy. A create-only Responses client with `streaming=False` is
+accepted; calling its adapter's `stream` raises `UnsupportedCapability` with
+`capability == "streaming"` before looking up the optional client method.
+Input roles, separate instructions (including an empty
+string), tools and tool results imply the corresponding requirements. Explicit
+`stream` must agree with the operation. Native tools and unknown input types
+are unsupported at this boundary; they are not silently translated to functions.
+
+Use `require` and, when available, `validate_request` before a durable runner
+records an attempt. The unchanged runners conservatively retain an attempt if
+an injected client subsequently throws, including a local adapter rejection.
+They do not infer from that exception that a request was never submitted.
+Inspect/reconcile retained attempts through the existing recovery APIs before
+another run; these adapters do not clear durable fences.
+
+## Instructions, identity and outcomes
+
+For Responses, the admitted payload is passed through unchanged: separate
+`instructions`, exact system/developer message roles, user/assistant history,
+function arguments/results and provider metadata retain their original meaning.
+No conversation text is searched for instructions. An evidence envelope from
+[context request preparation](context-request.md) remains a user content value;
+its original source role is data, not a new governing message. Instruction
+omission, null, and empty text remain distinct. The caller supplies current
+instructions again on each continuation and later turn, as the existing runners
+already do.
+
+Response IDs, output item IDs and call IDs come from provider evidence. Fixture
+conversion rejects missing identities and duplicate item/call IDs. Inspection
+rejects an ID that differs from the requested one. Existing runners validate
+stream identity conflicts and repeated tool calls before consequences.
+There are no generated provider IDs or automatic replays. Neither the supplied
+model ID nor a capability declaration establishes observed model provenance;
+original provider evidence is the source for such a claim.
+
+Counters are provider reports, not token estimates or billing proof. Missing
+counters remain `None`; a real zero remains zero. Fixture counters must be
+nonnegative integers or null; booleans and coercible strings are rejected.
+`incomplete`, active and unknown results cannot publish a completed answer or
+dispatch a tool. A disconnect after possible acceptance leaves an unresolved
+attempt. Reopening SQLite fences a new run until caller-owned reconciliation;
+no automatic retry occurs.
+
+For fixture submissions, native `unknown` raises `ProviderOutcomeUnknown`
+(a `ResponsesProtocolError`) instead of returning a response receipt. It carries
+`response_id` and a detached `provider_evidence` native reply, without a
+`response` attribute that would discharge the runner's attempt. Direct callers
+catch it; `TurnRunner` exposes it as the raised `TurnError.__cause__`, with
+telemetry status `unknown`. The unresolved reply is absent from
+`TurnError.result.responses`, and no messages are published. Retaining
+this diagnostic evidence durably is caller-owned; the unchanged runner stores
+the unresolved attempt, not this exception's evidence. Inspect using
+`provider.inspect_response(error.response_id)` when configured. Inspection can
+return `unknown` normally and never submits work or settles the attempt, even
+when a later lookup establishes completion. Once the caller establishes the
+outcome, it can explicitly use `TurnStore.record_observation` for the original
+effect, retaining the original diagnostic and lookup evidence. Until then,
+another run in that session raises `needs_reconciliation`, including after
+SQLite reopen. The original unknown evidence alone does not justify settlement.
+
+`ResponsesClient` has no remote cancel/retrieve operation. Declare these flags
+false for it. To support them, inject explicit `cancel(response_id)` and/or
+`inspect(response_id)` callables into `ResponsesProvider`, with matching flags.
+Construction rejects a callable/flag mismatch. `cancel_response(id)` returns
+original acknowledgement evidence: acceptance is not remote quiescence.
+`inspect_response(id)` returns lookup evidence with matching identity. The
+injected operation owns its protocol validation and the caller owns any durable
+settlement. Closing a local stream does not call either operation.
+
+## Fixture protocol v1
+
+`FixtureProvider(protocol, capabilities=...)` is an in-process adapter for
+deterministic protocol tests, not support for a commercial service. Supply a
+`submit(request)` method, plus `events(request)`, `cancel(turn)`, or
+`inspect(turn)` when their capabilities are declared. `events` returns an
+iterator; its optional `close()` is called by conversion cleanup.
+
+A request has `model` and `dialogue`. Each ordinary input message becomes
+`{"speaker": "user", "parts": CONTENT}` (using its exact role). `CONTENT` is
+either the original string or the original ordered list of `input_text` or
+`output_text` parts. It is never joined or reclassified. Separate `instructions`
+maps to `governing`, `tools` to `functions` (the original definitions), and
+`previous_response_id` to `parent`. A correlated function result becomes
+`{"speaker": "tool", "correlation": "CALL_ID", "value": "ORIGINAL_OUTPUT"}`.
+Unknown request/message fields, media, historical function-call inputs and
+unrepresentable tool results fail before `submit` or `events` is invoked.
+
+A complete deterministic reply looks like:
+
+```json
+{
+  "turn": "turn-2",
+  "state": "done",
+  "segments": [{"kind": "text", "key": "answer-2", "value": "Order 42 shipped."}],
+  "tokens": {"read": 11, "written": 4, "reused": 3}
+}
+```
+
+A call segment instead has `kind: "call"`, its own `key`, a stable
+`correlation`, `function`, and a JSON argument string in `json`. That exact
+argument string reaches `ToolRegistry`; that registry validates the arguments.
+The next request carries `parent: "turn-2"` and tool-result correlations, rather
+than fabricated assistant prose. The raw native reply is retained under
+`provider_evidence` in the normalized response, including extra provider fields.
+
+| Native state | Normalized response status |
+| --- | --- |
+| `done` | `completed` |
+| `limited` | `incomplete` |
+| `waiting` | `queued` |
+| `working` | `in_progress` |
+| `failed`, `cancelled` | Same explicit status |
+| `unknown` | `unknown` for inspection; unresolved error for submission |
+
+Protocol v1 defines `done` as completion of all supplied segments. Only then
+does a text message acquire `status: "completed"`; other native states give it
+`status: "incomplete"`. Unrecognized state strings are protocol errors. Usage
+maps `read`/`written`/`reused` to input/output/cached tokens. Missing token fields
+remain unknown. Failed/cancelled creates raise the existing
+`ResponsesProviderError` with normalized response and original native evidence.
+
+Stream events are `{"event":"opened","turn":"ID"}`, then optional
+`{"event":"text","turn":"ID","key":"ITEM_ID","value":"DELTA"}`, and
+`{"event":"ended","result":REPLY}`. Text deltas describe the first text item
+and its single content part (output/content index zero); full terminal segments
+remain the authoritative output. `opened` is optional if a terminal supplies
+identity. `done` and `limited` become the corresponding Responses terminal
+events. Failed/cancelled events retain native evidence through the existing
+provider-error path. An ended event with an active/unknown state is retained as
+a nonterminal observation, then raises a protocol error. EOF alone is partial,
+not completion. The existing streaming composition owns terminal acceptance,
+bounded presentation and telemetry; conversion implements no second SSE or
+recovery state machine.
+
+Fixture cancellation returns a native acknowledgement dictionary unchanged.
+Inspection returns a normal native reply, including active/unknown states.
+Neither operation publishes or settles an existing effect automatically.
+
+## Offline checks and optional live conformance
+
+From the repository root, with the configured Python test environment:
+
+```powershell
+python -B -m pytest tests/test_providers.py -q -o pythonpath=src
+```
+
+The tests exercise two complete shapes: loopback Responses HTTP/SSE and an
+independent scripted fixture protocol. They use public direct/durable streaming
+runners, the real tool registry, reopened SQLite and independently specified
+wire expectations. They verify instruction/evidence separation, continuation,
+IDs, usage, terminal mapping, early rejection, failures, unknown outcomes and
+resource cleanup. No credentials, live service or model competence is tested.
+
+For an explicitly configured real Responses provider, first confirm its actual
+instruction, tool, continuation, streaming and usage support. The following is
+an **opt-in recipe**, not executed live conformance evidence. Set process-local
+`PLAINO_LIVE_PROVIDER=1`, `PLAINO_PROVIDER_URL`, `PLAINO_PROVIDER_MODEL`, and
+`PLAINO_PROVIDER_KEY` through your normal credential mechanism. It submits real
+requests and may incur charges. From the repository root set `$env:PYTHONPATH =
+"src"`, then run this Python program with `python -B -` (for example using a
+PowerShell single-quoted here-string piped to that command):
+
+```python
+import os
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.responses import ResponsesClient
+from plaino.session import ToolObservations, TurnRunner
+from plaino.streaming_turn import compose_streamed_turn
+from plaino.tools import ToolRegistry
+
+if os.environ.get("PLAINO_LIVE_PROVIDER") != "1":
+    raise SystemExit("Explicit live-provider opt-in required")
+model = os.environ["PLAINO_PROVIDER_MODEL"]
+client = ResponsesProvider(
+    ResponsesClient(os.environ["PLAINO_PROVIDER_URL"],
+                    api_key=os.environ["PLAINO_PROVIDER_KEY"], timeout=60),
+    capabilities=ProviderCapabilities(message_roles={"user", "assistant"},
+        instructions=True, function_calls=True, streaming=True, usage=True),
+)
+observations, effects = ToolObservations(), []
+tools = ToolRegistry(observe=observations)
+def lookup(order):
+    effects.append(order)
+    return {"order": order, "status": "shipped"}
+tools.register("lookup", "Look up an order", {
+    "type": "object", "properties": {"order": {"type": "integer"}},
+    "required": ["order"], "additionalProperties": False,
+}, lookup)
+client.require(ProviderCapabilities(message_roles={"user", "assistant"},
+    instructions=True, function_calls=True, streaming=True, usage=True))
+direct = TurnRunner(client, tools, tool_observations=observations).run(
+    "conformance", "Use lookup exactly once for order 42, then report its status.",
+    model=model, instructions="Report only the supplied tool observation.",
+)
+assert effects == [42] and len(direct.response_ids) == 2
+assert len(set(direct.response_ids)) == 2
+assert any("shipped" in m["content"].lower() for m in direct.messages if m["role"] == "assistant")
+assert direct.telemetry["usage"]["input_tokens"] is not None
+stream = compose_streamed_turn(client, {"model": model, "input": "Say ready.",
+                                      "instructions": "Reply briefly."})
+assert stream.status == stream.terminal_status == "completed"
+assert stream.response_id == stream.raw_evidence[-1]["response"]["id"]
+assert stream.usage["input_tokens"] is not None
+print("Configured Responses direct/tool/stream subset passed")
+```
+
+Failure is a failed check, not permission to downgrade roles, fabricate usage
+or blindly resubmit. Retain sanitized command/result evidence with the exact
+endpoint contract/version, configured and observed model identity, date and
+checked capabilities. Do not retain credentials or private conversations.
+This subset cannot establish remote cancellation, outcome inspection, billing,
+all system/developer roles, or general model competence. Qualifying those needs
+their actual configured operations and independent service evidence. The fixture
+adapter has no live-service conformance claim.
