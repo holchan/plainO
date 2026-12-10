@@ -13,6 +13,7 @@ from plaino.context import Passage, Record, Source, select
 _INVALID_EVIDENCE = "proposal passage must match the original record"
 _INVALID_UNICODE = "governing strings must contain only Unicode scalar values"
 _INVALID_JSON = "stored governing JSON must be valid and have unique object members"
+_INVALID_DECISION = "stored governing decision must be a valid passage"
 
 
 class RevisionConflict(ValueError):
@@ -77,12 +78,22 @@ def _decode(encoded: str):
         # The hook sees decoded names in every object, including extensions
         # that reconstruction does not otherwise interpret.
         return json.loads(encoded, object_pairs_hook=_unique_members)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise ValueError(_INVALID_JSON) from None
 
 
 def _passage(value: dict) -> Passage:
-    passage = Passage(Source(**value.pop("source")), **value)
+    return Passage(Source(**value.pop("source")), **value)
+
+
+def _decision(encoded: str) -> Passage:
+    value = _decode(encoded)
+    try:
+        passage = _passage(value)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # Constructor diagnostics can contain private member names. Contain
+        # stored shape failures before checking retained Unicode or authority.
+        raise ValueError(_INVALID_DECISION) from None
     _retained(passage)
     return passage
 
@@ -111,6 +122,7 @@ def _evidence(
     passage_value, original_value = _decode(passage), _decode(original)
     try:
         selected, retained = _passage(passage_value), _record(original_value)
+        _retained(selected)
         _validate_original(selected, retained)
     except (KeyError, TypeError, ValueError):
         # Stored offsets can fail Passage construction before selection. Keep
@@ -211,7 +223,7 @@ class GoverningStore:
             if proposal_id is not None:
                 _name("proposal_id", proposal_id)
         history = tuple(
-            Change(revision, key, _passage(_decode(decision)),
+            Change(revision, key, _decision(decision),
                    None if proposal_id is None else
                    _evidence(scope, proposal_id, proposal_revision, proposal_key,
                              passage, original).proposal)
