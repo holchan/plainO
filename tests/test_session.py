@@ -8,6 +8,7 @@ import sys
 import threading
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -64,6 +65,18 @@ def events(store):
 
 def attempts(store, name):
     return [event for event in events(store) if event["type"] == "attempt" and event["data"]["name"] == name]
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def message_store(request, tmp_path):
+    if request.param == "memory":
+        yield MemoryTurnStore()
+    else:
+        from plaino.store import TurnStore
+
+        with TurnStore(tmp_path / "messages.sqlite") as store:
+            store.create_session("support")
+            yield store
 
 
 def test_direct_chat_is_one_payload_request_and_preserves_original_response():
@@ -467,6 +480,202 @@ def test_invalid_provider_envelope_is_retained_without_publication(malformed):
     assert store.messages("support") == []
 
 
+@pytest.mark.parametrize("invalid_fields,missing", [
+    pytest.param({"role": "user"}, None, id="role-user"),
+    pytest.param({"role": "system"}, None, id="role-system"),
+    pytest.param({"role": "tool"}, None, id="role-tool"),
+    pytest.param({}, "role", id="role-missing"),
+    pytest.param({"status": "in_progress"}, None, id="status-in-progress"),
+    pytest.param({"status": "incomplete"}, None, id="status-incomplete"),
+    pytest.param({"status": "failed"}, None, id="status-failed"),
+    pytest.param({"status": None}, None, id="status-null"),
+    pytest.param({}, "content", id="content-missing"),
+    pytest.param({"content": None}, None, id="content-null"),
+    pytest.param({"content": "private-content"}, None, id="content-string"),
+    pytest.param({"content": {}}, None, id="content-object"),
+    pytest.param({"content": [None]}, None, id="part-null"),
+    pytest.param({"content": ["private-part"]}, None, id="part-string"),
+    pytest.param({"content": [[{"type": "output_text", "text": "private-nested"}]]},
+                 None, id="part-list"),
+    *[pytest.param({"content": [{"type": kind}]}, None, id=f"{kind}-missing")
+      for kind in ("output_text", "refusal")],
+    *[pytest.param({"content": [{"type": kind, field: value}]}, None,
+                  id=f"{kind}-{label}")
+      for kind, field in (("output_text", "text"), ("refusal", "refusal"))
+      for label, value in (("null", None), ("number", 7), ("bool", False),
+                           ("list", []), ("object", {}))],
+])
+@pytest.mark.parametrize("call_position", ["no-call", "before-call", "after-call"])
+def test_invalid_message_rejects_entire_response_before_tools(
+        message_store, invalid_fields, missing, call_position):
+    bad = message("private-message-payload")
+    bad.update(deepcopy(invalid_fields))
+    if missing:
+        bad.pop(missing)
+    items = ([bad] if call_position == "no-call" else
+             [bad, call()] if call_position == "before-call" else [call(), bad])
+    # A valid message must not hide a later invalid message or become history.
+    raw = response("rejected", message("private-valid-message"), *items)
+    original = deepcopy(raw)
+    effects, store = [], message_store
+    tools = registry(lambda order: effects.append(order) or {"order": order})
+    client = Client(raw)
+    with pytest.raises(TurnError) as caught:
+        runner(client, tools, store).run("support", "lookup")
+
+    failure = caught.value
+    assert failure.code == failure.result.telemetry["status"] == "invalid_response"
+    assert "private-" not in str(failure)
+    assert failure.__cause__ is None
+    assert failure.pending_observation is None
+    assert effects == []
+    assert tools.observations.events() == []
+    assert attempts(store, "lookup") == []
+    assert len(client.requests) == len(attempts(store, "responses.create")) == 1
+    assert "previous_response_id" not in client.requests[0]
+    assert [event["type"] for event in events(store)] == ["proposal", "attempt", "observation"]
+    assert events(store)[-1]["data"] == {"type": "model_response", "response": original}
+    assert store.messages("support") == []
+    assert failure.result.messages == ()
+    assert failure.result.responses == (original,)
+    assert failure.result.output == tuple(original["output"])
+    assert failure.result.telemetry["tool_calls"] == 0
+    assert raw == original
+    raw["output"].clear()
+    assert failure.result.responses == (original,)
+    failure.result.responses[0]["output"].clear()
+    failure.result.output[0]["content"][0]["text"] = "forged"
+    assert events(store)[-1]["data"] == {"type": "model_response", "response": original}
+
+
+@pytest.mark.parametrize("status", [None, "completed"], ids=["omitted-status", "completed"])
+def test_valid_assistant_parts_preserve_exact_history_and_evidence(message_store, status):
+    items = [
+        message("Hello \u2603\n"),
+        {"type": "message", "role": "assistant", "content": [
+            {"type": "refusal", "refusal": "Cannot do that."}]},
+        message(""),
+        {"type": "message", "role": "assistant", "content": [
+            {"type": "refusal", "refusal": ""}]},
+        {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "Before "},
+            {"type": "future_content", "text": "private-unknown-text", "name": "lookup"},
+            {"type": "refusal", "refusal": "after"}]},
+        {"type": "message", "role": "assistant", "content": [
+            {"type": "future_content", "text": "private-unknown-only", "name": "lookup"}]},
+        {"type": "message", "role": "assistant", "content": []},
+        {"type": "future_output", "role": "user", "status": "in_progress",
+         "content": "private-unknown-output", "name": "lookup", "arguments": "{}"},
+    ]
+    if status is not None:
+        for item in items:
+            if item["type"] == "message":
+                item["status"] = status
+    raw = response("valid", *items)
+    original = deepcopy(raw)
+    effects, store = [], message_store
+    client = Client(raw)
+    result = runner(client, registry(lambda order: effects.append(order)), store).run("support", "Hi")
+    expected = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello \u2603\n"},
+        {"role": "assistant", "content": "Cannot do that."},
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": "Before after"},
+    ]
+    assert list(result.messages) == expected
+    assert result.responses == (original,)
+    assert result.output == tuple(original["output"])
+    assert raw == original
+    assert effects == attempts(store, "lookup") == []
+    assert len(client.requests) == 1
+    publication = json.loads(store.messages("support")[0]["content"])
+    assert publication["messages"] == expected
+    assert publication["responses"] == [original]
+    raw["output"].clear()
+    assert result.responses == (original,)
+    result.responses[0]["output"].clear()
+    result.output[0]["content"][0]["text"] = "forged evidence"
+    result.messages[-1]["content"] = "forged history"
+    assert json.loads(store.messages("support")[0]["content"])["responses"] == [original]
+    followup = Client(response("followup", message("Next")))
+    runner(followup, store=store).run("support", "Continue")
+    assert followup.requests[0]["input"] == [*expected, {"role": "user", "content": "Continue"}]
+
+
+def test_message_rejection_keeps_observed_effects_from_earlier_rounds(message_store):
+    first = response("first", message("Checking"), call())
+    bad = {**message("private-invalid-message"), "role": "user"}
+    rejected = response("rejected", call("never-dispatch"), bad)
+    effects, store = [], message_store
+    client = Client(first, rejected)
+    with pytest.raises(TurnError) as caught:
+        runner(client, registry(lambda order: effects.append(order) or "shipped"), store).run(
+            "support", "lookup")
+    assert caught.value.code == "invalid_response"
+    assert effects == [42]
+    assert len(client.requests) == 2
+    assert client.requests[1]["previous_response_id"] == "first"
+    assert [event["data"]["name"] for event in events(store) if event["type"] == "attempt"] == [
+        "responses.create", "lookup", "responses.create"]
+    assert [event["data"] for event in events(store) if event["type"] == "observation"] == [
+        {"type": "model_response", "response": first},
+        {"type": "function_call_output", "call_id": "lookup-42", "output": '"shipped"'},
+        {"type": "model_response", "response": rejected},
+    ]
+    assert [event["type"] for event in events(store)] == [
+        "proposal", "attempt", "observation", "attempt", "observation", "attempt", "observation"]
+    assert caught.value.result.responses == (first, rejected)
+    assert caught.value.result.telemetry["tool_calls"] == 1
+    assert caught.value.result.messages == ()
+    assert store.messages("support") == []
+
+
+def test_sqlite_reopen_retains_rejected_message_observation_without_history(tmp_path):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "rejected.sqlite"
+    raw = response("rejected", call(), {**message("private-rejected-text"), "status": "incomplete"})
+    original = deepcopy(raw)
+    effects, client = [], Client(raw)
+    with TurnStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError) as caught:
+            runner(client, registry(lambda order: effects.append(order)), store).run(
+                "support", "private-rejected-user-input")
+        assert caught.value.code == "invalid_response"
+    assert effects == []
+    assert len(client.requests) == 1
+    raw["output"].clear()
+    caught.value.result.responses[0]["output"].clear()
+
+    with TurnStore(path) as reopened:
+        assert reopened.messages("support") == []
+        assert [event["type"] for event in events(reopened)] == ["proposal", "attempt", "observation"]
+        assert events(reopened)[-1]["data"] == {"type": "model_response", "response": original}
+        recovered, = reopened.recover("support")
+        assert recovered["response"] is None
+        effect, = recovered["effects"]
+        assert effect["tool_call"]["type"] == "model_request"
+        assert effect["status"] == "observed"
+        assert effect["result"] == {"type": "model_response", "response": original}
+        assert attempts(reopened, "lookup") == []
+
+        followup = Client(response("accepted", message("Published answer")))
+        runner(followup, store=reopened).run("support", "New question")
+        assert followup.requests[0]["input"] == [{"role": "user", "content": "New question"}]
+
+    with TurnStore(path) as reopened:
+        followup = Client(response("next", message("Next answer")))
+        runner(followup, store=reopened).run("support", "Continue")
+        assert followup.requests[0]["input"] == [
+            {"role": "user", "content": "New question"},
+            {"role": "assistant", "content": "Published answer"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+
 @pytest.mark.parametrize("missing", ["call_id", "name", "arguments"])
 def test_invalid_call_envelope_never_reaches_attempt_or_handler(missing):
     proposed = call()
@@ -832,8 +1041,10 @@ with TurnStore(sys.argv[1]) as store:
     store.create_session("support")
     TurnRunner(Client(), tools, store, tool_observations=observations).run("support", "charge")
 '''
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     process = subprocess.run([sys.executable, "-c", code, str(path), str(consequence)],
-                             capture_output=True, timeout=15, env=os.environ.copy())
+                             capture_output=True, timeout=15, env=environment)
     assert process.returncode == 23, process.stderr.decode(errors="replace")
     assert consequence.read_text() == "charged\n"
     with Store(path) as reopened:
