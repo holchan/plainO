@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass
 import inspect
+from functools import partial
 import json
 import math
 import re
@@ -186,8 +187,20 @@ class ToolRegistry:
         if not isinstance(description, str) or not description.strip():
             raise ValueError("description must be a nonempty string")
         _scalar_string(description)
-        if (not callable(handler) or inspect.iscoroutinefunction(handler)
-                or inspect.isasyncgenfunction(handler)):
+        target = handler
+        while isinstance(target, partial):
+            # A subclass override owns execution, not the wrapped function.
+            # Inspect it directly: inspect's predicates also unwrap partials.
+            if type(target).__call__ is not partial.__call__:
+                target = type(target).__call__
+                break
+            target = target.func
+        if not callable(handler) or any(
+            deferred(candidate)
+            for candidate in (target, getattr(type(target), "__call__", None))
+            for deferred in (inspect.iscoroutinefunction, inspect.isasyncgenfunction,
+                             inspect.isgeneratorfunction)
+        ):
             raise TypeError("handler must be a synchronous callable")
         signature = inspect.signature(handler)
         try:
