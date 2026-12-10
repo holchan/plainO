@@ -107,12 +107,31 @@ undo tool effects, or establish a published user outcome.
 
 Events must be mappings with a nonempty string `type`. Invalid counters or
 malformed terminal usage containers raise `ValueError`. The clock must return
-finite, nondecreasing integer or float seconds with finite elapsed durations;
-booleans are rejected. Invalid measurement inputs leave collector state
+finite, nondecreasing seconds of exact type `int` or `float`, with finite elapsed
+durations. Booleans, numeric subclasses and absolute samples that cannot convert
+to a finite float are rejected. Invalid measurement inputs leave collector state
 unchanged. Non-mapping events and non-callable clocks raise `TypeError`.
 Clock exceptions propagate. Error messages do not interpolate event values.
 After finalization, usage and delta contents are ignored, including malformed
 late usage; only the event type is read for counting.
+
+Clock order is checked against the original last admitted numeric sample,
+before absolute float conversion can hide a backward step. Elapsed differences
+are calculated before conversion to float seconds: integer clocks preserve small
+increments even at large positive or negative origins. For example, construction
+at `2**54` followed by samples at `2**54 + 1`, `2**54 + 3` and `2**54 + 5`
+measures 1, 3 and 5 seconds. Mixed integer/float subtraction preserves the
+represented numeric difference, so a float start at `float(2**54)` followed by
+the integer `2**54 + 1` also measures one second. Float inputs retain only their
+supplied binary precision; increments already rounded away by the caller cannot
+be recovered. Units and the snapshot schema are unchanged.
+
+A rejected clock sample changes no counters, latencies, status, usage or last
+accepted clock boundary, and creates no terminal observation. Caller-owned clock
+code has already run; its side effects and consumed samples are not rolled back.
+The collector continues to own measurement validation, while the caller owns
+clock selection and explicit local finalization. First-terminal ownership and
+late-event counting remain as described above.
 
 Before sampling the clock or changing collector state, `record` completes the
 mapping lookups needed for that delivery: the event type, usage for an active
@@ -153,8 +172,10 @@ Mapping and clock implementations are caller-owned code: their own side effects
 are outside collector rollback. Recursive mutation of the same collector from
 a mapping lookup or clock callback is unsupported; callers serialize access.
 Dictionary, `MappingProxyType`, `UserDict` and custom `Mapping` fixtures are
-verified here; live provider behavior, billing,
-transport integration and remote cancellation require separate evidence.
+verified here. A real `StreamingTurn` composed with an injected closeable
+dictionary stream also checks large-clock timings, raw evidence, assistant
+output and single construction/cleanup. Live provider behavior, billing,
+network transport and remote cancellation require separate evidence.
 
 From the repository root with the source directory on `PYTHONPATH`, run:
 

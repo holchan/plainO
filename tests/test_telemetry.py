@@ -7,6 +7,7 @@ from types import MappingProxyType
 import pytest
 
 from plaino.telemetry import TurnTelemetry
+from plaino.streaming_turn import StreamingTurn
 
 
 def collector(*times):
@@ -21,6 +22,210 @@ class RecordingClock:
     def __call__(self):
         self.calls += 1
         return next(self.times)
+
+
+def assert_content_free_json(snapshot, *markers):
+    encoded = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    assert json.loads(encoded) == snapshot
+    for marker in markers:
+        assert marker.encode("utf-8") not in encoded
+
+
+@pytest.mark.parametrize("base", [2**54, -(2**54)])
+@pytest.mark.parametrize("options, expected_usage", [
+    ({}, {"input_tokens": 5, "output_tokens": 3, "cached_tokens": 2}),
+    ({"include_usage_details": True}, {
+        "input_tokens": 5, "output_tokens": 3, "cached_tokens": 2,
+        "total_tokens": 19, "reasoning_tokens": 1,
+    }),
+])
+def test_large_integer_samples_preserve_complete_elapsed_snapshot(base, options, expected_usage):
+    marker = "FAKE-PRIVATE-BODY"
+    clock = RecordingClock(base, base + 1, base + 3, base + 5)
+    turn = TurnTelemetry(clock=clock, **options)
+    turn.record({"type": "response.created", "response": {"id": marker}})
+    turn.record({"type": "response.output_text.delta", "delta": marker})
+    turn.record({"type": "response.completed", "response": {
+        "output": marker, "usage": {
+            "input_tokens": 5, "output_tokens": 3,
+            "input_tokens_details": {"cached_tokens": 2},
+            "total_tokens": 19, "output_tokens_details": {"reasoning_tokens": 1},
+        },
+    }})
+    assert turn.snapshot() == {
+        "status": "completed", "time_to_first_event_seconds": 1,
+        "time_to_first_text_seconds": 3, "total_latency_seconds": 5,
+        "usage": expected_usage, "event_count": 3,
+        "event_counts": {"response.created": 1, "response.output_text.delta": 1,
+                         "response.completed": 1},
+    }
+    assert clock.calls == 4
+    assert_content_free_json(turn.snapshot(), marker)
+
+
+@pytest.mark.parametrize("start, event, terminal, expected_first, expected_total", [
+    (2**54, 2**54, 2**54, 0, 0),
+    (float(2**54), 2**54 + 1, 2**54 + 3, 1, 3),
+    (2**54 + 1, float(2**54 + 4), float(2**54 + 8), 3, 7),
+    (float(-(2**54)), -(2**54) + 1, -(2**54) + 3, 1, 3),
+    # Float samples have already rounded away the caller's one-second intent.
+    (float(2**54), float(2**54 + 1), float(2**54 + 3), 0, 4),
+])
+def test_repeated_and_mixed_samples_use_supplied_numeric_precision(
+        start, event, terminal, expected_first, expected_total):
+    turn = collector(start, event, terminal)
+    turn.record({"type": "response.output_text.delta", "delta": "text"})
+    turn.finish("cancelled")
+    assert turn.snapshot() == {
+        "status": "cancelled", "time_to_first_event_seconds": expected_first,
+        "time_to_first_text_seconds": expected_first, "total_latency_seconds": expected_total,
+        "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+        "event_count": 1, "event_counts": {"response.output_text.delta": 1},
+    }
+    assert_content_free_json(turn.snapshot())
+
+
+@pytest.mark.parametrize("options, unknown_usage", [
+    ({}, {"input_tokens": None, "output_tokens": None, "cached_tokens": None}),
+    ({"include_usage_details": True}, {
+        "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+        "total_tokens": None, "reasoning_tokens": None,
+    }),
+])
+@pytest.mark.parametrize("accepted_prefix", [False, True])
+@pytest.mark.parametrize("operation", ["terminal", "text", "private_event", "finish"])
+@pytest.mark.parametrize("recovery", ["terminal", "finish"])
+def test_large_clock_regressions_preserve_state_and_original_accepted_boundary(
+        options, unknown_usage, accepted_prefix, operation, recovery):
+    base = 2**54
+    boundary = base + 5 if accepted_prefix else base
+    times = [base] + ([boundary] if accepted_prefix else [])
+    clock = RecordingClock(*times, boundary - 1, boundary - 1, boundary)
+    turn = TurnTelemetry(clock=clock, **options)
+    if accepted_prefix:
+        turn.record({"type": "response.created"})
+    expected_before = {
+        "status": "in_progress",
+        "time_to_first_event_seconds": 5 if accepted_prefix else None,
+        "time_to_first_text_seconds": None, "total_latency_seconds": None,
+        "usage": unknown_usage, "event_count": 1 if accepted_prefix else 0,
+        "event_counts": {"response.created": 1} if accepted_prefix else {},
+    }
+    assert turn.snapshot() == expected_before
+    event_marker, body_marker = "FAKE-PRIVATE-EVENT", "FAKE-PRIVATE-BODY"
+    event = {
+        "terminal": {"type": "response.completed", "response": {
+            "id": body_marker, "output": body_marker, "usage": {
+                "input_tokens": 5, "total_tokens": 19,
+                "output_tokens_details": {"reasoning_tokens": 1},
+            },
+        }},
+        "text": {"type": "response.output_text.delta", "delta": body_marker},
+        "private_event": {"type": event_marker, "body": body_marker},
+    }.get(operation)
+    for attempt in (1, 2):
+        with pytest.raises(ValueError) as caught:
+            if operation == "finish":
+                turn.finish("completed")
+            else:
+                turn.record(event)
+        assert str(caught.value) == "clock must return nondecreasing finite elapsed seconds"
+        assert event_marker not in str(caught.value)
+        assert body_marker not in str(caught.value)
+        assert turn.snapshot() == expected_before
+        assert clock.calls == 1 + accepted_prefix + attempt
+        assert_content_free_json(turn.snapshot(), event_marker, body_marker)
+    # The repeated rejected sample must not replace the last accepted boundary.
+    # Equality at that original boundary remains a valid deliberate continuation.
+    if recovery == "terminal":
+        turn.record({"type": "response.completed"})
+    else:
+        turn.finish("cancelled")
+    counts = {"response.created": 1} if accepted_prefix else {}
+    if recovery == "terminal":
+        counts["response.completed"] = 1
+    assert turn.snapshot() == {
+        "status": "completed" if recovery == "terminal" else "cancelled",
+        "time_to_first_event_seconds": 5 if accepted_prefix else (
+            0 if recovery == "terminal" else None),
+        "time_to_first_text_seconds": None,
+        "total_latency_seconds": 5 if accepted_prefix else 0,
+        "usage": unknown_usage,
+        "event_count": int(accepted_prefix) + int(recovery == "terminal"),
+        "event_counts": counts,
+    }
+    assert clock.calls == 4 + accepted_prefix
+    assert_content_free_json(turn.snapshot(), event_marker, body_marker)
+
+
+def test_real_streaming_turn_preserves_large_integer_timings_and_raw_evidence():
+    marker = "FAKE-PRIVATE-BODY"
+    events = [
+        {"type": "response.created", "response": {
+            "id": "resp-large", "status": "in_progress", "metadata": marker,
+        }},
+        {"type": "response.output_text.delta", "item_id": "msg-1",
+         "output_index": 0, "content_index": 0, "delta": "Hello \u96ea"},
+        {"type": "response.completed", "response": {
+            "id": "resp-large", "status": "completed", "output": [{
+                "id": "msg-1", "type": "message", "role": "assistant",
+                "status": "completed", "content": [{
+                    "type": "output_text", "text": "Hello \u96ea",
+                }],
+            }], "usage": {"input_tokens": 5, "output_tokens": 3,
+                         "input_tokens_details": {"cached_tokens": 2}},
+        }},
+    ]
+    original = json.loads(json.dumps(events, ensure_ascii=False))
+
+    class DictionaryStream:
+        def __init__(self):
+            self.events = iter(events)
+            self.closes = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.events)
+
+        def close(self):
+            self.closes += 1
+
+    class Client:
+        def __init__(self):
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return stream
+
+        def dispatch(self, *args, **kwargs):
+            pytest.fail("streamed turn must not dispatch")
+
+    stream, client = DictionaryStream(), Client()
+    clock = RecordingClock(2**54, 2**54 + 1, 2**54 + 3, 2**54 + 5)
+    turn = StreamingTurn(client, {"model": "m", "input": "question"}, clock=clock)
+    result = turn.run()
+    assert result.status == result.terminal_status == "completed"
+    assert result.error is result.cleanup_error is None
+    assert result.raw_evidence == tuple(original)
+    assert events == original
+    assert [(item.event.text, item.event.complete) for item in result.output_events
+            if item.event.kind == "assistant"] == [("Hello \u96ea", False), ("Hello \u96ea", True)]
+    assert result.telemetry == {
+        "status": "completed", "time_to_first_event_seconds": 1,
+        "time_to_first_text_seconds": 3, "total_latency_seconds": 5,
+        "usage": {"input_tokens": 5, "output_tokens": 3, "cached_tokens": 2},
+        "event_count": 3,
+        "event_counts": {"response.created": 1, "response.output_text.delta": 1,
+                         "response.completed": 1},
+    }
+    assert client.payloads == [{"model": "m", "input": "question"}]
+    assert stream.closes == 1
+    assert clock.calls == 4
+    assert_content_free_json(result.telemetry, marker)
+    json.dumps(result.raw_evidence, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
 
 
 class ObservedDeltaMapping(Mapping):
@@ -402,7 +607,10 @@ def test_invalid_initial_clock_values_are_rejected(value):
 
 
 @pytest.mark.parametrize("method", ["record", "finish"])
-@pytest.mark.parametrize("invalid", [9, float("nan"), float("inf"), "private", True])
+@pytest.mark.parametrize("invalid", [
+    9, float("nan"), float("inf"), -float("inf"), "private", True, False,
+    10**400, -(10**400),
+])
 def test_invalid_later_clock_values_leave_state_unchanged(method, invalid):
     turn = collector(10, invalid, 12)
     before = turn.snapshot()
@@ -425,11 +633,28 @@ def test_clock_cannot_regress_after_a_successful_event():
     assert turn.snapshot() == before
 
 
-def test_overflowing_elapsed_time_is_not_json_compatible_and_is_rejected():
-    turn = collector(-1e308, 1e308)
+@pytest.mark.parametrize("start, end", [
+    (-1e308, 1e308), (-(10**308), 10**308),
+    (-1e308, 10**308), (-(10**308), 1e308),
+])
+@pytest.mark.parametrize("method", ["record", "finish"])
+def test_overflowing_elapsed_time_is_not_json_compatible_and_is_rejected(start, end, method):
+    turn = collector(start, end, start)
+    before = turn.snapshot()
     with pytest.raises(ValueError, match="finite elapsed"):
-        turn.finish("failed")
-    json.dumps(turn.snapshot(), allow_nan=False)
+        if method == "record":
+            turn.record({"type": "response.completed"})
+        else:
+            turn.finish("failed")
+    assert turn.snapshot() == before
+    assert_content_free_json(turn.snapshot())
+    turn.finish("cancelled")
+    assert turn.snapshot() == {
+        "status": "cancelled", "time_to_first_event_seconds": None,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 0,
+        "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+        "event_count": 0, "event_counts": {},
+    }
 
 
 def test_invalid_clock_and_final_status_are_visible():
@@ -441,15 +666,23 @@ def test_invalid_clock_and_final_status_are_visible():
     assert turn.snapshot()["status"] == "in_progress"
 
 
-def test_clock_failure_is_propagated_without_publishing_completion():
+@pytest.mark.parametrize("method", ["record", "finish"])
+def test_clock_failure_is_propagated_without_publishing_completion(method):
+    sentinel = RuntimeError("clock unavailable")
+
     def broken_clock():
         yield 0
-        raise RuntimeError("clock unavailable")
+        raise sentinel
 
     turn = TurnTelemetry(clock=broken_clock().__next__)
-    with pytest.raises(RuntimeError, match="clock unavailable"):
-        turn.finish("completed")
-    assert turn.snapshot()["status"] == "in_progress"
+    before = turn.snapshot()
+    with pytest.raises(RuntimeError, match="clock unavailable") as caught:
+        if method == "record":
+            turn.record({"type": "response.completed"})
+        else:
+            turn.finish("completed")
+    assert caught.value is sentinel
+    assert turn.snapshot() == before
 
 
 def test_documented_example_runs_with_exact_metrics():
