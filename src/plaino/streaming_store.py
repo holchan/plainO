@@ -310,6 +310,17 @@ class DurableStreamingTurnRunner:
                 raise DurableStreamingTurnError("stream_unknown")
             response = next(event["response"] for event in result.raw_evidence
                             if event.get("type") == "response.completed")
+            stage = "observation_write_failed"
+            self.store.record_observation(turn_id, effect_id, observation)
+            # Provider completion is evidence, not admission to conversation
+            # history. The adapter owns content validation and presentation;
+            # publication must not silently select only part of the answer.
+            stage = "invalid_response"
+            if any(item.get("type") == "message" and (
+                item.get("role") != "assistant" or item.get("status") != "completed"
+            ) for item in response["output"]):
+                raise ValueError("stream publication requires completed assistant messages")
+            stage = "publication_write_failed"
             messages = [{"role": "user", "content": user_input}]
             selected = {}
             for output in result.output_events:
@@ -322,9 +333,6 @@ class DurableStreamingTurnRunner:
                 "output": response["output"], "telemetry": result.telemetry,
                 "requested_model": model, "stream": observation, "effect_id": effect_id,
             }, self.max_stored_chars)
-            stage = "observation_write_failed"
-            self.store.record_observation(turn_id, effect_id, observation)
-            stage = "publication_write_failed"
             self._publish(turn_id, publication_id, publication, cancellation)
             return DurableStreamingTurnResult(turn_id, effect_id, result, publication)
         except BaseException as error:
@@ -334,7 +342,7 @@ class DurableStreamingTurnRunner:
                 stage = "cancelled"
             # Interrupts keep their original type. Best-effort diagnostics never
             # discharge the stable model attempt or authorize later work.
-            if result is not None and stage not in ("publication_write_failed", "cancelled"):
+            if result is not None and stage not in ("invalid_response", "publication_write_failed", "cancelled"):
                 try:
                     observation = observation if observation is not None else self._observation(result)
                     self._retain_unknown(turn_id, effect_id, observation)

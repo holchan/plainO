@@ -58,6 +58,28 @@ become conversation text. Deltas remain previews; tool proposals remain evidence
 and are never dispatched or followed by another model request. A completed model
 response containing tool proposals does not establish their effects.
 
+Durable publication additionally requires **every** `type="message"` item in the
+accepted completed response to have `role="assistant"` and an explicit
+`status="completed"`. Missing or foreign roles and missing, null, unknown,
+`in_progress`, `incomplete`, `failed` or `cancelled` item statuses reject the
+entire publication with `DurableStreamingTurnError.code="invalid_response"` and
+fixed, content-free diagnostics. Valid messages before or after a rejected item
+are not published as a successful subset. The adapter continues to own terminal
+message content validation; standalone stream adaptation remains a presentation
+primitive. Non-message output, empty output and tool-proposal-only responses
+remain supported without dispatch or continuation.
+
+The complete admitted observation, including the original completed response,
+commits **before** this publication check. A completed provider terminal can
+therefore coexist with rejected local publication: the model attempt is observed,
+the publication attempt stays unknown, and no assistant record or published event
+is created. The error retains detached stream evidence, without claiming published
+messages. Recovery and ordinary turn admission remain fenced until caller-owned
+explicit reconciliation; reconciliation never publishes the rejected answer.
+If observation persistence fails, the existing `observation_write_failed`
+boundary takes precedence and the model attempt remains unresolved unless its
+commit is established by durable readback.
+
 The publication attempt stays unobserved while the completed model observation
 commits. Publication then uses one short `BEGIN IMMEDIATE` transaction to record
 its `stream_publication_recorded` observation, the response, one assistant

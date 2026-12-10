@@ -334,6 +334,238 @@ def test_completed_loopback_turn_reopens_with_original_and_source_linked_evidenc
         assert store.recover("chat")[0]["effects"][0]["result"]["raw_evidence"] == original
 
 
+def mixed_message_events(field, value):
+    original = events("private-response-id", "private-before-text")
+    middle = {
+        "id": "private-middle-id", "type": "message", "role": "assistant",
+        "status": "completed", "content": [{"type": "output_text", "text": "private-middle-text"}],
+    }
+    if value == "missing":
+        del middle[field]
+    else:
+        middle[field] = value
+    original[-1]["response"]["output"].extend([
+        middle,
+        {"id": "private-after-id", "type": "message", "role": "assistant",
+         "status": "completed", "content": [{"type": "output_text", "text": "private-after-text"}]},
+    ])
+    return original
+
+
+@pytest.mark.parametrize("field,value", [
+    ("status", "in_progress"), ("status", "missing"), ("status", None),
+    ("status", "unknown"), ("status", "incomplete"), ("status", "failed"),
+    ("status", "cancelled"), ("status", "private-status"),
+    ("role", "user"), ("role", "system"), ("role", "developer"),
+    ("role", "missing"), ("role", None), ("role", "private-role"),
+])
+def test_completed_stream_rejects_entire_publication_and_fences_recovery(
+    tmp_path, capsys, field, value,
+):
+    path = tmp_path / "rejected-publication.sqlite"
+    create_database(path)
+    with provider(wire(events("prior-response", "Earlier published answer"))) as (base, requests):
+        with TurnStore(path) as store:
+            runner(store, base).run("chat", "Earlier prompt")
+        assert len(requests) == 1
+    before = durable_rows(path)
+    original = mixed_message_events(field, value)
+    body = wire(original)
+    prompt = "private-rejected-prompt"
+    closed = threading.Event()
+
+    def respond(handler, request):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.wfile.flush()
+        handler.connection.settimeout(3)
+        assert handler.connection.recv(1) == b""
+        closed.set()
+
+    with provider(respond=respond) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", prompt)
+            error = caught.value
+            assert error.code == "invalid_response"
+            assert str(error) == "invalid_response; inspect durable recovery before submitting another turn"
+            assert str(error.__cause__) == "stream publication requires completed assistant messages"
+            assert not error.evidence_write_failed
+            assert error.stream_result.status == error.stream_result.terminal_status == "completed"
+            assert error.stream_result.cleanup_error is None
+            assert error.stream_result.raw_evidence == tuple(original)
+            assert error.pending_observation["raw_evidence"] == original
+            assert "messages" not in error.pending_observation
+            assert not hasattr(error, "publication")
+            completed_text = [o.event.text for o in error.stream_result.output_events
+                              if o.event.kind == "assistant" and o.event.complete]
+            assert "private-before-text" in completed_text
+            assert "private-after-text" in completed_text
+            assert any(o.event.text == "Preview is not the answer"
+                       for o in error.stream_result.output_events)
+            assert closed.wait(3), "client did not close the completed stream transport"
+            assert len(requests) == 1
+
+        # Inspect canonical rows on a fresh SQLite connection, independently of
+        # the recovery projection and the returned, caller-mutable evidence.
+        rows = durable_rows(path)
+        assert rows["turns"][:-1] == before["turns"]
+        assert rows["turns"][-1][0] == error.turn_id
+        assert rows["turns"][-1][3] is None
+        assert rows["messages"] == before["messages"]
+        effects = rows["effects"][len(before["effects"]):]
+        assert [(json.loads(e[3])["type"], e[4] is None) for e in effects] == [
+            ("model_request", False), ("stream_publication", True),
+        ]
+        observed = json.loads(effects[0][4])
+        assert observed["status"] == observed["terminal_status"] == "completed"
+        assert observed["raw_evidence"] == original
+        assert wire(observed["raw_evidence"]) == body
+        assert observed["raw_evidence"][-1]["response"] == original[-1]["response"]
+        new_events = rows["events"][len(before["events"]):]
+        assert [row[4] for row in new_events] == ["proposal", "attempt", "attempt", "observation"]
+        assert json.loads(new_events[-1][5]) == observed
+        error.stream_result.raw_evidence[-1]["response"]["output"].clear()
+        error.pending_observation["raw_evidence"].clear()
+
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            rejected = durable.recover("chat")[-1]
+            assert rejected["status"] == "needs_reconciliation"
+            assert rejected["unknown"] == "publication"
+            assert rejected["response"] is None
+            assert [e["status"] for e in rejected["effects"]] == ["observed", "unknown"]
+            assert rejected["effects"][0]["result"] == observed
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Blocked stream")
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Blocked ordinary turn")
+            assert blocked.value.code == "needs_reconciliation"
+            assert durable_rows(path) == rows
+            assert len(requests) == 1
+            durable.reconcile("chat", error.turn_id, {
+                "local_readback": "unpublished", "decision": "abandon rejected answer",
+            })
+            assert durable.recover("chat")[-1]["status"] == "reconciled"
+            assert durable_rows(path)["messages"] == before["messages"]
+            assert len([e for e in store.events("chat") if e["type"] == "published"]) == 1
+            assert len(requests) == 1
+
+    def later_response(handler, request):
+        answer = json.dumps(events("later-response", "Later answer")[-1]["response"]).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(answer)))
+        handler.end_headers()
+        handler.wfile.write(answer)
+
+    with provider(respond=later_response) as (base, requests):
+        with TurnStore(path) as store:
+            result = TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Deliberate later prompt")
+            assert result.messages[-1] == {"role": "assistant", "content": "Later answer"}
+            assert len(store.messages("chat")) == 2
+        assert len(requests) == 1
+        assert requests[0]["input"] == [
+            {"role": "user", "content": "Earlier prompt"},
+            {"role": "assistant", "content": "Earlier published answer"},
+            {"role": "user", "content": "Deliberate later prompt"},
+        ]
+    captured = capsys.readouterr()
+    rendered = "".join(traceback.format_exception(error))
+    assert "private-" not in rendered + captured.out + captured.err
+
+
+def test_rejected_message_cannot_replace_an_observation_write_failure(tmp_path, capsys):
+    path = tmp_path / "rejected-observation.sqlite"
+    create_database(path)
+    fail_write(path, "NEW.kind = 'observation'")
+    original = mixed_message_events("status", "in_progress")
+    prompt = "private-rejected-prompt"
+    with provider(wire(original)) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", prompt)
+            error = caught.value
+            assert error.code == "observation_write_failed"
+            assert error.evidence_write_failed
+            assert error.stream_result.raw_evidence == tuple(original)
+            assert error.pending_observation["raw_evidence"] == original
+        with TurnStore(path) as store:
+            turn = runner(store, base).recover("chat")[0]
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["unknown"] == "model_or_evidence"
+            assert all(e["status"] == "unknown" for e in turn["effects"])
+            assert turn["response"] is None
+            assert store.messages("chat") == []
+            assert not any(e["type"] in ("observation", "published") for e in store.events("chat"))
+        assert len(requests) == 1
+    captured = capsys.readouterr()
+    assert "private-" not in "".join(traceback.format_exception(error)) + captured.out + captured.err
+
+
+@pytest.mark.parametrize("variant", ["multiple-messages", "empty-output", "tool-only"])
+def test_admitted_completed_stream_preserves_original_and_exact_history(tmp_path, variant):
+    path = tmp_path / "admitted.sqlite"
+    create_database(path)
+    original = events("accepted-response")
+    if variant == "multiple-messages":
+        original[-1]["response"]["output"] = [
+            {"id": "msg-1", "type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": "Ol\u00e1 \U0001f680"},
+                         {"type": "refusal", "refusal": " / refusal / "},
+                         {"type": "output_text", "text": "e\u0301"},
+                         {"type": "output_text", "text": ""},
+                         {"type": "future_part", "original": [None, True]}]},
+            {"id": "reasoning-1", "type": "reasoning", "status": "in_progress",
+             "summary": [{"type": "summary_text", "text": "Original evidence only"}]},
+            {"id": "empty-1", "type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "refusal", "refusal": ""}, {"type": "output_text", "text": ""}]},
+            {"id": "last-1", "type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "refusal", "refusal": "Refusal first"},
+                         {"type": "output_text", "text": " then text"}]},
+        ]
+        expected = [
+            {"role": "user", "content": "First prompt"},
+            {"role": "assistant", "content": "Ol\u00e1 \U0001f680 / refusal / e\u0301"},
+            {"role": "assistant", "content": ""},
+            {"role": "assistant", "content": "Refusal first then text"},
+        ]
+    else:
+        # No delta refers to a message that is absent from this terminal.
+        del original[1]
+        original[-1]["response"]["output"] = [] if variant == "empty-output" else [
+            {"id": "tool-1", "type": "function_call", "call_id": "call-1",
+             "name": "write_file", "arguments": '{"path":"unrequested.txt"}'},
+        ]
+        expected = [{"role": "user", "content": "First prompt"}]
+    body = wire(original)
+    with provider(body) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base).run("chat", "First prompt")
+            assert result.publication["messages"] == expected
+            assert result.publication["responses"] == [original[-1]["response"]]
+            assert result.publication["output"] == original[-1]["response"]["output"]
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            turn = durable.recover("chat")[0]
+            assert turn["status"] == "published"
+            assert turn["response"]["messages"] == expected
+            assert turn["effects"][0]["result"]["raw_evidence"] == original
+            assert wire(turn["effects"][0]["result"]["raw_evidence"]) == body
+            assert [e["tool_call"]["type"] for e in turn["effects"]] == [
+                "model_request", "stream_publication",
+            ]
+            assert len(requests) == 1
+            durable.run("chat", "Next prompt")
+            assert len(requests) == 2
+            assert requests[1]["input"] == [*expected, {"role": "user", "content": "Next prompt"}]
+            assert len(store.messages("chat")) == 2
+        assert not (tmp_path / "unrequested.txt").exists()
+
+
 def test_proposal_and_stable_attempt_are_durable_even_for_eager_client(tmp_path):
     path = tmp_path / "eager.sqlite"
     create_database(path)
