@@ -388,8 +388,11 @@ moved = file.rename(root / "moved.txt")
 assert moved.read_bytes() == raw
 moved.unlink()
 '''
+    # Follow the actual imported product, including an isolated installed wheel.
+    # The test file can remain in the checkout during product verification.
+    product_root = Path(inspect.getfile(ScopedFiles)).resolve().parents[1]
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", probe, str(Path(__file__).resolve().parents[1] / "src"),
+        [sys.executable, "-I", "-c", probe, str(product_root),
          str(tmp_path), str(ord(character)), str(allowance)],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
@@ -483,6 +486,33 @@ def test_utf8_scalar_width_boundaries(tmp_path, scalar, charge):
     assert files.read_file("notes.txt", revision(raw), 1, 2, charge - 1) == {
         "error": {"code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text."},
     }
+
+
+def test_multichunk_selection_charges_every_byte_before_admission(tmp_path, registry):
+    tools, events = registry
+    # Put a four-byte scalar at a counting boundary, then vary scalar widths.
+    selected = "a" * 4095 + "\U0001f642" + "\u00e9\u20ace\u0301" * 900
+    raw = b"L" + b"a" * 4095 + b"\xf0\x9f\x99\x82" + b"\xc3\xa9\xe2\x82\xace\xcc\x81" * 900 + b"R"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 11301, "characters": 7698}
+    metadata = {"kind": "file_metadata", "source": source}
+    expected = {"kind": "evidence", "source": source, "start": 1, "end": 7697,
+                "text": selected, "selected_bytes": 11299}
+    files = register_file_tools(tools, allowed_root=tmp_path, max_source_bytes=11301, max_read_bytes=11299)
+    for allowance in (11299, 11298, 11299):
+        result = expected if allowance == 11299 else {"error": {
+            "code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text.",
+        }}
+        arguments = {"path": "notes.txt", "revision": revision(raw), "start": 1,
+                     "end": 7697, "max_bytes": allowance}
+        assert files.read_file(**arguments) == result
+        assert dispatch(tools, "read_file", f"read-{len(events)}", **arguments) == result
+        assert events[-1]["phase"] == "completed" and events[-1]["handler_started"] is True
+        assert json.loads(events[-1]["result"]["output"]) == result
+    assert files.inspect_file("notes.txt") == metadata
+    assert file.read_bytes() == raw
 
 
 @pytest.mark.parametrize("raw,expected_revision,end,allowance,code,message", [
