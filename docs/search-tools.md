@@ -191,3 +191,11 @@ Run the owned tests from the repository root:
 ```powershell
 python -B -m pytest tests/test_search_tools.py -q -o pythonpath=src
 ```
+
+The suite also builds a wheel offline and installs it into a private temporary
+environment. Isolated Python processes outside the checkout exercise discovery,
+Unicode match ranges, byte/result limits and real registry dispatch, then reopen
+after a source edit to reject the original revision pin. This requires the declared
+build and test dependencies; it does not install into the caller's environment.
+A failure to launch the temporary interpreter is an environment verification
+failure, not evidence of a completed search or a passing installed-product check.

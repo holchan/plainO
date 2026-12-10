@@ -3,7 +3,10 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
+import venv
 
 import pytest
 
@@ -631,3 +634,90 @@ def test_documented_example_runs(tmp_path, monkeypatch):
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     exec(compile(example, str(guide), "exec"), {})
+
+
+def test_installed_wheel_search_and_registry_survive_process_reopen(tmp_path):
+    repository = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    environment = tmp_path / "environment"
+
+    def run(*arguments):
+        completed = subprocess.run(
+            [str(argument) for argument in arguments], cwd=tmp_path,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return completed.stdout
+
+    run(sys.executable, "-I", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, repository)
+    wheel, = wheels.glob("*.whl")
+    # Match installed-product verification: a private environment uses shared
+    # read-only test/build tools, while only its own site-packages receive code.
+    venv.EnvBuilder(with_pip=False, system_site_packages=True).create(environment)
+    interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    run(sys.executable, "-I", "-m", "pip", "--python", interpreter, "install",
+        "--no-index", "--no-deps", "--ignore-installed", wheel)
+
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    raw = "A\U0001f642 café\r\ncafé".encode("utf-8")
+    file = sources / "notes.txt"
+    file.write_bytes(raw)
+    (sources / "binary.bin").write_bytes(b"\xff")
+    probe = r'''
+import json, sys
+from pathlib import Path
+import plaino.search_tools
+from plaino.search_tools import ScopedSearch, register_search_tools
+
+assert Path(plaino.search_tools.__file__).is_relative_to(Path(sys.prefix))
+assert "plaino.tools" not in sys.modules
+limits = {"max_files": 10, "max_bytes": 100, "max_results": 10}
+root = Path("sources")
+pins = json.loads(sys.argv[1])
+search = ScopedSearch(root)
+direct = search.search_text("café", expected_revisions=pins, **limits)
+discovery = search.discover_files("notes", **limits)
+from plaino.tools import ToolRegistry
+registry = ToolRegistry()
+register_search_tools(registry, allowed_root=root)
+receipt = registry.dispatch({
+    "call_id": "installed-search", "name": "search_text",
+    "arguments": json.dumps({"query": "café", "expected_revisions": pins, **limits}),
+})
+assert receipt["call_id"] == "installed-search"
+registered = json.loads(receipt["output"])
+assert registered == direct
+bounded = search.search_text("café", **{**limits, "max_results": 1})
+print(json.dumps({"search": direct, "discovery": discovery, "bounded": bounded}))
+'''
+    observed = json.loads(run(interpreter, "-I", "-B", "-c", probe, "{}"))
+    outcome = observed["search"]
+    assert outcome["status"] == "complete"
+    assert [(match["source"]["path"], match["source"]["revision"],
+             match["start"], match["end"], match["text"]) for match in outcome["results"]] == [
+        ("notes.txt", revision(raw), 3, 7, "café"),
+        ("notes.txt", revision(raw), 9, 13, "café"),
+    ]
+    assert outcome["bytes_read"] == len(raw) + 1
+    assert outcome["issues"] == [{"path": "binary.bin", "code": "binary_file"}]
+    discovered, = observed["discovery"]["results"]
+    assert discovered["path"] == "notes.txt"
+    assert discovered["revision"] is None and discovered["content_inspected"] is False
+    assert observed["discovery"]["bytes_read"] == 0
+    assert observed["bounded"]["status"] == "truncated"
+    assert observed["bounded"]["results"] == outcome["results"][:1]
+    assert observed["bounded"]["limits_reached"] == ["max_results"]
+
+    # A new interpreter must launch and reject the old pin after the file changes.
+    file.write_bytes("changed café".encode("utf-8"))
+    reopened = json.loads(run(interpreter, "-I", "-B", "-c", probe,
+                              json.dumps({"notes.txt": revision(raw)})))
+    assert reopened["search"]["status"] == "stale"
+    assert reopened["search"]["results"] == []
+    assert reopened["search"]["issues"] == [
+        {"path": "binary.bin", "code": "binary_file"},
+        {"path": "notes.txt", "code": "stale_revision"},
+    ]
