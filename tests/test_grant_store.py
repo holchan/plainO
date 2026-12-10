@@ -44,6 +44,9 @@ def database_records(path):
             db.execute("SELECT * FROM plaino_grants ORDER BY grant_id").fetchall(),
             db.execute("SELECT * FROM plaino_grant_receipts ORDER BY attempt_id, call_id").fetchall(),
             db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone()[0],
+            db.execute("SELECT * FROM plaino_grant_schema").fetchall(),
+            db.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
+                       ).fetchall(),
         )
 
 
@@ -120,6 +123,130 @@ def assert_stored_json_error(error):
     assert "private_member_marker" not in formatted
     assert "private_metadata_marker" not in formatted
     assert error.value.__cause__ is None
+
+
+INDEXED_IDENTITY_VALUES = [
+    pytest.param(b"private_indexed_marker\xff", "text", id="invalid-byte"),
+    pytest.param(b"private_indexed_marker\xed\xa0\x80", "text", id="high-surrogate"),
+    pytest.param(b"private_indexed_marker\xed\xbf\xbf", "text", id="low-surrogate"),
+    pytest.param(b"private_indexed_marker\xf0\x9f", "text", id="incomplete-sequence"),
+    pytest.param(b"", "text", id="empty"),
+    pytest.param(" \t\n\u2003".encode(), "text", id="blank"),
+    pytest.param(b"private_indexed_marker", "blob", id="blob"),
+]
+
+
+def assert_private_identity_error(error, capsys, caplog):
+    assert_stored_json_error(error)
+    captured = capsys.readouterr()
+    diagnostics = (str(error.value) + repr(error.value)
+                   + "".join(traceback.format_exception(error.value))
+                   + captured.out + captured.err + caplog.text)
+    for marker in ("private_indexed_marker", "private_payload_marker"):
+        assert marker not in diagnostics
+
+
+@pytest.mark.parametrize(("value", "storage_type"), INDEXED_IDENTITY_VALUES)
+@pytest.mark.parametrize("column", ["conversation_id", "user_event_id"])
+@pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
+def test_invalid_indexed_grant_identity_is_private_and_does_not_mutate(
+    store, capsys, caplog, value, storage_type, column, operation,
+):
+    # This valid payload must not mask the indexed-text decoding failure.
+    original = grant(one_use=False, user_event_id="private_payload_marker")
+    store.create(original)
+    assert claim(store, call_id="historical-call").allowed
+    unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        payload_before = db.execute("SELECT payload FROM plaino_grants WHERE grant_id = 'grant-1'"
+                                    ).fetchone()[0]
+        expression = "CAST(? AS TEXT)" if storage_type == "text" else "?"
+        db.execute(f"UPDATE plaino_grants SET {column} = {expression} WHERE grant_id = 'grant-1'",
+                   (value,))
+        assert db.execute(f"SELECT typeof({column}), CAST({column} AS BLOB) FROM plaino_grants "
+                          "WHERE grant_id = 'grant-1'").fetchone() == (storage_type, value)
+        assert db.execute("SELECT payload FROM plaino_grants WHERE grant_id = 'grant-1'"
+                          ).fetchone() == (payload_before,)
+        assert json.loads(payload_before)["user_event_id"] == original.user_event_id
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    before = database_records(store.db_path)
+    reopened = GrantStore(store.db_path)
+    assert database_records(store.db_path) == before
+    with pytest.raises(ValueError) as error:
+        if operation == "get":
+            reopened.get("grant-1")
+        elif operation == "claim":
+            claim(reopened, expected_revision=2)
+        else:
+            reopened.revoke("grant-1", expected_revision=2, source="user",
+                            user_event_id="new-revocation", now=110)
+    assert_private_identity_error(error, capsys, caplog)
+    assert database_records(store.db_path) == before
+    assert reopened.get("unrelated-grant") == unrelated
+    assert reopened.claim("unrelated-grant", CALL, expected_revision=1,
+                          attempt_id="unrelated-attempt", call_id="call-1", now=110).allowed
+
+
+@pytest.mark.parametrize(("value", "storage_type"), INDEXED_IDENTITY_VALUES)
+def test_invalid_receipt_grant_identity_preserves_evidence_and_denial_order(
+    store, capsys, caplog, value, storage_type,
+):
+    original = store.create(grant(one_use=False))
+    parent = store.create(grant(grant_id="receipt-parent", user_event_id="private_payload_marker",
+                                one_use=False))
+    historical = store.claim("receipt-parent", CALL, expected_revision=1,
+                            attempt_id="historical-attempt", call_id="historical-call", now=105)
+    assert historical.allowed
+    # Keep the public history on its original parent. A distinct parent with the
+    # corrupt primary identity must exist before the referencing receipt is added.
+    store.create(grant(grant_id="corrupt-parent", user_event_id="corrupt-parent-event"))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        payload = db.execute("SELECT payload FROM plaino_grant_receipts"
+                             ).fetchone()[0]
+        assert json.loads(payload)["grant_id"] == parent.grant.grant_id
+        expression = "CAST(? AS TEXT)" if storage_type == "text" else "?"
+        db.execute(f"UPDATE plaino_grants SET grant_id = {expression} "
+                   "WHERE grant_id = 'corrupt-parent'", (value,))
+        db.execute(f"INSERT INTO plaino_grant_receipts VALUES (?, ?, {expression}, ?, ?, ?)",
+                   ("attempt-1", "call-1", value, 2, 105.125, payload))
+        assert db.execute("SELECT typeof(grant_id), CAST(grant_id AS BLOB), "
+                          "typeof(claimed_at), revision FROM plaino_grant_receipts "
+                          "WHERE attempt_id = 'attempt-1'"
+                          ).fetchone() == (storage_type, value, "real", 2)
+        assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
+                          "DELETE FROM plaino_grant_receipts"):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(statement)
+    before = database_records(store.db_path)
+    reopened = GrantStore(store.db_path)
+    assert reopened.get("grant-1") == original
+    assert reopened.get_receipt("historical-attempt", "historical-call") == historical.receipt
+    with pytest.raises(GrantConflict, match="stale"):
+        claim(reopened, expected_revision=2)
+    for now, reason in ((99, "not_yet_valid"), (200, "expired")):
+        denied = claim(reopened, now=now)
+        assert (denied.allowed, denied.reason, denied.receipt) == (False, reason, None)
+    denied = reopened.claim("grant-1", replace(CALL, tool_name="other_tool"),
+                            expected_revision=1, attempt_id="attempt-1", call_id="call-1", now=110)
+    assert (denied.allowed, denied.reason, denied.receipt) == (False, "scope_mismatch", None)
+    assert database_records(store.db_path) == before
+    for operation in (lambda: reopened.get_receipt("attempt-1", "call-1"),
+                      lambda: claim(reopened)):
+        with pytest.raises(ValueError) as error:
+            operation()
+        assert_private_identity_error(error, capsys, caplog)
+        assert database_records(store.db_path) == before
+    assert claim(reopened, attempt_id="distinct-attempt").allowed
+    reopened.revoke("grant-1", expected_revision=2, source="user", now=115,
+                    user_event_id="revocation-1")
+    before = database_records(store.db_path)
+    denied = claim(reopened, expected_revision=3)
+    assert (denied.allowed, denied.reason, denied.receipt) == (False, "revoked", None)
+    assert database_records(store.db_path) == before
 
 
 @pytest.mark.parametrize("payload", AMBIGUOUS_GRANT_JSON + INVALID_GRANT_JSON)
@@ -252,29 +379,72 @@ def test_indexed_identifiers_reject_surrogates_without_writes(store, surrogate, 
     assert database_records(store.db_path) == before
 
 
-def test_unicode_scalar_grants_and_indexed_identifiers_round_trip_after_reopen(store):
-    suffix = "\u00e9\u4e16\U0001f680"
+@pytest.mark.parametrize("one_use", [True, False])
+@pytest.mark.parametrize("suffix", ["\u00e9\u4e16\U0001f680", "e\u0301", r"\ud800\u0065"])
+def test_unicode_scalar_grants_and_indexed_identifiers_round_trip_after_reopen(store, one_use, suffix):
     call = PermissionProposal("conversation-" + suffix, "tool-" + suffix, "external")
     original = grant_permission(call, source="user", user_event_id="event-" + suffix,
-                                grant_id="grant-" + suffix, now=100, expires_at=200)
+                                grant_id="grant-" + suffix, now=100, expires_at=200, one_use=one_use)
     store.create(original)
     reopened = GrantStore(store.db_path)
-    assert reopened.get(original.grant_id).grant == original
-    result = reopened.claim(original.grant_id, call, expected_revision=1, now=110,
+    fetched = reopened.get(original.grant_id)
+    assert fetched.grant == original
+    assert fetched.grant is not original
+    with pytest.raises(FrozenInstanceError):
+        fetched.grant.user_event_id = "replacement"
+    result = reopened.claim(original.grant_id, call, expected_revision=1, now=110.125,
                             attempt_id="attempt-" + suffix, call_id="call-" + suffix)
     assert result.allowed
-    revoked = reopened.revoke(original.grant_id, expected_revision=2, source="user", now=120,
+    expected_grant = replace(original, consumed_at=110.125) if one_use else original
+    assert result.receipt.grant == expected_grant
+    assert (result.receipt.attempt_id, result.receipt.call_id,
+            result.receipt.revision, result.receipt.claimed_at) == (
+        "attempt-" + suffix, "call-" + suffix, 2, 110.125,
+    )
+    revision = 2
+    if not one_use:
+        later = reopened.claim(original.grant_id, call, expected_revision=2, now=115,
+                               attempt_id="later-attempt", call_id="later-call")
+        assert later.allowed and later.revision == 3
+        revision = 3
+    expired = reopened.claim(original.grant_id, call, expected_revision=revision, now=200,
+                             attempt_id="expired-attempt", call_id="expired-call")
+    assert not expired.allowed and expired.receipt is None
+    assert GrantStore(store.db_path).get_receipt("attempt-" + suffix, "call-" + suffix) == result.receipt
+    revoked = reopened.revoke(original.grant_id, expected_revision=revision, source="user", now=201,
                               user_event_id="revocation-" + suffix)
     reopened = GrantStore(store.db_path)
     assert reopened.get(original.grant_id) == revoked
+    assert revoked.grant == replace(expected_grant, revoked_at=201)
     assert reopened.get_receipt("attempt-" + suffix, "call-" + suffix) == result.receipt
     with sqlite3.connect(store.db_path) as db:
         assert db.execute("SELECT version FROM plaino_grant_schema").fetchall() == [(1,)]
         assert db.execute("SELECT grant_id, user_event_id, revocation_user_event_id FROM plaino_grants"
                           ).fetchall() == [(original.grant_id, "event-" + suffix, "revocation-" + suffix)]
-        assert db.execute("SELECT attempt_id, call_id FROM plaino_grant_receipts").fetchall() == [
-            ("attempt-" + suffix, "call-" + suffix),
+        assert db.execute("SELECT attempt_id, call_id, grant_id, revision, typeof(claimed_at), claimed_at "
+                          "FROM plaino_grant_receipts WHERE attempt_id = ?", ("attempt-" + suffix,)
+                          ).fetchall() == [
+            ("attempt-" + suffix, "call-" + suffix, "grant-" + suffix, 2, "real", 110.125),
         ]
+
+
+@pytest.mark.parametrize("grant_id", [b"private_indexed_marker", "", " \t\n\u2003"])
+def test_get_boundary_rejects_nontext_or_blank_grant_primary_identity(
+    store, capsys, caplog, grant_id,
+):
+    store.create(grant(user_event_id="private_payload_marker"))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("UPDATE plaino_grants SET grant_id = ?", (grant_id,))
+    before = database_records(store.db_path)
+    # Public lookup disallows blank strings and cannot bind malformed Unicode.
+    # Exercise the same read boundary with a real connection for stored PKs that
+    # are addressable by SQLite but cannot be supplied through that public API.
+    with sqlite3.connect(store.db_path) as db:
+        with pytest.raises(ValueError) as error:
+            GrantStore._get(db, grant_id)
+    assert_private_identity_error(error, capsys, caplog)
+    assert database_records(store.db_path) == before
 
 
 @pytest.mark.parametrize(("field", "location", "revoked"), [
@@ -824,6 +994,37 @@ def test_insertion_failure_rolls_back_consumption(store):
     assert store.get("grant-1").revision == 1
     assert store.get("grant-1").grant.consumed_at is None
     assert store.get_receipt("attempt-1", "call-1") is None
+
+
+@pytest.mark.parametrize("operation", ["get", "get_receipt", "claim", "revoke"])
+@pytest.mark.parametrize("failure", ["missing-column", "locked"])
+def test_sqlite_failures_remain_visible_through_grant_read_boundaries(store, operation, failure):
+    store.create(grant(one_use=False))
+    assert claim(store).allowed
+    with sqlite3.connect(store.db_path, isolation_level=None) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        if failure == "missing-column":
+            table = "plaino_grant_receipts" if operation == "get_receipt" else "plaino_grants"
+            db.execute(f"ALTER TABLE {table} RENAME COLUMN payload TO unavailable_payload")
+        before = database_records(store.db_path)
+        if failure == "locked":
+            db.execute("BEGIN EXCLUSIVE")
+        message = "no such column: payload" if failure == "missing-column" else "database is locked"
+        try:
+            with pytest.raises(sqlite3.OperationalError, match=message) as error:
+                if operation == "get":
+                    store.get("grant-1")
+                elif operation == "get_receipt":
+                    store.get_receipt("attempt-1", "call-1")
+                elif operation == "claim":
+                    claim(store, expected_revision=2, call_id="new-call")
+                else:
+                    store.revoke("grant-1", expected_revision=2, source="user",
+                                 user_event_id="revocation-1", now=115)
+            assert type(error.value) is sqlite3.OperationalError
+        finally:
+            db.rollback()
+    assert database_records(store.db_path) == before
 
 
 def run_child(code, *args):
