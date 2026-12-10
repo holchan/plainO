@@ -15,6 +15,25 @@ and copy their data. `to_mapping()` returns a JSON-compatible copy suitable for
 storage. Retain and append original attempts and observations rather than replacing
 them during recovery.
 
+Admission requires Unicode scalar values in every string and mapping key:
+lone high/low surrogates are rejected in identities, revisions, proposals,
+attempt requests, observations, readback evidence and uninterpreted extension
+fields. Supplementary characters, combining text, empty payload strings and
+literal backslash-u text are preserved exactly, without Unicode normalization.
+Mappings must have string keys and contain only finite numbers and ordinary JSON
+values. Admitted plans can be serialized with
+`json.dumps(plan.to_mapping(), ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")`.
+
+Public record constructors and `from_mapping` validate their inputs.
+Classification and planning also revalidate and copy typed records: freezing a
+record does not freeze its nested evidence dictionaries. Later caller edits do
+not change an admitted plan, and each `to_mapping()` result is detached.
+
+Validation diagnostics use fixed boundary categories and declared schema fields.
+They do not include arbitrary evidence keys, values or identities, including in
+formatted exception chains. Locate invalid payload contents in the caller-owned
+original snapshot rather than relying on a diagnostic path through private keys.
+
 Each semantic field accepts at most one recognized spelling in a mapping. Use
 either the canonical name or its supported alias, including in nested attempts,
 observations, publications and readback evidence. For example, `attempts` and
@@ -98,10 +117,11 @@ observation. A matching published record makes subsequent recovery a no-op. The
 planner rejects duplicate attempt IDs, repeated/out-of-order sequences,
 observations for unknown attempts, an attempt after an unobserved attempt,
 publication without a matching latest observation, wrong-turn data, stale turn
-revisions, and mismatched or stale readback. JSON boundary values must have string
-mapping keys and contain only finite numbers and ordinary JSON values.
+revisions, and mismatched or stale readback.
 
-The store owns durable I/O, transactions, admission and any external readback.
+The caller remains responsible for evidence authenticity and sufficiency; scalar
+admission does not establish either. The store owns durable I/O, transactions,
+effect admission, any external readback and durable observation/publication.
 This module does not provide exactly-once effects, remote idempotency, a policy
 for judging readback evidence, retries, a database schema, or an authenticated
 external system adapter. In particular, `dispatch` is only an instruction for a
@@ -125,5 +145,9 @@ observation/publication, caller-provided success/failure readback, stale evidenc
 contradictory histories, JSON validation and preservation of original records.
 They also reject co-present field aliases at the public classification/planning
 boundaries and check canonical-only and alias-only recovery actions.
+Scalar admission tests cover identities, nested payloads, extension fields and
+typed evidence modified after construction. They inspect formatted exception
+chains for private markers, independently encode plans as strict UTF-8 JSON and
+check that source and returned mappings remain detached.
 They are pure boundary tests; they do not establish a store transaction or a real
 external system's readback semantics.

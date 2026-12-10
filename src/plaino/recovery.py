@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from math import isfinite
 from typing import Any, Literal, TypeAlias
@@ -64,9 +64,17 @@ class RecoveryAction(str, Enum):
 Outcome: TypeAlias = Literal["success", "failure"]
 
 
+def _scalar_text(value: str, *, name: str) -> str:
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values")
+    return value
+
+
 def _json_value(value: Any, *, path: str = "value") -> JSONValue:
     """Copy and validate a JSON value, rejecting Python-only objects."""
-    if value is None or isinstance(value, (bool, str, int)):
+    if isinstance(value, str):
+        return _scalar_text(value, name=path)
+    if value is None or isinstance(value, (bool, int)):
         return deepcopy(value)
     if isinstance(value, float):
         if not isfinite(value):
@@ -77,10 +85,12 @@ def _json_value(value: Any, *, path: str = "value") -> JSONValue:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError(f"{path} mapping keys must be strings")
-            result[key] = _json_value(item, path=f"{path}.{key}")
+            _scalar_text(key, name=path)
+            # Evidence keys are caller-owned data, never diagnostic paths.
+            result[key] = _json_value(item, path=path)
         return result
     if isinstance(value, list):
-        return [_json_value(item, path=f"{path}[{index}]") for index, item in enumerate(value)]
+        return [_json_value(item, path=path) for item in value]
     raise TypeError(f"{path} must be JSON-compatible")
 
 
@@ -98,7 +108,7 @@ def _text(value: Any, *, name: str, required: bool = True, default: str = "") ->
         return default
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
-    return value
+    return _scalar_text(value, name=name)
 
 
 def _field(record: Mapping[str, Any], *names: str, default: Any = None) -> Any:
@@ -198,8 +208,8 @@ class EffectObservation:
             raise TypeError("observation evidence must be a JSON-compatible mapping")
         evidence = _json_value(self.evidence, path="observation evidence")
         object.__setattr__(self, "evidence", deepcopy(dict(evidence)))
-        if self.observation_id and (not isinstance(self.observation_id, str) or not self.observation_id.strip()):
-            raise ValueError("observation_id must be a nonempty string when supplied")
+        if self.observation_id:
+            _text(self.observation_id, name="observation_id")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "EffectObservation":
@@ -238,8 +248,8 @@ class PublishedOutcome:
         if self.outcome not in ("success", "failure"):
             raise ValueError("published outcome must be 'success' or 'failure'")
         for name, value in (("publication_id", self.publication_id), ("observation_id", self.observation_id)):
-            if value and (not isinstance(value, str) or not value.strip()):
-                raise ValueError(f"{name} must be a nonempty string when supplied")
+            if value:
+                _text(value, name=name)
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "PublishedOutcome":
@@ -282,6 +292,12 @@ class EffectRecord:
             raise TypeError("observations must be a tuple of EffectObservation values")
         if self.published is not None and not isinstance(self.published, PublishedOutcome):
             raise TypeError("published must be a PublishedOutcome or None")
+        # Frozen records still expose mutable evidence. Re-admit and detach
+        # children before this snapshot acquires classification or plan meaning.
+        object.__setattr__(self, "attempts", tuple(replace(item) for item in self.attempts))
+        object.__setattr__(self, "observations", tuple(replace(item) for item in self.observations))
+        if self.published is not None:
+            object.__setattr__(self, "published", replace(self.published))
         _validate_history(self)
 
     @classmethod
@@ -383,8 +399,8 @@ class ReadbackEvidence:
             _text(self.turn_revision, name="readback turn_revision")
         if self.attempt_sequence is not None:
             _positive_int(self.attempt_sequence, name="readback attempt_sequence")
-        if self.readback_id and (not isinstance(self.readback_id, str) or not self.readback_id.strip()):
-            raise ValueError("readback_id must be a nonempty string when supplied")
+        if self.readback_id:
+            _text(self.readback_id, name="readback_id")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "ReadbackEvidence":
@@ -433,6 +449,14 @@ class RecoveryPlan:
     readback: ReadbackEvidence | None = None
     reconciled_observation: EffectObservation | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "turn", replace(self.turn))
+        object.__setattr__(self, "effect", replace(self.effect))
+        if self.readback is not None:
+            object.__setattr__(self, "readback", replace(self.readback))
+        if self.reconciled_observation is not None:
+            object.__setattr__(self, "reconciled_observation", replace(self.reconciled_observation))
+
     @property
     def state(self) -> EffectClassification:
         """Alias used by stores that call the classification a state."""
@@ -457,17 +481,17 @@ class RecoveryPlan:
 
 
 def _coerce_turn(value: TurnRecord | Mapping[str, Any]) -> TurnRecord:
-    return value if isinstance(value, TurnRecord) else TurnRecord.from_mapping(value)
+    return replace(value) if isinstance(value, TurnRecord) else TurnRecord.from_mapping(value)
 
 
 def _coerce_effect(value: EffectRecord | Mapping[str, Any]) -> EffectRecord:
-    return value if isinstance(value, EffectRecord) else EffectRecord.from_mapping(value)
+    return replace(value) if isinstance(value, EffectRecord) else EffectRecord.from_mapping(value)
 
 
 def _coerce_readback(value: ReadbackEvidence | Mapping[str, Any] | None) -> ReadbackEvidence | None:
-    if value is None or isinstance(value, ReadbackEvidence):
-        return value
-    return ReadbackEvidence.from_mapping(value)
+    if value is None:
+        return None
+    return replace(value) if isinstance(value, ReadbackEvidence) else ReadbackEvidence.from_mapping(value)
 
 
 def _assert_turn(effect: EffectRecord, turn: TurnRecord) -> None:
