@@ -105,6 +105,27 @@ Mismatches and invalid ranges raise `ValueError` with the fixed message
 original text. Rejection does not repair evidence, publish changes or advance
 revisions. Inconsistent evidence in another scope does not block a valid scope.
 
+Every retained string must contain only Unicode scalar values: proposal and
+original-record text (including text outside the selected range), all `Source`
+fields, and adoption/revocation decision text and provenance. Supplied scope,
+instruction key and proposal identifiers follow the same rule. Caller-owned
+values that will be retained are checked before entering a write transaction.
+Lone surrogates are rejected with the fixed `ValueError` message
+`governing strings must contain only Unicode scalar values`; diagnostics and
+formatted exception chains omit the rejected payload. No normalization,
+replacement or dropping of characters occurs. Supplementary characters,
+combining sequences and literal backslash-u text retain their exact values.
+
+Readback also rejects escaped surrogates in stored JSON, even when a passage and
+its original contain exactly matching invalid text. Invalid proposal evidence
+uses the fixed `proposal passage must match the original record` diagnostic;
+invalid accepted decisions use the Unicode diagnostic above. `proposal` and
+`proposals` validate returned evidence. `load`, `adopt` and `revoke` validate
+accepted decisions and proposals throughout the scope's full history, including
+superseded and revoked instructions; adoption also validates its target proposal.
+Unaccepted proposals are not scanned by `load`. Rejection preserves stored bytes
+and revisions; schema version 1 is unchanged, with no migration or silent repair.
+
 Only successful adoption/revocation advances the scope's authority revision, by
 one. Revisions are nonnegative integers, excluding booleans. They are independent
 of opaque source revision strings and proposal IDs. Scopes are independent; there
@@ -151,8 +172,12 @@ The store trusts caller-supplied records and decisions and does not consult an
 archive, authenticate provenance or infer permission from text.
 
 Readback checks structural consistency, not database or source authenticity.
-They do not detect coordinated rewriting of mutually consistent proposal and
-original records, or changes to original text outside the selected range.
+They do not detect coordinated rewriting of mutually consistent, valid proposal
+and original records, or otherwise valid changes to original text outside the
+selected range. Unicode validation establishes encodability, not authenticity,
+semantic safety or compliance with a consumer's size limits. The current record
+supplied to adoption is compared with the selected evidence; it is not archived
+again, and its unselected text is outside the retained-string check.
 Authenticating sources, protecting the database and checking current external
 source state remain caller responsibilities.
 
@@ -171,12 +196,16 @@ stream. It provides no provider integration, model runtime, semantic conflict
 resolution between keys, or external-effect recovery.
 
 Run behavioral checks with the configured Python environment from the repository
-root: `python -m pytest tests/test_governing_state.py tests/test_authority.py tests/test_context.py -q -o pythonpath=src`.
+root: `python -m pytest tests/test_governing_state.py tests/test_authority.py tests/test_context.py tests/test_context_request.py -q -o pythonpath=src`.
 The authority prerequisite must be present. Tests use real SQLite files, independent
 connections competing at a synchronization barrier, reopen, and an injected SQL
 trigger failure after an insert to verify rollback. Independent connections alter
 only an archived passage or its retained original to test readback rejection;
 independent reads verify failed mutations leave all owned rows unchanged.
+Unicode checks include a real competing writer to prove rejection before write
+transactions, escaped-surrogate fixtures, unchanged stored bytes after reopen,
+and loaded valid instructions composed through `assemble` and
+`prepare_context_request` without provider calls.
 Namespace isolation is tested
 against an independent SQLite table; combined TurnStore integration must also be
 qualified when that implementation is available.

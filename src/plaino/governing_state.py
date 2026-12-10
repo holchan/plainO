@@ -11,6 +11,7 @@ from plaino.authority import Authority, Change, Proposal, adopt, revoke
 from plaino.context import Passage, Record, Source, select
 
 _INVALID_EVIDENCE = "proposal passage must match the original record"
+_INVALID_UNICODE = "governing strings must contain only Unicode scalar values"
 
 
 class RevisionConflict(ValueError):
@@ -31,9 +32,25 @@ class ProposalEvidence:
     original_record: Record
 
 
+def _unicode(value: str) -> None:
+    # Check scalars directly so an encoding exception cannot retain or display
+    # caller text in a formatted exception chain.
+    if any("\ud800" <= character <= "\udfff" for character in value):
+        raise ValueError(_INVALID_UNICODE)
+
+
 def _name(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
+    _unicode(value)
+
+
+def _retained(value: Passage | Record) -> None:
+    if not isinstance(value, (Passage, Record)):
+        raise TypeError("expected a Passage or Record")
+    _unicode(value.text)
+    for name in ("scope", "key", "revision", "role"):
+        _unicode(getattr(value.source, name))
 
 
 def _expected_revision(value: int) -> None:
@@ -47,12 +64,16 @@ def _dump(value: Passage | Record) -> str:
 
 def _passage(encoded: str) -> Passage:
     value = json.loads(encoded)
-    return Passage(Source(**value.pop("source")), **value)
+    passage = Passage(Source(**value.pop("source")), **value)
+    _retained(passage)
+    return passage
 
 
 def _record(encoded: str) -> Record:
     value = json.loads(encoded)
-    return Record(Source(**value["source"]), value["text"])
+    record = Record(Source(**value["source"]), value["text"])
+    _retained(record)
+    return record
 
 
 def _validate_original(passage: Passage, original: Record) -> None:
@@ -67,6 +88,9 @@ def _validate_original(passage: Passage, original: Record) -> None:
 def _evidence(
     scope: str, proposal_id: str, revision: int, key: str, passage: str, original: str,
 ) -> ProposalEvidence:
+    _name("scope", scope)
+    _name("proposal_id", proposal_id)
+    _name("key", key)
     try:
         selected, retained = _passage(passage), _record(original)
         _validate_original(selected, retained)
@@ -164,6 +188,10 @@ class GoverningStore:
               ON p.scope = c.scope AND p.proposal_id = c.proposal_id
             WHERE c.scope = ? ORDER BY c.revision
         """, (scope,)).fetchall()
+        for _, key, _, proposal_id, *_ in rows:
+            _name("key", key)
+            if proposal_id is not None:
+                _name("proposal_id", proposal_id)
         history = tuple(
             Change(revision, key, _passage(decision),
                    None if proposal_id is None else
@@ -193,6 +221,10 @@ class GoverningStore:
             raise TypeError("proposal must be a Proposal")
         if not isinstance(original_record, Record):
             raise TypeError("original_record must be a Record")
+        _name("scope", proposal.scope)
+        _name("key", proposal.key)
+        _retained(proposal.passage)
+        _retained(original_record)
         _validate_original(proposal.passage, original_record)
         passage, original = _dump(proposal.passage), _dump(original_record)
         with self._transaction(write=True) as connection:
@@ -233,6 +265,7 @@ class GoverningStore:
         _name("scope", scope)
         _name("proposal_id", proposal_id)
         _expected_revision(expected_revision)
+        _retained(decision)
         with self._transaction(write=True) as connection:
             authority = self._load(connection, scope)
             self._check_revision(authority, expected_revision)
@@ -252,6 +285,7 @@ class GoverningStore:
         _name("scope", scope)
         _name("key", key)
         _expected_revision(expected_revision)
+        _retained(decision)
         with self._transaction(write=True) as connection:
             authority = self._load(connection, scope)
             self._check_revision(authority, expected_revision)
