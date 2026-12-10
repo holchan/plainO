@@ -1,0 +1,191 @@
+# Durable streamed turns
+
+`plaino.streaming_store.DurableStreamingTurnRunner` optionally composes
+`StreamingTurn` with the SQLite `TurnStore`. Calling `run` submits one explicit
+streamed model request. Construction and recovery do no network work. The
+ordinary `TurnRunner` and direct chat command retain their existing behavior;
+this module does not add a CLI option or require durable storage for direct chat.
+
+```python
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+
+client = ResponsesClient("https://provider.example/v1", api_key="YOUR_API_KEY")
+with TurnStore("conversation.sqlite") as store:
+    store.create_session("chat")  # once, when creating this session
+    runner = DurableStreamingTurnRunner(client, store)
+    result = runner.run("chat", "Compare these labels.", model="YOUR_MODEL")
+    for message in result.publication["messages"]:
+        if message["role"] == "assistant":
+            print(message["content"])
+```
+
+The runner owns submission of the supplied user text. Do not additionally append
+that text with `append_user_message`. Before publication it exists in the
+proposal, rather than canonical conversation history. Sessions must already
+exist. Serialize execution and reconciliation within a session; this API does
+not provide a session lease. Different sessions can run concurrently using
+separate `TurnStore` connections. The caller owns connection lifetime.
+
+## Durable boundaries
+
+The proposal has schema `plaino.streaming.proposal/1`, containing the captured
+`request` and composition `limits`. The request includes the explicit model,
+`stream: true` and ordinary text history. A stable model attempt follows, using
+`type="model_request"`, `name="responses.stream"`,
+`call_id="<turn_id>:model:0"` and the request as `arguments`. A second, local
+`stream_publication` attempt uses `name="stream.publish"`,
+`call_id="<turn_id>:publication"` and the model effect ID in its arguments.
+All three commits finish before constructing `StreamingTurn`, including before
+an eager custom client's `stream` call. There is exactly one provider invocation
+and no request replay. These IDs identify local attempts; they are not provider
+idempotency guarantees.
+
+An accepted completed terminal result is detached into a
+`plaino.streaming.observation/1` object. It retains `raw_evidence`, serialized
+`output_events`, provider response identity, terminal status, telemetry and
+content-free error/cleanup categories. This observation commits before
+publication. Raw evidence means decoded JSON event dictionaries, not original
+SSE bytes or ignored framing metadata. The composition stops at its accepted
+terminal; it does not validate bytes beyond that boundary.
+
+Publication uses the existing `plaino.session.turn/1` envelope, with `messages`,
+`responses`, `output`, `telemetry`, `requested_model`, `effect_id`, and the
+observation under `stream`. Provider model and usage remain original evidence,
+separate from the requested model. Only complete assistant content snapshots
+become conversation text. Deltas remain previews; tool proposals remain evidence
+and are never dispatched or followed by another model request. A completed model
+response containing tool proposals does not establish their effects.
+
+The publication attempt stays unobserved while the completed model observation
+commits. Publication then uses one short `BEGIN IMMEDIATE` transaction to record
+its `stream_publication_recorded` observation, the response, one assistant
+database record, and the published event. Failure rolls back these writes;
+the completed model observation remains durable and the publication attempt
+remains unknown. Ordinary `TurnRunner` admission therefore sees the same fence
+through the existing attempt/observation event log after reopen.
+
+This optional runner requires the SQLite `TurnStore`, not a duck-typed or memory
+store. Its specialized publication transaction uses `TurnStore._connection` and
+the existing SQLite schema directly. This is a scoped exception to the preference
+for public store methods: separate `record_observation` and `publish_turn` calls
+would expose an unsafe admission window. No schema change, provider I/O, or token
+callback other than the synchronous cancellation checkpoint belongs in this
+transaction. `TurnStore.publish_turn` overrides are not invoked by this runner.
+
+The assistant record contains the envelope, including the submitted user text
+and selected assistant messages. Later turns expand only its user/assistant text
+into history. Raw receipts, telemetry and source references do not become
+instructions.
+
+`DurableStreamingTurnResult` returns `turn_id`, `effect_id`, `stream_result`
+(the composition's `StreamingTurnResult`) and a detached `publication`. Source
+references retain the effect ID as `origin`, the turn ID as `turn`, and paths
+such as `events/3/response/output/0/content/0`. These paths resolve against
+the retained observation's `raw_evidence` array. Returned mutations cannot alter
+committed evidence.
+
+## Unknown outcomes and reconciliation
+
+A disconnect, missing terminal, malformed tail before completion, provider
+failure, cancellation, budget failure or process interruption does not settle
+the model attempt. Where possible, partial composition evidence is saved
+separately through a local `stream_evidence` attempt. Its `arguments` contain
+`model_effect_id` and `observation`; its own observation is just
+`type="stream_evidence_recorded"`. That local diagnostic receipt never settles
+the original request. A hard process exit may leave only the original durable
+proposal and unknown attempt.
+
+`runner.recover(session_id)` is read-only. It returns the store's recovery rows
+and conservatively reports every unreconciled, unpublished streamed proposal
+as `needs_reconciliation`, even if its model observation committed. `unknown`
+is `model_or_evidence` when a model or diagnostic attempt lacks an observation,
+or `publication` when only publication remains unresolved. The unobserved local
+publication attempt preserves `needs_reconciliation` in plain `store.recover`
+and blocks ordinary `TurnRunner` admission too. Changing runners cannot authorize
+a blind retry after a failed publication, observation acknowledgement loss, or
+crash after terminal observation.
+
+The supplied cancellation token is checked again after the publication writer
+lock is acquired, immediately before changing records. The same `checkpoint()`,
+`is_set()`, and predicate forms supported by `StreamingTurn` work here. A request
+observed at this boundary raises `DurableStreamingTurnError` with code
+`cancelled`. The completed provider observation stays intact; no assistant is
+published, and explicit reconciliation is required. Cancellation is cooperative:
+a request after this final checkpoint cannot undo an already committed outcome.
+
+`run` blocks before another proposal or network call if the session has unknown
+attempts or an unreconciled unpublished streamed turn. Recovery never resends,
+publishes a retained answer, executes tools, or settles effects automatically.
+After establishing the actual earlier outcome, explicitly record the facts:
+
+```python
+pending = runner.recover("chat")[0]
+# First inspect actual provider/publication state outside this API.
+runner.reconcile("chat", pending["turn_id"], {
+    "provider_lookup": {"status": "cancelled", "receipt": "manual-check-42"},
+    "decision": "Allow a deliberate new turn; preserve the earlier evidence.",
+})
+# Only an explicit later run sends another request.
+```
+
+`reconcile` requires a nonempty JSON evidence object. It explicitly records
+an unobserved `stream_reconciliation` marker before recording caller-owned
+observations for unknown attempts. Its final observation has schema
+`plaino.streaming.reconciliation/1`. Only that durable marker, with no unknown
+attempts remaining, discharges the unpublished-turn fence. The marker remains
+unobserved throughout intermediate writes, keeping ordinary runner admission
+blocked too. A failed intermediate write leaves the fence in place.
+Reconciliation does not publish the earlier turn, invent an assistant answer,
+verify remote quiescence, or automatically
+continue. The caller is responsible for the truth of the supplied facts.
+
+Ordinary stopped boundaries raise `DurableStreamingTurnError`. Its `code`
+identifies the failed stage; `turn_id`, `effect_id`, `stream_result` and
+`pending_observation` retain available local evidence. `evidence_write_failed`
+reports failure to save additional diagnostics. An observation/publication
+acknowledgement can be lost after its transaction committed: inspect durable
+records before attempting any manual write. An already published record is
+authoritative after reopen and is never published a second time. Process-control
+exceptions propagate unchanged; available diagnostics are saved first when
+possible. A hard kill or unavailable database cannot promise partial-event
+retention, but a committed attempt still fences subsequent submissions.
+
+## Limits and verification
+
+Pass `limits=StreamingTurnLimits(...)` to bound admitted raw events, serialized
+raw characters, derived output events, selected output characters, and per-event
+structure. Defaults come from the composition. `max_request_chars` defaults to
+1,000,000 and bounds requests and reconciliation observations.
+`max_stored_chars` defaults to 8,000,000 and bounds each proposal, detached stream
+observation and publication envelope before writing. JSON is compact with ASCII
+escaping; budgets count those characters, not wire bytes. Validation also limits
+each storage snapshot to depth 64 and 200,000 nodes. Small fixed attempt/log
+envelopes and TurnStore's duplicate event rows add storage overhead. History
+retention across turns is caller-owned; this is a per-turn admission bound, not
+a database size limit. Over-limit values fail visibly rather than truncating
+evidence or manufacturing completion. If evidence cannot fit, the stable model
+attempt stays unknown and the exception retains the composition result.
+
+The prerequisite is `plaino.streaming_turn` with `StreamingTurn`,
+`StreamingTurnLimits`, and `StreamingTurnResult`, including `cleanup_error`.
+There is no fallback composition if that module is absent. These interfaces are
+available in the integrated prerequisite `d1aabd1` used by this checkout.
+
+From the repository root, with prerequisites present and `src` on the import path:
+
+```text
+python -m pytest tests/test_streaming_store.py tests/test_store.py tests/test_streaming_turn.py tests/test_streaming.py tests/test_event_output.py tests/test_telemetry.py tests/test_session.py tests/test_responses.py tests/test_cli.py -q -o pythonpath=src
+```
+
+The focused suite uses real SQLite files, independent reopened reads, SQLite
+triggers to reject writes, loopback HTTP with the real client/parser/composition,
+and abrupt child-process exits before network I/O, after delivery, after terminal
+observation, and inside publication. It checks rollback at each publication write,
+late cancellation through all supported token forms, switching to ordinary chat
+after failed publication, and admission during incomplete reconciliation. It also
+checks concurrent session isolation, bounded evidence, source paths, explicit
+reconciliation, ordinary continuation after successful publication or explicit
+reconciliation, and absence of automatic replay, tool dispatch or publication.
+These are deterministic provider simulations, not live-provider conformance.

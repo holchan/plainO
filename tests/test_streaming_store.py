@@ -1,0 +1,823 @@
+"""Real SQLite and loopback HTTP evidence, with explicit local fault injection."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+
+import pytest
+
+from plaino.cancellation import CancellationToken
+from plaino.responses import ResponsesClient
+from plaino.session import TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from plaino.streaming_turn import StreamingTurnLimits
+
+
+def events(identity="resp-1", text="Compare café labels."):
+    response = {
+        "id": identity, "status": "completed", "model": "observed-model",
+        "output": [{"id": "msg-1", "type": "message", "role": "assistant",
+                    "status": "completed", "content": [{"type": "output_text", "text": text}]}],
+        "usage": {"input_tokens": 21, "output_tokens": 4,
+                  "input_tokens_details": {"cached_tokens": 2}},
+    }
+    return [
+        {"type": "response.created", "response": {"id": identity, "status": "in_progress"}},
+        {"type": "response.output_text.delta", "item_id": "msg-1", "output_index": 0,
+         "content_index": 0, "delta": "Preview is not the answer"},
+        {"type": "future.provider.metric", "value": {"preserve": [1, None, True]}},
+        {"type": "response.completed", "response": response},
+    ]
+
+
+def wire(values):
+    return b"".join(b"data: " + json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                    for event in values)
+
+
+@contextmanager
+def provider(body=None, *, respond=None):
+    requests, errors = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            try:
+                if respond is not None:
+                    respond(self, request)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except BaseException as error:
+                errors.append(error)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert not errors, errors
+
+
+def create_database(path, *sessions):
+    with TurnStore(path) as store:
+        for session in sessions or ("chat",):
+            store.create_session(session)
+
+
+def fail_write(path, condition):
+    with sqlite3.connect(path) as connection:
+        connection.execute(f"""CREATE TRIGGER reject_write BEFORE INSERT ON events
+            WHEN {condition} BEGIN SELECT RAISE(ABORT, 'injected disk write failure'); END""")
+
+
+def remove_write_failure(path):
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP TRIGGER reject_write")
+
+
+def runner(store, base, **kwargs):
+    return DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), store, **kwargs)
+
+
+def stream_diagnostics(turn):
+    return next(effect["tool_call"]["arguments"]["observation"] for effect in turn["effects"]
+                if effect["tool_call"].get("type") == "stream_evidence")
+
+
+def test_completed_loopback_turn_reopens_with_original_and_source_linked_evidence(tmp_path):
+    path = tmp_path / "turn.sqlite"
+    create_database(path)
+    original = events()
+    with provider(wire(original)) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base).run("chat", "Compare labels", model="requested-model")
+            assert len(requests) == 1
+            assert requests[0] == {"model": "requested-model", "stream": True,
+                                   "input": [{"role": "user", "content": "Compare labels"}]}
+            result.stream_result.raw_evidence[0]["response"]["id"] = "mutated"
+            result.publication["messages"].clear()
+    with TurnStore(path) as store:
+        recovered = runner(store, base).recover("chat")
+        assert len(recovered) == 1
+        turn = recovered[0]
+        assert turn["status"] == "published"
+        assert turn["request"]["request"] == requests[0]
+        assert [event["type"] for event in store.events("chat")] == [
+            "proposal", "attempt", "attempt", "observation", "observation", "published",
+        ]
+        effect = turn["effects"][0]
+        assert effect["effect_id"] == result.effect_id
+        assert effect["call_id"] == f"{result.turn_id}:model:0"
+        publication = turn["effects"][1]
+        assert publication["tool_call"] == {
+            "type": "stream_publication", "name": "stream.publish",
+            "call_id": f"{result.turn_id}:publication",
+            "arguments": {"model_effect_id": result.effect_id},
+        }
+        assert publication["result"] == {"type": "stream_publication_recorded"}
+        observation = effect["result"]
+        assert observation["raw_evidence"] == original
+        assert observation["telemetry"]["usage"] == {
+            "input_tokens": 21, "output_tokens": 4, "cached_tokens": 2,
+        }
+        source = observation["output_events"][-1]["event"]["reference"]
+        assert source == {"origin": result.effect_id, "turn": result.turn_id,
+                          "sequence": None, "source": "events/3/response/output/0/content/0"}
+        assert turn["response"]["responses"] == [original[-1]["response"]]
+        assert turn["response"]["requested_model"] == "requested-model"
+        records = store.messages("chat")
+        assert len(records) == 1 and records[0]["role"] == "assistant"
+        assert json.loads(records[0]["content"])["messages"] == [
+            {"role": "user", "content": "Compare labels"},
+            {"role": "assistant", "content": "Compare café labels."},
+        ]
+        observation["raw_evidence"].clear()
+        assert store.recover("chat")[0]["effects"][0]["result"]["raw_evidence"] == original
+
+
+def test_proposal_and_stable_attempt_are_durable_even_for_eager_client(tmp_path):
+    path = tmp_path / "eager.sqlite"
+    create_database(path)
+
+    class EagerClient:
+        def stream(self, payload):
+            with TurnStore(path) as reopened:
+                turn = reopened.recover("chat")[0]
+                assert turn["status"] == "needs_reconciliation"
+                assert turn["request"]["request"] == payload
+                assert turn["effects"][0]["tool_call"]["arguments"] == payload
+            return iter_stream(events())
+
+    with TurnStore(path) as store:
+        DurableStreamingTurnRunner(EagerClient(), store).run("chat", "Hi")
+
+
+def iter_stream(values):
+    yield from values
+
+
+@pytest.mark.parametrize("tail", [
+    b"", b"data: [DONE]\n\n", b"data: {", b"data: \xff\n\n",
+    wire([{"type": "error", "code": "provider-fault", "message": "original diagnostic"}]),
+    wire([{"type": "response.failed", "response": {"id": "resp-1", "status": "failed",
+                                                  "output": []}}]),
+    wire([{"type": "response.incomplete", "response": {"id": "resp-1", "status": "incomplete",
+                                                      "output": []}}]),
+])
+def test_partial_malformed_and_provider_failures_stay_unknown_and_fence_reopen(tmp_path, tail):
+    path = tmp_path / "unknown.sqlite"
+    create_database(path)
+    partial = events()[:3]
+    with provider(wire(partial) + tail) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", "Compare")
+            assert caught.value.code == "stream_unknown"
+            assert caught.value.stream_result.raw_evidence[:3] == tuple(partial)
+            assert not caught.value.evidence_write_failed
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            recovered = durable.recover("chat")[0]
+            assert recovered["status"] == "needs_reconciliation"
+            assert recovered["effects"][0]["status"] == "unknown"
+            diagnostics = stream_diagnostics(recovered)
+            assert diagnostics["raw_evidence"][:3] == partial
+            assert diagnostics["status"] != "completed"
+            if b"provider-fault" in tail:
+                assert diagnostics["raw_evidence"][-1]["code"] == "provider-fault"
+            assert store.messages("chat") == []
+            before = store.events("chat")
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Try with changed input", model="another-model")
+            assert store.events("chat") == before
+            assert len(requests) == 1
+
+
+def test_socket_disconnect_after_acceptance_is_not_replayed(tmp_path):
+    path = tmp_path / "disconnect.sqlite"
+    create_database(path)
+
+    def disconnect(handler, request):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(wire(events()[:2]) + b"data: {")
+        handler.wfile.flush()
+        handler.connection.shutdown(socket.SHUT_RDWR)
+        handler.close_connection = True
+
+    with provider(respond=disconnect) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Compare")
+        with TurnStore(path) as store:
+            assert runner(store, base).recover("chat")[0]["effects"][0]["status"] == "unknown"
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                runner(store, base).run("chat", "Compare")
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("stage", ["attempt", "observation", "published"])
+def test_real_sqlite_write_failures_retain_recovery_fence(tmp_path, stage):
+    path = tmp_path / "failed-write.sqlite"
+    create_database(path)
+    fail_write(path, f"NEW.kind = '{stage}'")
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", "Compare")
+            expected = "publication_write_failed" if stage == "published" else f"{stage}_write_failed"
+            assert caught.value.code == expected
+            if stage == "observation":
+                assert caught.value.evidence_write_failed
+                assert caught.value.pending_observation["raw_evidence"] == events()
+        remove_write_failure(path)
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            turn = durable.recover("chat")[0]
+            assert turn["status"] == "needs_reconciliation"
+            assert store.messages("chat") == []
+            if stage == "published":
+                assert turn["unknown"] == "publication"
+                assert turn["effects"][0]["result"]["raw_evidence"] == events()
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Do not retry")
+        assert len(requests) == (0 if stage == "attempt" else 1)
+
+
+@pytest.mark.parametrize("boundary", ["observation", "publication"])
+def test_lost_sqlite_acknowledgement_uses_durable_facts_without_republication(tmp_path, boundary):
+    path = tmp_path / "ack.sqlite"
+    create_database(path)
+
+    class LostAck(TurnStore):
+        def record_observation(self, turn_id, effect_id, result):
+            super().record_observation(turn_id, effect_id, result)
+            if boundary == "observation":
+                raise OSError("lost local acknowledgement")
+
+    class LostPublicationAck(DurableStreamingTurnRunner):
+        def _publish(self, *args):
+            super()._publish(*args)
+            raise OSError("lost local acknowledgement")
+
+    with provider(wire(events())) as (base, requests):
+        with LostAck(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                LostPublicationAck(ResponsesClient(base, timeout=3), store).run("chat", "Compare")
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            recovered = durable.recover("chat")[0]
+            if boundary == "observation":
+                assert recovered["status"] == "needs_reconciliation"
+                with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                    durable.run("chat", "Blocked")
+                assert store.messages("chat") == []
+            else:
+                # Publication itself is durable evidence despite lost local ack.
+                assert recovered["status"] == "published"
+                assert len(store.messages("chat")) == 1
+                assert len([e for e in store.events("chat") if e["type"] == "published"]) == 1
+            assert len(requests) == 1
+
+
+def test_only_explicit_durable_reconciliation_allows_a_later_deliberate_turn(tmp_path):
+    path = tmp_path / "reconcile.sqlite"
+    create_database(path, "chat", "other")
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            with pytest.raises(DurableStreamingTurnError):
+                durable.run("chat", "Compare old labels")
+            turn_id = durable.recover("chat")[0]["turn_id"]
+            with pytest.raises(ValueError, match="session"):
+                durable.reconcile("other", turn_id, {"receipt": "checked"})
+            with pytest.raises(ValueError, match="nonempty"):
+                durable.reconcile("chat", turn_id, {})
+            evidence = {"provider_lookup": {"status": "cancelled", "receipt": "manual-42"}}
+            durable.reconcile("chat", turn_id, evidence)
+            evidence.clear()
+            assert store.messages("chat") == []
+            assert len(requests) == 1
+    with provider(wire(events("resp-new"))) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            assert durable.recover("chat")[0]["status"] == "reconciled"
+            marker = store.recover("chat")[0]["effects"][-1]
+            assert marker["result"]["evidence"]["provider_lookup"]["receipt"] == "manual-42"
+            durable.run("chat", "Compare new labels")
+            assert requests[0]["input"] == [{"role": "user", "content": "Compare new labels"}]
+            assert len(store.messages("chat")) == 1
+
+
+def test_interrupted_reconciliation_cannot_discharge_unpublished_fence(tmp_path):
+    path = tmp_path / "reconcile-failure.sqlite"
+    create_database(path)
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Compare")
+            turn_id = store.recover("chat")[0]["turn_id"]
+        fail_write(path, "NEW.kind = 'observation' AND json_extract(NEW.payload_json, '$.schema') "
+                   "= 'plaino.streaming.reconciliation/1' AND "
+                   "EXISTS (SELECT 1 FROM effects WHERE effect_id = NEW.effect_id "
+                   "AND json_extract(tool_call_json, '$.type') = 'stream_reconciliation')")
+        with TurnStore(path) as store:
+            with pytest.raises(sqlite3.IntegrityError):
+                runner(store, base).reconcile("chat", turn_id, {"receipt": "checked"})
+        with TurnStore(path) as store:
+            assert runner(store, base).recover("chat")[0]["status"] == "needs_reconciliation"
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Still blocked")
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Still blocked")
+            assert blocked.value.code == "needs_reconciliation"
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("limit", [
+    {"max_events": 2}, {"max_raw_evidence_chars": 180},
+    {"max_output_events": 2}, {"max_output_chars": 5}, {"max_event_chars": 180},
+])
+def test_stream_bounds_reject_without_publishing_or_replaying(tmp_path, limit):
+    path = tmp_path / "bounded.sqlite"
+    create_database(path)
+    limits = StreamingTurnLimits(**limit)
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base, limits=limits).run("chat", "Compare")
+            partial = caught.value.stream_result
+            assert partial.status != "completed"
+            assert len(partial.raw_evidence) <= limits.max_events
+            assert len(partial.output_events) <= limits.max_output_events
+            stored = store.recover("chat")[0]
+            assert stored["effects"][0]["status"] == "unknown"
+            assert store.messages("chat") == []
+            assert len(requests) == 1
+
+
+def test_storage_budgets_fail_visibly_and_leave_model_unknown(tmp_path):
+    path = tmp_path / "storage-budget.sqlite"
+    create_database(path)
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(ValueError, match="budget"):
+                runner(store, base, max_request_chars=20).run("chat", "Compare")
+            assert store.events("chat") == []
+            assert requests == []
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base, max_stored_chars=1500).run("chat", "Compare")
+            assert caught.value.evidence_write_failed
+            assert store.recover("chat")[0]["effects"][0]["status"] == "unknown"
+            assert len(requests) == 1
+
+
+def test_tool_proposals_are_retained_without_dispatch_or_continuation(tmp_path):
+    path = tmp_path / "tools.sqlite"
+    create_database(path)
+    values = events()
+    values[-1]["response"]["output"].append({
+        "id": "fc-1", "type": "function_call", "call_id": "call-1", "name": "write_file",
+        "arguments": '{"path":"unrequested.txt"}', "status": "completed",
+    })
+    with provider(wire(values)) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base).run("chat", "Propose changes")
+            assert len(requests) == 1
+            assert result.publication["output"][-1]["call_id"] == "call-1"
+            assert result.publication["messages"][-1]["content"] == "Compare café labels."
+            assert [effect["tool_call"]["type"] for effect in store.recover("chat")[0]["effects"]] == [
+                "model_request", "stream_publication",
+            ]
+            assert not (tmp_path / "unrequested.txt").exists()
+
+
+def test_published_history_expands_text_without_receipts_or_instruction_promotion(tmp_path):
+    path = tmp_path / "history.sqlite"
+    create_database(path)
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            store.append_user_message("chat", "Prior user context")
+            runner(store, base).run("chat", "First request")
+        with TurnStore(path) as store:
+            runner(store, base).run("chat", "Next request")
+        assert requests[1]["input"] == [
+            {"role": "user", "content": "Prior user context"},
+            {"role": "user", "content": "First request"},
+            {"role": "assistant", "content": "Compare café labels."},
+            {"role": "user", "content": "Next request"},
+        ]
+
+
+def test_concurrent_sessions_use_separate_connections_without_context_or_fence_leaks(tmp_path):
+    path = tmp_path / "sessions.sqlite"
+    create_database(path, "left", "right")
+    barrier = threading.Barrier(2)
+
+    def respond(handler, request):
+        barrier.wait(timeout=5)
+        label = request["input"][-1]["content"]
+        body = wire(events("resp-" + label, "answer for " + label))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with provider(respond=respond) as (base, requests):
+        def run(session):
+            with TurnStore(path) as store:
+                return runner(store, base).run(session, session)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(run, ("left", "right")))
+        assert len(requests) == 2
+        assert {tuple(m["content"] for m in r["input"]) for r in requests} == {("left",), ("right",)}
+    with TurnStore(path) as store:
+        for session, result in zip(("left", "right"), results):
+            assert store.recover(session)[0]["turn_id"] == result.turn_id
+            receipt = json.loads(store.messages(session)[0]["content"])
+            assert receipt["messages"][-1]["content"] == "answer for " + session
+
+
+@pytest.mark.parametrize("point", [
+    "before_network", "after_delivery", "after_observation", "during_publication",
+])
+def test_abrupt_process_exit_reopens_without_automatic_request_or_publication(tmp_path, point):
+    path = tmp_path / "process.sqlite"
+    create_database(path)
+    script = r'''
+import os, sys
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+point = sys.argv[3]
+class CrashStore(TurnStore):
+    def record_attempt(self, turn_id, effect_id, call):
+        result = super().record_attempt(turn_id, effect_id, call)
+        if point == 'before_network':
+            os._exit(31)
+        return result
+    def record_observation(self, turn_id, effect_id, observation):
+        result = super().record_observation(turn_id, effect_id, observation)
+        if point == 'after_observation':
+            os._exit(31)
+        return result
+class CrashClient:
+    def stream(self, payload):
+        source = ResponsesClient(sys.argv[2], timeout=3).stream(payload)
+        try:
+            for event in source:
+                if point == 'after_delivery':
+                    os._exit(31)
+                yield event
+        finally:
+            source.close()
+with CrashStore(sys.argv[1]) as store:
+    if point == 'during_publication':
+        store._connection.create_function('exit_process', 0, lambda: os._exit(31))
+        store._connection.executescript("""
+            CREATE TRIGGER interrupt_publication BEFORE INSERT ON events
+            WHEN NEW.kind = 'published' BEGIN SELECT exit_process(); END;
+        """)
+    DurableStreamingTurnRunner(CrashClient(), store).run('chat', 'Compare')
+'''
+    with provider(wire(events())) as (base, requests):
+        child = subprocess.run([sys.executable, "-c", script, str(path), base, point],
+                               env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+                               capture_output=True, timeout=15)
+        assert child.returncode == 31, child.stderr.decode("utf-8", "replace")
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            turn = durable.recover("chat")[0]
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["response"] is None
+            if point in ("after_observation", "during_publication"):
+                assert turn["effects"][0]["result"]["raw_evidence"] == events()
+                assert turn["unknown"] == "publication"
+            else:
+                assert turn["effects"][0]["status"] == "unknown"
+            assert store.messages("chat") == []
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "No replay")
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "No ordinary replay")
+            assert blocked.value.code == "needs_reconciliation"
+            assert len(requests) == (0 if point == "before_network" else 1)
+
+
+def test_keyboard_interrupt_preserves_partial_diagnostics_and_propagates(tmp_path):
+    path = tmp_path / "interrupt.sqlite"
+    create_database(path)
+
+    class InterruptClient:
+        def stream(self, payload):
+            yield from events()[:2]
+            raise KeyboardInterrupt()
+
+    with TurnStore(path) as store:
+        with pytest.raises(KeyboardInterrupt):
+            DurableStreamingTurnRunner(InterruptClient(), store).run("chat", "Compare")
+    with TurnStore(path) as store:
+        turn = store.recover("chat")[0]
+        assert turn["status"] == "needs_reconciliation"
+        assert turn["effects"][0]["status"] == "unknown"
+        observation = stream_diagnostics(turn)
+        assert observation["raw_evidence"] == events()[:2]
+        assert observation["status"] == "cancelled"
+
+
+def test_cancellation_before_iteration_sends_nothing_and_preserves_unknown_attempt(tmp_path):
+    path = tmp_path / "cancel.sqlite"
+    create_database(path)
+    cancelled = threading.Event()
+    cancelled.set()
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", "Compare", cancellation=cancelled)
+            assert caught.value.stream_result.status == "cancelled"
+        with TurnStore(path) as store:
+            turn = runner(store, base).recover("chat")[0]
+            assert turn["effects"][0]["status"] == "unknown"
+            assert stream_diagnostics(turn)["raw_evidence"] == []
+            assert store.messages("chat") == []
+        assert requests == []
+
+
+def test_publication_failure_requires_reconciliation_before_deliberate_new_turn(tmp_path):
+    path = tmp_path / "publication-reconcile.sqlite"
+    create_database(path)
+    fail_write(path, "NEW.kind = 'published'")
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Earlier request")
+            turn_id = store.recover("chat")[0]["turn_id"]
+        remove_write_failure(path)
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            durable.reconcile("chat", turn_id, {"local_readback": "no publication",
+                                                 "decision": "abandon earlier answer"})
+            assert durable.recover("chat")[0]["status"] == "reconciled"
+            assert store.messages("chat") == []
+            assert len(requests) == 1
+        with TurnStore(path) as store:
+            runner(store, base).run("chat", "Deliberate new request")
+            assert len(requests) == 2
+            assert requests[-1]["input"] == [{"role": "user", "content": "Deliberate new request"}]
+            assert len(store.messages("chat")) == 1
+            assert store.recover("chat")[0]["response"] is None
+
+
+def test_failed_stream_publication_blocks_ordinary_runner_after_reopen(tmp_path):
+    path = tmp_path / "switch-runner.sqlite"
+    create_database(path)
+    fail_write(path, "NEW.kind = 'published'")
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Compare labels")
+        remove_write_failure(path)
+        with TurnStore(path) as store:
+            before = store.events("chat")
+            with pytest.raises(TurnError) as caught:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Compare labels")
+            assert caught.value.code == "needs_reconciliation"
+            assert store.events("chat") == before
+            assert store.messages("chat") == []
+            assert len(requests) == 1
+
+
+@pytest.mark.parametrize("statement", [
+    "CREATE TRIGGER reject_write BEFORE UPDATE OF result_json ON effects "
+    "WHEN json_extract(NEW.tool_call_json, '$.type') = 'stream_publication' "
+    "BEGIN SELECT RAISE(ABORT, 'injected publication receipt failure'); END",
+    "CREATE TRIGGER reject_write BEFORE UPDATE OF response_json ON turns "
+    "BEGIN SELECT RAISE(ABORT, 'injected turn write failure'); END",
+    "CREATE TRIGGER reject_write BEFORE INSERT ON messages "
+    "BEGIN SELECT RAISE(ABORT, 'injected assistant write failure'); END",
+    "CREATE TRIGGER reject_write BEFORE INSERT ON events WHEN NEW.kind = 'observation' "
+    "AND json_extract(NEW.payload_json, '$.type') = 'stream_publication_recorded' "
+    "BEGIN SELECT RAISE(ABORT, 'injected publication observation failure'); END",
+])
+def test_publication_transaction_rolls_back_every_record_and_keeps_generic_fence(tmp_path, statement):
+    path = tmp_path / "atomic-publication.sqlite"
+    create_database(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute(statement)
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as failed:
+                runner(store, base).run("chat", "Compare")
+            assert failed.value.code == "publication_write_failed"
+        with TurnStore(path) as store:
+            turn = store.recover("chat")[0]
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["response"] is None
+            assert turn["effects"][0]["result"]["raw_evidence"] == events()
+            assert turn["effects"][1]["status"] == "unknown"
+            assert store.messages("chat") == []
+            assert [event["type"] for event in store.events("chat")] == [
+                "proposal", "attempt", "attempt", "observation",
+            ]
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Compare")
+            assert blocked.value.code == "needs_reconciliation"
+        assert len(requests) == 1
+
+
+def test_reconciliation_fences_ordinary_runner_until_final_marker_commits(tmp_path):
+    path = tmp_path / "reconciliation-admission.sqlite"
+    create_database(path)
+    checked = []
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Compare")
+
+        class ReconciliationProbe(TurnStore):
+            def record_observation(self, turn_id, effect_id, observation):
+                result = super().record_observation(turn_id, effect_id, observation)
+                effect = next(e for e in self.recover("chat")[0]["effects"] if e["effect_id"] == effect_id)
+                if effect["tool_call"].get("type") != "stream_reconciliation":
+                    with TurnStore(path) as reopened:
+                        before = reopened.events("chat")
+                        with pytest.raises(TurnError) as blocked:
+                            TurnRunner(ResponsesClient(base, timeout=3), store=reopened).run("chat", "Compare")
+                        assert blocked.value.code == "needs_reconciliation"
+                        assert reopened.events("chat") == before
+                        checked.append(effect_id)
+                return result
+
+        with ReconciliationProbe(path) as store:
+            turn_id = store.recover("chat")[0]["turn_id"]
+            runner(store, base).reconcile("chat", turn_id, {"decision": "abandon interrupted turn"})
+        with TurnStore(path) as store:
+            assert runner(store, base).recover("chat")[0]["status"] == "reconciled"
+            assert store.messages("chat") == []
+        assert len(checked) == 2
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("publication_failed", [False, True])
+def test_ordinary_runner_can_continue_after_stream_publication_or_explicit_reconciliation(tmp_path, publication_failed):
+    path = tmp_path / "ordinary-continuation.sqlite"
+    create_database(path)
+    if publication_failed:
+        fail_write(path, "NEW.kind = 'published'")
+
+    def respond(handler, request):
+        streaming = request.get("stream")
+        body = wire(events()) if streaming else json.dumps(events("resp-ordinary", "New answer")[-1]["response"]).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with provider(respond=respond) as (base, requests):
+        with TurnStore(path) as store:
+            if publication_failed:
+                with pytest.raises(DurableStreamingTurnError):
+                    runner(store, base).run("chat", "Compare labels")
+            else:
+                runner(store, base).run("chat", "Compare labels")
+        if publication_failed:
+            remove_write_failure(path)
+            with TurnStore(path) as store:
+                turn_id = store.recover("chat")[0]["turn_id"]
+                runner(store, base).reconcile("chat", turn_id, {"local_readback": "unpublished", "decision": "abandon"})
+                assert store.messages("chat") == []
+                assert len(requests) == 1
+        with TurnStore(path) as store:
+            result = TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Deliberate next question")
+            assert result.messages[-1]["content"] == "New answer"
+            assert len(store.messages("chat")) == (1 if publication_failed else 2)
+            expected = [] if publication_failed else [
+                {"role": "user", "content": "Compare labels"},
+                {"role": "assistant", "content": "Compare café labels."},
+            ]
+            assert requests[-1]["input"] == [*expected, {"role": "user", "content": "Deliberate next question"}]
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize("token_kind", ["event", "checkpoint", "predicate"])
+def test_cancellation_after_terminal_observation_keeps_completed_evidence_unpublished(tmp_path, token_kind):
+    path = tmp_path / "late-cancel.sqlite"
+    create_database(path)
+    flag = threading.Event()
+    cancellation = CancellationToken() if token_kind == "checkpoint" else (
+        flag.is_set if token_kind == "predicate" else flag)
+    request_cancel = cancellation.request if token_kind == "checkpoint" else flag.set
+
+    class CancelAfterObservation(TurnStore):
+        def record_observation(self, turn_id, effect_id, result):
+            recorded = super().record_observation(turn_id, effect_id, result)
+            if result.get("schema") == "plaino.streaming.observation/1":
+                request_cancel()
+            return recorded
+
+    with provider(wire(events())) as (base, requests):
+        with CancelAfterObservation(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base).run("chat", "Compare labels", cancellation=cancellation)
+            assert caught.value.code == "cancelled"
+            assert caught.value.stream_result.status == "completed"
+        with TurnStore(path) as store:
+            turn = runner(store, base).recover("chat")[0]
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["effects"][0]["result"]["raw_evidence"] == events()
+            assert store.messages("chat") == []
+            assert not any(event["type"] == "published" for event in store.events("chat"))
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("chat", "Compare labels")
+            assert blocked.value.code == "needs_reconciliation"
+        assert len(requests) == 1
+
+
+def test_unknown_session_does_not_fence_or_supply_context_to_another_session(tmp_path):
+    path = tmp_path / "isolated-fence.sqlite"
+    create_database(path, "blocked", "healthy")
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("blocked", "Private failed request")
+        assert len(requests) == 1
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            durable.run("healthy", "Independent request")
+            assert requests[0]["input"] == [{"role": "user", "content": "Independent request"}]
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("blocked", "Still blocked")
+            assert len(requests) == 1
+            assert store.messages("blocked") == []
+
+
+@pytest.mark.parametrize("evidence", [
+    {1: "coerced key"}, {"receipt": float("nan")}, {"receipt": object()},
+])
+def test_invalid_reconciliation_evidence_cannot_change_durable_facts(tmp_path, evidence):
+    path = tmp_path / "invalid-evidence.sqlite"
+    create_database(path)
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            with pytest.raises(DurableStreamingTurnError):
+                durable.run("chat", "Compare")
+            before = store.events("chat")
+            turn_id = store.recover("chat")[0]["turn_id"]
+            with pytest.raises(ValueError):
+                durable.reconcile("chat", turn_id, evidence)
+            assert store.events("chat") == before
+            assert durable.recover("chat")[0]["status"] == "needs_reconciliation"
+            assert len(requests) == 1
+
+
+def test_an_ordinary_durable_observation_does_not_replace_explicit_reconciliation(tmp_path):
+    path = tmp_path / "observation-is-not-reconciliation.sqlite"
+    create_database(path)
+    with provider(wire(events()[:2])) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError):
+                runner(store, base).run("chat", "Compare")
+            turn = store.recover("chat")[0]
+            store.record_observation(turn["turn_id"], turn["effects"][0]["effect_id"],
+                                     {"type": "local_error", "status": "disconnected"})
+        with TurnStore(path) as store:
+            assert store.recover("chat")[0]["status"] == "needs_reconciliation"
+            durable = runner(store, base)
+            assert durable.recover("chat")[0]["status"] == "needs_reconciliation"
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Not a deliberate reconciled turn")
+            assert store.messages("chat") == []
+            assert len(requests) == 1
