@@ -1,0 +1,592 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import textwrap
+from threading import Barrier
+import traceback
+
+import pytest
+
+from plaino.context import Passage, Record, Source, assemble
+from plaino.context_cache import ContextCache, ContextKey
+from plaino.context_selection import MissingSourceError, StaleSourceError
+from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
+
+
+def record(text="Original observation", *, scope="archive", key="note", revision="1", role="assistant"):
+    return Record(Source(scope, key, revision, role), text)
+
+
+def child(code, directory, *args):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", textwrap.dedent(code), *map(str, args)],
+        cwd=directory, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+@pytest.fixture(params=["UTF-8", "UTF-16le", "UTF-16be"])
+def encoded_database(tmp_path, request):
+    path = tmp_path / "encoded.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute(f"PRAGMA encoding = '{request.param}'")
+        # Persist the selected encoding before the archive initializes its tables.
+        db.execute("CREATE TABLE other_owner (text TEXT)")
+        db.execute("INSERT INTO other_owner VALUES (?)", ("retained \u4e2d",))
+        assert db.execute("PRAGMA encoding").fetchone() == (request.param,)
+    return path
+
+
+def test_database_encoding_preserves_original_ranges_and_revision_pins(encoded_database, tmp_path):
+    path = encoded_database
+    source = Source("\u4e2d", "notes\x00\U0001f642", "v1-\u00e9", "assistant-\u4e2d")
+    newer = replace(source, revision="v2-e\u0301", role="user-\U0001f642")
+    original = Record(source, "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end")
+    store = EvidenceStore(path, allowed_scopes=["\u4e2d"])
+    assert store.archive([original, Record(newer, "Later original")]) == 2
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM plaino_evidence_records ORDER BY revision").fetchall() == [
+            ("\u4e2d", "notes\x00\U0001f642", "v1-\u00e9", "assistant-\u4e2d",
+             "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end"),
+            ("\u4e2d", "notes\x00\U0001f642", "v2-e\u0301", "user-\U0001f642", "Later original"),
+        ]
+        assert db.execute("SELECT text FROM other_owner").fetchall() == [("retained \u4e2d",)]
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    output = child(r'''
+        from dataclasses import asdict
+        import json, sys
+        from plaino.context import Source
+        from plaino.evidence_store import EvidenceStore
+        reader = EvidenceStore(sys.argv[1], allowed_scopes=["\u4e2d"])
+        source = Source("\u4e2d", "notes\x00\U0001f642", "v1-\u00e9", "assistant-\u4e2d")
+        print(json.dumps([
+            asdict(reader.get(source)),
+            asdict(reader.select(source, start=15, end=20)),
+            reader.select(source, start=0, end=0).text,
+            [asdict(pin) for pin in reader.revisions(source.scope, source.key)],
+        ]))
+    ''', tmp_path, path)
+    assert json.loads(output) == [
+        {"source": {"scope": "\u4e2d", "key": "notes\x00\U0001f642", "revision": "v1-\u00e9",
+                    "role": "assistant-\u4e2d"}, "text": "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end"},
+        {"source": {"scope": "\u4e2d", "key": "notes\x00\U0001f642", "revision": "v1-\u00e9",
+                    "role": "assistant-\u4e2d"}, "start": 15, "end": 20, "text": "\x00\r\n\u4e2d|"},
+        "",
+        [{"scope": "\u4e2d", "key": "notes\x00\U0001f642", "revision": "v1-\u00e9", "role": "assistant-\u4e2d"},
+         {"scope": "\u4e2d", "key": "notes\x00\U0001f642", "revision": "v2-e\u0301", "role": "user-\U0001f642"}],
+    ]
+
+
+def test_database_encoding_preserves_duplicate_and_conflict_checks(encoded_database):
+    path = encoded_database
+    original = record("caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d")
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    assert store.archive([original]) == 1
+    reopened = EvidenceStore(path, allowed_scopes=["archive"])
+    assert reopened.archive([original]) == 0
+    for changed in (replace(original, text="different"),
+                    replace(original, source=replace(original.source, role="user"))):
+        with pytest.raises(SourceConflictError):
+            reopened.archive([record(key="pending"), changed])
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT * FROM plaino_evidence_records").fetchall() == [
+                ("archive", "note", "1", "assistant", "caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d"),
+            ]
+
+
+@pytest.mark.parametrize("scalar", ["\ufffe", "\uffff"])
+@pytest.mark.parametrize("field", ["text", "scope", "key", "revision", "role"])
+def test_noncharacter_encoding_policy_is_atomic_and_repeatable(encoded_database, scalar, field):
+    path = encoded_database
+    label = "private-fixture-" + scalar
+    value = (record(label) if field == "text"
+             else replace(record(), source=replace(record().source, **{field: label})))
+    store = EvidenceStore(path, allowed_scopes=["archive", value.source.scope])
+    assert store.archive([record(key="retained")]) == 1
+    with sqlite3.connect(path) as db:
+        encoding = db.execute("PRAGMA encoding").fetchone()[0]
+        before = db.execute("SELECT * FROM plaino_evidence_records").fetchall()
+
+    if encoding == "UTF-8":
+        assert store.archive([record(key="pending"), value]) == 2
+        reopened = EvidenceStore(path, allowed_scopes=[value.source.scope])
+        assert reopened.archive([value]) == 0
+        assert reopened.get(value.source) == value
+        assert reopened.select(value.source, start=0, end=len(value.text)).text == value.text
+        assert reopened.revisions(value.source.scope, value.source.key) == (value.source,)
+        source = value.source
+        expected = before + [
+            ("archive", "pending", "1", "assistant", "Original observation"),
+            (source.scope, source.key, source.revision, source.role, value.text),
+        ]
+    else:
+        with pytest.raises(ValueError, match=r"U\+FFFE.*U\+FFFF.*UTF-16") as caught:
+            store.archive([record(key="pending"), value])
+        assert "private-fixture" not in "".join(traceback.format_exception(caught.value))
+        reopened = EvidenceStore(path, allowed_scopes=[value.source.scope])
+        with pytest.raises(ValueError, match="UTF-16"):
+            reopened.archive([value])
+        expected = before
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM plaino_evidence_records ORDER BY rowid").fetchall() == expected
+        assert db.execute("SELECT text FROM other_owner").fetchall() == [("retained \u4e2d",)]
+        assert db.execute("PRAGMA encoding").fetchone() == (encoding,)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("scalar", ["\ufffe", "\uffff"])
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+def test_noncharacter_pins_never_alias_replacement_characters(encoded_database, scalar, field):
+    path = encoded_database
+    source = replace(record().source, **{field: "label-" + scalar})
+    replacement = replace(source, **{field: "label-\ufffd"})
+    replacement_reader = EvidenceStore(path, allowed_scopes=[replacement.scope])
+    assert replacement_reader.archive([Record(replacement, "Separate original")]) == 1
+    reader = EvidenceStore(path, allowed_scopes=[source.scope])
+    with sqlite3.connect(path) as db:
+        encoding = db.execute("PRAGMA encoding").fetchone()[0]
+
+    if encoding == "UTF-8" and field == "role":
+        # Role is pinned provenance, not a distinct primary-key identity.
+        with pytest.raises(SourceConflictError):
+            reader.archive([Record(source, "Pinned original")])
+        with pytest.raises(SourceConflictError):
+            reader.get(source)
+    elif encoding == "UTF-8":
+        assert reader.archive([Record(source, "Pinned original")]) == 1
+        assert reader.archive([Record(source, "Pinned original")]) == 0
+        assert reader.get(source) == Record(source, "Pinned original")
+    else:
+        with pytest.raises(ValueError, match="UTF-16"):
+            reader.archive([Record(source, "Pinned original")])
+        with pytest.raises(ValueError, match="UTF-16"):
+            reader.get(source)
+        with pytest.raises(ValueError, match="UTF-16"):
+            reader.select(source, start=0, end=1)
+        if field in ("scope", "key"):
+            with pytest.raises(ValueError, match="UTF-16"):
+                reader.revisions(source.scope, source.key)
+    assert replacement_reader.get(replacement) == Record(replacement, "Separate original")
+    if field == "scope":
+        assert replacement_reader.revisions(replacement.scope, replacement.key) == (replacement,)
+        with pytest.raises(ScopeDeniedError):
+            replacement_reader.get(source)
+        with pytest.raises(ScopeDeniedError):
+            reader.get(replacement)
+
+
+@pytest.mark.parametrize("scalar", ["\ufffe", "\uffff"])
+def test_utf8_noncharacters_survive_process_exit_with_exact_ranges(tmp_path, scalar):
+    path = tmp_path / "noncharacters.sqlite"
+    source = Source("scope-" + scalar, "key-" + scalar, "rev-" + scalar, "role-" + scalar)
+    original = Record(source, "A" + scalar + "\U0001f642B")
+    assert EvidenceStore(path, allowed_scopes=[source.scope]).archive([original]) == 1
+    output = child('''
+        from dataclasses import asdict
+        import json, sys
+        from plaino.context import Record, Source
+        from plaino.evidence_store import EvidenceStore
+        value = json.loads(sys.argv[2])
+        source = Source(**value["source"])
+        reader = EvidenceStore(sys.argv[1], allowed_scopes=[source.scope])
+        print(json.dumps([
+            asdict(reader.get(source)),
+            asdict(reader.select(source, start=1, end=3)),
+            [asdict(pin) for pin in reader.revisions(source.scope, source.key)],
+            reader.archive([Record(source, value["text"])]),
+        ]))
+    ''', tmp_path, path, json.dumps(asdict(original)))
+    assert json.loads(output) == [
+        asdict(original),
+        {"source": asdict(source), "start": 1, "end": 3, "text": scalar + "\U0001f642"},
+        [asdict(source)],
+        0,
+    ]
+
+
+def test_originals_survive_writer_exit_and_fresh_reader_process(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    child(r'''
+        from plaino.context import Record, Source
+        from plaino.evidence_store import EvidenceStore
+        import sys
+        store = EvidenceStore(sys.argv[1], allowed_scopes=["session-A"])
+        assert store.archive([
+            Record(Source("session-A", "notes", "rev-1", "assistant"),
+                   "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end"),
+            Record(Source("session-A", "notes", "rev-2", "user"), "Corrected observation"),
+        ]) == 2
+    ''', tmp_path, path)
+
+    store = EvidenceStore(path, allowed_scopes=["session-A"])
+    original = Source("session-A", "notes", "rev-1", "assistant")
+    assert store.get(original) == Record(original, "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end")
+    assert store.select(original, start=6, end=20) == Passage(
+        original, 6, 20, "caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|",
+    )
+    output = child('''
+        from dataclasses import asdict
+        import json, sys
+        from plaino.context import Source
+        from plaino.evidence_store import EvidenceStore
+        store = EvidenceStore(sys.argv[1], allowed_scopes=["session-A"])
+        print(json.dumps([
+            asdict(store.get(Source("session-A", "notes", "rev-2", "user"))),
+            asdict(store.select(Source("session-A", "notes", "rev-1", "assistant"), start=15, end=20)),
+        ]))
+    ''', tmp_path, path)
+    assert json.loads(output) == [
+        {"source": {"scope": "session-A", "key": "notes", "revision": "rev-2", "role": "user"},
+         "text": "Corrected observation"},
+        {"source": {"scope": "session-A", "key": "notes", "revision": "rev-1", "role": "assistant"},
+         "start": 15, "end": 20, "text": "\x00\r\n\u4e2d|"},
+    ]
+
+
+@pytest.mark.parametrize("text", ["", "\r\n\x00", "\u00e9e\u0301\U0001f642\u4e2d", "  unchanged\n\n"])
+def test_every_character_range_round_trips_without_normalization(tmp_path, text):
+    source = Source("\u4e2d", " key\x00\U0001f642 ", "rev-\u00e9", "tool")
+    EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["\u4e2d"]).archive([Record(source, text)])
+    store = EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["\u4e2d"])
+    assert store.get(source) == Record(source, text)
+    for start in range(len(text) + 1):
+        for end in range(start, len(text) + 1):
+            passage = store.select(source, start=start, end=end)
+            assert asdict(passage) == {
+                "source": {"scope": "\u4e2d", "key": " key\x00\U0001f642 ",
+                           "revision": "rev-\u00e9", "role": "tool"},
+                "start": start, "end": end, "text": text[start:end],
+            }
+
+
+def test_revision_listing_and_lookup_distinguish_missing_stale_and_conflict(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["archive", "other"])
+    values = [record("second", revision="2", role="user"), record("first", revision="10")]
+    assert store.archive(values) == 2
+    assert store.revisions("archive", "note") == (values[1].source, values[0].source)
+    assert store.revisions("other", "note") == ()
+    assert store.revisions("archive", "missing") == ()
+    assert store.get(values[1].source).text == "first"
+    with pytest.raises(MissingSourceError):
+        store.get(replace(values[0].source, key="missing"))
+    with pytest.raises(MissingSourceError):
+        store.get(replace(values[0].source, scope="other"))
+    with pytest.raises(StaleSourceError):
+        store.get(replace(values[0].source, revision="3"))
+    with pytest.raises(SourceConflictError):
+        store.get(replace(values[0].source, role="system"))
+
+
+@pytest.mark.parametrize("operation", ["get", "select", "revisions", "archive"])
+@pytest.mark.parametrize("exists", [True, False])
+def test_scope_denial_precedes_lookup_and_rejects_entire_batch(tmp_path, operation, exists):
+    path = tmp_path / "evidence.sqlite"
+    private = record(scope="private")
+    writer = EvidenceStore(path, allowed_scopes=["private"])
+    if exists:
+        writer.archive([private])
+    scopes = ["public"]
+    reader = EvidenceStore(path, allowed_scopes=scopes)
+    scopes.append("private")  # Mutating caller policy cannot broaden this instance.
+    assert reader.allowed_scopes == frozenset(["public"])
+    with pytest.raises(ScopeDeniedError, match="source scope is not allowed"):
+        if operation == "get":
+            reader.get(private.source)
+        elif operation == "select":
+            reader.select(private.source, start=0, end=1)
+        elif operation == "revisions":
+            reader.revisions("private", "note")
+        else:
+            reader.archive([record(scope="public"), private])
+    assert reader.revisions("public", "note") == ()
+    assert writer.revisions("private", "note") == ((private.source,) if exists else ())
+
+
+def test_scopes_keep_identical_source_keys_independent_and_deny_by_default(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["a", "b"])
+    assert store.archive([record("A", scope="a"), record("B", scope="b")]) == 2
+    assert store.get(Source("a", "note", "1", "assistant")).text == "A"
+    assert store.get(Source("b", "note", "1", "assistant")).text == "B"
+    with pytest.raises(ScopeDeniedError):
+        EvidenceStore(path, allowed_scopes=[]).get(Source("a", "note", "1", "assistant"))
+
+
+@pytest.mark.parametrize("change", ["text", "role"])
+@pytest.mark.parametrize("preexisting", [True, False])
+def test_conflicting_identity_rolls_back_every_new_record(tmp_path, change, preexisting):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record()
+    if preexisting:
+        store.archive([original])
+    changed = (replace(original, text="Rewritten summary") if change == "text"
+               else replace(original, source=replace(original.source, role="system")))
+    batch = [record(key="new"), original, changed]
+    with pytest.raises(SourceConflictError):
+        store.archive(batch)
+    reopened = EvidenceStore(path, allowed_scopes=["archive"])
+    assert reopened.revisions("archive", "new") == ()
+    assert reopened.revisions("archive", "note") == ((original.source,) if preexisting else ())
+    if preexisting:
+        assert reopened.get(original.source) == original
+
+
+@pytest.mark.parametrize("change", ["text", "role"])
+def test_conflict_with_stored_record_rolls_back_earlier_insert(tmp_path, change):
+    path = tmp_path / "evidence.sqlite"
+    original = record()
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([original])
+    changed = (replace(original, text="different") if change == "text"
+               else replace(original, source=replace(original.source, role="user")))
+    with pytest.raises(SourceConflictError):
+        store.archive([record(key="new"), changed])
+    assert EvidenceStore(path, allowed_scopes=["archive"]).revisions("archive", "new") == ()
+    assert store.get(original.source) == original
+
+
+def test_exact_duplicate_archive_is_idempotent_across_reopen(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    original = record()
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    assert store.archive([original, original]) == 1
+    reopened = EvidenceStore(path, allowed_scopes=["archive"])
+    assert reopened.archive([original, record(key="new"), original]) == 1
+    assert reopened.archive([original]) == 0
+    assert reopened.archive([]) == 0
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT source_key, original_text FROM plaino_evidence_records ORDER BY source_key").fetchall() == [
+            ("new", "Original observation"), ("note", "Original observation"),
+        ]
+
+
+def test_sqlite_failure_rolls_back_partial_batch_and_allows_later_write(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([record(key="retained")])
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TRIGGER fail_insert BEFORE INSERT ON plaino_evidence_records
+            WHEN NEW.source_key = 'blocked' BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
+        store.archive([record(key="new"), record(key="blocked")])
+    reopened = EvidenceStore(path, allowed_scopes=["archive"])
+    assert reopened.revisions("archive", "new") == ()
+    assert reopened.revisions("archive", "blocked") == ()
+    assert reopened.get(record(key="retained").source).text == "Original observation"
+    assert reopened.archive([record(key="after-failure")]) == 1
+
+
+def test_caller_iterator_executes_without_writer_lock_and_failure_writes_nothing(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    other = EvidenceStore(path, allowed_scopes=["archive"])
+
+    def records():
+        yield record(key="pending")
+        assert other.archive([record(key="independent")]) == 1
+        raise RuntimeError("caller stopped")
+
+    with pytest.raises(RuntimeError, match="caller stopped"):
+        store.archive(records())
+    assert store.revisions("archive", "pending") == ()
+    assert store.get(record(key="independent").source).text == "Original observation"
+
+
+@pytest.mark.parametrize("same_text", [True, False])
+def test_concurrent_writers_serialize_duplicates_and_conflicts(tmp_path, same_text):
+    path = tmp_path / "evidence.sqlite"
+    stores = [EvidenceStore(path, allowed_scopes=["archive"]) for _ in range(2)]
+    barrier = Barrier(2)
+
+    def write(index):
+        value = record("same" if same_text else f"writer-{index}")
+        barrier.wait(timeout=10)
+        try:
+            return stores[index].archive([value]), value
+        except SourceConflictError:
+            return "conflict", value
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, range(2)))
+    if same_text:
+        assert sorted(result[0] for result in results) == [0, 1]
+        expected = "same"
+    else:
+        assert sum(result[0] == "conflict" for result in results) == 1
+        expected = next(value.text for result, value in results if result == 1)
+    assert EvidenceStore(path, allowed_scopes=["archive"]).get(record().source).text == expected
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM plaino_evidence_records").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("start,end", [(-1, 1), (0, 100), (2, 1), (True, 1), (0, 1.0)])
+def test_ranges_are_not_clamped_or_coerced(tmp_path, start, end):
+    store = EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["archive"])
+    store.archive([record("abc")])
+    with pytest.raises(ValueError):
+        store.select(record().source, start=start, end=end)
+    assert store.get(record().source).text == "abc"
+
+
+@pytest.mark.parametrize("field", ["text", "scope", "key", "revision", "role"])
+def test_invalid_unicode_batch_is_atomic_and_diagnostics_do_not_show_payload(tmp_path, field):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    invalid = "private-fixture\ud800"
+    value = (record(invalid) if field == "text"
+             else replace(record(), source=replace(record().source, **{field: invalid})))
+    with pytest.raises(ValueError, match="Unicode scalar") as caught:
+        store.archive([record(key="pending"), value])
+    assert "private-fixture" not in "".join(traceback.format_exception(caught.value))
+    assert store.revisions("archive", "pending") == ()
+
+
+@pytest.mark.parametrize("scopes", ["archive", b"archive", [""], ["\ud800"]])
+def test_invalid_allowlist_does_not_create_database(tmp_path, scopes):
+    path = tmp_path / "never-created.sqlite"
+    with pytest.raises((ValueError, TypeError)):
+        EvidenceStore(path, allowed_scopes=scopes)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("path", ["", " ", ":memory:"])
+def test_persistent_path_is_required(path):
+    with pytest.raises(ValueError):
+        EvidenceStore(path, allowed_scopes=[])
+
+
+def test_relative_database_path_is_pinned_and_source_keys_are_not_opened(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    store = EvidenceStore("evidence.sqlite", allowed_scopes=["archive"])
+    external = first / "notes.txt"
+    external.write_text("source before edit", encoding="utf-8")
+    value = record(external.read_text(encoding="utf-8"), key=str(external))
+    store.archive([value])
+    external.write_text("source changed", encoding="utf-8")
+    external.unlink()
+    monkeypatch.chdir(second)
+    assert store.get(value.source) == value
+    assert not (second / "evidence.sqlite").exists()
+
+
+def test_future_schema_is_rejected_without_creating_records_or_changing_other_state(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE plaino_evidence_meta (singleton INTEGER, schema_version INTEGER)")
+        db.execute("INSERT INTO plaino_evidence_meta VALUES (1, 2)")
+        before = tuple(db.iterdump())
+    with pytest.raises(ValueError, match="unsupported evidence schema version"):
+        EvidenceStore(path, allowed_scopes=[])
+    with sqlite3.connect(path) as db:
+        assert tuple(db.iterdump()) == before
+
+
+@pytest.mark.parametrize("expression", ["X'FF'", "CAST(X'EDA080' AS TEXT)", "42", "NULL"])
+def test_invalid_stored_text_is_visible_without_leaking_payload(tmp_path, expression):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([record()])
+    # Use a real malformed SQLite cell, retaining NULL via a table without NOT NULL.
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE plaino_evidence_records RENAME TO previous_records")
+        db.execute("CREATE TABLE plaino_evidence_records (scope, source_key, revision, role, original_text)")
+        db.execute("INSERT INTO plaino_evidence_records SELECT * FROM previous_records")
+        db.execute(f"UPDATE plaino_evidence_records SET original_text = {expression}")
+    with pytest.raises(ValueError, match="invalid stored evidence record") as caught:
+        store.get(record().source)
+    assert "Original observation" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_archive_coexists_with_other_sqlite_owners_without_changing_their_rows(tmp_path):
+    from plaino.authority import propose
+    from plaino.context import select
+    from plaino.governing_state import GoverningStore
+    from plaino.grant_store import GrantStore
+    from plaino.store import TurnStore
+
+    path = tmp_path / "shared.sqlite"
+    governing = GoverningStore(path)
+    suggestion = record("Keep drafts private.", scope="chat")
+    approval = record("Adopt this instruction.", scope="chat", key="approval", role="user")
+    quote = select(suggestion, start=0, end=len(suggestion.text))
+    proposal = propose(governing.load("chat"), "storage", quote)
+    governing.record_proposal("proposal-1", proposal, original_record=suggestion)
+    accepted = governing.adopt("chat", "proposal-1", expected_revision=0,
+                               decision=select(approval, start=0, end=len(approval.text)),
+                               current_record=suggestion)
+    GrantStore(path)
+    with TurnStore(path) as turns:
+        turns.create_session("chat")
+        turns.append_user_message("chat", "What is retained?")
+    with sqlite3.connect(path) as db:
+        names = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        before = {name: db.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
+        db.execute("PRAGMA user_version = 73")
+
+    store = EvidenceStore(path, allowed_scopes=["chat"])
+    assert store.archive([suggestion]) == 1
+    assert store.get(suggestion.source) == suggestion
+    with sqlite3.connect(path) as db:
+        assert {name: db.execute(f'SELECT * FROM "{name}"').fetchall() for name in names} == before
+        assert db.execute("PRAGMA user_version").fetchone() == (73,)
+        new_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")} - set(names)
+        assert new_tables == {"plaino_evidence_meta", "plaino_evidence_records"}
+    assert GoverningStore(path).load("chat") == accepted
+    with TurnStore(path) as turns:
+        assert [message["content"] for message in turns.messages("chat")] == ["What is retained?"]
+
+
+def test_evidence_rebuilds_context_after_cache_loss_and_remains_original(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    original = record("idea|Publish drafts?|tail")
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([original])
+    quote = store.select(original.source, start=5, end=20)
+    context = assemble("new-chat", selected=[quote], max_items=1, max_bytes=15)
+    cache = ContextCache(max_entries=1, max_bytes=1000)
+    key = ContextKey.from_passages("new-chat", instruction_revision="current-2", selected=[quote])
+    assert cache.put(key, context)
+    cache.clear()
+    assert cache.get(key) is None
+    reopened = EvidenceStore(path, allowed_scopes=["archive"])
+    rebuilt = assemble("new-chat", selected=[reopened.select(original.source, start=5, end=20)],
+                       max_items=1, max_bytes=15)
+    assert rebuilt == context
+    assert [(item.kind, item.passage.source.role, item.passage.text) for item in rebuilt] == [
+        ("evidence", "assistant", "Publish drafts?"),
+    ]
+    assert reopened.get(original.source).text == "idea|Publish drafts?|tail"
+
+
+def test_import_has_no_database_access_or_discovery(tmp_path):
+    output = child('''
+        import contextlib, os, pathlib, sqlite3, sys
+        import plaino.context_selection
+        import importlib.util
+        # Warm the import finder before auditing module execution and file opens.
+        importlib.util.find_spec("plaino.evidence_store")
+        def audit(event, args):
+            if event.startswith("sqlite3.connect") or event in ("os.listdir", "os.scandir"):
+                raise AssertionError("import accessed or discovered storage")
+            if event == "open" and not str(args[0]).endswith((".py", ".pyc")):
+                raise AssertionError("import opened a data file")
+        sys.addaudithook(audit)
+        import plaino.evidence_store
+        print("imported without storage access")
+    ''', tmp_path)
+    assert output.strip() == "imported without storage access"
+    assert list(tmp_path.iterdir()) == []

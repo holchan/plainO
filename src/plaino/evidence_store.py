@@ -1,0 +1,234 @@
+"""Explicit SQLite archival and revision-pinned retrieval of original text."""
+
+from collections.abc import Iterable
+from contextlib import closing, contextmanager
+from os import PathLike, fspath
+from pathlib import Path
+import sqlite3
+
+from .context import Passage, Record, Source, select
+from .context_selection import MissingSourceError, StaleSourceError
+
+
+class SourceConflictError(ValueError):
+    """A pinned identity has a different origin role or original text."""
+
+
+class ScopeDeniedError(PermissionError):
+    """The source scope is absent from this instance's explicit allowlist."""
+
+
+def _unicode(value: str) -> None:
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError("evidence strings must contain only Unicode scalar values")
+
+
+def _name(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+    _unicode(value)
+
+
+def _source(value: Source) -> None:
+    if not isinstance(value, Source):
+        raise TypeError("source must be a Source")
+    for name in ("scope", "key", "revision", "role"):
+        _name(f"source {name}", getattr(value, name))
+
+
+def _check_encoding(db: sqlite3.Connection, strings: Iterable[str]) -> None:
+    # SQLite replaces these scalars with U+FFFD when converting UTF-8 bindings
+    # to UTF-16. Check before writes AND predicates, which could alias identities.
+    if db.execute("PRAGMA encoding").fetchone()[0] in (b"UTF-16le", b"UTF-16be"):
+        if any("\ufffe" in value or "\uffff" in value for value in strings):
+            raise ValueError("U+FFFE and U+FFFF are unsupported in UTF-16 evidence databases; use UTF-8")
+
+
+def _record(row: tuple) -> Record:
+    # Decode SQLite's UTF-8 interface bytes ourselves to keep invalid private
+    # payloads out of diagnostics. Non-TEXT cells are filtered to NULL by SQL.
+    try:
+        scope, key, revision, role, text = (cell.decode("utf-8") for cell in row)
+        value = Record(Source(scope, key, revision, role), text)
+        _source(value.source)
+        return value
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("invalid stored evidence record") from None
+
+
+_RECORD_COLUMNS = """
+    CASE WHEN typeof(scope) = 'text' THEN scope END,
+    CASE WHEN typeof(source_key) = 'text' THEN source_key END,
+    CASE WHEN typeof(revision) = 'text' THEN revision END,
+    CASE WHEN typeof(role) = 'text' THEN role END,
+    CASE WHEN typeof(original_text) = 'text' THEN original_text END
+"""
+
+
+class EvidenceStore:
+    """Own original records in a caller-selected file, without implicit discovery.
+
+    Each operation opens a fresh connection and short transaction. The caller
+    supplies trusted scope policy; the allowlist is not database authentication.
+    No connection, background worker, derived cache or current-revision pointer
+    is retained. Importing this module performs no file access.
+    """
+
+    def __init__(
+        self, db_path: str | PathLike[str], *, allowed_scopes: Iterable[str],
+    ) -> None:
+        if isinstance(allowed_scopes, (str, bytes)):
+            raise TypeError("allowed_scopes must be an iterable of scope strings")
+        scopes = set()
+        for scope in allowed_scopes:
+            _name("allowed scope", scope)
+            scopes.add(scope)
+        self._allowed_scopes = frozenset(scopes)
+        path = fspath(db_path)
+        _name("db_path", path)
+        if path == ":memory:":
+            raise ValueError("db_path must name an on-disk SQLite database")
+        # Pin relative paths once, even if the caller later changes directory.
+        self._db_path = str(Path(path).absolute())
+        with self._transaction(write=True) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS plaino_evidence_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    schema_version INTEGER NOT NULL
+                )
+            """)
+            versions = db.execute("""
+                SELECT singleton, schema_version, typeof(schema_version)
+                FROM plaino_evidence_meta
+            """).fetchall()
+            if not versions:
+                db.execute("INSERT INTO plaino_evidence_meta VALUES (1, 1)")
+            elif versions != [(1, 1, b"integer")]:
+                raise ValueError("unsupported evidence schema version; expected version 1")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS plaino_evidence_records (
+                    scope TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    revision TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    original_text TEXT NOT NULL,
+                    PRIMARY KEY (scope, source_key, revision)
+                )
+            """)
+
+    @property
+    def allowed_scopes(self) -> frozenset[str]:
+        return self._allowed_scopes
+
+    def _allow(self, scope: str) -> None:
+        if scope not in self._allowed_scopes:
+            raise ScopeDeniedError("source scope is not allowed")
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False):
+        with closing(sqlite3.connect(self._db_path, isolation_level=None)) as db:
+            # TEXT arrives as UTF-8 regardless of the file's PRAGMA encoding.
+            # CAST AS BLOB would instead expose the on-disk UTF-8/UTF-16 bytes.
+            db.text_factory = bytes
+            db.execute("PRAGMA synchronous = FULL")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
+    def archive(self, records: Iterable[Record]) -> int:
+        """Atomically archive a batch; return the number of newly stored records.
+
+        Exact repeats are idempotent. Reusing (scope, key, revision) with different
+        text or role fails the entire batch. Consume and validate caller iterators
+        before acquiring a write lock; callers must bound their input batches.
+        """
+        pending: dict[tuple[str, str, str], Record] = {}
+        for value in records:
+            if not isinstance(value, Record):
+                raise TypeError("records must contain Record values")
+            _source(value.source)
+            self._allow(value.source.scope)
+            _unicode(value.text)
+            source = value.source
+            identity = (source.scope, source.key, source.revision)
+            if identity in pending and pending[identity] != value:
+                raise SourceConflictError("pinned source identity conflicts with original evidence")
+            pending[identity] = value
+        if not pending:
+            return 0
+
+        inserted = 0
+        with self._transaction(write=True) as db:
+            _check_encoding(db, (
+                text for value in pending.values()
+                for text in (value.source.scope, value.source.key, value.source.revision,
+                             value.source.role, value.text)
+            ))
+            for identity, value in pending.items():
+                row = db.execute(f"""
+                    SELECT {_RECORD_COLUMNS} FROM plaino_evidence_records
+                    WHERE scope = ? AND source_key = ? AND revision = ?
+                """, identity).fetchone()
+                if row is not None:
+                    if _record(row) != value:
+                        raise SourceConflictError("pinned source identity conflicts with original evidence")
+                    continue
+                db.execute("""
+                    INSERT INTO plaino_evidence_records
+                        (scope, source_key, revision, role, original_text)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (*identity, value.source.role, value.text))
+                inserted += 1
+        return inserted
+
+    def get(self, source: Source) -> Record:
+        """Retrieve an exact revision and role; never substitute a newer revision."""
+        _source(source)
+        self._allow(source.scope)
+        with self._transaction() as db:
+            _check_encoding(db, (source.scope, source.key, source.revision, source.role))
+            row = db.execute(f"""
+                SELECT {_RECORD_COLUMNS} FROM plaino_evidence_records
+                WHERE scope = ? AND source_key = ? AND revision = ?
+            """, (source.scope, source.key, source.revision)).fetchone()
+            if row is None:
+                exists = db.execute("""
+                    SELECT 1 FROM plaino_evidence_records
+                    WHERE scope = ? AND source_key = ? LIMIT 1
+                """, (source.scope, source.key)).fetchone()
+                if exists is None:
+                    raise MissingSourceError("no archived source matches the requested scope and key")
+                raise StaleSourceError("requested pinned revision is unavailable")
+            value = _record(row)
+            if value.source != source:
+                raise SourceConflictError("pinned source role conflicts with original evidence")
+            return value
+
+    def select(self, source: Source, *, start: int, end: int) -> Passage:
+        """Retrieve a pinned original and copy an exact half-open character range."""
+        return select(self.get(source), start=start, end=end)
+
+    def revisions(self, scope: str, key: str) -> tuple[Source, ...]:
+        """List explicit revision pins without text, in binary revision order.
+
+        Empty means no archived source in this allowed scope. Ordering is for
+        determinism only: revision strings are opaque and have no latest value.
+        """
+        _name("scope", scope)
+        _name("key", key)
+        self._allow(scope)
+        with self._transaction() as db:
+            _check_encoding(db, (scope, key))
+            rows = db.execute("""
+                SELECT CASE WHEN typeof(revision) = 'text' THEN revision END,
+                       CASE WHEN typeof(role) = 'text' THEN role END
+                FROM plaino_evidence_records
+                WHERE scope = ? AND source_key = ? ORDER BY revision COLLATE BINARY
+            """, (scope, key)).fetchall()
+        # Reuse stored-value admission without loading any original body.
+        return tuple(_record((scope.encode("utf-8"), key.encode("utf-8"),
+                              revision, role, b"")).source for revision, role in rows)
