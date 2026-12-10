@@ -1,6 +1,6 @@
-"""Real loopback HTTP simulations; streaming tests inject a small SSE boundary.
+"""Real loopback HTTP simulations with real and explicitly injected SSE parsers.
 
-The injected parser covers only these LF-delimited fixtures. It is not evidence
+The injected parser covers only its LF-delimited fixtures. It is not evidence
 for the separate parser's UTF-8, framing, bounds or provider-error behavior.
 """
 
@@ -712,6 +712,153 @@ def test_stream_is_lazy_and_close_before_iteration_does_not_send():
         assert requests == []
         events.close()
         assert requests == []
+
+
+def assert_negative_chunk_diagnostic(error, capsys, caplog):
+    assert str(error) == "Invalid negative HTTP chunk size"
+    diagnostic = "".join(traceback.format_exception(error)) + repr(error)
+    for marker in ("fake-credential-marker", "fake-body-marker", "fake-extension-marker"):
+        assert marker not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("chunk_size", [b"-1", b"-a;fake-extension-marker=fake-body-marker"])
+@pytest.mark.parametrize("operation,status", [("stream", 200), ("stream", 429), ("create", 429)])
+def test_negative_chunk_rejects_without_data_or_eof_for_success_and_error_reads(
+    chunk_size, operation, status, capsys, caplog,
+):
+    disconnected = threading.Event()
+    release = threading.Event()
+    api_key = "fake-credential-marker"
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/event-stream" if status == 200 else "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(chunk_size + b"\r\n")
+        handler.wfile.flush()
+        # No chunk data or server EOF until the test releases this handler.
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        try:
+            client = ResponsesClient(base, api_key=api_key, timeout=0.75)
+            with pytest.raises(ResponsesProtocolError) as caught:
+                if operation == "stream":
+                    for event in client.stream(PAYLOAD):
+                        yielded.append(event)
+                else:
+                    client.create(PAYLOAD)
+            # A socket timeout is a ResponsesTransportError, not this fixed
+            # protocol failure. The peer still withholds body data and EOF.
+            assert not release.is_set()
+            assert disconnected.wait(3), "Reject the size and release the socket before EOF"
+            assert yielded == []
+            assert len(requests) == 1
+            assert json.loads(requests[0]["body"])["stream"] == (operation == "stream")
+        finally:
+            release.set()
+    assert_negative_chunk_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("chunk_size", [b"-1", b"-a;fake-extension-marker=1"])
+@pytest.mark.parametrize("prefix", [False, True])
+def test_stream_negative_chunk_never_yields_its_terminal_event(
+    chunk_size, prefix, capsys, caplog,
+):
+    disconnected = threading.Event()
+    api_key = "fake-credential-marker"
+    # Specify the wire and expected event independently; use the real iter_sse.
+    first_wire = 'data: {"type":"response.output_text.delta","delta":"caf\u00e9 \U0001f680","output_index":0}\n\n'.encode("utf-8")
+    first = {"type": "response.output_text.delta", "delta": "caf\u00e9 \U0001f680", "output_index": 0}
+    terminal_wire = (
+        b'data: {"type":"response.completed","response":{"id":"fake-body-marker",'
+        b'"status":"completed","output":[],"detail":"fake-credential-marker"}}\n\n'
+    )
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        if prefix:
+            write_direct_body(handler, "chunked", first_wire, terminal=False)
+        handler.wfile.write(chunk_size + b"\r\n" + terminal_wire + b"\r\n0\r\n\r\n")
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        events = ResponsesClient(base, api_key=api_key, timeout=0.75).stream(PAYLOAD)
+        with pytest.raises(ResponsesProtocolError) as caught:
+            for event in events:
+                yielded.append(event)
+        assert yielded == ([first] if prefix else [])
+        assert all(event["type"] != "response.completed" for event in yielded)
+        assert list(events) == []
+        assert disconnected.wait(3), "Malformed framing must release the HTTP socket"
+        assert len(requests) == 1
+    assert_negative_chunk_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+def test_positive_chunked_stream_preserves_unicode_and_stops_at_terminal(status):
+    disconnected = threading.Event()
+    first = {"type": "response.output_text.delta", "delta": "caf\u00e9 \U0001f680"}
+    terminal = {"type": "response." + status, "response": {**RESULT, "status": status}}
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        wire = frame(first)
+        split = wire.index("\U0001f680".encode("utf-8")) + 1
+        write_direct_body(handler, "chunked", wire[:split], terminal=False)
+        write_direct_body(handler, "chunked", wire[split:], terminal=False)
+        # Accepted terminal events stop consumption before this chunk is read.
+        terminal_wire = frame(terminal)
+        handler.wfile.write(
+            f"{len(terminal_wire):x}\r\n".encode("ascii") + terminal_wire + b"\r\n-1\r\n"
+        )
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        assert list(ResponsesClient(base).stream(PAYLOAD)) == [first, terminal]
+        assert disconnected.wait(3)
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["create", "stream"])
+@pytest.mark.parametrize("size", [37, 65536 + 19])
+def test_positive_chunked_http_errors_preserve_bounded_body_evidence(stream, size):
+    body = b'{"error":"simulated provider detail"}' + b" " * (size - 37)
+    assert len(body) == size
+
+    def respond(handler):
+        handler.send_response(429)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        write_direct_body(handler, "chunked", body)
+
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base)
+        with pytest.raises(ResponsesHTTPError) as caught:
+            if stream:
+                list(client.stream(PAYLOAD))
+            else:
+                client.create(PAYLOAD)
+        assert caught.value.status_code == 429
+        assert caught.value.body == body[:65536]
+        assert len(requests) == 1
 
 
 def test_stream_yields_before_eof_and_close_releases_socket_with_injected_parser(parser_boundary):
