@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
 import sys
+import traceback
 
 import pytest
 
@@ -243,6 +244,114 @@ def test_unsupported_ambiguous_content_and_arguments_are_rejected():
 def test_function_arguments_reject_numeric_overflow(arguments):
     with pytest.raises(ValueError, match="arguments"):
         FunctionCallPart("call-1", "lookup", arguments)
+
+
+@pytest.mark.parametrize("escaped", [
+    r"\ud800", r"\uDBFF", r"\udc00", r"\uDFFF",
+    r"\ud800\ud800", r"\udc00\udfff", r"\udc00\ud800",
+    r"\ud800x\udc00", r"\ud800\u0041", r"\u0041\udc00",
+    r"\ud800\udc00\ud800", r"\udc00\ud800\udc00",
+])
+@pytest.mark.parametrize("template", [
+    '{"%s":0}',
+    '{"value":"%s"}',
+    '{"outer":[0,{"inner":[false,{"value":"%s"}]}]}',
+    '{"outer":[0,{"inner":[null,{"%s":"value"}]}]}',
+])
+def test_function_arguments_reject_decoded_surrogates(escaped, template):
+    with pytest.raises(ValueError, match="arguments"):
+        FunctionCallPart("call-1", "lookup", template % escaped)
+
+
+@pytest.mark.parametrize("arguments,decoded,wire_arguments", [
+    (
+        ' \n{ "\\uD83d\\uDe00": [{"text":"\\ud834\\uDD1E"}], "n":1.2500e+02 }\t',
+        {"\U0001f600": [{"text": "\U0001d11e"}], "n": 125.0},
+        ' \n{ "\\uD83d\\uDe00": [{"text":"\\ud834\\uDD1E"}], "n":1.2500e+02 }\t',
+    ),
+    (
+        r'{"limits":["\ud800\udc00","\uDBFF\uDFFF"]}',
+        {"limits": ["\U00010000", "\U0010ffff"]},
+        r'{"limits":["\ud800\udc00","\uDBFF\uDFFF"]}',
+    ),
+    (
+        '{"\u6771\u4eac":"caf\u00e9 \U0001f600","escapes":"\\u0000\\b\\f\\n\\r\\t\\\"\\\\\\/"}',
+        {"\u6771\u4eac": "caf\u00e9 \U0001f600", "escapes": '\x00\b\f\n\r\t"\\/'},
+        '{"\u6771\u4eac":"caf\u00e9 \U0001f600","escapes":"\\u0000\\b\\f\\n\\r\\t\\\"\\\\\\/"}',
+    ),
+    (
+        r'{"\\ud800":"\\uDFFF","text":"literal \\u and \\ud800\\ud800"}',
+        {r"\ud800": r"\uDFFF", "text": r"literal \u and \ud800\ud800"},
+        r'{"\\ud800":"\\uDFFF","text":"literal \\u and \\ud800\\ud800"}',
+    ),
+])
+def test_scalar_arguments_preserve_decoded_meaning_and_exact_history(
+    arguments, decoded, wire_arguments,
+):
+    # Expected code points and wire text are specified independently of validation.
+    assert json.loads(arguments) == decoded
+    call = FunctionCallPart("call-1", "lookup", arguments)
+    parts = [call]
+    history = [
+        Message("assistant", parts),
+        Message("tool", [TextPart("done")], tool_call_id="call-1"),
+    ]
+    expected = [
+        {"type": "function_call", "call_id": "call-1", "name": "lookup",
+         "arguments": wire_arguments},
+        {"type": "function_call_output", "call_id": "call-1", "output": "done"},
+    ]
+
+    assert call.arguments.encode("utf-8") == wire_arguments.encode("utf-8")
+    assert to_responses_input(history) == expected
+    assert parts == [call]
+    assert history[0].content == (call,)
+    parts.clear()
+    assert to_responses_input(history) == expected
+
+
+@pytest.mark.parametrize("template", [
+    '{"outer":[{"%(private)s\\ud800":0}]}',
+    '{"outer":[{"value":"%(private)s\\udfff"}]}',
+    '{"outer":[{"%(private)s\\ud800":0,"%(private)s\\ud800":1}]}',
+    '{"outer":[{"%(private)s":0,"%(private)s":1}]}',
+    '{"outer":[{"%(private)s\ud800":0}]}',
+    '{"outer":[{"value":"%(private)s\udfff"}]}',
+])
+def test_argument_validation_diagnostics_do_not_expose_private_payload(template):
+    marker = "FAKE_PRIVATE_ARGUMENT_MARKER"
+    arguments = template % {"private": marker}
+    with pytest.raises(ValueError, match="arguments") as failure:
+        FunctionCallPart("call-1", "lookup", arguments)
+
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    assert "arguments" in diagnostic
+    assert marker not in diagnostic
+    assert arguments not in diagnostic
+
+
+def test_rejected_arguments_leave_history_unchanged_without_external_calls(monkeypatch):
+    from plaino.responses import ResponsesClient
+    from plaino.tools import ToolRegistry
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("message validation invoked a provider or tool dispatch")
+
+    monkeypatch.setattr(ResponsesClient, "create", unexpected_call)
+    monkeypatch.setattr(ResponsesClient, "stream", unexpected_call)
+    monkeypatch.setattr(ToolRegistry, "dispatch", unexpected_call)
+    parts = [TextPart("Existing conversation")]
+    history = [Message("user", parts)]
+    expected = [{"role": "user", "content": [
+        {"type": "input_text", "text": "Existing conversation"},
+    ]}]
+
+    with pytest.raises(ValueError, match="arguments"):
+        FunctionCallPart("call-1", "lookup", r'{"nested":["\ud800"]}')
+
+    assert parts == [TextPart("Existing conversation")]
+    assert len(history) == 1
+    assert to_responses_input(history) == expected
 
 
 def test_finite_numeric_arguments_keep_the_original_json_in_history():
