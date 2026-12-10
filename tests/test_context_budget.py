@@ -1,4 +1,10 @@
 from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from textwrap import dedent
 
 import pytest
 
@@ -10,6 +16,148 @@ from plaino.context_request import RequestProvenance, prepare_context_request
 def passage(text, *, scope="chat", key="notes", revision="r1", start=0, role="document"):
     source = Source(scope, key, revision, role)
     return Passage(source, start, start + len(text), text)
+
+
+def test_large_optional_omission_has_bounded_temporary_allocation():
+    # A fresh interpreter keeps imports, caller storage, and pytest's own
+    # allocations out of the measured planner boundary.
+    result = subprocess.run(
+        [sys.executable, "-c", dedent(r'''
+            import json
+            import tracemalloc
+            from plaino.context import Passage, Source
+            from plaino.context_budget import OptionalEvidence, plan_context
+
+            large_text = "\U0001f642" * 2_000_000
+            original = Passage(Source("archive", "large", "r7", "assistant"),
+                               3, 2_000_003, large_text)
+            large = OptionalEvidence(original, priority=100)
+            small = Passage(Source("chat", "small", "r1", "document"), 0, 1, "x")
+            selected = (large, OptionalEvidence(small))
+
+            tracemalloc.start()
+            plan = plan_context("chat", selected=selected, max_items=2, max_bytes=1)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            assert [(item.kind, item.passage) for item in plan.items] == [("evidence", small)]
+            assert plan.text_bytes == 1
+            assert len(plan.omitted) == 1
+            assert plan.omitted[0].reason == "byte_limit"
+            assert plan.omitted[0].evidence is large
+            assert plan.omitted[0].passage is original
+            assert original.text is large_text
+            assert original.text == "\U0001f642" * 2_000_000
+            assert (original.source, original.start, original.end) == (
+                Source("archive", "large", "r7", "assistant"), 3, 2_000_003)
+            assert selected == (large, OptionalEvidence(small))
+            print(json.dumps({"peak": peak}))
+        ''')],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    peak = json.loads(result.stdout)["peak"]
+    assert peak < 512 * 1024, f"planner allocated {peak} additional traced bytes"
+
+
+@pytest.mark.parametrize("text,byte_count", [
+    ("a", 1), ("\u00e9", 2), ("\u20ac", 3), ("\U0001f642", 4),
+    ("a\u00e9\u20ac\U0001f642", 10),
+    ("a\u00e9\u20ac\U0001f642" * 10_000, 100_000),
+], ids=["ascii", "two-byte", "three-byte", "four-byte", "mixed", "large-mixed"])
+@pytest.mark.parametrize("overflow", [0, 1])
+def test_optional_exact_fit_and_one_byte_overflow_with_required_text(text, byte_count, overflow):
+    rule = passage("\u00e9", key="rule")  # Two required bytes.
+    message = passage("\u20ac", key="question", role="user")  # Three required bytes.
+    empty = OptionalEvidence(passage("", start=9))
+    quote = OptionalEvidence(passage(text, scope="archive", start=4))
+    selected = (empty, quote, quote, empty)
+
+    plan = plan_context(
+        "chat", instructions=[rule], messages=[message], selected=selected,
+        max_items=6, max_bytes=5 + 2 * byte_count - overflow,
+    )
+
+    expected_evidence = [empty.passage, quote.passage]
+    if not overflow:
+        expected_evidence.append(quote.passage)
+    expected_evidence.append(empty.passage)
+    assert plan.items == (
+        ContextItem("instruction", rule),
+        *(ContextItem("evidence", value) for value in expected_evidence),
+        ContextItem("message", message),
+    )
+    assert [(item.evidence, item.reason) for item in plan.omitted] == (
+        [(quote, "byte_limit")] if overflow else []
+    )
+    assert plan.text_bytes == 5 + byte_count * (1 if overflow else 2)
+    assert selected == (empty, quote, quote, empty)
+
+
+@pytest.mark.parametrize("tail", ["\ud800", "\udfff", "\ud800\udc00"])
+@pytest.mark.parametrize("prefix_length", [8191, 100_000])
+def test_oversized_invalid_tail_after_valid_candidate_returns_no_plan(tail, prefix_length):
+    first = OptionalEvidence(passage("x"), priority=10)
+    invalid_text = "\U0001f642" * prefix_length + tail
+    invalid = OptionalEvidence(passage(invalid_text, scope="archive", start=8))
+    published = []
+
+    with pytest.raises(UnicodeEncodeError):
+        published.append(plan_context(
+            "chat", selected=[first, invalid], max_items=2, max_bytes=1,
+        ))
+
+    assert published == []
+    assert first.passage.text == "x"
+    assert invalid.passage.text is invalid_text
+    assert invalid.passage.text[-len(tail):] == tail
+
+
+def test_item_limit_omission_does_not_validate_invalid_body():
+    invalid = OptionalEvidence(passage("\U0001f642" * 100_000 + "\ud800"))
+    plan = plan_context(
+        "chat", selected=[invalid], max_items=0, max_candidates=1, max_bytes=0,
+    )
+    assert plan.items == ()
+    assert [(item.evidence, item.reason) for item in plan.omitted] == [(invalid, "item_limit")]
+
+
+def test_byte_omitted_large_candidate_is_never_tokenized():
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        assert text in ("", "x")
+        return len(text)
+
+    plan = plan_context(
+        "chat", selected=[
+            OptionalEvidence(passage("\U0001f642" * 100_000), priority=10),
+            OptionalEvidence(passage("x")),
+        ], max_items=2, max_bytes=1, max_tokens=1, tokenizer=tokenizer,
+    )
+    assert [item.passage.text for item in plan.items] == ["x"]
+    assert [item.reason for item in plan.omitted] == ["byte_limit"]
+    assert measured == ["", "x", "x"]
+
+
+def test_optional_tokenizer_failure_returns_no_partial_plan():
+    failure = LookupError("candidate tokenization failed")
+
+    def tokenizer(text):
+        if text == "xy":
+            raise failure
+        return len(text)
+
+    published = []
+    with pytest.raises(LookupError) as caught:
+        published.append(plan_context(
+            "chat", selected=[OptionalEvidence(passage("x")), OptionalEvidence(passage("y"))],
+            max_items=2, max_bytes=2, max_tokens=2, tokenizer=tokenizer,
+        ))
+    assert caught.value is failure
+    assert published == []
 
 
 def test_priority_selects_whole_evidence_and_output_keeps_caller_order():
@@ -723,7 +871,7 @@ def test_larger_pool_byte_token_and_item_limits_compose_with_real_request_prepar
     rule = passage("R", key="policy", revision="r2", start=2, role="user")
     question = passage("Z", key="question", revision="r3", start=7, role="user")
     selected = [
-        OptionalEvidence(passage("\u00e9\u00e9", key="too-wide"), priority=10),
+        OptionalEvidence(passage("\U0001f642" * 100_000, key="too-wide"), priority=10),
         OptionalEvidence(passage("A", key="too-many-tokens"), priority=9),
         OptionalEvidence(passage("b", scope="archive", key="earlier", start=5), priority=2),
         OptionalEvidence(passage("\u00e9", scope="archive", key="later", start=8), priority=8),
