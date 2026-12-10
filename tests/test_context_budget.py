@@ -2,12 +2,12 @@ from dataclasses import asdict
 
 import pytest
 
-from plaino.context import ContextItem, Passage, Record, Source, select
+from plaino.context import ContextItem, Passage, Record, Source, assemble, select
 from plaino.context_budget import OptionalEvidence, plan_context
 
 
-def passage(text, *, scope="chat", key="notes", revision="r1", start=0):
-    source = Source(scope, key, revision, "document")
+def passage(text, *, scope="chat", key="notes", revision="r1", start=0, role="document"):
+    source = Source(scope, key, revision, role)
     return Passage(source, start, start + len(text), text)
 
 
@@ -329,3 +329,231 @@ def test_empty_plan_respects_zero_limits():
     assert plan.omitted == ()
     assert plan.text_bytes == 0
     assert plan.token_count == 0
+
+
+def test_required_question_reserves_bytes_and_composes_with_assemble():
+    rule = passage("R", key="rule")
+    question = passage("Ask", key="question", role="user")
+    old = OptionalEvidence(passage("old", scope="archive", key="old"))
+
+    plan = plan_context(
+        "chat", instructions=[rule], selected=[old], messages=[question],
+        max_items=3, max_bytes=6,
+    )
+
+    assert plan.items == (ContextItem("instruction", rule), ContextItem("message", question))
+    assert [(item.evidence, item.reason) for item in plan.omitted] == [(old, "byte_limit")]
+    assert plan.text_bytes == 4
+    assert plan.items == assemble(
+        "chat",
+        instructions=(item.passage for item in plan.items if item.kind == "instruction"),
+        selected=(item.passage for item in plan.items if item.kind == "evidence"),
+        messages=(item.passage for item in plan.items if item.kind == "message"),
+        max_items=3, max_bytes=6,
+    )
+
+
+def test_required_groups_keep_order_roles_and_original_records():
+    records = [
+        Record(Source("chat", "rule", "r2", "user"), "|RS|"),
+        Record(Source("chat", "reply", "r3", "assistant"), "|V|"),
+        Record(Source("chat", "question", "r4", "user"), "|UW|"),
+        Record(Source("archive", "old", "r1", "assistant"), "|ab|"),
+    ]
+    originals = [asdict(record) for record in records]
+    rules = [select(records[0], start=1, end=2), select(records[0], start=2, end=3)]
+    messages = [
+        select(records[2], start=1, end=2), select(records[1], start=1, end=2),
+        select(records[2], start=2, end=3),
+    ]
+    evidence = [
+        OptionalEvidence(select(records[3], start=1, end=2), priority=-1),
+        OptionalEvidence(select(records[3], start=2, end=3), priority=8),
+    ]
+    yielded = (tuple(rules), tuple(evidence), tuple(messages))
+
+    plan = plan_context(
+        "chat", instructions=iter(rules), selected=iter(evidence), messages=iter(messages),
+        max_items=7, max_bytes=7,
+    )
+
+    assert plan.items == (
+        ContextItem("instruction", Passage(records[0].source, 1, 2, "R")),
+        ContextItem("instruction", Passage(records[0].source, 2, 3, "S")),
+        ContextItem("evidence", Passage(records[3].source, 1, 2, "a")),
+        ContextItem("evidence", Passage(records[3].source, 2, 3, "b")),
+        ContextItem("message", Passage(records[2].source, 1, 2, "U")),
+        ContextItem("message", Passage(records[1].source, 1, 2, "V")),
+        ContextItem("message", Passage(records[2].source, 2, 3, "W")),
+    )
+    assert plan.text_bytes == 7
+    assert plan.omitted == ()
+    assert [asdict(record) for record in records] == originals
+    assert (tuple(rules), tuple(evidence), tuple(messages)) == yielded
+
+
+def test_required_unicode_duplicates_and_empty_messages_fill_shared_capacity():
+    rule = passage("R")
+    messages = [
+        passage("\U0001f642", role="assistant", start=4),
+        passage("\u00e9", role="user", start=8),
+        passage("\u00e9", role="user", start=8),
+        passage("", role="assistant", start=5),
+    ]
+    optional = OptionalEvidence(passage("", scope="archive"), priority=100)
+    plan = plan_context(
+        "chat", instructions=[rule], messages=messages, selected=[optional],
+        max_items=5, max_bytes=9,
+    )
+
+    assert plan.items == (
+        ContextItem("instruction", rule),
+        ContextItem("message", Passage(Source("chat", "notes", "r1", "assistant"), 4, 5, "\U0001f642")),
+        ContextItem("message", Passage(Source("chat", "notes", "r1", "user"), 8, 9, "\u00e9")),
+        ContextItem("message", Passage(Source("chat", "notes", "r1", "user"), 8, 9, "\u00e9")),
+        ContextItem("message", Passage(Source("chat", "notes", "r1", "assistant"), 5, 5, "")),
+    )
+    assert plan.text_bytes == 9
+    assert [(item.evidence, item.reason) for item in plan.omitted] == [(optional, "item_limit")]
+
+
+@pytest.fixture
+def boundary_tokenizer():
+    # An independent tiny vocabulary: adding A between R and Z changes both
+    # boundaries, so the three-character text has four tokens.
+    return {"": 0, "R": 1, "A": 1, "Z": 1, "RA": 2, "RZ": 2, "AZ": 1, "RAZ": 4}.__getitem__
+
+
+def test_token_admission_measures_evidence_before_required_messages(boundary_tokenizer):
+    optional = OptionalEvidence(passage("A", scope="archive"))
+    plan = plan_context(
+        "chat", instructions=[passage("R")], selected=[optional], messages=[passage("Z", role="user")],
+        max_items=3, max_bytes=3, max_tokens=3, tokenizer=boundary_tokenizer,
+    )
+
+    assert [(item.kind, item.passage.text) for item in plan.items] == [
+        ("instruction", "R"), ("message", "Z"),
+    ]
+    assert [(item.evidence, item.reason) for item in plan.omitted] == [(optional, "token_limit")]
+    assert plan.token_count == 2
+    assert plan.text_bytes == 2
+
+
+@pytest.mark.parametrize("max_tokens", [None, 1])
+def test_token_spans_evidence_message_boundary(boundary_tokenizer, max_tokens):
+    plan = plan_context(
+        "chat", selected=[OptionalEvidence(passage("A", scope="archive"))],
+        messages=[passage("Z", role="assistant")], max_items=2, max_bytes=2,
+        max_tokens=max_tokens, tokenizer=boundary_tokenizer,
+    )
+
+    assert [(item.kind, item.passage.text) for item in plan.items] == [
+        ("evidence", "A"), ("message", "Z"),
+    ]
+    assert plan.omitted == ()
+    assert plan.token_count == 1
+
+
+def test_measurement_without_token_limit_includes_all_groups(boundary_tokenizer):
+    plan = plan_context(
+        "chat", instructions=[passage("R")], selected=[OptionalEvidence(passage("A"))],
+        messages=[passage("Z")], max_items=3, max_bytes=3, tokenizer=boundary_tokenizer,
+    )
+
+    assert [item.passage.text for item in plan.items] == ["R", "A", "Z"]
+    assert plan.token_count == 4
+
+
+@pytest.mark.parametrize("failure,error,match", [
+    ("scope", ValueError, "message scope"),
+    ("type", TypeError, "Passage"),
+    ("unicode", UnicodeEncodeError, "surrogates"),
+    ("items", ValueError, "max_items"),
+    ("bytes", ValueError, "max_bytes"),
+    ("tokens", ValueError, "max_tokens"),
+])
+def test_required_message_failure_precedes_optional_iteration(failure, error, match):
+    def unexpected_selection():
+        raise AssertionError("optional evidence was consumed after invalid required messages")
+        yield
+
+    message = passage("Z", role="user")
+    limits = {"max_items": 2, "max_bytes": 2}
+    if failure == "scope":
+        message = passage("Z", scope="archive")
+    elif failure == "type":
+        message = "Z"
+    elif failure == "unicode":
+        message = passage("\ud800")
+    elif failure == "items":
+        limits["max_items"] = 1
+    elif failure == "bytes":
+        message = passage("\U0001f642")
+        limits["max_bytes"] = 4  # Each group fits alone, but together needs five bytes.
+    else:
+        limits.update(max_tokens=1, tokenizer=len)  # Each group alone needs one token.
+
+    with pytest.raises(error, match=match):
+        plan_context(
+            "chat", instructions=[passage("R")], messages=[message],
+            selected=unexpected_selection(), **limits,
+        )
+
+
+@pytest.mark.parametrize("max_items,instruction_count", [(0, 0), (1, 1), (3, 1)])
+def test_message_generator_stops_at_first_item_beyond_shared_capacity(max_items, instruction_count):
+    visited = []
+
+    def messages():
+        index = 0
+        while True:
+            visited.append(index)
+            yield passage("", key=str(index), role="user")
+            index += 1
+
+    with pytest.raises(ValueError, match="max_items"):
+        plan_context(
+            "chat", instructions=[passage("")] * instruction_count, messages=messages(),
+            max_items=max_items, max_bytes=0,
+        )
+    assert visited == list(range(max_items - instruction_count + 1))
+
+
+def test_message_generator_stops_at_shared_byte_overflow():
+    visited = []
+
+    def messages():
+        for index in range(10):
+            visited.append(index)
+            yield passage("\U0001f642", key=str(index))
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        plan_context("chat", instructions=[passage("R")], messages=messages(), max_items=10, max_bytes=5)
+    assert visited == [0, 1]
+
+
+def test_valid_required_generators_are_snapshotted_once_before_optional_evidence():
+    visited = []
+    rule = passage("R")
+    message = passage("Ask", role="user")
+
+    def instructions():
+        visited.append("instruction")
+        yield rule
+
+    def messages():
+        visited.append("message")
+        yield message
+        visited.append("messages exhausted")
+
+    def selected():
+        assert visited == ["instruction", "message", "messages exhausted"]
+        yield OptionalEvidence(passage("old", scope="archive"))
+
+    plan = plan_context(
+        "chat", instructions=instructions(), messages=messages(), selected=selected(),
+        max_items=3, max_bytes=7,
+    )
+    assert visited == ["instruction", "message", "messages exhausted"]
+    assert [item.passage.text for item in plan.items] == ["R", "old", "Ask"]
+    assert plan.text_bytes == 7

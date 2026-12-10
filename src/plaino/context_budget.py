@@ -74,18 +74,21 @@ def plan_context(
     *,
     instructions: Iterable[Passage] = (),
     selected: Iterable[OptionalEvidence] = (),
+    messages: Iterable[Passage] = (),
     max_items: int,
     max_bytes: int,
     max_tokens: int | None = None,
     tokenizer: Callable[[str], int] | None = None,
 ) -> ContextPlan:
-    """Keep required instructions and fit optional evidence within limits.
+    """Reserve required instructions and messages, then fit optional evidence.
 
     Optional evidence is considered by descending priority, with input order as
     the tie breaker. Accepted evidence is emitted in the original caller order.
-    Required instructions cannot be dropped or truncated. The selected iterator
-    is consumed at most ``max_items + 1`` values: an extra value makes an excess
-    candidate visible as a ``ValueError`` rather than silently hiding it.
+    Instructions and local messages cannot be dropped or truncated. They are
+    validated together before scanning evidence. Output order is instructions,
+    admitted evidence, then messages. The selected iterator is consumed at most
+    ``max_items + 1`` values: an extra value makes an excess candidate visible
+    as a ``ValueError`` rather than silently hiding it.
 
     ``text_bytes`` counts strict UTF-8 passage bytes. ``token_count`` is ``None``
     without a tokenizer. With a tokenizer, it measures the concatenated exact
@@ -102,7 +105,12 @@ def plan_context(
     if tokenizer is not None and not callable(tokenizer):
         raise TypeError("tokenizer must be callable")
 
-    required = assemble(scope, instructions=instructions, max_items=max_items, max_bytes=max_bytes)
+    required = assemble(
+        scope, instructions=instructions, messages=messages,
+        max_items=max_items, max_bytes=max_bytes,
+    )
+    instruction_passages = tuple(item.passage for item in required if item.kind == "instruction")
+    message_passages = tuple(item.passage for item in required if item.kind == "message")
     required_passages = tuple(item.passage for item in required)
     used_bytes = sum(len(passage.text.encode("utf-8")) for passage in required_passages)
     if tokenizer is None:
@@ -110,6 +118,8 @@ def plan_context(
     else:
         required_tokens = _count_tokens(tokenizer, required_passages)
         if max_tokens is not None and required_tokens > max_tokens:
+            if message_passages:
+                raise ValueError("required instructions and messages exceed max_tokens")
             raise ValueError("required instructions exceed max_tokens")
 
     candidates: list[tuple[int, OptionalEvidence]] = []
@@ -135,10 +145,10 @@ def plan_context(
             # Adjacent text can affect tokenization. Measure the output's
             # caller order, even though priority controls admission.
             prospective_indices = sorted((*accepted, index))
-            prospective = required_passages + tuple(
+            prospective = instruction_passages + tuple(
                 candidate.passage if key == index else accepted[key].passage
                 for key in prospective_indices
-            )
+            ) + message_passages
             if _count_tokens(tokenizer, prospective) > max_tokens:
                 omitted[index] = OmittedEvidence(candidate, "token_limit")
                 continue
@@ -146,10 +156,10 @@ def plan_context(
         used_bytes += passage_bytes
 
     ordered = tuple(accepted[index] for index in sorted(accepted))
-    final_passages = required_passages + tuple(item.passage for item in ordered)
+    final_passages = instruction_passages + tuple(item.passage for item in ordered) + message_passages
     items = assemble(
-        scope, instructions=required_passages,
-        selected=(item.passage for item in ordered),
+        scope, instructions=instruction_passages,
+        selected=(item.passage for item in ordered), messages=message_passages,
         max_items=max_items, max_bytes=max_bytes,
     )
     token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
