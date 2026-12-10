@@ -77,6 +77,7 @@ def plan_context(
     messages: Iterable[Passage] = (),
     max_items: int,
     max_bytes: int,
+    max_candidates: int | None = None,
     max_tokens: int | None = None,
     tokenizer: Callable[[str], int] | None = None,
 ) -> ContextPlan:
@@ -86,9 +87,11 @@ def plan_context(
     the tie breaker. Accepted evidence is emitted in the original caller order.
     Instructions and local messages cannot be dropped or truncated. They are
     validated together before scanning evidence. Output order is instructions,
-    admitted evidence, then messages. The selected iterator is consumed at most
-    ``max_items + 1`` values: an extra value makes an excess candidate visible
-    as a ``ValueError`` rather than silently hiding it.
+    admitted evidence, then messages. ``max_candidates`` bounds only the optional
+    pool; ``None`` preserves the ``max_items`` scan bound. The selected iterator
+    is consumed at most one value beyond that bound, raising ``ValueError`` for
+    an excess candidate instead of returning a partial plan. ``max_items`` always
+    bounds the combined output, including required instructions and messages.
 
     ``text_bytes`` counts strict UTF-8 passage bytes. ``token_count`` is ``None``
     without a tokenizer. With a tokenizer, it measures the concatenated exact
@@ -98,6 +101,9 @@ def plan_context(
         raise ValueError("scope must be a nonempty string")
     _limit("max_items", max_items)
     _limit("max_bytes", max_bytes)
+    if max_candidates is not None:
+        _limit("max_candidates", max_candidates)
+    scan_limit = max_items if max_candidates is None else max_candidates
     if max_tokens is not None:
         _limit("max_tokens", max_tokens)
         if tokenizer is None:
@@ -124,8 +130,9 @@ def plan_context(
 
     candidates: list[tuple[int, OptionalEvidence]] = []
     for index, candidate in enumerate(selected):
-        if index >= max_items:
-            raise ValueError("selected evidence exceeds max_items scan bound")
+        if index >= scan_limit:
+            name = "max_items" if max_candidates is None else "max_candidates"
+            raise ValueError(f"selected evidence exceeds {name} scan bound")
         if not isinstance(candidate, OptionalEvidence):
             raise TypeError("selected inputs must contain OptionalEvidence values")
         candidates.append((index, candidate))

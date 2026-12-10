@@ -79,19 +79,55 @@ time; empty text still uses one item. No role, revision or evidence contents can
 promote an optional passage into an instruction.
 
 Both `max_items` and `max_bytes` are mandatory nonnegative integers, excluding
-booleans. `max_items` bounds the output and separately bounds the optional
-candidate pool, including candidates that would be omitted. Required instructions
-and messages share the output capacity: required iteration stops at the first
-item beyond the remaining item or byte capacity. Each input iterator is consumed
-at most `max_items + 1` values. An excess required item or optional
-candidate raises `ValueError`, with no partial plan returned. A scan-bound failure
-does not produce an omission list for unread evidence. For larger pools, first
-select a bounded candidate set or increase `max_items`; this also increases the
-output item limit. Required inputs are validated and snapshotted once before
-optional iteration starts, including their combined token count when a tokenizer
-is supplied.
+booleans. `max_items` bounds the final shared instruction/evidence/message count.
+The optional keyword `max_candidates` independently bounds the optional evidence
+pool, including candidates that would be omitted. Its default, `None`, preserves
+the existing `max_items` candidate-scan limit and its `max_items` error diagnostic.
+An explicit `max_candidates` must be a nonnegative integer, excluding booleans;
+it is validated before any input iterator is opened. It can be larger or smaller
+than `max_items` and never changes required-input or final output capacity.
+
+Required instructions and messages share the output capacity: required iteration
+stops at the first item beyond the remaining item or byte capacity. Each required
+iterator is consumed at most `max_items + 1` values. Optional iteration consumes
+at most `max_candidates + 1` values (or `max_items + 1` with the compatibility
+default). The extra value detects excess input: it raises `ValueError` naming the
+active scan limit, without requesting another value or returning a partial plan.
+A scan-bound failure does not produce an omission list for unread evidence.
+The entire bounded candidate pool is scanned even when required groups occupy
+every output slot. A zero candidate limit accepts only an empty optional pool;
+required groups can still use the output capacity. Iterator exceptions propagate.
+Required inputs are validated and snapshotted once before optional iteration
+starts, including their combined token count when a tokenizer is supplied.
 A foreign-scope message, wrong value type, invalid Unicode or required limit
 overflow fails without consuming optional evidence or returning a partial plan.
+
+For example, rank five eligible passages for one evidence slot while reserving
+the current instruction and local question:
+
+```python
+from plaino.context import Passage, Source
+from plaino.context_budget import OptionalEvidence, plan_context
+
+rule = Passage(Source("chat", "policy", "r2", "user"), 0, 1, "R")
+question = Passage(Source("chat", "question", "r1", "user"), 0, 1, "Q")
+candidates = [
+    OptionalEvidence(Passage(Source("archive", text, "r1", "document"), 0, 1, text), priority)
+    for text, priority in zip("abcde", (1, 9, 3, 9, 2))
+]
+plan = plan_context(
+    "chat", instructions=(rule,), selected=candidates, messages=(question,),
+    max_items=3, max_candidates=5, max_bytes=100,
+)
+assert [item.passage.text for item in plan.items] == ["R", "b", "Q"]
+assert [(item.passage.text, item.reason) for item in plan.omitted] == [
+    ("a", "item_limit"), ("c", "item_limit"), ("d", "item_limit"), ("e", "item_limit"),
+]
+```
+
+The earlier `b` wins the priority tie with `d`. Increasing the scan capacity
+allows ranking the full pool without enlarging the final context. Admitted
+passages still retain caller order, even when admission priorities differ.
 
 `plan.text_bytes` counts every instruction, accepted evidence and required message
 in the plan, encoded as strict UTF-8. It is a payload-byte measurement, never an
@@ -125,7 +161,8 @@ limits. To assemble again, explicitly pass each item's `passage` in the matching
 `ContextItem` objects. `plan.context`, `plan.bytes_used`, and `plan.tokens_used`
 are read-only aliases for `items`, `text_bytes`, and `token_count`.
 
-The planner has no persistent state or I/O of its own. Limits do not bound the
+The planner has no persistent state or I/O of its own. Candidate storage and
+sorting are bounded by the active scan capacity. Limits do not bound the
 caller's existing passage allocations, metadata, iterator execution time, or
 tokenizer execution time and memory. Strict encoding temporarily allocates the
 encoded passage. Token admission can tokenize the growing context once per
@@ -139,13 +176,17 @@ manually supplied passages must describe their originals truthfully.
 Run the focused checks from the repository root with the project source visible:
 
 ```powershell
-python -m pytest tests/test_context_budget.py tests/test_context.py tests/test_context_selection.py -q -o pythonpath=src
+python -m pytest tests/test_context_budget.py tests/test_context.py tests/test_context_selection.py tests/test_context_request.py -q -o pythonpath=src
 ```
 
 Use the configured Python environment with pytest installed. A successful check
 exits zero. The tests cover independent expected passages, stable priorities and
-caller ordering, bounded input scans, duplicates, strict Unicode bytes,
+caller ordering, independent candidate/output limits, bounded input scans,
+duplicates, strict Unicode bytes,
 provenance offsets, combined required instruction/message failures, message
 generator consumption, and exact token ordering across all groups
-with injected deterministic callbacks. They do not establish conformance to a
-provider tokenizer or provider request limits.
+with injected deterministic callbacks. A larger-pool plan also passes through
+the real `prepare_context_request` boundary with an independently specified
+payload and original provenance. Text-byte limits here exclude request framing;
+the request preparer separately enforces wire-byte limits. These checks do not
+establish conformance to a provider tokenizer or provider request limits.
