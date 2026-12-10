@@ -1,5 +1,7 @@
 import json
+import traceback
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from threading import Event
 
 import pytest
@@ -100,6 +102,53 @@ def test_duplicate_registration_cannot_replace_the_original_handler():
     with pytest.raises(ValueError, match="already registered"):
         registry.register("increment", "Replacement", parameters(), lambda amount: "replacement")
     assert json.loads(registry.dispatch(call())["output"]) == "original"
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
+@pytest.mark.parametrize("field", [
+    "tool_description", "schema_description", "property_name", "required_name",
+    "nested_description", "enum_value", "enum_key", "schema_keyword",
+])
+def test_non_scalar_definitions_reject_the_whole_batch_with_safe_diagnostics(surrogate, field):
+    marker = "FAKE_PRIVATE_SCHEMA_MARKER"
+    text = marker + surrogate
+    variants = {
+        "tool_description": {"type": "object"},
+        "schema_description": {"type": "object", "description": text},
+        "property_name": {"type": "object", "properties": {text: {"type": "string"}}},
+        "required_name": {"type": "object", "required": [text]},
+        "nested_description": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string", "description": text}},
+        }},
+        "enum_value": {"type": "object", "enum": [{"nested": [{"value": text}]}]},
+        "enum_key": {"type": "object", "enum": [{"nested": [{text: "value"}]}]},
+        "schema_keyword": {"type": "object", text: "value"},
+    }
+    schema = variants[field]
+    original = deepcopy(schema)
+    effects = []
+    registry = ToolRegistry()
+    registry.register("existing", "Existing", parameters(), lambda amount: "original")
+    before = registry.specifications()
+    description = text if field == "tool_description" else "Invalid definition"
+    with pytest.raises(ValueError) as failure:
+        registry.register_many([
+            ("first", "First", parameters(), lambda amount: effects.append(amount)),
+            ("second", description, schema, lambda **kwargs: effects.append(kwargs)),
+        ])
+    expected = "strings must contain only Unicode scalar values"
+    if field != "tool_description":
+        expected = "invalid parameters: " + expected
+    assert str(failure.value) == expected
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    assert marker not in diagnostic
+    assert text not in diagnostic
+    assert repr(schema) not in diagnostic
+    assert schema == original
+    assert registry.specifications() == before
+    assert effects == []
+    assert error_code(registry.dispatch(call("absent", "first"))) == "unknown_tool"
+    assert json.loads(registry.dispatch(call(name="existing"))["output"]) == "original"
 
 
 def test_batch_registration_preserves_order_and_detaches_schemas_without_execution():
@@ -220,6 +269,70 @@ def test_uncorrelatable_calls_raise_before_observation(bad_call, error):
     assert observations == []
 
 
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
+def test_non_scalar_call_id_is_rejected_before_identity_reservation_or_observation(surrogate):
+    identities_hashed = []
+
+    class Identity(str):
+        def __hash__(self):
+            identities_hashed.append(self)
+            return super().__hash__()
+
+    marker = "FAKE_PRIVATE_IDENTITY_MARKER"
+    identity = Identity(marker + surrogate)
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("increment", "Increment", parameters(), lambda amount: effects.append(amount))
+    proposal = call(identity)
+    for _ in range(2):
+        with pytest.raises(ValueError) as failure:
+            registry.dispatch(proposal)
+        assert str(failure.value) == "strings must contain only Unicode scalar values"
+        diagnostic = "".join(traceback.format_exception(failure.value))
+        assert marker not in diagnostic
+        assert identity not in diagnostic
+    assert identities_hashed == []
+    assert effects == observations == []
+    assert proposal == call(identity)
+    assert json.loads(registry.dispatch(call())["output"]) is None
+    assert effects == [2]
+
+
+@pytest.mark.parametrize("surrogate", [
+    r"\ud800", r"\udbff", r"\udc00", r"\udfff", "\ud800", "\udfff",
+])
+@pytest.mark.parametrize("template", [
+    '{"outer":[{"value":"%s"}]}',
+    '{"outer":[{"%s":"value"}]}',
+    '{"outer":["%s"]}',
+])
+def test_standalone_non_scalar_arguments_fail_without_handler_entry(surrogate, template):
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    arguments = template % surrogate
+    proposal = call(name="collect", arguments=arguments)
+    original = deepcopy(proposal)
+    result = registry.dispatch(proposal)
+    assert result["call_id"] == proposal["call_id"]
+    assert error_code(result) == "invalid_arguments"
+    assert effects == []
+    assert observations == [
+        {"phase": "attempted", "call": original},
+        {"phase": "failed", "call": original, "result": result, "handler_started": False},
+    ]
+    assert proposal == original
+    assert error_code(registry.dispatch(proposal)) == "duplicate_call"
+    assert effects == []
+    assert len(observations) == 2
+    observations[0]["call"]["arguments"] = "observer mutation"
+    proposal["arguments"] = "caller mutation"
+    result["output"] = "caller mutation"
+    assert observations[1]["call"]["arguments"] == arguments
+    assert error_code(observations[1]["result"]) == "invalid_arguments"
+
+
 @pytest.mark.parametrize("name,code", [(None, "invalid_call"), ([], "invalid_call"),
                                        ("bad name", "invalid_call"), ("absent", "unknown_tool")])
 def test_unknown_or_invalid_names_have_correlated_retained_errors(name, code):
@@ -309,6 +422,103 @@ def test_cyclic_result_is_a_retained_failure():
     registry = ToolRegistry()
     registry.register("increment", "Increment", parameters(), lambda amount: value)
     assert error_code(registry.dispatch(call())) == "invalid_result"
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
+@pytest.mark.parametrize("location", ["value", "key"])
+def test_non_scalar_results_retain_actual_failure_and_effect_without_retry(surrogate, location):
+    value = {"nested": [{"value": surrogate} if location == "value" else {surrogate: "value"}]}
+    original_value = deepcopy(value)
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+
+    def increment(amount):
+        effects.append(amount)
+        return value
+
+    registry.register("increment", "Increment", parameters(), increment)
+    proposal = call()
+    result = registry.dispatch(proposal)
+    assert result["call_id"] == proposal["call_id"]
+    assert error_code(result) == "invalid_result"
+    assert effects == [2]
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": True},
+    ]
+    assert value == original_value
+    assert error_code(registry.dispatch(proposal)) == "duplicate_call"
+    assert effects == [2]
+    assert len(observations) == 2
+    proposal["arguments"] = "caller mutation"
+    result["output"] = "caller mutation"
+    assert observations[0]["call"]["arguments"] == '{"amount":2}'
+    assert observations[1]["call"]["arguments"] == '{"amount":2}'
+    assert error_code(observations[1]["result"]) == "invalid_result"
+
+
+@pytest.mark.parametrize("arguments,decoded,encoded", [
+    ('{"value":"\U0001f600"}', "\U0001f600", r'{"value":"\ud83d\ude00"}'),
+    (r'{"value":"\ud834\uDD1E"}', "\U0001d11e", r'{"value":"\ud834\udd1e"}'),
+    (r'{"value":"\ud800\udc00\uDBFF\uDFFF"}', "\U00010000\U0010ffff",
+     r'{"value":"\ud800\udc00\udbff\udfff"}'),
+    ('{"value":"e\u0301"}', "e\u0301", r'{"value":"e\u0301"}'),
+    (r'{"value":"\\ud800"}', r"\ud800", r'{"value":"\\ud800"}'),
+    ('{"value":""}', "", '{"value":""}'),
+])
+def test_scalar_unicode_preserves_definitions_arguments_results_and_observations(
+    arguments, decoded, encoded,
+):
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+    schema = {"type": "object", "properties": {
+        "value": {"type": "string", "description": decoded, "enum": [decoded]},
+    }, "required": ["value"]}
+    original_schema = deepcopy(schema)
+
+    def echo(value):
+        effects.append(value)
+        return {"value": value}
+
+    registry.register("echo", "Echo " + decoded, schema, echo)
+    proposal = call("identity-\U0001f600", "echo", arguments)
+    result = registry.dispatch(proposal)
+    assert result == {"type": "function_call_output", "call_id": proposal["call_id"], "output": encoded}
+    assert json.loads(result["output"]) == {"value": decoded}
+    assert effects == [decoded]
+    assert schema == original_schema
+    assert registry.specifications()[0]["parameters"] == original_schema
+    assert proposal["arguments"] == arguments
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "completed", "call": proposal, "result": result, "handler_started": True},
+    ]
+
+
+def test_scalar_keys_survive_schema_snapshot_dispatch_and_result_encoding():
+    value = {"": "e\u0301", r"\ud800": "\U0010ffff"}
+    schema = {"type": "object", "properties": {
+        "\U0001f600": {"type": "object", "enum": [value]},
+    }, "required": ["\U0001f600"]}
+    original_schema = deepcopy(schema)
+    received = []
+    registry = ToolRegistry()
+
+    def echo(**kwargs):
+        received.append(deepcopy(kwargs))
+        return kwargs
+
+    registry.register("echo", "Echo scalar keys", schema, echo)
+    arguments = r'{"\uD83D\uDE00":{"":"e\u0301","\\ud800":"\uDBFF\uDFFF"}}'
+    output = registry.dispatch(call(name="echo", arguments=arguments))
+    assert output["output"] == r'{"\ud83d\ude00":{"":"e\u0301","\\ud800":"\udbff\udfff"}}'
+    assert received == [{"\U0001f600": value}]
+    assert schema == original_schema
+    schema["properties"].clear()
+    specifications = registry.specifications()
+    assert specifications[0]["parameters"] == original_schema
+    specifications[0]["parameters"]["required"].clear()
+    assert registry.specifications()[0]["parameters"] == original_schema
 
 
 @pytest.mark.parametrize("value", [None, False, 3, 2.5, "", [1, "two", None], {"nested": [True]}])

@@ -41,7 +41,8 @@ assert [event["phase"] for event in observations] == ["attempted", "completed"]
 
 `register(name, description, parameters, handler)` returns `None`. Names contain
 1–64 ASCII letters, digits, underscores or hyphens. Descriptions are nonempty
-strings. Duplicate names raise `ValueError` without replacing the original.
+strings containing only Unicode scalar values. Duplicate names raise `ValueError`
+without replacing the original.
 Handlers must be synchronous callables with an inspectable Python signature;
 they receive decoded arguments as keyword arguments. Signature binding occurs
 before invoking the handler. No positional calling convention or asynchronous
@@ -74,6 +75,10 @@ order. Validation and iterable consumption occur outside the lock; registration
 never invokes handlers. `register(...)` uses the same boundary for one definition.
 
 Parameters must be a finite JSON object schema with root `type: "object"`.
+All schema strings and keys, including nested descriptions and enum contents,
+must contain only Unicode scalar values. Lone high or low surrogates raise
+`ValueError` before any definition in the batch is published. These Unicode
+diagnostics use fixed messages without including supplied schema or identity text.
 Supported schema keywords are deliberately limited:
 
 | Keyword | Supported behavior |
@@ -104,7 +109,12 @@ registered tool. No provider request or live protocol compatibility check occurs
 registered `name`, and `arguments` containing a JSON string that decodes to an
 object matching the schema and handler signature. Duplicate object keys,
 non-finite numbers, malformed JSON and unsupported arguments fail before the
-handler. Extra provider metadata such as `id`, `type` and `status` is ignored;
+handler. Decoded strings and keys are checked recursively for non-scalar Unicode,
+including arrays and undeclared additional properties. JSON escapes for a lone
+surrogate are rejected; an escaped valid surrogate pair decodes to its supplementary
+character and is accepted. Combining characters, literal backslash-u text and empty
+strings retain their meanings; validation does not normalize or rewrite arguments.
+Extra provider metadata such as `id`, `type` and `status` is ignored;
 only the three protocol fields enter observations or execution. The caller must
 assemble complete streamed calls before dispatching them.
 
@@ -113,9 +123,10 @@ assemble complete streamed calls before dispatching them.
 Successful results serialize the handler's JSON value directly into `output`;
 there is no success wrapper. Supported result values are `None`, booleans,
 integers, finite floats, strings, lists, and dictionaries with string keys,
-recursively. Tuples, sets, cycles, custom objects and non-finite numbers produce
-an `invalid_result` failure. JSON strings use ASCII escapes, preserving Unicode
-values without requiring a particular output encoding.
+recursively. All result strings and keys must contain only Unicode scalar values.
+Tuples, sets, cycles, custom objects, non-finite numbers and lone surrogates produce
+an `invalid_result` failure. JSON strings continue to use ASCII escapes, preserving
+Unicode values without requiring a particular output encoding.
 
 Failures with a valid call ID return the same correlated output record containing
 `{"error":{"code":"...","message":"..."}}`. Codes are `invalid_call`,
@@ -126,8 +137,9 @@ Treat the error object as an application convention: a handler could itself
 return an object of that shape. The terminal observation's phase distinguishes
 successful handler data from a dispatcher failure.
 
-Non-dictionary calls raise `TypeError`; missing, blank or non-string call IDs
-raise `ValueError` because a correlated result cannot be constructed. A new
+Non-dictionary calls raise `TypeError`; missing, blank, non-string or non-scalar
+call IDs raise `ValueError` before identity reservation or observation because a
+usable correlated result cannot be constructed. A new
 nonempty ID is introduced by its first explicit dispatch; this registry does not
 maintain a separate list of model proposals or authenticate provider-issued IDs.
 Unknown tool names return `unknown_tool` and do not execute anything.
@@ -142,6 +154,13 @@ snapshots synchronously:
 - `{"phase":"failed","call":{...},"result":{...},"handler_started":bool}`
   retains validation or execution failure. When `handler_started` is true, effects
   may already have occurred, even though no usable result was obtained.
+
+Rejected argument Unicode returns `invalid_arguments`, with attempted then failed
+observations and `handler_started: false`. The original arguments string remains
+in both snapshots. A handler returning non-scalar Unicode instead produces
+`invalid_result`, with attempted then failed observations and `handler_started:
+true`. Its effects remain; the registry performs no rollback or retry. Both
+failures consume the valid call ID, so reuse returns `duplicate_call`.
 
 The caller owns observation retention, access control and publication. An
 in-memory list, as above, is transient. A callback may instead save each snapshot
