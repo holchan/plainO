@@ -221,6 +221,21 @@ def _validate_messages(output):
                 raise TurnError("refusal requires a string refusal", code="invalid_response")
 
 
+def _preflight_calls(calls, dispatched_ids):
+    """Check all envelopes and turn-local correlations without consuming IDs."""
+    batch_ids = set()
+    for call in calls:
+        if (any(not isinstance(call.get(key), str) or not call[key].strip()
+                for key in ("call_id", "name"))
+                or not isinstance(call.get("arguments"), str)
+                or call.get("status", "completed") != "completed"):
+            raise TurnError("function_call requires explicit call_id, name and JSON arguments",
+                            code="invalid_call")
+        if call["call_id"] in dispatched_ids or call["call_id"] in batch_ids:
+            raise TurnError("duplicate call_id; reconcile original outcome", code="duplicate_call")
+        batch_ids.add(call["call_id"])
+
+
 class TurnRunner:
     """One continuation owner. Inject client/registry/store public atomic APIs."""
 
@@ -389,17 +404,10 @@ class TurnRunner:
                     break
                 if rounds >= max_tool_rounds:
                     raise TurnError("max_tool_rounds exceeded; no further tools dispatched", code="tool_limit")
+                _preflight_calls(calls, seen)
                 rounds += 1
                 continuation = []
                 for call in calls:
-                    if (any(not isinstance(call.get(key), str) or not call[key].strip()
-                            for key in ("call_id", "name"))
-                            or not isinstance(call.get("arguments"), str)
-                            or call.get("status", "completed") != "completed"):
-                        raise TurnError("function_call requires explicit call_id, name and JSON arguments",
-                                        code="invalid_call")
-                    if call["call_id"] in seen:
-                        raise TurnError("duplicate call_id; reconcile original outcome", code="duplicate_call")
                     if self.tools is None:
                         raise TurnError("function_call requires an explicit registry", code="missing_tools")
                     if self.tool_observations is None:
