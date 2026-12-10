@@ -123,8 +123,13 @@ def _serialize(event: dict, limits: EventOutputLimits) -> str:
         if chars > limits.max_event_chars:
             raise ValueError("event exceeds character budget")
 
-    visit(event, 0)
-    raw = json.dumps(event, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    # Configured structure budgets may exceed the local Python/JSON stack.
+    # Keep that runtime boundary inside the same atomic admission contract.
+    try:
+        visit(event, 0)
+        raw = json.dumps(event, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    except RecursionError:
+        raise ValueError("event exceeds JSON structure budget") from None
     if len(raw) > limits.max_event_chars:
         raise ValueError("event exceeds character budget")
     return raw
@@ -176,7 +181,10 @@ class ResponsesEventAdapter:
         if self._chars + len(raw) > self.limits.max_total_chars:
             raise ValueError("stream exceeds total character budget")
         # Work on a detached JSON snapshot, not mutable caller-owned evidence.
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except RecursionError:
+            raise ValueError("event exceeds JSON structure budget") from None
         event_type = _name(data.get("type"), "event type")
         sequence = _index(data.get("sequence_number"), "sequence_number")
         response = data.get("response", {})
@@ -230,10 +238,13 @@ class ResponsesEventAdapter:
         terminal_evidence = None
         if terminal:
             expected, status = terminal
-            terminal_evidence = json.dumps(
-                {key: value for key, value in data.items() if key != "sequence_number"},
-                sort_keys=True, ensure_ascii=True, separators=(",", ":"),
-            )
+            try:
+                terminal_evidence = json.dumps(
+                    {key: value for key, value in data.items() if key != "sequence_number"},
+                    sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+                )
+            except RecursionError:
+                raise ValueError("event exceeds JSON structure budget") from None
             if expected is not None and response.get("status") != expected:
                 raise ValueError("terminal response status does not match event type")
             if self._terminal:

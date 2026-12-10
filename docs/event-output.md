@@ -212,6 +212,25 @@ are accepted; unsupported objects, non-string keys and cyclic/deep structures
 fail validation. Names are bounded to 512 code points. JSON escaping counts
 toward serialized budgets; these are neither byte nor grapheme budgets.
 
+Configured structural allowances are distinct from Python's runtime JSON
+capacity. Enlarging `max_depth` and the other budgets does not guarantee that
+the local runtime can traverse, serialize or decode that nesting. Runtime
+`RecursionError` from the adapter's JSON traversal, serialization, detached
+decoding or terminal canonicalization becomes exactly
+`ValueError("event exceeds JSON structure budget")`, with the original exception
+chain suppressed. This applies to fresh, partial and already terminated
+adapters, including deep extension fields in late evidence. Rejection is atomic:
+it emits no occurrences, charges no event or character budget, reserves no item,
+index or call identity, and changes no terminal state. Earlier raw evidence,
+preview text and completed output stay valid. The adapter does not change
+interpreter recursion settings, truncate nesting or retry the event.
+
+Through `StreamingTurn`, this local rejection produces a failed result with
+`error="malformed_event"` and only earlier admitted raw/output evidence. The
+owned stream closes without pulling a later terminal or publishing a completed
+assistant occurrence. `run(raise_errors=True)` raises the fixed `ValueError`
+after the same cleanup.
+
 Limits bound admitted evidence, item correlation state and derived output.
 Inputs are never silently truncated. Over-budget or malformed events raise
 `ValueError`/`TypeError` before changing adapter counters, identities or status.
@@ -219,7 +238,8 @@ Repair the input or choose explicit larger budgets before retrying. Already
 returned occurrences remain valid. The batch API raises rather than returning a
 success-shaped partial tuple; use `feed` when partial progress must be retained.
 It pulls at most `max_events + 1` inputs, using one overflow event to detect an
-oversized iterable. Caller iterator exceptions propagate. Arbitrary time spent
+oversized iterable. Caller iterator exceptions, including caller-raised
+`RecursionError`, propagate unchanged. Arbitrary time spent
 inside a caller iterator and caller-owned input allocation are outside these
 bounds. The adapter implements no timeout, cancellation or reconnection policy.
 
@@ -246,6 +266,18 @@ values/keys and the last item of a terminal array, before and after termination,
 then reuse rejected identities, calls and indices with exact remaining budgets.
 Valid scalar text and literal escape spellings retain exact raw-decoded evidence,
 derived text and source paths without mutating caller dictionaries.
+Isolated subprocesses use the supplied interpreter with unchanged recursion
+settings to establish real standard-library JSON nesting exhaustion, then test
+atomic adapter rejection and stream cleanup with larger configured allowances.
+Prerequisite exhaustion must occur; it is never skipped. These checks cover
+arrays, objects, terminal extension evidence, dictionary/list/mixed cycles,
+fresh/partial/terminated adapters, exact remaining budgets, guarded batch
+iteration, private diagnostic markers and exception-based stream failures.
+Moderate nesting and small shared acyclic subtrees retain complete source-linked
+results and exact raw-decoded values; source identities and cyclic links remain
+intact. Configured structural exact limits and their first excess remain distinct
+from runtime exhaustion. Allocation, iteration and effects still belong to the
+caller.
 A closeable fixture stream through the real `StreamingTurn` verifies that a call
 ownership conflict or invalid Unicode fails local composition, retains only
 earlier admitted evidence, publishes no completion and closes the one constructed

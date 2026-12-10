@@ -1,10 +1,14 @@
 """Hand-authored Responses dictionaries, real formatter, and installed boundary."""
 
 from copy import deepcopy
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
+import logging
 from pathlib import Path
 import subprocess
 import sys
+import traceback
 
 import pytest
 
@@ -12,7 +16,7 @@ from plaino.event_output import (
     EventOutputLimits, ResponsesEventAdapter, adapt_response_events,
 )
 from plaino.formatting import SourceRef, format_events
-from plaino.streaming_turn import StreamingTurn
+from plaino.streaming_turn import StreamingTurn, StreamingTurnLimits
 
 
 def terminal(status="completed", text="Store café ☕ and e\u0301."):
@@ -970,6 +974,392 @@ def test_iterator_failure_propagates_without_fabricated_completion():
 
     with pytest.raises(RuntimeError, match="connection closed"):
         adapt_response_events(source(), response_id="resp_1")
+
+
+def _run_depth_probe(tmp_path, probe, *args):
+    # Isolate runtime nesting from pytest's own stack without changing Python's
+    # recursion settings. Import this file only to reuse its ordinary fixtures.
+    root = Path(__file__).resolve().parents[1]
+    script = """
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+namespace = runpy.run_path(sys.argv[2])
+namespace[sys.argv[3]](*sys.argv[4:])
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(root / "src"), __file__, probe, *args],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == result.stderr == ""
+
+
+def _nested_evidence(kind, depth):
+    value = "fake-private-event-marker"
+    wire = json.dumps(value)
+    for _ in range(depth):
+        if kind == "array":
+            value, wire = [value], "[" + wire + "]"
+        else:
+            value = {"fake-private-nested-key": value}
+            wire = '{"fake-private-nested-key":' + wire + "}"
+    return value, wire
+
+
+def _runtime_fixture(shape):
+    # CPython's C JSON stack can exceed the Python recursion limit (3.13 on
+    # Windows accepts 2,000 levels). Require exhaustion rather than assuming
+    # that max_depth above getrecursionlimit() alone proves the prerequisite.
+    depth = sys.getrecursionlimit() * 8
+    event = {"type": "response.future", "item_id": "fake-private-item-marker",
+             "call_id": "fake-private-call-marker", "output_index": 1}
+    if shape == "terminal":
+        event.update(terminal(text="fake-private-event-marker"))
+        event["response"]["output"].append({
+            "id": event["item_id"], "type": "function_call", "call_id": event["call_id"],
+        })
+    if shape in ("array", "object", "terminal"):
+        nested, wire = _nested_evidence("array" if shape == "array" else "object", depth)
+        wire = json.dumps(event, separators=(",", ":"))[:-1] + ',"extension":' + wire + "}"
+        event["extension"] = nested
+        # Independent encoder AND decoder prerequisites on the same finite
+        # fixture. A runtime that accepts it must fail this test, never skip it.
+        with pytest.raises(RecursionError):
+            json.dumps(event)
+        with pytest.raises(RecursionError):
+            json.loads(wire)
+        size = len(wire)
+    else:
+        if shape == "dict_cycle":
+            nested = {}
+            nested["fake-private-nested-key"] = nested
+        elif shape == "list_cycle":
+            nested = []
+            nested.append(nested)
+        else:
+            assert shape == "mixed_cycle"
+            nested = {"fake-private-nested-key": []}
+            nested["fake-private-nested-key"].append(nested)
+        event["extension"] = nested
+        with pytest.raises(ValueError, match="Circular reference detected"):
+            json.dumps(event)
+        with pytest.raises(RecursionError):
+            json.dumps(event, check_circular=False)
+        # Repeated visits to a cycle's key must not hit the character allowance
+        # before the runtime stack, either.
+        size = depth * 40
+    return event, depth, size
+
+
+def _remember_containers(event):
+    """Record identities and contents iteratively, including cyclic links."""
+    pending, seen, records = [event], set(), []
+    while pending:
+        value = pending.pop()
+        if type(value) not in (dict, list) or id(value) in seen:
+            continue
+        seen.add(id(value))
+        keys = tuple(value) if type(value) is dict else tuple(range(len(value)))
+        children = tuple(value[key] for key in keys)
+        records.append((value, keys, children))
+        pending.extend(children)
+    return records
+
+
+def _assert_containers_unchanged(records):
+    for value, keys, children in records:
+        assert len(value) == len(keys)
+        if type(value) is dict:
+            assert tuple(value) == keys
+        for key, child in zip(keys, children):
+            assert value[key] is child
+
+
+def _assert_structure_rejection(action):
+    stdout, stderr, logs = StringIO(), StringIO(), StringIO()
+    handler = logging.StreamHandler(logs)
+    logger = logging.getLogger()
+    logger.addHandler(handler)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            with pytest.raises(ValueError) as failure:
+                action()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    error = failure.value
+    assert type(error) is ValueError
+    assert error.args == ("event exceeds JSON structure budget",)
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+    diagnostics = str(error) + repr(error) + "".join(traceback.format_exception(error))
+    diagnostics += stdout.getvalue() + stderr.getvalue() + logs.getvalue()
+    for marker in ("fake-private-event-marker", "fake-private-nested-key",
+                   "fake-private-item-marker", "fake-private-call-marker", "RecursionError"):
+        assert marker not in diagnostics
+    assert stdout.getvalue() == stderr.getvalue() == logs.getvalue() == ""
+
+
+def _check_runtime_admission(shape, state):
+    recursion_limit = sys.getrecursionlimit()
+    bad, depth, size = _runtime_fixture(shape)
+    originals = _remember_containers(bad)
+    prefix = {"fresh": [], "prefix": [delta("Earlier preview")],
+              "terminal": [terminal(text="Earlier answer")]}[state]
+    # Deliberately contradict every rejected correlation: ID, index and call
+    # reservations would each make one of these later events fail.
+    reuse_a = {"type": "response.future", "item_id": "fake-private-item-marker",
+               "call_id": "replacement_call", "output_index": 2, "padding": "x" * (size + 100)}
+    reuse_b = {"type": "response.future", "item_id": "replacement_item",
+               "call_id": "fake-private-call-marker", "output_index": 1}
+    omitted = {"type": "response.future", "item_id": "fake-private-item-marker"}
+    final = terminal(text="Earlier answer" if state == "terminal" else "Later answer")
+    if state != "terminal":
+        final["response"]["output"].extend([
+            {"id": "replacement_item", "type": "function_call"},
+            {"id": "fake-private-item-marker", "type": "custom_tool_call"},
+        ])
+    valid = prefix + [reuse_a, reuse_b, omitted, final]
+    before = deepcopy(valid)
+    sizes = [len(json.dumps(event, separators=(",", ":"))) for event in valid]
+    budget = sum(sizes)
+    assert max(sizes) > size and budget - sum(sizes[:len(prefix)]) > size
+    # Fill each remaining budget exactly, then independently test its first
+    # excess. No private counters or correlation tables are the oracle.
+    for boundary in ("events", "characters"):
+        limits = EventOutputLimits(
+            max_events=len(valid) + (boundary == "characters"),
+            max_event_chars=max(sizes), max_total_chars=budget,
+            max_depth=depth + 20, max_nodes=depth * 4 + 200,
+        )
+        adapter = ResponsesEventAdapter("resp_1", limits=limits)
+        earlier = tuple(o for event in prefix for o in adapter.feed(event))
+        prior_raw = tuple(o.event.raw for o in earlier)
+        prior_view = readable(earlier)
+        outputs = earlier
+        _assert_structure_rejection(lambda: adapter.feed(bad))
+        assert outputs == earlier
+        assert adapter.response_status == ("completed" if state == "terminal" else "in_progress")
+        later = adapter.feed(reuse_a) + adapter.feed(reuse_b) + adapter.feed(omitted)
+        offset = len(prefix)
+        assert [(o.event.reference.source, o.item_id, o.call_id, o.output_index) for o in later] == [
+            (f"events/{offset}", "fake-private-item-marker", "replacement_call", 2),
+            (f"events/{offset + 1}", "replacement_item", "fake-private-call-marker", 1),
+            (f"events/{offset + 2}", "fake-private-item-marker", "replacement_call", 2),
+        ]
+        finished = adapter.feed(final)
+        source = f"events/{offset + 3}"
+        assert [o.event.reference.source for o in finished] == ([source] if state == "terminal" else [
+            source, source + "/response/output/0", source + "/response/output/0/content/0",
+            source + "/response/output/1", source + "/response/output/2",
+        ])
+        assert finished[0].disposition == ("duplicate" if state == "terminal" else "accepted")
+        if state != "terminal":
+            assert [(o.item_id, o.call_id, o.output_index) for o in finished[-2:]] == [
+                ("replacement_item", "fake-private-call-marker", 1),
+                ("fake-private-item-marker", "replacement_call", 2),
+            ]
+        outputs += later + finished
+        assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+        assert valid == before
+        assert tuple(o.event.raw for o in earlier) == prior_raw
+        assert readable(earlier) == prior_view
+        assert sum(o.event.complete for o in outputs) == 1
+        assert readable(outputs).text == "Assistant:\n" + (
+            "Earlier answer" if state == "terminal" else "Later answer")
+        assert adapter.response_status == "completed"
+        with pytest.raises(ValueError) as failure:
+            adapter.feed({"type": "new"})
+        assert str(failure.value) == ("stream exceeds event budget" if boundary == "events"
+                                      else "stream exceeds total character budget")
+        _assert_containers_unchanged(originals)
+
+    pulled = []
+
+    def guarded_source():
+        for index, event in enumerate(prefix + [bad]):
+            pulled.append(index)
+            yield event
+        raise AssertionError("must stop before pulling the later terminal")
+
+    _assert_structure_rejection(lambda: adapt_response_events(
+        guarded_source(), response_id="resp_1", limits=limits,
+    ))
+    assert pulled == list(range(len(prefix) + 1))
+    _assert_containers_unchanged(originals)
+    assert sys.getrecursionlimit() == recursion_limit
+
+
+@pytest.mark.parametrize("shape", ["array", "object", "terminal", "dict_cycle", "list_cycle", "mixed_cycle"])
+@pytest.mark.parametrize("state", ["fresh", "prefix", "terminal"])
+def test_runtime_nesting_rejection_is_atomic_and_private_in_public_apis(tmp_path, shape, state):
+    _run_depth_probe(tmp_path, "_check_runtime_admission", shape, state)
+
+
+def _check_runtime_stream(shape, raise_errors):
+    recursion_limit = sys.getrecursionlimit()
+    bad, depth, size = _runtime_fixture(shape)
+    originals = _remember_containers(bad)
+    earlier = [{"type": "response.created", "response": {
+        "id": "resp_1", "status": "in_progress",
+    }}, delta("Earlier \U0001f680 e\u0301 preview")]
+    before = deepcopy(earlier)
+    later = terminal(text="Never pulled")
+
+    class DictionaryStream:
+        def __init__(self):
+            self.events = iter(earlier + [bad, later])
+            self.read_count = self.close_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            assert self.read_count < 3, "must not pull the terminal after rejection"
+            self.read_count += 1
+            return next(self.events)
+
+        def close(self):
+            self.close_count += 1
+
+    class DictionaryClient:
+        def __init__(self):
+            self.stream_object = DictionaryStream()
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return self.stream_object
+
+    client = DictionaryClient()
+    payload = {"model": "fixture-model", "input": "Explain labels"}
+    turn = StreamingTurn(client, payload, response_id="resp_1", origin="dictionary-stream", turn="turn-7",
+                         limits=StreamingTurnLimits(
+                             max_depth=depth + 20, max_nodes=depth * 4 + 200,
+                             max_event_chars=size + 2000, max_raw_evidence_chars=size + 4000,
+                         ))
+    if raise_errors == "true":
+        _assert_structure_rejection(lambda: turn.run(raise_errors=True))
+        result = turn.result
+    else:
+        result = turn.run()
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "malformed_event"
+    assert result.terminal_status is result.cleanup_error is None
+    assert result.raw_evidence == tuple(before)
+    assert len(result.output_events) == 2
+    created, preview = result.output_events
+    assert [o.event.reference for o in result.output_events] == [
+        SourceRef("dictionary-stream", "events/0", "turn-7", None),
+        SourceRef("dictionary-stream", "events/1", "turn-7", 3),
+    ]
+    assert [json.loads(o.event.raw) for o in result.output_events] == before
+    assert [o.input_index for o in result.output_events] == [0, 1]
+    assert [o.event_type for o in result.output_events] == [e["type"] for e in before]
+    assert (created.event.kind, created.event.text, created.item_id) == ("metadata", None, None)
+    assert (preview.event.kind, preview.event.text, preview.item_id,
+            preview.call_id, preview.output_index, preview.content_index) == (
+        "assistant", "Earlier \U0001f680 e\u0301 preview", "msg_1", None, 0, 0,
+    )
+    assert all(o.response_id == "resp_1" and o.status == o.response_status == "in_progress"
+               and o.disposition == "accepted" and not o.event.complete for o in result.output_events)
+    assert readable(result.output_events).text == ""
+    assert result.telemetry["event_count"] == 2
+    diagnostics = json.dumps({"error": result.error, "cleanup_error": result.cleanup_error,
+                              "telemetry": result.telemetry})
+    assert "fake-private" not in diagnostics
+    assert earlier == before
+    _assert_containers_unchanged(originals)
+    assert turn.run() is turn.close() is result
+    assert client.payloads == [payload]
+    assert client.stream_object.read_count == 3
+    assert client.stream_object.close_count == 1
+    assert sys.getrecursionlimit() == recursion_limit
+
+
+@pytest.mark.parametrize("shape", ["array", "object", "terminal"])
+@pytest.mark.parametrize("raise_errors", ["false", "true"])
+def test_runtime_nesting_fails_streaming_turn_and_closes_owned_stream(tmp_path, shape, raise_errors):
+    _run_depth_probe(tmp_path, "_check_runtime_stream", shape, raise_errors)
+
+
+def test_batch_preserves_caller_iterator_recursion_error_identity():
+    sentinel = RecursionError("caller-owned recursion sentinel")
+    pulled = []
+
+    def source():
+        pulled.append(0)
+        yield delta()
+        pulled.append(1)
+        raise sentinel
+
+    with pytest.raises(RecursionError) as failure:
+        adapt_response_events(source(), response_id="resp_1")
+    assert failure.value is sentinel
+    assert pulled == [0, 1]
+
+
+@pytest.mark.parametrize("kind", ["array", "object"])
+@pytest.mark.parametrize("depth", [12, 64])
+def test_representable_nesting_preserves_complete_source_linked_evidence(kind, depth):
+    nested, wire = _nested_evidence(kind, depth)
+    fixture = terminal(text="Moderate \U0001f680 e\u0301 answer")
+    fixture["extension"] = nested
+    originals = _remember_containers(fixture)
+    outputs = adapt_response_events([fixture], response_id="resp_1", origin="fixture", turn="turn-2",
+                                    limits=EventOutputLimits(max_depth=depth + 10))
+    decoded = json.loads(outputs[0].event.raw)
+    assert decoded["extension"] == json.loads(wire)
+    assert decoded["response"] == terminal(text="Moderate \U0001f680 e\u0301 answer")["response"]
+    assert [o.event.reference for o in outputs] == [
+        SourceRef("fixture", "events/0", "turn-2", 8),
+        SourceRef("fixture", "events/0/response/output/0", "turn-2", 8),
+        SourceRef("fixture", "events/0/response/output/0/content/0", "turn-2", 8),
+    ]
+    assert outputs[-1].event.text == "Moderate \U0001f680 e\u0301 answer"
+    assert outputs[-1].event.complete
+    assert readable(outputs).text == "Assistant:\nModerate \U0001f680 e\u0301 answer"
+    assert all(o.event.raw is None for o in outputs[1:])
+    _assert_containers_unchanged(originals)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_shared_small_subtrees_are_legal_and_detached_with_default_and_enlarged_limits(completed):
+    shared = {"value": [1, None, True, "\U0001f680"]}
+    fixture = terminal(text="Shared evidence") if completed else {"type": "response.future"}
+    fixture["extension"] = [shared, shared]
+    expected = terminal(text="Shared evidence") if completed else {"type": "response.future"}
+    expected["extension"] = [
+        {"value": [1, None, True, "\U0001f680"]}, {"value": [1, None, True, "\U0001f680"]},
+    ]
+    for limits in (EventOutputLimits(), EventOutputLimits(max_depth=sys.getrecursionlimit() * 2)):
+        outputs = ResponsesEventAdapter("resp_1", limits=limits).feed(fixture)
+        assert json.loads(outputs[0].event.raw) == expected
+        assert [o.event.reference.source for o in outputs] == (["events/0"] if not completed else [
+            "events/0", "events/0/response/output/0", "events/0/response/output/0/content/0",
+        ])
+        assert outputs[0].event.kind == "metadata" and not outputs[0].event.complete
+        assert sum(o.event.complete for o in outputs) == int(completed)
+        assert readable(outputs).text == ("Assistant:\nShared evidence" if completed else "")
+    assert fixture["extension"][0] is fixture["extension"][1] is shared
+    assert fixture == expected
+
+
+@pytest.mark.parametrize("field,exact", [("max_depth", 3), ("max_nodes", 7)])
+def test_configured_structure_exact_limit_and_first_excess(field, exact):
+    fixture = {"type": "new", "data": [[1]]}
+    output, = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(**{field: exact})).feed(fixture)
+    assert json.loads(output.event.raw) == fixture
+    with pytest.raises(ValueError) as failure:
+        ResponsesEventAdapter("resp_1", limits=EventOutputLimits(**{field: exact - 1})).feed(fixture)
+    assert failure.value.args == ("event exceeds JSON structure budget",)
+
+
+@pytest.mark.parametrize("field", ["max_depth", "max_nodes", "max_events", "max_event_chars", "max_total_chars"])
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.5, None])
+def test_limits_keep_positive_integer_admission(field, invalid):
+    with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
+        EventOutputLimits(**{field: invalid})
 
 
 def test_installed_adapter_and_formatter_work_outside_checkout(tmp_path):
