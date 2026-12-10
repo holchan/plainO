@@ -397,6 +397,7 @@ def client_over_chunks(chunks):
 
     class Response:
         closed = False
+        close_count = 0
 
         def __init__(self):
             self.chunks = iter(chunks)
@@ -415,6 +416,7 @@ def client_over_chunks(chunks):
                 yield response
             finally:
                 response.closed = True
+                response.close_count += 1
 
     yield ClientOverChunks("http://fixture.invalid"), requests, response
 
@@ -480,6 +482,46 @@ def test_real_client_failure_releases_stream_and_retains_only_bounded_evidence(t
     assert "private-provider-message" not in json.dumps(result.telemetry)
     assert len(requests) == 1
     assert response.closed
+
+
+@pytest.mark.parametrize("conflict", [
+    "item_moved", "index_reused", "terminal_index_reused", "terminal_duplicate_id",
+])
+def test_identity_conflicting_sse_fails_without_admitting_or_retrying(conflict):
+    if conflict == "item_moved":
+        rejected = {**delta("rejected"), "output_index": 1}
+    elif conflict == "index_reused":
+        rejected = {**delta("rejected"), "item_id": "msg-other"}
+    else:
+        rejected = completed("rejected")
+        message = rejected["response"]["output"][0]
+        if conflict == "terminal_index_reused":
+            message["id"] = "msg-other"
+        else:
+            rejected["response"]["output"].extend([
+                {**message, "id": "msg-new"}, {**message, "id": "msg-new"},
+            ])
+    earlier = [created(), delta("Admitted preview")]
+    # A valid terminal after the conflict must never rescue or complete the turn.
+    chunks = [sse_frame(event) for event in earlier + [rejected, completed("later")]]
+    with client_over_chunks(chunks) as (client, requests, response):
+        turn = StreamingTurn(client, {"model": "m", "input": "labels"})
+        result = turn.run()
+        assert result.status == result.telemetry["status"] == "failed"
+        assert result.error == "malformed_event"
+        assert result.terminal_status is None
+        assert result.raw_evidence == tuple(earlier)
+        assert [o.event.reference.source for o in result.output_events] == ["events/0", "events/1"]
+        assert [json.loads(o.event.raw) for o in result.output_events] == earlier
+        assert [o.event.text for o in result.output_events] == [None, "Admitted preview"]
+        assert not any(o.event.complete for o in result.output_events)
+        assert result.telemetry["event_count"] == 2
+        assert result.usage == {
+            "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+        }
+        assert turn.run() is turn.close() is result
+        assert requests == [{"model": "m", "input": "labels", "stream": True}]
+        assert response.closed and response.close_count == 1
 
 
 @contextmanager

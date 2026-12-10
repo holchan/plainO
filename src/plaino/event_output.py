@@ -146,6 +146,7 @@ class ResponsesEventAdapter:
         self._terminal: str | None = None
         self._terminal_evidence: str | None = None
         self._items: dict[str, tuple[str | None, int | None]] = {}
+        self._output_items: dict[int, str] = {}
 
     @property
     def response_status(self) -> str:
@@ -193,6 +194,18 @@ class ResponsesEventAdapter:
             raise ValueError("item output index changed")
         call_id = call_id if call_id is not None else prior_call
         output_index = output_index if output_index is not None else prior_index
+        if item_id is not None and output_index is not None:
+            owner = self._output_items.get(output_index)
+            if owner is not None and owner != item_id:
+                raise ValueError("output index claimed by another item")
+        # Stage correlations for this whole occurrence, including snapshot items.
+        # A later validation failure must not reserve an ID or output position.
+        pending_items: dict[str, tuple[str | None, int | None]] = {}
+        pending_output_items: dict[int, str] = {}
+        if item_id is not None:
+            pending_items[item_id] = (call_id, output_index)
+            if output_index is not None:
+                pending_output_items[output_index] = item_id
 
         terminal = _TERMINALS.get(event_type)
         status = "unknown"
@@ -264,13 +277,20 @@ class ResponsesEventAdapter:
                 message_call = message.get("call_id")
                 if message_call is not None:
                     message_call = _name(message_call, "call_id")
-                previous_call, previous_index = self._items.get(message_id, (None, None))
+                previous_call, previous_index = pending_items.get(
+                    message_id, self._items.get(message_id, (None, None)),
+                )
+                owner = pending_output_items.get(oi, self._output_items.get(oi))
                 if (previous_call is not None and message_call is not None
                     and message_call != previous_call) or (
                     previous_index is not None and oi != previous_index
+                ) or (
+                    owner is not None and owner != message_id
                 ):
                     raise ValueError("terminal item identity does not match stream")
                 message_call = message_call if message_call is not None else previous_call
+                pending_items[message_id] = (message_call, oi)
+                pending_output_items[oi] = message_id
                 message_status = _status(message.get("status"))
                 item_kind = {"function_call": "tool_proposal", "custom_tool_call": "tool_proposal",
                              "reasoning": "reasoning"}.get(message.get("type"), "metadata")
@@ -301,8 +321,9 @@ class ResponsesEventAdapter:
         # Commit only after every emitted snapshot has passed validation.
         self._count += 1
         self._chars += len(raw)
-        if item_id is not None and disposition == "accepted":
-            self._items[item_id] = (call_id, output_index)
+        if disposition == "accepted":
+            self._items.update(pending_items)
+            self._output_items.update(pending_output_items)
         if terminal and self._terminal is None:
             self._terminal = event_type
             self._terminal_evidence = terminal_evidence

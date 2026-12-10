@@ -230,6 +230,126 @@ def test_item_identity_is_correlated_and_conflicting_terminal_is_rejected():
     assert adapter.response_status == "in_progress"
 
 
+@pytest.mark.parametrize("shape", ["text", "item", "metadata"])
+@pytest.mark.parametrize("conflicting_id,conflicting_index,repaired_index,match", [
+    ("msg_1", 1, 0, "output index changed"),
+    ("msg_other", 0, 1, "output index claimed"),
+])
+def test_conflicting_item_indices_leave_budgets_and_correlations_unchanged(
+    shape, conflicting_id, conflicting_index, repaired_index, match,
+):
+    def fixture(index, call_id):
+        if shape == "item":
+            return {"type": "response.output_item.done", "output_index": index,
+                    "item": {"id": conflicting_id, "call_id": call_id, "type": "message"}}
+        if shape == "text":
+            return {**delta(), "item_id": conflicting_id, "output_index": index,
+                    "call_id": call_id}
+        return {"type": "response.future", "item_id": conflicting_id,
+                "output_index": index, "call_id": call_id}
+
+    first = delta()
+    repaired = fixture(repaired_index, "call_valid")
+    followup = {"type": "response.future", "item_id": conflicting_id}
+    budget = sum(len(json.dumps(event, ensure_ascii=True, separators=(",", ":")))
+                 for event in [first, repaired, followup])
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=3, max_total_chars=budget,
+    ))
+    earlier = adapter.feed(first)
+    with pytest.raises(ValueError, match=match):
+        adapter.feed(fixture(conflicting_index, "call_rejected"))
+    assert adapter.response_status == "in_progress"
+    assert json.loads(earlier[0].event.raw) == first
+    admitted = adapter.feed(repaired) + adapter.feed(followup)
+    assert [o.event.reference.source for o in admitted] == ["events/1", "events/2"]
+    assert [(o.item_id, o.call_id, o.output_index) for o in admitted] == [
+        (conflicting_id, "call_valid", repaired_index),
+        (conflicting_id, "call_valid", repaired_index),
+    ]
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "cancelled"])
+@pytest.mark.parametrize("prior_index,item_ids", [
+    (None, ["msg_new", "msg_new"]),  # duplicate first seen in this snapshot
+    (0, ["msg_1", "msg_1"]),
+    (0, ["msg_other"]),  # a new ID claims an established output position
+    (1, ["msg_1"]),
+    (1, ["msg_new", "msg_other"]),  # reject after staging a new correlation
+])
+def test_terminal_item_identity_conflicts_reject_the_entire_snapshot(status, prior_index, item_ids):
+    first = ({"type": "response.created"} if prior_index is None
+             else {**delta(), "output_index": prior_index})
+    bad = terminal(status)
+    message = bad["response"]["output"][0]
+    bad["response"]["output"] = [
+        {**deepcopy(message), "id": item_id, "call_id": "call_rejected"}
+        for item_id in item_ids
+    ]
+    followup = {"type": "response.future", "item_id": "msg_new",
+                "output_index": 2, "call_id": "call_valid"}
+    repaired = terminal(status, text="Validated answer")
+    repaired["response"]["output"] = [
+        {**deepcopy(repaired["response"]["output"][0]),
+         "id": "msg_1" if index == prior_index else f"repair_{index}"}
+        for index in range(2)
+    ] + [{"id": "msg_new", "type": "reasoning"}]
+    budget = sum(len(json.dumps(event, ensure_ascii=True, separators=(",", ":")))
+                 for event in [first, followup, repaired])
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=3, max_total_chars=budget,
+    ))
+    earlier = adapter.feed(first)
+    with pytest.raises(ValueError, match="terminal item identity"):
+        adapter.feed(bad)
+    assert adapter.response_status == "in_progress"
+    assert not any(o.event.complete for o in earlier)
+    assert adapter.feed(followup)[0].event.reference.source == "events/1"
+    finished = adapter.feed(repaired)
+    assert finished[0].event.reference.source == "events/2"
+    assert finished[-1].call_id == "call_valid"
+    assert readable(finished).text == (
+        "Assistant:\nValidated answer\n\nAssistant:\nValidated answer"
+        if status == "completed" else ""
+    )
+
+
+def test_terminal_top_level_identity_must_agree_with_snapshot():
+    adapter = ResponsesEventAdapter("resp_1")
+    with pytest.raises(ValueError, match="terminal item identity"):
+        adapter.feed({**terminal(), "item_id": "msg_other", "output_index": 0})
+    assert adapter.response_status == "in_progress"
+    assert adapter.feed(terminal())[0].event.reference.source == "events/0"
+
+
+def test_repeated_matching_item_evidence_retains_one_completed_presentation():
+    adapter = ResponsesEventAdapter("resp_1")
+    outputs = adapter.feed({"type": "response.future", "item_id": "msg_1"})
+    outputs += adapter.feed(delta()) + adapter.feed(delta())
+    finished = adapter.feed(terminal())
+    duplicate = adapter.feed(terminal())
+    late = adapter.feed({"type": "response.future", "item_id": "msg_1"})
+    assert (late[0].item_id, late[0].output_index, late[0].disposition) == ("msg_1", 0, "late")
+    with pytest.raises(ValueError, match="output index claimed"):
+        adapter.feed({**delta(), "item_id": "msg_other"})
+    assert duplicate[0].disposition == "duplicate"
+    all_outputs = outputs + finished + duplicate + late
+    assert sum(o.event.complete for o in all_outputs) == 1
+    assert readable(all_outputs).text == "Assistant:\nStore café ☕ and e\u0301."
+
+
+def test_terminal_snapshot_establishes_item_correlation_for_later_evidence():
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed(terminal())
+    late = adapter.feed({"type": "response.future", "item_id": "msg_1"})
+    assert (late[0].output_index, late[0].disposition) == (0, "late")
+    with pytest.raises(ValueError, match="output index changed"):
+        adapter.feed({**delta(), "output_index": 1})
+    with pytest.raises(ValueError, match="output index claimed"):
+        adapter.feed({**delta(), "item_id": "msg_other"})
+    assert adapter.response_status == "completed"
+
+
 @pytest.mark.parametrize("item_type", ["function_call", "custom_tool_call"])
 @pytest.mark.parametrize("status,normalized", [
     ("completed", "completed"), ("incomplete", "incomplete"),
