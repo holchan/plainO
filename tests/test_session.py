@@ -391,7 +391,8 @@ def test_terminal_observer_failure_preserves_unknown_attempt_and_original_fact()
 
 
 @pytest.mark.parametrize("across_continuation", [False, True])
-def test_duplicate_call_id_fences_dispatch_even_with_registry_without_deduplication(across_continuation):
+def test_duplicate_call_id_fences_dispatch_even_with_registry_without_deduplication(
+        message_store, across_continuation):
     class DispatchBoundary:
         def __init__(self):
             self.effects = []
@@ -407,13 +408,24 @@ def test_duplicate_call_id_fences_dispatch_even_with_registry_without_deduplicat
                                "result": result, "handler_started": True})
             return result
 
-    tools, store = DispatchBoundary(), MemoryTurnStore()
+    tools, store = DispatchBoundary(), message_store
     responses = [response("r1", call()), response("r2", call())] if across_continuation else [response("r1", call(), call())]
+    original = deepcopy(responses)
+    client = Client(*responses)
     with pytest.raises(TurnError) as caught:
-        runner(Client(*responses), tools, store).run("support", "lookup")
+        runner(client, tools, store).run("support", "lookup")
     assert caught.value.code == "duplicate_call"
-    assert tools.effects == ["lookup-42"]
-    assert len(attempts(store, "lookup")) == 1
+    assert tools.effects == (["lookup-42"] if across_continuation else [])
+    assert len(attempts(store, "lookup")) == int(across_continuation)
+    assert len(client.requests) == len(attempts(store, "responses.create")) == len(responses)
+    assert [event["data"]["response"] for event in events(store)
+            if event["type"] == "observation" and event["data"].get("type") == "model_response"] == original
+    assert [event["type"] for event in events(store)] == (
+        ["proposal", "attempt", "observation", "attempt", "observation", "attempt", "observation"]
+        if across_continuation else ["proposal", "attempt", "observation"])
+    assert caught.value.result.responses == tuple(original)
+    assert caught.value.result.messages == ()
+    assert responses == original
     assert store.messages("support") == []
 
 
@@ -676,17 +688,228 @@ def test_sqlite_reopen_retains_rejected_message_observation_without_history(tmp_
         ]
 
 
-@pytest.mark.parametrize("missing", ["call_id", "name", "arguments"])
-def test_invalid_call_envelope_never_reaches_attempt_or_handler(missing):
-    proposed = call()
-    proposed.pop(missing)
-    effects, store = [], MemoryTurnStore()
+@pytest.mark.parametrize("invalid_fields,missing", [
+    *[pytest.param({}, field, id=f"missing-{field}")
+      for field in ("call_id", "name", "arguments")],
+    *[pytest.param({field: value}, None, id=f"{field}-{label}")
+      for field in ("call_id", "name")
+      for label, value in (("empty", ""), ("blank", " \t\n"), ("null", None),
+                           ("number", 7), ("bool", True), ("list", []), ("object", {}))],
+    *[pytest.param({"arguments": value}, None, id=f"arguments-{label}")
+      for label, value in (("null", None), ("number", 7), ("bool", False),
+                           ("list", []), ("object", {"private-argument-marker": 42}))],
+    *[pytest.param({"status": value}, None, id=f"status-{value}")
+      for value in (None, "", "in_progress", "incomplete", "queued", "failed", "cancelled", 7)],
+])
+def test_invalid_call_envelope_rejects_entire_batch_before_effects(
+        message_store, invalid_fields, missing):
+    proposed = call("private-call-id", "private-tool-name", '{"private-argument-marker":42}')
+    proposed.update(deepcopy(invalid_fields))
+    if missing:
+        proposed.pop(missing)
+    raw = response("rejected", call("private-before"), proposed,
+                   call("private-after", arguments='{"order":43}'))
+    original = deepcopy(raw)
+    effects, store = [], message_store
+    tools = registry(lambda order: effects.append(order) or order)
+    client = Client(raw)
     with pytest.raises(TurnError) as caught:
-        runner(Client(response("r1", proposed)), registry(lambda order: effects.append(order)), store).run("support", "lookup")
-    assert caught.value.code == "invalid_call"
-    assert effects == attempts(store, "lookup") == []
+        runner(client, tools, store).run("support", "lookup")
+    failure = caught.value
+    assert failure.code == "invalid_call"
+    assert "private-" not in str(failure)
+    assert "lookup" not in str(failure)
+    assert failure.__cause__ is failure.pending_observation is None
+    assert effects == tools.observations.events() == []
+    assert [event["data"] for event in events(store)
+            if event["type"] == "attempt" and event["data"]["type"] == "function_call"] == []
+    assert len(client.requests) == len(attempts(store, "responses.create")) == 1
+    assert "previous_response_id" not in client.requests[0]
+    assert [event["type"] for event in events(store)] == ["proposal", "attempt", "observation"]
+    assert events(store)[-1]["data"] == {"type": "model_response", "response": original}
+    assert store.messages("support") == []
+    assert failure.result.messages == ()
+    assert failure.result.responses == (original,)
+    assert failure.result.output == tuple(original["output"])
+    assert failure.result.telemetry["tool_calls"] == 0
+    assert raw == original
     # In particular the provider item ID is never substituted for call_id.
     assert proposed["id"] == "provider-item"
+    raw["output"].clear()
+    assert failure.result.responses == (original,)
+    failure.result.responses[0]["output"].clear()
+    failure.result.output[0]["arguments"] = "forged arguments"
+    assert events(store)[-1]["data"] == {"type": "model_response", "response": original}
+
+    # Preflight must not consume the valid calls' registry or store identities.
+    followup = Client(response("accepted", original["output"][0], original["output"][2]),
+                      response("done", message("Looked up both orders")))
+    result = runner(followup, tools, store).run("support", "Try valid calls deliberately")
+    assert effects == [42, 43]
+    assert result.telemetry["tool_calls"] == 2
+    assert followup.requests[0]["input"] == [
+        {"role": "user", "content": "Try valid calls deliberately"}]
+
+
+@pytest.mark.parametrize("rejection", ["invalid_call", "duplicate_call"])
+def test_later_bad_call_batch_keeps_earlier_observed_effects(message_store, rejection):
+    first = response("first", call("private-earlier"))
+    tail = (call("private-earlier") if rejection == "duplicate_call" else
+            {**call("private-invalid"), "status": "in_progress"})
+    rejected = response("rejected", call("private-new", arguments='{"order":43}'), tail)
+    originals = deepcopy([first, rejected])
+    effects, store = [], message_store
+    tools = registry(lambda order: effects.append(order) or "shipped")
+    client = Client(first, rejected)
+    with pytest.raises(TurnError) as caught:
+        runner(client, tools, store).run("support", "lookup")
+    assert caught.value.code == rejection
+    assert "private-" not in str(caught.value)
+    assert effects == [42]
+    assert len(client.requests) == 2
+    assert client.requests[1]["previous_response_id"] == "first"
+    assert [event["data"]["name"] for event in events(store) if event["type"] == "attempt"] == [
+        "responses.create", "lookup", "responses.create"]
+    assert [event["data"] for event in events(store) if event["type"] == "observation"] == [
+        {"type": "model_response", "response": originals[0]},
+        {"type": "function_call_output", "call_id": "private-earlier", "output": '"shipped"'},
+        {"type": "model_response", "response": originals[1]},
+    ]
+    assert len(tools.observations.events()) == 2  # one attempted/completed dispatch
+    assert caught.value.result.responses == tuple(originals)
+    assert caught.value.result.telemetry["tool_calls"] == 1
+    assert caught.value.result.messages == ()
+    assert store.messages("support") == []
+    assert [first, rejected] == originals
+    later = Client(response("accepted", message("New answer")))
+    runner(later, store=store).run("support", "New question")
+    assert later.requests[0]["input"] == [{"role": "user", "content": "New question"}]
+    assert effects == [42]
+
+
+@pytest.mark.parametrize("earlier_round", [False, True])
+@pytest.mark.parametrize("rejection", ["invalid_call", "duplicate_call"])
+def test_sqlite_reopen_retains_preflight_rejection_and_only_published_history(
+        tmp_path, earlier_round, rejection):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "preflight.sqlite"
+    first_call = call("private-first")
+    first = response("first", first_call)
+    tail = (deepcopy(first_call) if rejection == "duplicate_call" else
+            {**call("private-invalid"), "arguments": {"private-argument-marker": 42}})
+    rejected = response("rejected", call("private-new", arguments='{"order":43}')
+                        if earlier_round else first_call, tail)
+    originals = deepcopy([first, rejected] if earlier_round else [rejected])
+    effects, client = [], Client(*originals)
+    with TurnStore(path) as store:
+        store.create_session("support")
+        runner(Client(response("history", message("Published answer"))), store=store).run(
+            "support", "Published question")
+        published = store.messages("support")
+        with pytest.raises(TurnError) as caught:
+            runner(client, registry(lambda order: effects.append(order) or "shipped"), store).run(
+                "support", "private-rejected-question")
+        assert caught.value.code == rejection
+        turn_id = caught.value.result.turn_id
+    assert effects == ([42] if earlier_round else [])
+    assert len(client.requests) == len(originals)
+    # Detaching caller-visible evidence cannot change durable observations.
+    original_observations = deepcopy(originals)
+    for raw in originals:
+        raw["output"].clear()
+    for raw in caught.value.result.responses:
+        raw["output"].clear()
+
+    with TurnStore(path) as reopened:
+        assert reopened.messages("support") == published
+        rejected_events = [event for event in events(reopened) if event["turn_id"] == turn_id]
+        assert [event["type"] for event in rejected_events] == (
+            ["proposal", "attempt", "observation", "attempt", "observation", "attempt", "observation"]
+            if earlier_round else ["proposal", "attempt", "observation"])
+        assert [event["data"]["response"] for event in rejected_events
+                if event["type"] == "observation" and event["data"].get("type") == "model_response"
+                ] == original_observations
+        recovered = next(turn for turn in reopened.recover("support") if turn["turn_id"] == turn_id)
+        assert recovered["response"] is None
+        assert [effect["status"] for effect in recovered["effects"]] == ["observed"] * (3 if earlier_round else 1)
+        assert [effect["tool_call"]["type"] for effect in recovered["effects"]] == (
+            ["model_request", "function_call", "model_request"] if earlier_round else ["model_request"])
+        if earlier_round:
+            assert recovered["effects"][1]["tool_call"] == first_call
+            assert recovered["effects"][1]["result"] == {
+                "type": "function_call_output", "call_id": "private-first", "output": '"shipped"'}
+        retained_effects = deepcopy(recovered["effects"])
+        retained_events = deepcopy(rejected_events)
+        later = Client(response("accepted", message("New answer")))
+        runner(later, store=reopened).run("support", "New question")
+        assert later.requests[0]["input"] == [
+            {"role": "user", "content": "Published question"},
+            {"role": "assistant", "content": "Published answer"},
+            {"role": "user", "content": "New question"},
+        ]
+
+    with TurnStore(path) as reopened:
+        assert [event for event in events(reopened) if event["turn_id"] == turn_id] == retained_events
+        recovered = next(turn for turn in reopened.recover("support") if turn["turn_id"] == turn_id)
+        assert recovered["effects"] == retained_effects
+        assert [json.loads(row["content"])["messages"] for row in reopened.messages("support")] == [
+            [{"role": "user", "content": "Published question"},
+             {"role": "assistant", "content": "Published answer"}],
+            [{"role": "user", "content": "New question"},
+             {"role": "assistant", "content": "New answer"}],
+        ]
+    assert effects == ([42] if earlier_round else [])
+
+
+@pytest.mark.parametrize("arguments", ["", "{private-invalid-json", '{"order":"bad"}'])
+def test_batch_preflight_leaves_argument_validation_and_exact_dispatch_order_to_registry(
+        message_store, arguments):
+    captured, effects = [], []
+    observations = ToolObservations()
+
+    class CapturingRegistry(ToolRegistry):
+        def dispatch(self, item):
+            captured.append(deepcopy(item))
+            return super().dispatch(item)
+
+    tools = CapturingRegistry(observe=observations)
+    tools.observations = observations
+    tools.register("lookup", "Look up order", {
+        "type": "object", "properties": {"order": {"type": "integer"}}, "required": ["order"],
+    }, lambda order: effects.append(order) or order)
+    calls = [call("first", arguments=' { "order" : 42 } '),
+             call("invalid-arguments", arguments=arguments),
+             {**call("last", arguments='{"order":43}'), "status": "completed",
+              "provider_metadata": {"private-marker": [1, 2]}}]
+    raw = response("batch", *calls)
+    original = deepcopy(raw)
+    client = Client(raw, response("done", message("Processed")))
+    result = runner(client, tools, message_store).run("support", "lookup")
+    assert effects == [42, 43]
+    assert captured == calls == original["output"]
+    assert [event["data"] for event in attempts(message_store, "lookup")] == calls
+    outputs = client.requests[1]["input"]
+    assert [item["call_id"] for item in outputs] == ["first", "invalid-arguments", "last"]
+    assert [json.loads(item["output"]) for item in (outputs[0], outputs[2])] == [42, 43]
+    assert json.loads(outputs[1]["output"])["error"]["code"] == "invalid_arguments"
+    assert [event["handler_started"] for event in observations.events()
+            if event["phase"] in ("completed", "failed")] == [True, False, True]
+    assert result.responses[0] == original == raw
+    assert result.telemetry["tool_calls"] == 3
+
+
+@pytest.mark.parametrize("rejection", ["invalid_call", "duplicate_call"])
+def test_tool_round_limit_precedes_call_batch_preflight(message_store, rejection):
+    bad = {**call(), "name": ""} if rejection == "invalid_call" else call()
+    client, effects = Client(response("limited", call(), bad)), []
+    with pytest.raises(TurnError) as caught:
+        runner(client, registry(lambda order: effects.append(order)), message_store).run(
+            "support", "lookup", max_tool_rounds=0)
+    assert caught.value.code == "tool_limit"
+    assert effects == attempts(message_store, "lookup") == []
+    assert len(client.requests) == 1
+    assert message_store.messages("support") == []
 
 
 def test_non_function_items_do_not_dispatch_and_no_registry_is_implicit():

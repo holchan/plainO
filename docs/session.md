@@ -56,10 +56,31 @@ observations, compose a callback that calls the bridge and your observer
 synchronously. Do not change registry private state. Serialize access to a
 bridge/registry/runner pair; it is not an observer subscription or concurrent router.
 
-The runner rejects a repeated call ID within a turn before another dispatch.
+After retaining a completed response observation, the runner preflights every
+function-call envelope and call ID in that response before recording any tool
+attempt or dispatching its first call. Missing, blank or nonstring `call_id` or
+name, nonstring arguments, and explicitly noncompleted call statuses stop the
+whole batch with `invalid_call`. Omitted call status remains compatible. Duplicate
+IDs within the batch or collisions with IDs dispatched in earlier rounds of the
+same turn stop the whole batch with `duplicate_call`. Diagnostics exclude call
+values. The tool-round limit is checked before call preflight.
+
+This preflight checks envelopes and turn-local correlations only: it does not
+parse or repair argument JSON, reserve registry identities, or invoke handlers.
+Valid batches dispatch in their supplied order with exact original envelopes.
+Argument JSON/schema validation and correlated failures before handler entry
+remain the registry's responsibility at each explicit dispatch. Cancellation is
+still checked at every actual consequence; passing preflight does not waive it.
+
 The real registry additionally fences consumed IDs for its lifetime; the durable
 store enforces call-ID uniqueness across its database. A duplicate stops the turn
 for reconciliation; it does not produce a replacement success or replay a handler.
+Rejection of a later response retains effects and observations already recorded
+in earlier rounds. If a new valid call precedes a call with an ID dispatched
+earlier, neither call in that batch is attempted. The earlier consequence remains
+observed; no rollback is claimed. Rejected batches produce no continuation or
+publication, and a later deliberate turn reads only previously published
+conversation history.
 Mappings of callables and SDK keyword-call conventions are not implicit adapters.
 
 `store` implements the transactional public operations:
