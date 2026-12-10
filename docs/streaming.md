@@ -62,6 +62,20 @@ the parser raises `ValueError("SSE data event is not valid JSON")` without
 including member names or values. Through `ResponsesClient.stream`, earlier
 text remains delivered and this error releases the HTTP transport without
 retrying or accepting a terminal completion.
+
+Decoded JSON strings and object keys must contain only Unicode scalar values,
+including inside nested objects and arrays. Escaped lone high or low surrogates
+raise `ValueError("SSE data event contains a lone surrogate")` before the event
+is yielded; the diagnostic and exception chain omit keys and values. Scalar
+validation uses an iterative traversal, so it adds no recursion-depth limit
+to objects already accepted by the JSON decoder. Valid
+escaped surrogate pairs, such as `"\ud83c\udf0d"` (U+1F30D), decode to their
+supplementary characters. Ordinary Unicode, combining characters, empty strings,
+control escapes and literal backslash-u text remain accepted. Validation covers
+the outer event JSON only: a function-call `arguments` string is not parsed as
+a second JSON document, and its separate message-argument validator still owns
+that boundary.
+
 Nonstandard JSON constants (`NaN`, `Infinity`,
 `-Infinity`) and numbers that overflow to a non-finite float (such as `1e309`
 or `-1e309`) are rejected, including inside nested objects and arrays. Finite
@@ -71,10 +85,13 @@ comment-only frames yield no events. EOF after a delimited event is accepted
 without `[DONE]`; EOF inside
 a UTF-8 sequence fails rather than replacing or discarding text.
 
-On failure, earlier complete events remain delivered, the faulty event is not
-yielded, and iteration stops. Keep the partial result and let the transport/turn
-owner decide recovery; this parser does not resume a failed iterator or replay
-events. Provider error objects are yielded unchanged;
+On failure, earlier complete events remain delivered once and unchanged, the
+faulty event is not yielded, and iteration stops without requesting more input
+or fabricating a terminal completion. This also applies to decoded surrogate
+failures after partial text delivery through `ResponsesClient.stream`: HTTP
+resources are released without retry. Keep the partial result and let the
+transport/turn owner decide recovery; this parser does not resume a failed
+iterator or replay events. Provider error objects are yielded unchanged;
 the parser does not convert them into Python exceptions or decide whether to
 retry or finish a turn.
 
