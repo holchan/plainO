@@ -425,6 +425,356 @@ def test_cyclic_result_is_a_retained_failure():
     assert error_code(registry.dispatch(call())) == "invalid_result"
 
 
+def list_chain(count, leaf):
+    for _ in range(count):
+        leaf = [leaf]
+    return leaf
+
+
+@pytest.mark.parametrize("boundary", ["arguments", "result"])
+@pytest.mark.parametrize("excess", [False, True], ids=["exact-limit", "one-excess"])
+@pytest.mark.parametrize("shape", [
+    "null-nodes", "empty-list-nodes", "empty-object-nodes", "key-nodes",
+    "scalar-depth", "empty-list-depth", "empty-object-depth", "key-depth",
+])
+def test_dispatch_json_structural_limits_charge_every_occurrence(boundary, excess, shape):
+    if shape.endswith("nodes"):
+        if shape == "key-nodes":
+            # Root + payload key + object + 99997 key/value pairs + tail key,
+            # tail list and one null = 3 + 199994 + 3 = 200000 nodes.
+            entries = {str(index): None for index in range(99997)}
+            entries["tail"] = [None] * (1 + excess)
+            value = {"payload": entries}
+        else:
+            # Root + payload key + list + 199997 leaves = 200000 nodes.
+            # Empty containers count even though they have no children.
+            leaves = {"null-nodes": lambda: None, "empty-list-nodes": list,
+                      "empty-object-nodes": dict}
+            value = {"payload": [leaves[shape]() for _ in range(199997 + excess)]}
+    else:
+        if shape == "key-depth":
+            # Payload starts at depth 1; the innermost dict is at depth 63,
+            # and its key and scalar value are both at depth 64.
+            leaf, wrappers = {"leaf": None}, 62
+        else:
+            leaf = {"scalar-depth": None, "empty-list-depth": [], "empty-object-depth": {}}[shape]
+            # Scalar leaves and empty containers at depth 64 are both legal.
+            wrappers = 63
+        value = {"payload": list_chain(wrappers + excess, leaf)}
+    original = deepcopy(value)
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+
+    def collect(**kwargs):
+        effects.append("entered")
+        return value if boundary == "result" else {"accepted": True}
+
+    registry.register("collect", "Collect nested evidence", {"type": "object"}, collect)
+    arguments = json.dumps(value) if boundary == "arguments" else "{}"
+    proposal = call("FAKE_PRIVATE_STRUCTURAL_CALL", "collect", arguments)
+    result = registry.dispatch(proposal)
+    assert result["call_id"] == proposal["call_id"]
+    started = boundary == "result" or not excess
+    assert effects == (["entered"] if started else [])
+    if excess:
+        assert error_code(result) == ("invalid_arguments" if boundary == "arguments" else "invalid_result")
+    else:
+        assert json.loads(result["output"]) == (value if boundary == "result" else {"accepted": True})
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed" if excess else "completed", "call": proposal,
+         "result": result, "handler_started": started},
+    ]
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(proposal)) == "duplicate_call"
+    assert observations == retained
+    assert effects == (["entered"] if started else [])
+    assert value == original
+
+
+@pytest.mark.parametrize("shape", ["nodes", "depth"])
+@pytest.mark.parametrize("excess", [False, True], ids=["exact-limit", "one-excess"])
+def test_parameter_schema_structural_limits_are_applied_to_the_whole_value(shape, excess):
+    # Root, type key/value, enum key/list, enum object, payload key/list = 8
+    # nodes. For depth, enum object is at 2, payload at 3, scalar leaf at 64.
+    payload = [None] * (199992 + excess) if shape == "nodes" else list_chain(61 + excess, None)
+    schema = {"type": "object", "enum": [{"payload": payload}]}
+    original = deepcopy(schema)
+    effects = []
+    registry = ToolRegistry()
+    if excess:
+        with pytest.raises(ValueError) as failure:
+            registry.register("collect", "Collect", schema, lambda **kwargs: effects.append(kwargs))
+        category = "node count" if shape == "nodes" else "depth"
+        assert str(failure.value) == "invalid parameters: JSON value exceeds maximum " + category
+        assert registry.specifications() == []
+    else:
+        registry.register("collect", "Collect", schema, lambda **kwargs: effects.append(kwargs))
+        assert registry.specifications()[0]["parameters"] == original
+    assert effects == []
+    assert schema == original
+
+
+def rejected_json_graph(shape):
+    """Build compact hostile graphs and retain their original adjacency, not an expansion."""
+    marker = "FAKE_PRIVATE_RESULT_MARKER"
+    containers = []
+    if shape == "nodes":
+        value = [None] * 200000 + [marker]
+        containers.append(value)
+        category = "JSON value exceeds maximum node count"
+    elif shape in ("depth", "shared-binary"):
+        value = marker
+        count = 65 if shape == "depth" else 17
+        for _ in range(count):
+            value = [value] if shape == "depth" else [value, value]
+            containers.append(value)
+        # Seventeen binary containers expand to 2**18 - 1 = 262143 nodes.
+        category = "JSON value exceeds maximum " + ("depth" if shape == "depth" else "node count")
+    else:
+        value = [marker] if shape == "list-cycle" else {"FAKE_PRIVATE_KEY": marker}
+        containers.append(value)
+        if shape == "list-cycle":
+            value.append(value)
+        elif shape == "dict-cycle":
+            value["loop"] = value
+        else:
+            items = [value]
+            value["loop"] = items
+            containers.append(items)
+        category = "JSON value contains a cycle"
+    return value, [(container, container.copy()) for container in containers], category
+
+
+def assert_graph_unchanged(saved):
+    # Shallow snapshots retain original identities, including cycles and sharing.
+    for container, before in saved:
+        if type(container) is dict:
+            assert list(container) == list(before)
+            assert all(container[key] is before[key] for key in before)
+        else:
+            assert len(container) == len(before)
+            assert all(actual is expected for actual, expected in zip(container, before))
+
+
+def assert_payload_free_diagnostics(error, caplog, capsys, *extra):
+    diagnostics = list(extra)
+    if error is not None:
+        diagnostics.extend(traceback.format_exception(error))
+        while error is not None:
+            diagnostics.extend((str(error), repr(error)))
+            error = error.__cause__ or error.__context__
+    captured = capsys.readouterr()
+    diagnostics.extend((caplog.text, captured.out, captured.err))
+    for marker in ("FAKE_PRIVATE_KEY", "FAKE_PRIVATE_SCHEMA_DESCRIPTION",
+                   "FAKE_PRIVATE_STRUCTURAL_CALL", "FAKE_PRIVATE_RESULT_MARKER"):
+        assert all(marker not in diagnostic for diagnostic in diagnostics)
+
+
+def test_excess_arguments_fail_before_entry_and_preserve_detached_original_facts(caplog, capsys):
+    arguments = json.dumps({"FAKE_PRIVATE_KEY": [None] * 199998})  # 200001 nodes
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+
+    def collect(**kwargs):
+        effects.append(kwargs)
+        return {"nested": [kwargs, []]}
+
+    registry.register("collect", "FAKE_PRIVATE_SCHEMA_DESCRIPTION", {"type": "object"}, collect)
+    proposal = call("FAKE_PRIVATE_STRUCTURAL_CALL", "collect", arguments)
+    result = registry.dispatch(proposal)
+    assert result["call_id"] == proposal["call_id"]
+    assert error_code(result) == "invalid_arguments"
+    assert effects == []
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    assert_payload_free_diagnostics(None, caplog, capsys, result["output"], repr(result["output"]))
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(call(proposal["call_id"], "collect", "{}"))) == "duplicate_call"
+    assert effects == []
+    assert observations == retained
+    accepted = registry.dispatch(call("fresh-valid", "collect", '{"items":[{"ok":true}]}'))
+    assert json.loads(accepted["output"]) == {"nested": [{"items": [{"ok": True}]}, []]}
+    assert effects == [{"items": [{"ok": True}]}]
+    assert observations[:2] == retained
+    proposal["arguments"] = "caller mutation"
+    result["output"] = "caller mutation"
+    observations[0]["call"]["arguments"] = "observer mutation"
+    assert observations[1] == retained[1]
+
+
+@pytest.mark.parametrize("first,second", [("depth", "nodes"), ("nodes", "dict-cycle"),
+                                          ("dict-cycle", "depth")])
+def test_registration_reports_the_first_structural_failure(first, second):
+    early, saved, category = rejected_json_graph(first)
+    late, later_saved, _ = rejected_json_graph(second)
+    registry = ToolRegistry()
+    schema = {"type": "object", "enum": [{"first": early, "second": late}]}
+    with pytest.raises(ValueError) as failure:
+        registry.register("collect", "Collect", schema, lambda **kwargs: kwargs)
+    assert str(failure.value) == "invalid parameters: " + category
+    assert registry.specifications() == []
+    assert_graph_unchanged(saved + later_saved)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2], ids=["first", "middle", "last"])
+@pytest.mark.parametrize("shape", ["nodes", "depth", "shared-binary", "dict-cycle", "list-cycle", "mixed-cycle"])
+def test_structural_parameter_rejection_keeps_mixed_batches_atomic_and_diagnostics_safe(
+    shape, position, caplog, capsys,
+):
+    value, saved, category = rejected_json_graph(shape)
+    # An object enum with undeclared properties is supported; structure alone
+    # rejects this otherwise valid schema, including the shared binary graph.
+    schema = {"type": "object", "description": "FAKE_PRIVATE_SCHEMA_DESCRIPTION",
+              "enum": [{"FAKE_PRIVATE_KEY": value}]}
+    saved.extend((container, container.copy()) for container in (schema, schema["enum"], schema["enum"][0]))
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+
+    def existing(amount):
+        effects.append(("existing", amount))
+        return "original"
+
+    def new(**kwargs):
+        effects.append(("new", kwargs))
+        return kwargs
+
+    registry.register("existing", "Existing", parameters(), existing)
+    before = registry.specifications()
+    definitions = [("first", "First", {"type": "object"}, new),
+                   ("second", "Second", {"type": "object"}, new)]
+    definitions.insert(position, ("rejected", "FAKE_PRIVATE_SCHEMA_DESCRIPTION", schema, new))
+    with pytest.raises(ValueError) as failure:
+        registry.register_many(definitions)
+    assert str(failure.value) == "invalid parameters: " + category
+    assert_payload_free_diagnostics(failure.value, caplog, capsys)
+    assert registry.specifications() == before
+    assert effects == observations == []
+    assert_graph_unchanged(saved)
+    assert json.loads(registry.dispatch(call("existing-fresh", "existing"))["output"]) == "original"
+    registry.register("first", "Deliberate valid registration", {"type": "object"}, new)
+    assert json.loads(registry.dispatch(call("new-fresh", "first", '{"nested":[{},[]]}'))["output"]) == {
+        "nested": [{}, []],
+    }
+    assert effects == [("existing", 2), ("new", {"nested": [{}, []]})]
+
+
+@pytest.mark.parametrize("shape", ["nodes", "depth", "shared-binary", "dict-cycle", "list-cycle", "mixed-cycle"])
+def test_structural_result_rejection_retains_effect_and_detached_facts_without_retry(shape, caplog, capsys):
+    value, saved, _ = rejected_json_graph(shape)
+    effects, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+
+    def increment(amount):
+        effects.append(amount)
+        return value
+
+    registry.register("increment", "FAKE_PRIVATE_SCHEMA_DESCRIPTION", parameters(), increment)
+    proposal = call("FAKE_PRIVATE_STRUCTURAL_CALL")
+    result = registry.dispatch(proposal)
+    assert result["call_id"] == proposal["call_id"]
+    assert error_code(result) == "invalid_result"
+    assert effects == [2]
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": True},
+    ]
+    assert_payload_free_diagnostics(None, caplog, capsys, result["output"], repr(result["output"]))
+    assert_graph_unchanged(saved)
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(call(proposal["call_id"], arguments='{"amount":9}'))) == "duplicate_call"
+    assert effects == [2]
+    assert observations == retained
+    # A later valid result and fresh identity do not alter the earlier facts.
+    value = {"nested": [{}, [], {"ok": True}]}
+    assert json.loads(registry.dispatch(call("deliberate-fresh", arguments='{"amount":3}'))["output"]) == value
+    assert effects == [2, 3]
+    assert observations[:2] == retained
+    proposal["arguments"] = "caller mutation"
+    result["output"] = "caller mutation"
+    observations[0]["call"]["arguments"] = "observer mutation"
+    assert observations[1] == retained[1]
+
+
+def test_small_shared_subtrees_expand_into_equal_independent_json_occurrences():
+    shared = [{"value": "kept"}, []]
+    value = {"left": shared, "right": shared}
+    schema = {"type": "object", "enum": [value]}
+    effects = []
+    registry = ToolRegistry()
+
+    def echo(**kwargs):
+        effects.append(kwargs)
+        return value
+
+    registry.register("echo", "Echo shared evidence", schema, echo)
+    specification = registry.specifications()[0]["parameters"]
+    expected = {"left": [{"value": "kept"}, []], "right": [{"value": "kept"}, []]}
+    assert specification == {"type": "object", "enum": [expected]}
+    assert specification["enum"][0]["left"] is not specification["enum"][0]["right"]
+    output = registry.dispatch(call(name="echo", arguments=json.dumps(expected)))
+    decoded = json.loads(output["output"])
+    assert decoded == expected
+    assert decoded["left"] is not decoded["right"]
+    assert decoded["left"][0] is not decoded["right"][0]
+    assert effects == [expected]
+    assert effects[0]["left"] is not effects[0]["right"]
+    assert value["left"] is value["right"] is shared
+    assert shared == [{"value": "kept"}, []]
+    decoded["left"][0]["value"] = "changed"
+    assert decoded["right"] == [{"value": "kept"}, []]
+    assert shared == [{"value": "kept"}, []]
+
+
+def test_nested_json_admission_preserves_default_direct_tool_continuation():
+    from plaino.session import ToolObservations, TurnRunner
+
+    # A deterministic Responses protocol peer; the registry and direct runner
+    # remain real. This verifies local continuation, not provider conformance.
+    requests, effects = [], []
+    raw_call = {"type": "function_call", "call_id": "nested-call", "name": "collect",
+                "arguments": '{"labels":[{"text":"caf\\u00e9","selected":true}]}'}
+    message = {"type": "message", "role": "assistant",
+               "content": [{"type": "output_text", "text": "Collected."}]}
+    responses = iter([
+        {"id": "r1", "status": "completed", "output": [raw_call]},
+        {"id": "r2", "status": "completed", "output": [message]},
+    ])
+
+    class Client:
+        def create(self, payload):
+            requests.append(deepcopy(payload))
+            return next(responses)
+
+    observations = ToolObservations()
+    registry = ToolRegistry(observe=observations)
+
+    def collect(labels):
+        effects.append(deepcopy(labels))
+        return {"collected": labels, "metadata": {"empty": [], "optional": None}}
+
+    schema = {"type": "object", "properties": {
+        "labels": {"type": "array", "items": {"type": "object", "properties": {
+            "text": {"type": "string"}, "selected": {"type": "boolean"},
+        }, "required": ["text", "selected"], "additionalProperties": False}},
+    }, "required": ["labels"], "additionalProperties": False}
+    registry.register("collect", "Collect selected labels", schema, collect)
+    result = TurnRunner(Client(), registry, tool_observations=observations).run("direct", "Collect labels")
+    assert effects == [[{"text": "caf\u00e9", "selected": True}]]
+    assert requests[0]["tools"] == requests[1]["tools"] == registry.specifications()
+    assert requests[0]["tools"][0]["parameters"] == schema
+    assert requests[1]["previous_response_id"] == "r1"
+    assert requests[1]["input"] == [{
+        "type": "function_call_output", "call_id": "nested-call",
+        "output": '{"collected":[{"text":"caf\\u00e9","selected":true}],"metadata":{"empty":[],"optional":null}}',
+    }]
+    assert result.response_ids == ("r1", "r2")
+    assert result.messages[-1] == {"role": "assistant", "content": "Collected."}
+    assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+
+
 @pytest.mark.parametrize("surrogate", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
 @pytest.mark.parametrize("location", ["value", "key"])
 def test_non_scalar_results_retain_actual_failure_and_effect_without_retry(surrogate, location):
@@ -522,7 +872,7 @@ def test_scalar_keys_survive_schema_snapshot_dispatch_and_result_encoding():
     assert registry.specifications()[0]["parameters"] == original_schema
 
 
-@pytest.mark.parametrize("value", [None, False, 3, 2.5, "", [1, "two", None], {"nested": [True]}])
+@pytest.mark.parametrize("value", [None, False, 3, 2.5, "", [], {}, [1, "two", None], {"nested": [True]}])
 def test_json_results_are_encoded_without_a_success_wrapper(value):
     registry = ToolRegistry()
     registry.register("increment", "Increment", parameters(), lambda amount: value)
