@@ -120,9 +120,30 @@ to the effect owner.
 Tables `plaino_grant_schema`, `plaino_grants` and `plaino_grant_receipts` belong to
 this module. The namespaced schema version is 1; unknown versions fail explicitly
 without migration. Receipt update/delete triggers prevent accidental rewriting.
-Database administrators can still alter the file/schema; this is not a tamper-proof
-security boundary. Protect the file and its backups as authority. Restoring an old
-backup can restore old authority; this module cannot detect database rollback.
+
+Within each existing read or write transaction, grant readback checks that decoded
+`grant_id`, `proposal.conversation_id` and `user_event_id` exactly match the indexed
+row fields. A revocation timestamp must be present if and only if
+`revocation_user_event_id` is present. These checks apply to `get`, `claim` and
+`revoke` before returning or using the stored grant. Receipt reconstruction checks
+the decoded grant ID against the receipt row's grant ID, both for `get_receipt`
+and duplicate-claim handling. Any such mismatch raises
+`ValueError("inconsistent grant store record")`, without including identities or
+payload values. Rejection does not change rows, revisions or receipts; the store
+does not repair inconsistent records. Existing CAS and permission-check ordering
+is preserved.
+
+Receipts retain historical snapshots. Readback does not compare their payloads
+with current grant authority or reinterpret timestamp precision. Later legitimate
+consumption, expiry or revocation does not invalidate a saved receipt or make it
+fresh authority.
+
+These structural checks do not authenticate the source user event or detect
+coordinated rewriting of indexed fields and payloads. Database administrators can
+still alter the file/schema; this is not a tamper-proof security boundary. Protect
+the file and its backups as authority. Restoring an old backup or replacing the
+database can restore old authority; this module cannot detect database rollback
+or replacement.
 
 The database path can be the same explicitly supplied path used by a TurnStore.
 Other tables and `PRAGMA user_version` are left alone. No TurnStore import, turn
@@ -131,7 +152,7 @@ APIs is provided. Test shared-path behavior against the actual TurnStore when
 composing them; an unrelated-table test establishes namespace isolation only.
 
 With project source on `PYTHONPATH`, run
-`python -m pytest tests/test_grant_store.py tests/test_tool_permissions.py -q`.
+`python -m pytest tests/test_grant_store.py tests/test_tool_permissions.py -q -o pythonpath=src`.
 Tests exercise real SQLite transactions, concurrent connections, CAS/revocation
 races, a failed receipt insert,
 immutable evidence, and child-process termination/restart before and after a
@@ -139,5 +160,12 @@ deterministic external boundary. Relative-path tests change the working director
 verify admission/revocation and reopened evidence at the original location, and
 independently read SQLite state to check an alternate database stays unchanged
 and no alternate file is created when absent. They use the real permission API.
+Structural consistency tests create valid grants through the public API, then
+change only an indexed field or the JSON payload through an independent SQLite
+connection. They reopen the store and check rejection of reads, claims and
+revocations against unchanged persisted rows. Inconsistent receipt fixtures use
+valid foreign-key grants with the production immutability triggers active; reads
+and repeated claims reject them. Valid one-use and reusable receipts round-trip
+after later consumption, expiry, revocation and reopen.
 These tests do not establish live tool/provider behavior or a combined TurnStore
 integration.
