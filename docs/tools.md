@@ -60,10 +60,30 @@ inspectable signatures remain usable.
 
 For a `functools.partial` subclass that overrides `__call__` (including an
 inherited override), registration inspects that effective method instead of the
-wrapped function. A synchronous override can therefore materialize a generator
+wrapped function for both deferred-definition rejection and argument binding.
+Binding uses the bound override's signature, even when `inspect.signature(instance)`
+would expose the wrapped function's parameters. An inspectable built-in override
+such as `__call__ = pow` is inspected directly, without binding an instance to it.
+Stored arguments and keywords on
+the overridden instance are not applied to this signature: the override decides
+whether to forward them. A synchronous override can therefore materialize a generator
 into a supported JSON value, while a deferred override is rejected even when its
 wrapped function is synchronous. Partials using the standard `__call__` are
 inspected through their wrapped callable.
+
+If an outer partial actually retains the overridden instance as its callable,
+its positional and keyword bindings are applied to the effective override
+signature. An outer bound keyword can be omitted at dispatch or replaced by a
+supplied keyword. Python can flatten partials during construction; binding follows
+the callable retained in the constructed object. Inspection does not invoke or
+mutate caller partials, and dispatch always invokes the original registered handler.
+
+An argument accepted by the wrapped function but incompatible with the effective
+override returns correlated `invalid_arguments`, with attempted then failed
+observations and `handler_started: false`. The call ID remains consumed. This is
+only an argument-binding guarantee: a `TypeError` actually raised inside an entered
+handler remains `handler_error` with `handler_started: true`; any effects already
+performed remain factual and may require reconciliation.
 
 `register_many(definitions)` accepts an iterable of
 `(name, description, parameters, handler)` tuples and returns `None`. It validates
