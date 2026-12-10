@@ -1,11 +1,21 @@
+from collections import UserDict
 from copy import deepcopy
+from dataclasses import replace
+import json
+import traceback
 
 import pytest
 
 from plaino.recovery import (
+    EffectAttempt,
     EffectClassification,
+    EffectObservation,
+    EffectRecord,
+    PublishedOutcome,
+    ReadbackEvidence,
     RecoveryAction,
     RecoveryDecision,
+    TurnRecord,
     classify_effect,
     plan_recovery,
 )
@@ -483,3 +493,274 @@ def test_single_spelling_records_keep_omitted_field_defaults(alias_only):
         "outcome": "success", "evidence": {"found": True},
     }
     assert encoded["actions"] == ["record_readback", "publish_success"]
+
+
+RECORD_TYPES = {
+    "turn": TurnRecord, "effect": EffectRecord, "attempt": EffectAttempt,
+    "observation": EffectObservation, "publication": PublishedOutcome,
+    "readback": ReadbackEvidence,
+}
+IDENTITY_FIELDS = [
+    ("turn", "turn_id"), ("turn", "revision"),
+    ("effect", "effect_id"), ("effect", "turn_id"),
+    ("attempt", "attempt_id"), ("attempt", "revision"),
+    ("observation", "attempt_id"), ("observation", "observation_id"),
+    ("publication", "attempt_id"), ("publication", "publication_id"),
+    ("publication", "observation_id"),
+    ("readback", "effect_id"), ("readback", "turn_id"), ("readback", "attempt_id"),
+    ("readback", "turn_revision"), ("readback", "readback_id"),
+]
+DIAGNOSTIC_BOUNDARIES = {
+    "turn", "effect", "attempt", "observation", "published", "readback",
+    "proposal", "attempt request", "observation evidence", "readback evidence",
+    "turn_id", "revision", "effect_id", "effect turn_id", "attempt_id",
+    "attempt revision", "observation attempt_id", "observation_id",
+    "published attempt_id", "publication_id", "readback effect_id",
+    "readback turn_id", "readback attempt_id", "readback turn_revision", "readback_id",
+}
+
+
+def admit_record(kind, record, *, constructor):
+    record_type = RECORD_TYPES[kind]
+    if not constructor:
+        if kind == "attempt":
+            return record_type.from_mapping(record, default_sequence=1)
+        return record_type.from_mapping(record)
+    if kind == "effect":
+        record = {
+            **record,
+            "attempts": tuple(EffectAttempt(**item) for item in record["attempts"]),
+            "observations": tuple(EffectObservation(**item) for item in record["observations"]),
+            "published": PublishedOutcome(**record["published"]) if record["published"] else None,
+        }
+    return record_type(**record)
+
+
+def assert_private_rejection(operation, source):
+    before = deepcopy(source)
+    with pytest.raises((TypeError, ValueError)) as error:
+        operation()
+    diagnostic = "".join(traceback.format_exception(error.value))
+    # Check the whole displayed chain, including any UnicodeEncodeError cause.
+    for marker in ("private-key", "private-value", "private-identity", "78173"):
+        assert marker not in diagnostic
+    assert str(error.value) in {
+        boundary + reason
+        for boundary in DIAGNOSTIC_BOUNDARIES
+        for reason in (
+            " must be JSON-compatible", " mapping keys must be strings",
+            " must contain finite JSON numbers", " must contain only Unicode scalar values",
+        )
+    }
+    assert source == before
+    return str(error.value)
+
+
+@pytest.mark.parametrize("constructor", [False, True], ids=["from-mapping", "constructor"])
+@pytest.mark.parametrize("kind,field", IDENTITY_FIELDS)
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"], ids=["high", "low"])
+def test_record_admission_rejects_surrogate_identities(constructor, kind, field, surrogate):
+    inputs, record = recovery_snapshot(kind)
+    record[field] = "private-identity" + surrogate
+    assert_private_rejection(lambda: admit_record(kind, record, constructor=constructor), record)
+    assert_private_rejection(lambda: plan_recovery(**inputs), inputs)
+    if kind != "readback":
+        assert_private_rejection(lambda: classify_effect(**inputs), inputs)
+
+
+INVALID_PAYLOADS = [
+    pytest.param(("private-value",), id="unsupported-type"),
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="positive-infinity"),
+    pytest.param(float("-inf"), id="negative-infinity"),
+    pytest.param({78173: "private-value"}, id="nonstring-key"),
+    pytest.param("private-value\ud800", id="high-surrogate-value"),
+    pytest.param("private-value\udfff", id="low-surrogate-value"),
+    pytest.param({"private-key\ud800": "private-value"}, id="high-surrogate-key"),
+    pytest.param({"private-key\udfff": "private-value"}, id="low-surrogate-key"),
+]
+PAYLOAD_FIELDS = [
+    ("effect", "proposal"), ("attempt", "request"),
+    ("observation", "evidence"), ("readback", "evidence"),
+]
+
+
+def private_payload(invalid):
+    return {"private-key-outer": [{"private-key-inner": invalid}], "label": "private-value"}
+
+
+@pytest.mark.parametrize("constructor", [False, True], ids=["from-mapping", "constructor"])
+@pytest.mark.parametrize("kind,field", PAYLOAD_FIELDS)
+@pytest.mark.parametrize("invalid", INVALID_PAYLOADS)
+def test_record_payload_admission_keeps_diagnostics_private(constructor, kind, field, invalid):
+    _, record = recovery_snapshot(kind)
+    record[field] = private_payload(invalid)
+    assert_private_rejection(lambda: admit_record(kind, record, constructor=constructor), record)
+
+
+@pytest.mark.parametrize("kind", RECORD_TYPES)
+@pytest.mark.parametrize("invalid", INVALID_PAYLOADS)
+def test_uninterpreted_extensions_are_validated_without_disclosing_keys(kind, invalid):
+    inputs, record = recovery_snapshot(kind)
+    record["private-key-extension"] = private_payload(invalid)
+    assert_private_rejection(lambda: admit_record(kind, record, constructor=False), inputs)
+    assert_private_rejection(lambda: plan_recovery(**inputs), inputs)
+    if kind != "readback":
+        assert_private_rejection(lambda: classify_effect(**inputs), inputs)
+
+
+@pytest.mark.parametrize("kind,field", PAYLOAD_FIELDS)
+@pytest.mark.parametrize("invalid", INVALID_PAYLOADS)
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "mutated-typed"])
+def test_public_planning_rechecks_every_evidence_boundary(kind, field, invalid, typed):
+    inputs, record = recovery_snapshot(kind)
+    if typed:
+        inputs = {
+            "turn": TurnRecord.from_mapping(inputs["turn"]),
+            "effect": EffectRecord.from_mapping(inputs["effect"]),
+            **({"readback": ReadbackEvidence.from_mapping(inputs["readback"])}
+               if "readback" in inputs else {}),
+        }
+        record = {
+            "effect": inputs["effect"],
+            "attempt": inputs["effect"].attempts[0] if inputs["effect"].attempts else None,
+            "observation": inputs["effect"].observations[0] if inputs["effect"].observations else None,
+            "readback": inputs.get("readback"),
+        }[kind]
+        payload = getattr(record, field)
+    else:
+        payload = record[field]
+    payload["private-key-extension"] = private_payload(invalid)
+
+    # A typed record's frozen attributes do not freeze its caller-visible dicts.
+    # Invalid evidence cannot yield a classification, dispatch or publication plan.
+    assert_private_rejection(lambda: plan_recovery(**inputs), inputs)
+    if kind != "readback":
+        assert_private_rejection(lambda: classify_effect(**inputs), inputs)
+
+
+@pytest.mark.parametrize("kind,field", [("attempt", "request"), ("observation", "evidence")])
+def test_effect_constructor_rechecks_mutated_typed_children(kind, field):
+    inputs, _ = recovery_snapshot(kind)
+    effect = EffectRecord.from_mapping(inputs["effect"])
+    child = effect.attempts[0] if kind == "attempt" else effect.observations[0]
+    getattr(child, field)["private-key-extension"] = {"private-key": "private-value\ud800"}
+    assert_private_rejection(lambda: replace(effect), effect)
+
+
+@pytest.mark.parametrize("boundary", ["effect", "readback", "reconciled_observation"])
+def test_plan_constructor_rechecks_mutated_nested_evidence(boundary):
+    inputs, _ = recovery_snapshot("readback")
+    plan = plan_recovery(**inputs)
+    record = getattr(plan, boundary)
+    payload = record.proposal if boundary == "effect" else record.evidence
+    payload["private-key"] = "private-value\udfff"
+    assert_private_rejection(lambda: replace(plan), plan)
+
+
+VALID_PAYLOAD = {
+    "\U0001f680e\u0301": [None, True, False, 0, -17, 2.5, "", "\U0001f680", "e\u0301", r"\ud800"],
+    "nested": UserDict({"empty": UserDict(), "items": []}),
+}
+
+
+@pytest.mark.parametrize("constructor", [False, True], ids=["from-mapping", "constructor"])
+@pytest.mark.parametrize("kind,field", IDENTITY_FIELDS)
+def test_scalar_identity_text_is_preserved_exactly(constructor, kind, field):
+    _, record = recovery_snapshot(kind)
+    record[field] = "\U0001f680e\u0301" + r"\ud800"
+    admitted = admit_record(kind, record, constructor=constructor)
+    assert admitted.to_mapping()[field] == record[field]
+
+
+@pytest.mark.parametrize("alias_only", [False, True], ids=["canonical", "alias"])
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
+@pytest.mark.parametrize("kind,outcome,classification,decision,actions", [
+    ("effect", None, "proposed_only", "dispatch_proposal", ["dispatch"]),
+    ("attempt", None, "attempted_outcome_unknown", "await_readback", ["await_readback"]),
+    ("observation", "success", "observed_success", "publish_observed", ["publish_success"]),
+    ("observation", "failure", "observed_failure", "publish_observed", ["publish_failure"]),
+    ("readback", "success", "observed_success", "reconcile_readback", ["record_readback", "publish_success"]),
+    ("readback", "failure", "observed_failure", "reconcile_readback", ["record_readback", "publish_failure"]),
+    ("publication", "success", "published", "already_published", ["already_published"]),
+])
+def test_admitted_plans_are_strict_utf8_json_and_detached(
+    alias_only, typed, kind, outcome, classification, decision, actions,
+):
+    inputs, _ = recovery_snapshot(kind)
+    effect = inputs["effect"]
+    effect["proposal"] = UserDict(deepcopy(VALID_PAYLOAD))
+    for attempt in effect["attempts"]:
+        attempt["request"] = UserDict(deepcopy(VALID_PAYLOAD))
+    for observed in effect["observations"]:
+        observed.update(outcome=outcome, evidence=UserDict(deepcopy(VALID_PAYLOAD)))
+    if effect["published"]:
+        effect["published"]["outcome"] = outcome
+    if "readback" in inputs:
+        inputs["readback"].update(outcome=outcome, evidence=UserDict(deepcopy(VALID_PAYLOAD)))
+    records = [inputs["turn"], effect, *effect["attempts"], *effect["observations"]]
+    records += [effect["published"]] if effect["published"] else []
+    records += [inputs["readback"]] if "readback" in inputs else []
+    for record in records:
+        for field in {name for _, name in IDENTITY_FIELDS}:
+            if field in record:
+                record[field] += "\U0001f680e\u0301" + r"\ud800"
+    if alias_only:
+        use_aliases(inputs)
+    inputs = {name: UserDict(record) for name, record in inputs.items()}
+    if typed:
+        inputs = {
+            name: {"turn": TurnRecord, "effect": EffectRecord, "readback": ReadbackEvidence}[name].from_mapping(record)
+            for name, record in inputs.items()
+        }
+    before = deepcopy(inputs)
+
+    plan = plan_recovery(**inputs)
+    encoded = plan.to_mapping()
+    assert encoded["classification"] == classification
+    assert encoded["decision"] == decision
+    assert encoded["actions"] == actions
+    assert encoded["effect"]["proposal"] == VALID_PAYLOAD
+    for attempt in encoded["effect"]["attempts"]:
+        assert attempt["request"] == VALID_PAYLOAD
+    for observed in encoded["effect"]["observations"]:
+        assert observed["evidence"] == VALID_PAYLOAD
+    if kind == "readback":
+        assert encoded["effect"]["observations"] == []
+        assert encoded["readback"]["evidence"] == VALID_PAYLOAD
+        assert encoded["reconciled_observation"]["evidence"] == VALID_PAYLOAD
+    wire = json.dumps(encoded, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+    assert json.loads(wire) == encoded
+    assert inputs == before
+
+    # Every returned mapping is independent, and typed inputs must not become
+    # the plan's owner merely because they already passed a constructor once.
+    expected = deepcopy(encoded)
+    for snapshot in (encoded, plan.to_mapping()):
+        snapshot["effect"]["proposal"]["nested"]["items"].append("changed")
+        for attempt in snapshot["effect"]["attempts"]:
+            attempt["request"]["nested"]["items"].append("changed")
+        for observed in snapshot["effect"]["observations"]:
+            observed["evidence"]["nested"]["items"].append("changed")
+        if snapshot["readback"]:
+            snapshot["readback"]["evidence"]["nested"]["items"].append("changed")
+            snapshot["reconciled_observation"]["evidence"]["nested"]["items"].append("changed")
+    assert plan.to_mapping() == expected
+    assert inputs == before
+    if typed:
+        source_effect = inputs["effect"]
+        source_payloads = [source_effect.proposal]
+        source_payloads += [item.request for item in source_effect.attempts]
+        source_payloads += [item.evidence for item in source_effect.observations]
+        source_payloads += [inputs["readback"].evidence] if "readback" in inputs else []
+    else:
+        source_effect = inputs["effect"]
+        source_payloads = [source_effect["operation" if alias_only else "proposal"]]
+        source_payloads += [item["payload" if alias_only else "request"]
+                            for item in source_effect["original_attempts" if alias_only else "attempts"]]
+        source_payloads += [item["details" if alias_only else "evidence"]
+                            for item in source_effect["original_observations" if alias_only else "observations"]]
+        source_payloads += [inputs["readback"]["details" if alias_only else "evidence"]] if "readback" in inputs else []
+    for payload in source_payloads:
+        payload["nested"]["items"].append("source changed")
+    assert plan.to_mapping() == expected
