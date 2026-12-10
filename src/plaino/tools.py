@@ -11,9 +11,17 @@ from threading import Lock
 from typing import Any
 
 
+def _scalar_string(value: str) -> None:
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError("strings must contain only Unicode scalar values")
+
+
 def _json_value(value: Any) -> None:
-    """Reject Python coercions as well as values outside the JSON data model."""
-    if value is None or type(value) in (bool, int, str):
+    """Reject Python coercions, non-scalar strings and non-finite JSON data."""
+    if type(value) is str:
+        _scalar_string(value)
+        return
+    if value is None or type(value) in (bool, int):
         return
     if type(value) is float and math.isfinite(value):
         return
@@ -22,7 +30,8 @@ def _json_value(value: Any) -> None:
             _json_value(item)
         return
     if type(value) is dict and all(type(key) is str for key in value):
-        for item in value.values():
+        for key, item in value.items():
+            _scalar_string(key)
             _json_value(item)
         return
     raise ValueError("value must contain only finite JSON data")
@@ -176,6 +185,7 @@ class ToolRegistry:
             raise ValueError("name must contain 1-64 ASCII letters, digits, underscores or hyphens")
         if not isinstance(description, str) or not description.strip():
             raise ValueError("description must be a nonempty string")
+        _scalar_string(description)
         if (not callable(handler) or inspect.iscoroutinefunction(handler)
                 or inspect.isasyncgenfunction(handler)):
             raise TypeError("handler must be a synchronous callable")
@@ -224,6 +234,7 @@ class ToolRegistry:
         call_id = call.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip():
             raise ValueError("call_id must be a nonempty string")
+        _scalar_string(call_id)
         # Capture only protocol fields; provider metadata is not executable input.
         captured = {key: deepcopy(call[key]) for key in ("call_id", "name", "arguments") if key in call}
         with self._lock:
