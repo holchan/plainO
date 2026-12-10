@@ -34,6 +34,15 @@ def _parse_finite_float(value: str) -> float:
     return number
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("duplicate JSON object member")
+        result[name] = value
+    return result
+
+
 def _decode_segments(chunk: bytes) -> Iterator[bytes]:
     """Bound decoding work without decoding past a possible event boundary."""
     for offset in range(0, len(chunk), _DECODE_CHUNK_BYTES):
@@ -60,8 +69,9 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     even when both arrive in one chunk. ``[DONE]`` ends iteration without
     validating trailing bytes and is not yielded. It is a transport terminator,
     not evidence that a response completed successfully. An unterminated frame,
-    invalid UTF-8 or JSON, non-finite number, non-object event, or frame larger
-    than :data:`MAX_FRAME_BYTES` raises ``ValueError`` (or its specific subclass).
+    invalid UTF-8 or JSON, duplicate object member (at any depth), non-finite
+    number, non-object event, or frame larger than :data:`MAX_FRAME_BYTES`
+    raises ``ValueError`` (or its specific subclass).
     A complete final event must therefore include its SSE blank-line delimiter.
     This parser performs no network access and owns no response lifecycle.
     """
@@ -99,6 +109,7 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
                     payload,
                     parse_constant=_reject_json_constant,
                     parse_float=_parse_finite_float,
+                    object_pairs_hook=_unique_object,
                 )
             except (json.JSONDecodeError, ValueError):
                 raise ValueError("SSE data event is not valid JSON") from None

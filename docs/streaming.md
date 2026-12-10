@@ -53,7 +53,16 @@ any collection of yielded events.
 `IncompleteSSEFrameError` reports EOF with an unterminated frame: a complete
 event must end in a blank line. Invalid UTF-8, malformed or non-object JSON,
 and non-byte chunks also raise `ValueError` or `TypeError` with messages that do
-not include the event payload. Nonstandard JSON constants (`NaN`, `Infinity`,
+not include the event payload. Duplicate JSON object members are rejected at
+every nesting level, including objects inside arrays. Member names are compared
+after JSON escape decoding, so `"type"` and `"\u0074ype"` are duplicates. Even
+identical repeated values are rejected; names in separate objects may recur.
+The ambiguous event is never yielded or rewritten by keeping its last member;
+the parser raises `ValueError("SSE data event is not valid JSON")` without
+including member names or values. Through `ResponsesClient.stream`, earlier
+text remains delivered and this error releases the HTTP transport without
+retrying or accepting a terminal completion.
+Nonstandard JSON constants (`NaN`, `Infinity`,
 `-Infinity`) and numbers that overflow to a non-finite float (such as `1e309`
 or `-1e309`) are rejected, including inside nested objects and arrays. Finite
 floats, including the binary64 maximum, subnormal values and signed zero, are
