@@ -46,6 +46,7 @@ class ClaimResult:
 def _name(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
+    _validate_value(value)
 
 
 def _revision(value: int) -> None:
@@ -53,14 +54,44 @@ def _revision(value: int) -> None:
         raise ValueError("expected_revision must be a positive integer")
 
 
+def _validate_value(value: object) -> None:
+    """Require portable JSON values before storage or authority reconstruction."""
+    if (isinstance(value, str) and any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+            or isinstance(value, float) and not isfinite(value)):
+        raise ValueError("grant store values must use Unicode scalar strings and finite numbers")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_value(key)
+            _validate_value(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_value(item)
+
+
+def _unique_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError("duplicate JSON member")
+        members[key] = value
+    return members
+
+
 def _encode(grant: PermissionGrant) -> str:
-    return json.dumps(asdict(grant), allow_nan=False, sort_keys=True)
+    fields = asdict(grant)
+    _validate_value(fields)
+    return json.dumps(fields, allow_nan=False, sort_keys=True)
 
 
-def _decode(payload: str) -> PermissionGrant:
-    fields = json.loads(payload)
-    fields["proposal"] = PermissionProposal(**fields["proposal"])
-    return PermissionGrant(**fields)
+def _decode(payload: bytes) -> PermissionGrant:
+    try:
+        fields = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_members)
+        _validate_value(fields)
+        fields["proposal"] = PermissionProposal(**fields["proposal"])
+        return PermissionGrant(**fields)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        # Encoding, JSON and dataclass errors can contain payloads or member names.
+        raise ValueError("inconsistent grant store record") from None
 
 
 class GrantStore:
@@ -125,7 +156,7 @@ class GrantStore:
     @staticmethod
     def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
         row = db.execute(
-            """SELECT payload, revision, revocation_user_event_id,
+            """SELECT CAST(payload AS BLOB), revision, revocation_user_event_id,
                       grant_id, conversation_id, user_event_id
                FROM plaino_grants WHERE grant_id = ?""",
             (grant_id,),
@@ -143,7 +174,7 @@ class GrantStore:
     @staticmethod
     def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
         row = db.execute(
-            """SELECT payload, revision, claimed_at, grant_id FROM plaino_grant_receipts
+            """SELECT CAST(payload AS BLOB), revision, claimed_at, grant_id FROM plaino_grant_receipts
                WHERE attempt_id = ? AND call_id = ?""", (attempt_id, call_id),
         ).fetchone()
         if row is None:
