@@ -66,6 +66,276 @@ def database_snapshot(path):
         ))
 
 
+# These are hand-authored JSON members, not dictionaries serialized by the
+# product writer: ordinary dicts cannot retain the ambiguity under test.
+_STORED_SOURCE = ('"source":{"scope":"catalogue","key":"suggestion",'
+                  '"revision":"original-1","role":"assistant"}')
+_STORED_RECORD = '{' + _STORED_SOURCE + ',"text":"Keep local."}'
+_STORED_PASSAGE = _STORED_RECORD[:-1] + ',"start":0,"end":11}'
+_DUPLICATE_MEMBERS = [
+    ('"text":"Keep local."', '"text":"private-json-text-marker","text":"Keep local."'),
+    ('"text":"Keep local."', '"text":"Keep local.","text":"Keep local."'),
+    ('"role":"assistant"', '"role":"user","role":"assistant"'),
+    ('"role":"assistant"', '"role":"assistant","role":"assistant"'),
+    ('"revision":"original-1"', '"revision":"old","revision":"original-1"'),
+    ('"revision":"original-1"', '"revision":"original-1","revision":"original-1"'),
+    (_STORED_SOURCE, '"source":{"role":"document"},' + _STORED_SOURCE),
+    (_STORED_SOURCE, _STORED_SOURCE + ',' + _STORED_SOURCE),
+    ('"text":"Keep local."', r'"te\u0078t":"old","text":"Keep local."'),
+    ('"role":"assistant"', r'"role":"user","ro\u006ce":"assistant"'),
+]
+_EVIDENCE_JSON_CASES = [
+    (column, encoded.replace(member, duplicate, 1))
+    for column, encoded in (("passage", _STORED_PASSAGE), ("original_record", _STORED_RECORD))
+    for member, duplicate in _DUPLICATE_MEMBERS
+] + [
+    ("passage", _STORED_PASSAGE.replace('"start":0', '"start":9,"start":0')),
+    ("passage", _STORED_PASSAGE.replace('"start":0', '"start":0,"start":0')),
+    ("passage", _STORED_PASSAGE.replace('"end":11', '"end":99,"end":11')),
+    ("passage", _STORED_PASSAGE.replace('"end":11', '"end":11,"end":11')),
+    ("original_record", _STORED_RECORD[:-1] +
+     ',"extension":{"nested":[{"private-json-key-marker":"first",'
+     '"private-json-key-marker":"private-json-text-marker"}]}}'),
+    ("original_record", _STORED_RECORD[:-1] +
+     r',"extension":[{"private-json-key-marker":1,"private-json-key-\u006darker":1}]}'),
+]
+
+
+def ambiguous_history(tmp_path, status):
+    path = tmp_path / "ambiguous.sqlite"
+    store = GoverningStore(path)
+    original = record("Keep local.")
+    archive(store, original, proposal_id="candidate")
+    revision = 0
+    if status != "unaccepted":
+        store.adopt("catalogue", "candidate", expected_revision=0,
+                    decision=decision(), current_record=original)
+        revision = 1
+    if status in ("revoked", "revocation-decision"):
+        store.revoke("catalogue", "storage", expected_revision=1, decision=decision())
+        revision = 2
+    if status in ("superseded", "revoked", "revocation-decision"):
+        replacement = record("Keep private.")
+        archive(store, replacement, proposal_id="replacement")
+        store.adopt("catalogue", "replacement", expected_revision=revision,
+                    decision=decision(), current_record=replacement)
+        revision += 1
+    archive(store, original, proposal_id="next")
+    other = record("Keep unrelated scope usable.", scope="other")
+    archive(store, other, proposal_id="other")
+    unrelated = store.adopt("other", "other", expected_revision=0,
+                            decision=decision(scope="other"), current_record=other)
+    return path, store, original, revision, unrelated
+
+
+def replace_stored_json(path, column, encoded, *, revision=1):
+    assert column in ("passage", "original_record", "decision")
+    if column == "decision":
+        query = "UPDATE plaino_governing_changes SET decision = ? WHERE scope = 'catalogue' AND revision = ?"
+        identity = revision
+    else:
+        query = f"UPDATE plaino_governing_proposals SET {column} = ? WHERE scope = 'catalogue' AND proposal_id = ?"
+        identity = "candidate"
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(query, (encoded, identity)).rowcount == 1
+
+
+def assert_json_rejection(operation, capsys):
+    with pytest.raises(ValueError) as error:
+        operation()
+    assert type(error.value) is ValueError
+    assert str(error.value) == "stored governing JSON must be valid and have unique object members"
+    formatted = "".join(traceback.format_exception(error.value))
+    captured = capsys.readouterr()
+    for output in (formatted, captured.out, captured.err):
+        assert "private-json-key-marker" not in output
+        assert "private-json-text-marker" not in output
+        assert "JSONDecodeError" not in output
+        assert "During handling of the above exception" not in output
+        assert "The above exception was the direct cause" not in output
+
+
+@pytest.mark.parametrize("column,encoded", _EVIDENCE_JSON_CASES)
+@pytest.mark.parametrize("status", ["unaccepted", "active", "superseded", "revoked"])
+def test_duplicate_proposal_members_cannot_be_read_or_govern(tmp_path, capsys, column, encoded, status):
+    path, store, original, revision, unrelated = ambiguous_history(tmp_path, status)
+    # The old last-member-wins decoder would reconstruct perfectly matching
+    # evidence from every fixture, even where an earlier value disagrees.
+    decoded = json.loads(encoded)
+    assert decoded["source"] == asdict(original.source)
+    assert decoded["text"] == original.text
+    if column == "passage":
+        assert (decoded["start"], decoded["end"]) == (0, 11)
+    replace_stored_json(path, column, encoded)
+    before = database_snapshot(path)
+    for target in (store, GoverningStore(path)):
+        assert database_snapshot(path) == before
+        operations = [lambda: target.proposal("catalogue", "candidate"),
+                      lambda: target.proposals("catalogue")]
+        if status == "unaccepted":
+            assert target.load("catalogue") == Authority("catalogue")
+            operations.append(lambda: target.adopt(
+                "catalogue", "candidate", expected_revision=0,
+                decision=decision(), current_record=original,
+            ))
+        else:
+            operations.extend([
+                lambda: target.load("catalogue"),
+                lambda: target.adopt("catalogue", "next", expected_revision=revision,
+                                     decision=decision(), current_record=original),
+                lambda: target.revoke("catalogue", "storage", expected_revision=revision,
+                                      decision=decision()),
+            ])
+        for operation in operations:
+            assert_json_rejection(operation, capsys)
+            assert database_snapshot(path) == before
+        assert target.load("other") == unrelated
+        assert target.proposals("other")[0].proposal.passage.text == "Keep unrelated scope usable."
+        assert database_snapshot(path) == before
+
+
+_STORED_DECISION = ('{"source":{"scope":"catalogue","key":"decision",'
+                    '"revision":"original-1","role":"user"},'
+                    '"text":"Approve.","start":0,"end":8}')
+_DECISION_JSON_CASES = [
+    _STORED_DECISION.replace(member, duplicate, 1)
+    for member, duplicate in [
+        ('"role":"user"', '"role":"assistant","role":"user"'),
+        ('"role":"user"', '"role":"user","role":"assistant"'),
+        ('"role":"user"', '"role":"user","role":"user"'),
+        ('"role":"user"', r'"role":"assistant","ro\u006ce":"user"'),
+        ('"role":"user"', r'"ro\u006ce":"user","role":"user"'),
+        ('"text":"Approve."', '"text":"private-json-text-marker","text":"Approve."'),
+        ('"revision":"original-1"', '"revision":"old","revision":"original-1"'),
+        ('"start":0', '"start":9,"start":0'),
+        ('"end":8', '"end":99,"end":8'),
+        ('"source":', '"source":{"role":"assistant"},"source":'),
+    ]
+]
+
+
+@pytest.mark.parametrize("encoded", _DECISION_JSON_CASES)
+@pytest.mark.parametrize("status", ["active", "superseded", "revoked", "revocation-decision"])
+def test_duplicate_decision_members_block_full_history_and_extensions(tmp_path, capsys, encoded, status):
+    path, store, original, revision, unrelated = ambiguous_history(tmp_path, status)
+    evidence = store.proposal("catalogue", "candidate")
+    replace_stored_json(path, "decision", encoded, revision=2 if status == "revocation-decision" else 1)
+    before = database_snapshot(path)
+    for target in (store, GoverningStore(path)):
+        assert database_snapshot(path) == before
+        for operation in (
+            lambda: target.load("catalogue"),
+            lambda: target.adopt("catalogue", "next", expected_revision=revision,
+                                 decision=decision(), current_record=original),
+            lambda: target.revoke("catalogue", "storage", expected_revision=revision,
+                                  decision=decision()),
+        ):
+            assert_json_rejection(operation, capsys)
+            assert database_snapshot(path) == before
+        assert target.proposal("catalogue", "candidate") == evidence
+        assert target.load("other") == unrelated
+        assert database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("column", ["passage", "original_record", "decision"])
+@pytest.mark.parametrize("encoded", [
+    '{"private-json-key-marker": invalid, "text":"private-json-text-marker"}',
+    r'{"private-json-key-marker":"private-json-text-marker\x"}',
+    '{"private-json-key-marker":1,"private-json-key-marker":2}',
+])
+def test_invalid_stored_json_has_payload_free_errors_without_repair(tmp_path, capsys, column, encoded):
+    path, store, original, revision, unrelated = ambiguous_history(tmp_path, "active")
+    replace_stored_json(path, column, encoded)
+    before = database_snapshot(path)
+    for target in (store, GoverningStore(path)):
+        assert database_snapshot(path) == before
+        operations = [
+            lambda: target.load("catalogue"),
+            lambda: target.adopt("catalogue", "next", expected_revision=revision,
+                                 decision=decision(), current_record=original),
+            lambda: target.revoke("catalogue", "storage", expected_revision=revision,
+                                  decision=decision()),
+        ]
+        if column != "decision":
+            operations.extend([lambda: target.proposal("catalogue", "candidate"),
+                               lambda: target.proposals("catalogue")])
+        for operation in operations:
+            assert_json_rejection(operation, capsys)
+            assert database_snapshot(path) == before
+        assert target.load("other") == unrelated
+        assert database_snapshot(path) == before
+
+
+def test_cas_precedes_unaccepted_target_decoding_but_follows_history_validation(tmp_path, capsys):
+    path, store, original, _, _ = ambiguous_history(tmp_path, "unaccepted")
+    duplicate = _STORED_PASSAGE.replace('"start":0', '"start":0,"start":0')
+    replace_stored_json(path, "passage", duplicate)
+    before = database_snapshot(path)
+    for target in (store, GoverningStore(path)):
+        with pytest.raises(RevisionConflict) as error:
+            target.adopt("catalogue", "candidate", expected_revision=1,
+                         decision=decision(), current_record=original)
+        assert (error.value.expected, error.value.actual) == (1, 0)
+        assert database_snapshot(path) == before
+    # Publish unrelated valid evidence within the same scope. Corrupt accepted
+    # history must be rejected even when a subsequent mutation's CAS is stale.
+    store.adopt("catalogue", "next", expected_revision=0,
+                decision=decision(), current_record=original)
+    replace_stored_json(path, "decision", _DECISION_JSON_CASES[0])
+    before = database_snapshot(path)
+    for target in (store, GoverningStore(path)):
+        assert_json_rejection(lambda: target.revoke(
+            "catalogue", "storage", expected_revision=0, decision=decision(),
+        ), capsys)
+        assert database_snapshot(path) == before
+
+
+def test_valid_stored_json_whitespace_and_escapes_compose_loaded_instructions(tmp_path):
+    path = tmp_path / "valid-json.sqlite"
+    store = GoverningStore(path)
+    original = record("Keep \U0001f5c3.")
+    archive(store, original, proposal_id="candidate")
+    encoded_record = (r'{ "source" : {"scope":"catalogue", "key":"suggestion",'
+                      r'"revision":"original-1", "ro\u006ce":"assistant"},'
+                      r'"te\u0078t":"Keep \ud83d\uddc3."')
+    encoded_passage = encoded_record + ', "start" : 0, "end" : 7\n}'
+    # Distinct decoded names are preserved, without case folding or Unicode
+    # normalization. Equal names in separate objects are also unambiguous.
+    encoded_record += (r', "extension":{"role":1,"Role":2,"\u00e9":3,"e\u0301":4},'
+                       r'"other":{"role":5}}')
+    replace_stored_json(path, "passage", encoded_passage)
+    replace_stored_json(path, "original_record", encoded_record)
+    before = database_snapshot(path)
+    reopened = GoverningStore(path)
+    assert reopened.proposal("catalogue", "candidate").original_record == original
+    assert database_snapshot(path) == before
+    accepted = reopened.adopt("catalogue", "candidate", expected_revision=0,
+                              decision=decision(), current_record=original)
+    replace_stored_json(path, "decision", _STORED_DECISION.replace(
+        '"role":"user"', r'"ro\u006ce":"\u0075ser"',
+    ))
+    before = database_snapshot(path)
+    loaded = GoverningStore(path).load("catalogue")
+    assert loaded.revision == accepted.revision == 1
+    assert loaded.instructions == (whole(original),)
+    assembled = assemble("catalogue", instructions=loaded.instructions, max_items=1, max_bytes=100)
+    prepared = prepare_context_request("catalogue", assembled, model="example-model",
+                                       max_items=1, max_bytes=4000)
+    assert prepared.payload == {"model": "example-model", "instructions": original.text, "input": []}
+    assert database_snapshot(path) == before
+    removed = GoverningStore(path).revoke("catalogue", "storage", expected_revision=1,
+                                         decision=decision())
+    assert removed.instructions == ()
+    archive(GoverningStore(path), original, proposal_id="readoption")
+    restored = GoverningStore(path).adopt("catalogue", "readoption", expected_revision=2,
+                                         decision=decision(), current_record=original)
+    assert GoverningStore(path).load("catalogue") == restored
+    assert restored.revision == 3
+    assert restored.instructions == (whole(original),)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT schema_version FROM plaino_governing_meta").fetchall() == [(1,)]
+
+
 def marked_original():
     return record("private-prefix-marker|Keep café labels offline. 🗃|private-tail-marker",
                   key="source-key-marker", revision="source-revision-marker")
