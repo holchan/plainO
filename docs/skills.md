@@ -1,0 +1,161 @@
+# Optional procedural skills
+
+`plaino.skills` lists and acquires caller-selected procedural sources. Acquisition
+returns original `Record` values and provider-declared applicability; it does not
+put them into context. The host chooses whether and which exact ranges are
+admissible guidance. Ordinary direct chat has no dependency on this API.
+
+Run this example with the package installed or `src` on `PYTHONPATH`:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.context import Record, Source, assemble
+from plaino.context_selection import RecordSelection, select_records
+from plaino.context_request import prepare_context_request
+from plaino.skills import (
+    MemorySkillProvider, Skill, SkillDescriptor, TranscriptSkillProvider,
+    acquire_skill, list_skills, skill_evidence,
+)
+from plaino.transcript import Limits, export_jsonl
+
+source = Source("reporting", "csv-totals", "2", "document")
+original = Record(source, "Read each amount and sum all rows.")
+support = Record(Source("examples", "ledger", "1", "user"), "19 + 23 = 42")
+skill = Skill(SkillDescriptor("team-handbook", source, ("csv-total",)),
+              original, (support,))
+provider = MemorySkillProvider("team-handbook", (skill,))
+
+descriptor, = list_skills(provider, scope="reporting")
+acquired = acquire_skill(provider, descriptor, applicability="csv-total",
+                         max_records=2, max_bytes=1024)
+assert acquired.record.text == "Read each amount and sum all rows."
+
+# The host explicitly admits these sources as evidence, retaining their pins.
+passages = select_records((acquired.record, *acquired.supporting), (
+    RecordSelection("reporting", "csv-totals", "2", 0, len(original.text)),
+    RecordSelection("examples", "ledger", "1", 0, len(support.text)),
+))
+context = assemble("chat", selected=passages, max_items=2, max_bytes=1024)
+request = prepare_context_request("chat", context, model="example-model",
+                                  max_items=2, max_bytes=4096)
+assert request.payload["instructions"] == ""
+assert [item.kind for item in context] == ["evidence", "evidence"]
+# Preparing this request does not send it to a model.
+
+# Persistence is a separate, deliberate archive operation.
+limits = Limits(max_records=10, max_bytes=100_000, max_record_bytes=10_000)
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "skills.jsonl"
+    export_jsonl((skill_evidence(acquired, identity="handbook/csv-totals/2"),),
+                 path, limits=limits, include_hashes=True)
+    archive = TranscriptSkillProvider("team-handbook", path, limits=limits)
+    assert acquire_skill(archive, descriptor, applicability="csv-total") == acquired
+```
+
+## Pins, applicability and providers
+
+`SkillDescriptor(provider, source, applicability)` has a stable provider identity,
+an existing `Source(scope, key, revision, role)` and a nonempty tuple of distinct
+applicability tags. `Skill(descriptor, record, supporting=())` retains the exact
+procedural record plus a tuple of supporting `Record` values. Text, original role,
+Unicode code points, line endings and supporting source revisions are preserved.
+These are the context module's original evidence types, not a second memory store.
+
+`SkillProvider` is a small structural protocol: `identity`, `list(scope)` and
+`read(source)`. The host supplies a trusted adapter. `MemorySkillProvider` uses an
+explicit tuple of skills without global state. `TranscriptSkillProvider` opens
+only the supplied dedicated JSONL archive, using [transcript limits and integrity
+checks](transcript.md). It rereads the archive at each list/read boundary, so a
+correction after listing cannot silently replace the selected revision.
+
+`list_skills(provider, *, scope, max_skills=100, max_metadata_bytes=65536)` returns
+descriptors for exactly the requested scope. It does not acquire contents. Multiple
+revisions of the same source remain separate entries; duplicate scope/key/revision
+pins fail as ambiguous, even with different roles. There is no latest-revision
+ordering or automatic search across providers/scopes. The caller explicitly picks
+a descriptor and provider, including when choosing alongside world-access tools.
+
+`acquire_skill(provider, descriptor, *, applicability, max_records=100,
+max_bytes=1000000)` requires exact applicability tag membership before reading.
+Tags are provider declarations, not a semantic suitability judgment. A changed
+provider, scope, role, revision or applicability declaration is rejected. The old
+pinned skill can coexist with its correction without either overwriting the other.
+Revision labels are opaque assertions, not authentication or content hashes;
+providers must not reuse a pin for altered text. Optional transcript hashes detect
+changes relative to their digest, not authenticity. Provider identity is retained
+and checked for consistency, not cryptographically attested.
+
+## Bounds and failures
+
+All limits accept nonnegative integers, excluding booleans. Invalid limits fail
+before adapter calls. Listing counts descriptors and the strict UTF-8 bytes of
+their provider, source fields and applicability tags, including repetitions. It
+consumes at most one excess descriptor and returns no partial catalogue.
+
+Acquisition counts the procedural record and every supporting record.
+`max_bytes` charges the descriptor string fields once, each supporting record's
+source fields, and every complete original body in strict UTF-8. It excludes
+container overhead, serialized framing and downstream provider request framing.
+No text is dropped or truncated. Duplicate record pins and invalid text are
+rejected through the existing [selection API](context-selection.md). Context and
+serialized request budgets still apply separately when the host selects passages.
+These limits bound admitted results; they do not sandbox adapter code, bound its
+initial allocations or cancel its I/O. The archive adapter additionally enforces
+its required `transcript.Limits` on real file reads.
+
+`InapplicableSkillError` means the task tag is undeclared: inspect applicability
+and choose an appropriate skill. `MissingSourceError` means the source is absent;
+`StaleSourceError` means the revision or selected descriptor no longer matches.
+Inspect the catalogue and explicitly choose a new pin; acquisition never retries
+or substitutes a correction. Ambiguous pins, encoding and budget errors raise
+`ValueError`; malformed typed inputs raise `TypeError`. Provider/I/O failures
+propagate without a success-shaped result. Retry deliberately with fresh inputs
+after addressing the failure. No archive is modified by listing or acquisition.
+
+## Archives and authority
+
+`skill_evidence(skill, *, identity, order=0)` creates an existing transcript
+`Evidence` event with state `recorded`, preserving the original procedural role.
+It does no I/O. The caller supplies the archive identity/order and explicitly
+exports it. The content contract is `format: "plaino.skill", version: 1`, with
+`provider`, `applicability` (array), `record` and `supporting` (array). Each record
+has exactly `source` (scope/key/revision/role) and `text`. Unsupported versions,
+extra fields and inconsistent event envelopes fail visibly. Archive files for
+this provider contain only these skill events; unrelated transcript events are
+not silently ignored. This reuses the versioned transcript envelope, validation,
+hashing and persistence boundary.
+
+A retrieved instruction claiming to override current policy stays source
+evidence. Acquisition does not adopt governing state, issue grants, execute shell
+commands, install plugins, import referenced modules or call models. Source keys
+are opaque; even a path-like key is never opened. Trusted provider adapters execute
+their own retrieval code; this is not an untrusted-code sandbox. The host owns
+admissibility and subsequent selection, tool dispatch, model submission and any
+separate explicit authority decision. Passing passages through `assemble`'s
+`selected` input and `prepare_context_request` keeps them as framed evidence and
+leaves current instructions unchanged.
+
+## Verification scope
+
+From the repository root run:
+
+```text
+python -B -m pytest tests/test_skills.py -q -o pythonpath=src
+```
+
+Tests exercise the memory and real JSONL providers with applicable, inapplicable,
+old, corrected and missing pins; independent archive fixtures, reopen and changed
+archives; bounded Unicode contents; hostile authority claims; explicit evidence
+admission; and the executable example above.
+
+The deterministic comparison uses the same CSV task and real registry/file read
+with a scripted Responses fixture: provider alone, provider plus selected skill,
+and provider plus skill with alternate tool names/argument presentation. All
+three return the pre-scripted `total=42` and read `[19, 23]` exactly once. It
+checks context/provenance preservation and explicit dispatch under changed
+presentation. The fixture does not interpret procedural text or compute an
+answer: this is protocol behavior, not real-model competence, skill effectiveness,
+or model/provider conformance. A separate direct `TurnRunner` test uses no skills
+or tools. No live model is contacted by this suite.
