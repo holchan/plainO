@@ -15,6 +15,19 @@ and copy their data. `to_mapping()` returns a JSON-compatible copy suitable for
 storage. Retain and append original attempts and observations rather than replacing
 them during recovery.
 
+Each semantic field accepts at most one recognized spelling in a mapping. Use
+either the canonical name or its supported alias, including in nested attempts,
+observations, publications and readback evidence. For example, `attempts` and
+`original_attempts` cannot appear together, nor can `outcome` and `status`. This
+rule applies even when both values are equal, empty or null. A single spelling
+retains its existing meaning, and omitted fields retain their defaults.
+
+Ambiguous records raise `ValueError` before classification or a recovery plan is
+returned. The error identifies the conflicting field names without including
+their values or payloads. Supply one authoritative spelling for each field;
+the planner does not choose between conflicting histories or outcomes and does
+not modify the input to repair them.
+
 `classify_effect(turn, effect)` returns one of these facts:
 
 | Classification | Required evidence | Safe plan action |
@@ -97,17 +110,20 @@ before crossing the effect boundary.
 
 ## Verification
 
-From the repository root, run the focused recovery behavior checks:
+From the repository root, run the recovery, store and session behavior checks.
+Set `PYTHONPATH` for the crash-test subprocesses as well as pytest itself:
 
 ```powershell
 $env:PYTHONPATH = "src"
-.venv/Scripts/python -m pytest tests/test_recovery.py -q
+.venv/Scripts/python -m pytest tests/test_recovery.py tests/test_store.py tests/test_session.py -q -o pythonpath=src
 ```
 
 On POSIX, use `.venv/bin/python` in place of `.venv/Scripts/python`.
 
-The tests cover proposal dispatch, crash windows before acknowledgement and after
+The recovery tests cover proposal dispatch, crash windows before acknowledgement and after
 observation/publication, caller-provided success/failure readback, stale evidence,
 contradictory histories, JSON validation and preservation of original records.
+They also reject co-present field aliases at the public classification/planning
+boundaries and check canonical-only and alias-only recovery actions.
 They are pure boundary tests; they do not establish a store transaction or a real
 external system's readback semantics.

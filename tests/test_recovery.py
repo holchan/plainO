@@ -221,3 +221,265 @@ def test_pure_records_copy_mutable_caller_evidence():
     original["evidence"]["exists"] = False
 
     assert plan.reconciled_observation.evidence == {"exists": True}
+
+
+def recovery_snapshot(record_kind):
+    """Provide a valid snapshot at the boundary containing the selected record."""
+    effect = proposal()
+    inputs = {"turn": turn(), "effect": effect}
+    if record_kind == "turn":
+        return inputs, inputs["turn"]
+    if record_kind == "effect":
+        return inputs, effect
+    effect["attempts"] = [deepcopy(ATTEMPT)]
+    if record_kind == "attempt":
+        return inputs, effect["attempts"][0]
+    if record_kind == "readback":
+        inputs["readback"] = {
+            "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-1",
+            "outcome": "success", "evidence": {"target_value": "ready"},
+            "turn_revision": "turn-r4", "attempt_sequence": 1, "readback_id": "check-1",
+        }
+        return inputs, inputs["readback"]
+    effect["observations"] = [observation()]
+    if record_kind == "observation":
+        return inputs, effect["observations"][0]
+    assert record_kind == "publication"
+    effect["published"] = {
+        "attempt_id": "attempt-1", "outcome": "success",
+        "publication_id": "publication-1", "observation_id": "obs-1",
+    }
+    return inputs, effect["published"]
+
+
+# Each supported alias is exercised at its public classification/planning boundary.
+# Alternate values deliberately include foreign identities and stale revisions/sequences.
+RECORD_ALIASES = [
+    ("turn", "turn_id", "id", "foreign-private-identity"),
+    ("turn", "revision", "turn_revision", "stale-private-revision"),
+    ("effect", "effect_id", "id", "foreign-private-identity"),
+    ("effect", "turn_id", "turn", "foreign-private-identity"),
+    ("effect", "proposal", "operation", {"private_request": "alternate"}),
+    ("effect", "attempts", "original_attempts", [ATTEMPT]),
+    ("effect", "observations", "original_observations", [observation()]),
+    ("attempt", "attempt_id", "id", "foreign-private-identity"),
+    ("attempt", "sequence", "attempt_sequence", 2),
+    ("attempt", "revision", "turn_revision", "stale-private-revision"),
+    ("attempt", "request", "payload", {"private_request": "alternate"}),
+    ("observation", "attempt_id", "attempt", "foreign-private-identity"),
+    ("observation", "outcome", "status", "failure"),
+    ("observation", "evidence", "details", {"private_evidence": "alternate"}),
+    ("observation", "observation_id", "id", "foreign-private-identity"),
+    ("publication", "attempt_id", "attempt", "foreign-private-identity"),
+    ("publication", "outcome", "status", "failure"),
+    ("publication", "publication_id", "id", "foreign-private-identity"),
+]
+READBACK_ALIASES = [
+    ("readback", "effect_id", "effect", "foreign-private-identity"),
+    ("readback", "turn_id", "turn", "foreign-private-identity"),
+    ("readback", "attempt_id", "attempt", "foreign-private-identity"),
+    ("readback", "outcome", "status", "failure"),
+    ("readback", "evidence", "details", {"private_evidence": "alternate"}),
+    ("readback", "turn_revision", "revision", "stale-private-revision"),
+    ("readback", "attempt_sequence", "sequence", 2),
+    ("readback", "readback_id", "id", "foreign-private-identity"),
+]
+
+
+@pytest.mark.parametrize("operation", [classify_effect, plan_recovery])
+@pytest.mark.parametrize("equal_values", [False, True], ids=["conflicting", "equal"])
+@pytest.mark.parametrize("record_kind,canonical,alias,alternate", RECORD_ALIASES)
+def test_public_recovery_rejects_record_alias_collisions(
+    operation, equal_values, record_kind, canonical, alias, alternate,
+):
+    inputs, record = recovery_snapshot(record_kind)
+    record[alias] = deepcopy(record[canonical] if equal_values else alternate)
+    before = deepcopy(inputs)
+
+    with pytest.raises(ValueError) as error:
+        operation(**inputs)
+
+    # Only field names may appear, never identity values, requests or evidence.
+    assert str(error.value) == f"ambiguous recovery fields: '{canonical}', '{alias}'"
+    assert inputs == before
+
+
+@pytest.mark.parametrize("equal_values", [False, True], ids=["conflicting", "equal"])
+@pytest.mark.parametrize("record_kind,canonical,alias,alternate", READBACK_ALIASES)
+def test_planner_rejects_readback_alias_collisions(
+    equal_values, record_kind, canonical, alias, alternate,
+):
+    inputs, record = recovery_snapshot(record_kind)
+    record[alias] = deepcopy(record[canonical] if equal_values else alternate)
+    before = deepcopy(inputs)
+
+    with pytest.raises(ValueError) as error:
+        plan_recovery(**inputs)
+
+    assert str(error.value) == f"ambiguous recovery fields: '{canonical}', '{alias}'"
+    assert inputs == before
+
+
+@pytest.mark.parametrize("operation", [classify_effect, plan_recovery])
+@pytest.mark.parametrize("canonical_populated", [False, True])
+@pytest.mark.parametrize("history,alias", [
+    ("attempts", "original_attempts"), ("observations", "original_observations"),
+])
+def test_ambiguous_histories_cannot_hide_attempts_or_observations(
+    operation, canonical_populated, history, alias,
+):
+    original = proposal(attempt=deepcopy(ATTEMPT))
+    populated = [deepcopy(ATTEMPT)] if history == "attempts" else [observation()]
+    original[history] = populated if canonical_populated else []
+    original[alias] = [] if canonical_populated else populated
+    before = deepcopy(original)
+
+    with pytest.raises(ValueError) as error:
+        operation(turn(), original)
+
+    assert str(error.value) == f"ambiguous recovery fields: '{history}', '{alias}'"
+    assert original == before
+
+
+@pytest.mark.parametrize("operation", [classify_effect, plan_recovery])
+def test_alias_collision_rejection_does_not_use_python_value_equality(operation):
+    # False == 0 in Python, and both were accepted as an absent optional ID.
+    original = proposal(attempt=deepcopy(ATTEMPT), observation=observation())
+    original["observations"][0].update(observation_id=False, id=0)
+    before = deepcopy(original)
+
+    with pytest.raises(ValueError, match="'observation_id', 'id'"):
+        operation(turn(), original)
+
+    assert original == before
+
+
+@pytest.mark.parametrize("operation", [classify_effect, plan_recovery])
+@pytest.mark.parametrize("canonical_outcome,alias_outcome", [
+    ("success", "failure"), ("failure", "success"),
+])
+def test_conflicting_observation_histories_cannot_select_a_publication(
+    operation, canonical_outcome, alias_outcome,
+):
+    original = proposal(attempt=deepcopy(ATTEMPT), observation=observation(canonical_outcome))
+    original["original_observations"] = [observation(alias_outcome)]
+    before = deepcopy(original)
+
+    with pytest.raises(ValueError, match="'observations', 'original_observations'"):
+        operation(turn(), original)
+
+    assert original == before
+
+
+def use_aliases(inputs):
+    effect = inputs["effect"]
+    records = {"turn": inputs["turn"], "effect": effect}
+    if effect.get("attempts"):
+        records["attempt"] = effect["attempts"][0]
+    if effect.get("observations"):
+        records["observation"] = effect["observations"][0]
+    if effect.get("published") is not None:
+        records["publication"] = effect["published"]
+    if "readback" in inputs:
+        records["readback"] = inputs["readback"]
+    for record_kind, canonical, alias, _ in RECORD_ALIASES + READBACK_ALIASES:
+        if record_kind in records and canonical in records[record_kind]:
+            record = records[record_kind]
+            record[alias] = record.pop(canonical)
+
+
+@pytest.mark.parametrize("alias_only", [False, True], ids=["canonical", "alias"])
+@pytest.mark.parametrize("scenario,outcome,expected_classification,expected_actions", [
+    ("proposal", None, "proposed_only", ["dispatch"]),
+    ("unknown", None, "attempted_outcome_unknown", ["await_readback"]),
+    ("readback", "success", "observed_success", ["record_readback", "publish_success"]),
+    ("readback", "failure", "observed_failure", ["record_readback", "publish_failure"]),
+    ("observed", "success", "observed_success", ["publish_success"]),
+    ("observed", "failure", "observed_failure", ["publish_failure"]),
+    ("published", "success", "published", ["already_published"]),
+    ("published", "failure", "published", ["already_published"]),
+])
+def test_single_spelling_records_preserve_expected_recovery_behavior(
+    alias_only, scenario, outcome, expected_classification, expected_actions,
+):
+    kind = {
+        "proposal": "effect", "unknown": "attempt", "readback": "readback",
+        "observed": "observation", "published": "publication",
+    }[scenario]
+    inputs, _ = recovery_snapshot(kind)
+    effect = inputs["effect"]
+    for observed in effect["observations"]:
+        observed.update(observation(outcome))
+    if effect["published"] is not None:
+        effect["published"]["outcome"] = outcome
+    if "readback" in inputs:
+        inputs["readback"]["outcome"] = outcome
+
+    if alias_only:
+        use_aliases(inputs)
+
+    before = deepcopy(inputs)
+    if scenario != "readback":
+        assert classify_effect(**inputs).value == expected_classification
+    encoded = plan_recovery(**inputs).to_mapping()
+    assert encoded["classification"] == expected_classification
+    assert encoded["actions"] == expected_actions
+    assert inputs == before
+
+
+@pytest.mark.parametrize("alias_only", [False, True], ids=["canonical", "alias"])
+def test_single_spelling_records_keep_omitted_field_defaults(alias_only):
+    inputs = {
+        "turn": {"turn_id": "turn-17"},
+        "effect": {"effect_id": "effect-write-8", "turn_id": "turn-17"},
+    }
+    if alias_only:
+        use_aliases(inputs)
+    encoded = plan_recovery(**inputs).to_mapping()
+    assert encoded["turn"] == {"turn_id": "turn-17", "revision": "0"}
+    assert encoded["effect"] == {
+        "effect_id": "effect-write-8", "turn_id": "turn-17", "proposal": {},
+        "attempts": [], "observations": [], "published": None,
+    }
+    assert encoded["actions"] == ["dispatch"]
+
+    inputs = {
+        "turn": {"turn_id": "turn-17"},
+        "effect": {
+            "effect_id": "effect-write-8", "turn_id": "turn-17",
+            "attempts": [{"attempt_id": "attempt-1"}],
+            "observations": [{"attempt_id": "attempt-1", "outcome": "success"}],
+            "published": {"attempt_id": "attempt-1", "outcome": "success"},
+        },
+    }
+    if alias_only:
+        use_aliases(inputs)
+    encoded = plan_recovery(**inputs).to_mapping()
+    assert encoded["effect"]["attempts"] == [
+        {"attempt_id": "attempt-1", "sequence": 1, "revision": "0", "request": {}},
+    ]
+    assert encoded["effect"]["observations"] == [
+        {"attempt_id": "attempt-1", "outcome": "success", "evidence": {}},
+    ]
+    assert encoded["effect"]["published"] == {"attempt_id": "attempt-1", "outcome": "success"}
+    assert encoded["actions"] == ["already_published"]
+
+    inputs = {
+        "turn": {"turn_id": "turn-17"},
+        "effect": {
+            "effect_id": "effect-write-8", "turn_id": "turn-17",
+            "attempts": [{"attempt_id": "attempt-1"}],
+        },
+        "readback": {
+            "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-1",
+            "outcome": "success", "evidence": {"found": True},
+        },
+    }
+    if alias_only:
+        use_aliases(inputs)
+    encoded = plan_recovery(**inputs).to_mapping()
+    assert encoded["readback"] == {
+        "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-1",
+        "outcome": "success", "evidence": {"found": True},
+    }
+    assert encoded["actions"] == ["record_readback", "publish_success"]

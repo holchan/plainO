@@ -102,10 +102,11 @@ def _text(value: Any, *, name: str, required: bool = True, default: str = "") ->
 
 
 def _field(record: Mapping[str, Any], *names: str, default: Any = None) -> Any:
-    for name in names:
-        if name in record:
-            return record[name]
-    return default
+    """Accept one spelling per field, regardless of the supplied values."""
+    present = [name for name in names if name in record]
+    if len(present) > 1:
+        raise ValueError("ambiguous recovery fields: " + ", ".join(repr(name) for name in present))
+    return record[present[0]] if present else default
 
 
 def _positive_int(value: Any, *, name: str) -> int:
