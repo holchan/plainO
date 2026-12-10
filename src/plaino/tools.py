@@ -169,6 +169,23 @@ class ObservationError(RuntimeError):
         self.observation = deepcopy(observation)
 
 
+def _signature_target(handler: Callable) -> Callable:
+    """Describe actual partial invocation without changing the execution target."""
+    if isinstance(handler, partial):
+        if type(handler).__call__ is not partial.__call__:
+            # inspect.signature(partial_instance) describes func even when
+            # Python invokes an override that need not forward args/keywords.
+            method = inspect.getattr_static(type(handler), "__call__")
+            # Functions bind the instance; builtins such as pow are used as-is.
+            return method.__get__(handler, type(handler)) if hasattr(method, "__get__") else method
+        target = _signature_target(handler.func)
+        if target is not handler.func:
+            # Only these outer bindings reach the override. Let inspect apply
+            # standard partial signature rules to an introspection-only copy.
+            return partial(target, *handler.args, **handler.keywords)
+    return handler
+
+
 class ToolRegistry:
     """Register definitions without execution; only dispatch can invoke handlers.
 
@@ -226,7 +243,7 @@ class ToolRegistry:
                              inspect.isgeneratorfunction)
         ):
             raise TypeError("handler must be a synchronous callable")
-        signature = inspect.signature(handler)
+        signature = inspect.signature(_signature_target(handler))
         try:
             snapshot = json.loads(_encode(parameters))
             _schema(snapshot)

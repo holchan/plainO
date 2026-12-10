@@ -8,6 +8,7 @@ from threading import Event
 import pytest
 
 from plaino.tools import ObservationError, ToolRegistry
+from plaino.session import MemoryTurnStore, ToolObservations, TurnRunner
 
 
 def parameters():
@@ -1053,7 +1054,8 @@ def test_deferred_definitions_are_rejected_without_publication_or_execution(
 
 
 @pytest.mark.parametrize("form", [
-    "function", "bound_method", "instance", "partial_instance", "transparent_subclass", "builtin",
+    "function", "bound_method", "instance", "partial_function", "partial_instance",
+    "nested_partial", "transparent_subclass", "nested_transparent_subclass", "builtin",
 ])
 def test_synchronous_handler_forms_remain_usable(form):
     effects, observations = [], []
@@ -1072,8 +1074,11 @@ def test_synchronous_handler_forms_remain_usable(form):
     instance = Handler()
     handlers = {
         "function": __call__, "bound_method": instance.__call__, "instance": instance,
+        "partial_function": partial(__call__, amount=2),
         "partial_instance": partial(instance, amount=2), "builtin": pow,
+        "nested_partial": partial(partial(__call__, amount=1), amount=2),
         "transparent_subclass": TransparentPartial(__call__),
+        "nested_transparent_subclass": TransparentPartial(partial(__call__, amount=2)),
     }
     registry = ToolRegistry(observe=observations.append)
     registry.register("increment", "Increment", {"type": "object"}, handlers[form])
@@ -1083,6 +1088,261 @@ def test_synchronous_handler_forms_remain_usable(form):
     assert json.loads(registry.dispatch(call(arguments=arguments))["output"]) == 4
     assert effects == ([] if form == "builtin" else [2])
     assert [event["phase"] for event in observations] == ["attempted", "completed"]
+
+
+@pytest.mark.parametrize("form", [
+    "instance", "bound_method", "inherited", "outer", "outer_positional",
+    "outer_keyword", "inherited_outer",
+])
+def test_partial_builtin_override_uses_effective_invocation_signature(form):
+    underlying, observations = [], []
+
+    def wrapped(amount):
+        underlying.append(amount)
+        return amount
+
+    class BuiltinPartial(partial):
+        __call__ = pow
+
+    class InheritedBuiltinPartial(BuiltinPartial):
+        pass
+
+    cls = InheritedBuiltinPartial if form in ("inherited", "inherited_outer") else BuiltinPartial
+    instance = cls(wrapped, 17, amount=19)
+    instance.description = "Preserve the built-in override"
+    partials = [instance]
+    handler = instance.__call__ if form == "bound_method" else instance
+    supplied = {"base": 2, "exp": 3}
+    if form in ("outer", "outer_positional", "outer_keyword", "inherited_outer"):
+        args = (2,) if form == "outer_positional" else ()
+        keywords = {"exp": 2} if form == "outer_keyword" else {}
+        handler = partial(instance, *args, **keywords)
+        assert handler.func is instance
+        partials.append(handler)
+        if args:
+            supplied.pop("base")
+    state = [(item.func, item.args, dict(item.keywords), dict(item.__dict__)) for item in partials]
+    assert handler(**supplied) == 8
+    assert underlying == []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("power", "Compute a power", {"type": "object"}, handler)
+    assert underlying == observations == []
+    rejected = call("rejected", "power", '{"amount":2}')
+    failure = registry.dispatch(rejected)
+    assert failure == {"type": "function_call_output", "call_id": "rejected", "output":
+        '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+    assert observations == [
+        {"phase": "attempted", "call": rejected},
+        {"phase": "failed", "call": rejected, "result": failure, "handler_started": False},
+    ]
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(rejected)) == "duplicate_call"
+    assert observations == retained
+    proposal = call("valid", "power", json.dumps(supplied))
+    result = registry.dispatch(proposal)
+    assert result == {"type": "function_call_output", "call_id": "valid", "output": "8"}
+    assert observations[2:] == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "completed", "call": proposal, "result": result, "handler_started": True},
+    ]
+    if form == "outer_keyword":
+        assert registry.dispatch(call("bound", "power", '{"base":2}')) == {
+            "type": "function_call_output", "call_id": "bound", "output": "4",
+        }
+    assert underlying == []
+    assert [(item.func, item.args, item.keywords, item.__dict__) for item in partials] == state
+
+
+@pytest.fixture(params=[
+    "instance", "bound_method", "inherited", "outer", "outer_bound", "nested_outer",
+    "stored_positional", "stored_keyword",
+])
+def label_override(request):
+    underlying_entries, override_entries = [], []
+
+    def wrapped(amount):
+        underlying_entries.append(amount)
+        return {"amount": amount}
+
+    class LabelPartial(partial):
+        def __call__(self, *, label):
+            override_entries.append(label)
+            return {"label": label, "source": "override"}
+
+    class InheritedLabelPartial(LabelPartial):
+        pass
+
+    form = request.param
+    cls = InheritedLabelPartial if form == "inherited" else LabelPartial
+    args = (17,) if form == "stored_positional" else ()
+    keywords = {"amount": 17} if form == "stored_keyword" else {}
+    instance = cls(wrapped, *args, **keywords)
+    # Python preserves an inner partial with instance state rather than
+    # flattening it and discarding the override. Verify that real boundary.
+    instance.description = "Label a result"
+    partials = [instance]
+    handler = instance.__call__ if form == "bound_method" else instance
+    if form in ("outer", "outer_bound", "nested_outer"):
+        handler = partial(instance, **({"label": "bound"} if form != "outer" else {}))
+        assert handler.func is instance
+        partials.append(handler)
+        if form == "nested_outer":
+            handler.description = "Preserve outer binding"
+            outer = partial(handler)
+            assert outer.func is handler
+            partials.append(outer)
+            handler = outer
+    state = [(item.func, item.args, dict(item.keywords), dict(item.__dict__)) for item in partials]
+    return handler, override_entries, underlying_entries, partials, state
+
+
+def label_parameters():
+    # Both inputs pass schema validation; the invocation signature decides
+    # which can enter the handler. Neither is required to allow outer defaults.
+    return {"type": "object", "properties": {
+        "label": {"type": "string"}, "amount": {"type": "integer"},
+    }, "additionalProperties": False}
+
+
+def test_partial_override_dispatch_matches_valid_python_invocation(label_override):
+    handler, overrides, underlying, partials, state = label_override
+    assert handler(label="ready") == {"label": "ready", "source": "override"}
+    assert overrides == ["ready"]
+    assert underlying == []
+    overrides.clear()
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("label", "Label a result", label_parameters(), handler)
+    assert overrides == underlying == observations == []
+    proposal = call(name="label", arguments='{"label":"ready"}')
+    result = registry.dispatch(proposal)
+    assert result == {"type": "function_call_output", "call_id": "call-1",
+                      "output": '{"label":"ready","source":"override"}'}
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "completed", "call": proposal, "result": result, "handler_started": True},
+    ]
+    assert overrides == ["ready"]
+    assert underlying == []
+    retained = deepcopy(observations)
+    proposal["arguments"] = "edited draft"
+    result["output"] = "edited output"
+    assert observations == retained
+    # An outer keyword supplies the override's default, and a supplied keyword
+    # above replaces it exactly as Python does.
+    if any(item.keywords.get("label") == "bound" for item in partials):
+        assert registry.dispatch(call("bound-call", "label", "{}")) == {
+            "type": "function_call_output", "call_id": "bound-call",
+            "output": '{"label":"bound","source":"override"}',
+        }
+        assert overrides == ["ready", "bound"]
+    assert [(item.func, item.args, item.keywords, item.__dict__) for item in partials] == state
+
+
+def test_partial_override_rejects_wrapped_arguments_before_entry(label_override):
+    handler, overrides, underlying, partials, state = label_override
+    observations = []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("label", "Label a result", label_parameters(), handler)
+    proposal = call("rejected", "label", '{"amount":2}')
+    result = registry.dispatch(proposal)
+    assert result == {"type": "function_call_output", "call_id": "rejected", "output":
+        '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    assert overrides == underlying == []
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(call("rejected", "label", '{"label":"retry"}'))) == "duplicate_call"
+    assert observations == retained
+    assert overrides == underlying == []
+    proposal["arguments"] = "edited draft"
+    result["output"] = "edited output"
+    assert observations == retained
+    assert registry.dispatch(call("deliberate", "label", '{"label":"fresh"}')) == {
+        "type": "function_call_output", "call_id": "deliberate",
+        "output": '{"label":"fresh","source":"override"}',
+    }
+    assert overrides == ["fresh"]
+    assert underlying == []
+    assert [(item.func, item.args, item.keywords, item.__dict__) for item in partials] == state
+
+
+def test_partial_override_type_error_after_entry_retains_effects():
+    overrides, underlying, observations = [], [], []
+
+    def wrapped(amount):
+        underlying.append(amount)
+        return amount
+
+    class FailingPartial(partial):
+        def __call__(self, *, label):
+            overrides.append(label)
+            raise TypeError("failure inside entered override")
+
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("label", "Label a result", label_parameters(), FailingPartial(wrapped))
+    proposal = call(name="label", arguments='{"label":"ready"}')
+    result = registry.dispatch(proposal)
+    assert json.loads(result["output"]) == {"error": {
+        "code": "handler_error", "message": "Handler raised an exception; effects may have occurred.",
+        "exception_type": "TypeError",
+    }}
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": True},
+    ]
+    assert overrides == ["ready"]
+    assert underlying == []
+
+
+def test_partial_override_calls_continue_through_real_turn_runner(label_override):
+    handler, overrides, underlying, _, _ = label_override
+    observations, store = ToolObservations(), MemoryTurnStore()
+    registry = ToolRegistry(observe=observations)
+    registry.register("label", "Label a result", label_parameters(), handler)
+    invalid = {"type": "function_call", **call("bad", "label", '{"amount":2}')}
+    valid = {"type": "function_call", **call("good", "label", '{"label":"ready"}')}
+    answer = {"type": "message", "role": "assistant", "content": [
+        {"type": "output_text", "text": "The amount was rejected; the ready label was applied."},
+    ]}
+
+    class DictionaryClient:
+        def __init__(self):
+            self.requests = []
+            self.responses = iter([
+                {"id": "r1", "status": "completed", "output": [invalid]},
+                {"id": "r2", "status": "completed", "output": [valid]},
+                {"id": "r3", "status": "completed", "output": [answer]},
+            ])
+
+        def create(self, payload):
+            self.requests.append(deepcopy(payload))
+            return next(self.responses)
+
+    client = DictionaryClient()
+    result = TurnRunner(client, registry, store, tool_observations=observations).run(
+        "labels", "Apply the ready label")
+    assert client.requests[1]["input"] == [{
+        "type": "function_call_output", "call_id": "bad", "output":
+        '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}',
+    }]
+    assert client.requests[2]["input"] == [{
+        "type": "function_call_output", "call_id": "good",
+        "output": '{"label":"ready","source":"override"}',
+    }]
+    assert result.output == (invalid, valid, answer)
+    assert result.messages[-1] == {
+        "role": "assistant", "content": "The amount was rejected; the ready label was applied.",
+    }
+    assert result.telemetry["status"] == "completed"
+    assert result.telemetry["tool_calls"] == 2
+    assert overrides == ["ready"]
+    assert underlying == []
+    assert [(event["phase"], event.get("handler_started")) for event in observations.events()] == [
+        ("attempted", None), ("failed", False), ("attempted", None), ("completed", True),
+    ]
 
 
 @pytest.mark.parametrize("form", ["instance", "bound_method", "partial_instance", "inherited_instance"])
