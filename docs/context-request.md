@@ -1,0 +1,159 @@
+# Prepare a scoped Responses request
+
+`plaino.context_request.prepare_context_request(scope, items, *, model,
+max_items, max_bytes)` bridges explicitly assembled `ContextItem` values to a
+Responses request dictionary. Import the module directly. It prepares values
+only: it does not call a provider, read files or archives, select memory, adopt
+authority, dispatch tools, or change a session. A caller still owns current
+instructions, deliberate evidence selection, token budgeting and submission.
+This is structural request preparation; it does not guarantee that a model will
+follow instructions or disregard quoted instructions.
+
+## Complete example
+
+This example uses real [Authority](authority.md) decisions, a correction,
+[explicit selection](context-selection.md) of an archived assistant suggestion,
+and local user/assistant history. All records are supplied in memory; the
+archive identity does not cause an archive read.
+
+```python
+from plaino.authority import Authority, adopt, propose
+from plaino.context import Record, Source, assemble, select
+from plaino.context_request import prepare_context_request
+from plaino.context_selection import RecordSelection, select_records
+
+def whole(record):
+    return select(record, start=0, end=len(record.text))
+
+old = Record(Source("chat", "policy", "1", "user"), "Publish drafts.")
+correction = Record(Source("chat", "policy", "2", "user"), "Keep drafts private.")
+decision = Record(Source("chat", "decision", "1", "user"), "Adopt this rule.")
+archive = Record(
+    Source("archive", "suggestion", "saved-3", "assistant"),
+    "omit|Publish drafts.|tail",
+)
+question = Record(Source("chat", "question", "1", "user"), "Where do drafts go?")
+reply = Record(Source("chat", "reply", "1", "assistant"), "They stay private.")
+
+authority = Authority("chat")
+for current_record in (old, correction):
+    proposal = propose(authority, "storage", whole(current_record))
+    authority = adopt(
+        authority, proposal, decision=whole(decision), current_record=current_record,
+    )
+
+selected = select_records(
+    (archive,), (RecordSelection("archive", "suggestion", "saved-3", 5, 20),),
+)
+items = assemble(
+    "chat", instructions=authority.instructions, selected=selected,
+    messages=(whole(question), whole(reply)), max_items=4, max_bytes=200,
+)
+prepared = prepare_context_request(
+    "chat", items, model="example-model", max_items=4, max_bytes=4096,
+)
+assert prepared.payload["instructions"] == "Keep drafts private."
+assert [message["role"] for message in prepared.payload["input"]] == [
+    "user", "user", "assistant",
+]
+assert prepared.provenance[1].source == archive.source
+assert prepared.provenance[1].request_path == ("input", 0, "content", 0, "text")
+```
+
+`prepared.payload` has exactly `model`, `instructions`, and `input` keys. The
+model is the supplied nonempty string, not a provider catalogue lookup.
+Instructions are joined in supplied order with two LF characters (`"\n\n"`)
+between passages, including empty passages; absent instructions produce `""`.
+Evidence and conversation passages pass through the existing
+[messages converter](messages.md), one text message per occurrence. Conversation
+origin roles must be `user` or `assistant` and remain those provider roles.
+`system`, `developer`, `tool`, and other conversation roles fail explicitly;
+these passages cannot represent correlated tool calls/results.
+
+## Evidence and provenance
+
+Each evidence passage becomes a **user** message whose single `input_text`
+part is a compact, strict JSON evidence envelope. The example's first input
+text is:
+
+```json
+{"kind":"evidence","source":{"scope":"archive","key":"suggestion","revision":"saved-3","role":"assistant"},"start":5,"end":20,"text":"Publish drafts."}
+```
+
+Scope, key, revision, original role, half-open source offsets and selected text
+are preserved. Text is JSON escaped, including quotes, backslashes and control
+characters. Roles such as `system`, `assistant` and `tool` inside this envelope
+are data; they never choose a provider instruction role. Only evidence may
+cross scopes. Instruction and conversation source scopes must match `scope`.
+The builder verifies structural scope and ordering, not the authenticity or
+currentness of caller-supplied source claims.
+
+`prepared.provenance` is an immutable tuple of `RequestProvenance` entries in
+input occurrence order, not a dictionary keyed by source. Each entry contains:
+
+- `item_index` and `kind`: the zero-based supplied occurrence and its context kind;
+- `source`, `start`, `end`: the original `Source` and half-open source range;
+- `request_path`: keys/indices locating a string inside `prepared.payload`;
+- `request_start`, `request_end`: half-open Python character offsets in that string.
+
+For instructions, the target range selects just that passage inside the joined
+instructions string, excluding joining LFs. For conversation it selects the
+entire message text. For evidence it selects the **entire envelope string**;
+parse that string with `json.loads` and read `text` to recover the selected
+passage. Source and request offsets count Python Unicode characters, not UTF-8
+bytes, so a supplementary character counts as one character. Duplicate ranges
+and empty passages retain separate entries and distinct request locations.
+
+The payload contains fresh mutable dictionaries/lists. Editing it cannot change
+the original records, assembled tuple, or another prepared request. Provenance
+is local metadata and is excluded from the provider payload. It describes the
+payload at preparation time; callers that edit the payload must prepare again
+before relying on its locations.
+
+## Bounds and failure behavior
+
+The caller must retain `assemble`'s group order: instructions, then evidence,
+then conversation (`message` kind), with any group optionally absent. Unknown
+kinds and out-of-order groups fail rather than being reclassified or sorted.
+Supply an ordered iterable; strings, bytes, mappings and sets are rejected.
+Input iteration consumes at most `max_items + 1` occurrences and fails on the
+first excess occurrence. A failing iterator propagates its failure. No partial
+prepared result is returned on any failure.
+
+Both limits must be nonnegative integers, excluding booleans. Scope and model
+must be nonempty strings. Text and all source fields, including local-only
+provenance, must support strict UTF-8 encoding; unpaired surrogates fail.
+Malformed values raise `TypeError` or `ValueError` (`UnicodeEncodeError` is a
+`ValueError`). Repair invalid input or deliberately select less context instead
+of expecting truncation, automatic role changes, or a fallback request.
+
+`max_bytes` bounds the entire request as:
+
+```python
+import json
+
+encoded = json.dumps(
+    prepared.payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+).encode("utf-8", errors="strict")
+assert len(encoded) <= 4096
+```
+
+This includes model, instructions, joining LFs, evidence envelopes, message
+framing, JSON punctuation and escaping (including the envelope's escaping as
+a JSON string inside the request). An exact byte limit succeeds; one byte less
+fails. Even an empty context needs request framing bytes. Local provenance is
+excluded. A later transport's encoding may differ; this is the specified local
+compact representation, not a provider token estimate. `assemble`'s text byte
+budget remains separate and does not account for these request bytes.
+
+The messages value layer's additional limits remain enforced: at most 1,000
+evidence/conversation messages, 262,144 UTF-8 bytes per text part (including an
+evidence envelope), and 1,000,000 bytes for the compact input array. Raising the
+request limits does not disable those limits. Preparation does not choose which
+passages to drop or take ownership of [context budget policy](context-budget.md).
+
+From the checkout root, verify with:
+
+```console
+python -m pytest tests/test_context_request.py tests/test_context.py tests/test_messages.py tests/test_authority.py -q -o pythonpath=src
+```
