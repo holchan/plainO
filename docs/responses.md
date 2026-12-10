@@ -57,7 +57,18 @@ Both methods require an explicit nonempty `model` string and `input` string or
 array. Optional `instructions` is a string or null; optional `tools` is an array
 of objects. Other JSON fields, including reasoning settings, continuation IDs
 and tool results, pass through without defaults or provider-specific schema
-rewriting. Unsupported values and non-finite numbers fail before submission.
+rewriting. Every dictionary key must be a string, recursively throughout the
+supplied payload, including unknown extension fields, input arrays, tool schemas
+and argument objects. Integer, bool, float and null keys raise `ValueError`
+instead of being coerced to JSON member names, even if coercion would collide
+with a string key (for example, `1` and `"1"`). String keys such as `"1"`, `"true"`,
+`"null"`, `""` and Unicode names pass through exactly. Lists and tuples retain
+their existing JSON array serialization; separate objects may reuse member names.
+Non-string keys, unsupported values, non-finite numbers, invalid UTF-8 strings
+and cyclic containers fail before opening an HTTP connection, without changing
+the caller's payload. Validation is immediate for `create` and lazy at first
+advancement for `stream`; closing an unstarted stream does not validate or submit.
+Failure messages omit key values, request contents and credentials.
 Nested input/tool schemas and model capabilities remain provider-validated.
 No conversation state is retained between calls. Callers must not mutate a
 payload while it is being serialized; lazy streams capture it at first advance.
@@ -153,7 +164,8 @@ The tests use an explicit provider simulation on real ephemeral loopback HTTP
 sockets. They verify headers, payloads, status/error handling, no redirects or
 retries, direct-body byte limits (with declared length, EOF framing and chunked
 transfer), rejection of negative chunk sizes before chunk data arrives, strict
-direct JSON decoding, incremental delivery, interruption and socket release.
+direct JSON decoding, recursive request-key rejection before any connection,
+exact string-key preservation, incremental delivery, interruption and socket release.
 The client-only streaming tests inject a small parser boundary
 for their LF-delimited fixtures; those cases do not establish real parser
 behavior. `tests/test_streaming_turn.py` also exercises the real client/parser
