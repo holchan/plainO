@@ -18,6 +18,25 @@ def _scalar_text(name: str, value: str) -> None:
         raise ValueError(f"{name} must contain only Unicode scalar values")
 
 
+def _utf8_size(text: str) -> int:
+    # A 4096-character slice and its encoding each need at most 16 KiB of
+    # payload, keeping live accounting scratch below 64 KiB with overhead.
+    total = 0
+    for start in range(0, len(text), 4096):
+        try:
+            total += len(text[start:start + 4096].encode("utf-8", errors="strict"))
+        except UnicodeEncodeError as error:
+            # Match whole-body encoding, including a surrogate run that crosses
+            # a chunk boundary. Retain the original body and absolute offsets.
+            end = start + error.end
+            while end < len(text) and "\ud800" <= text[end] <= "\udfff":
+                end += 1
+            raise UnicodeEncodeError(
+                error.encoding, text, start + error.start, end, error.reason,
+            ) from None
+    return total
+
+
 @dataclass(frozen=True, slots=True)
 class Source:
     """Caller-supplied identity of an original revision, including its origin role."""
@@ -126,11 +145,12 @@ def assemble(
                 _scalar_text(f"source {name}", getattr(passage.source, name))
             if kind != "evidence" and passage.source.scope != scope:
                 raise ValueError(f"{kind} scope must match the context scope")
-            # Reject obvious overflow before allocating a UTF-8 encoding.
+            # Reject obvious overflow before inspecting body Unicode. Otherwise
+            # validate the entire body even when a prefix exceeds the allowance.
             remaining = max_bytes - text_bytes
             if len(passage.text) > remaining:
                 raise ValueError("context exceeds max_bytes; select less text")
-            text_bytes += len(passage.text.encode("utf-8"))
+            text_bytes += _utf8_size(passage.text)
             if text_bytes > max_bytes:
                 raise ValueError("context exceeds max_bytes; select less text")
             items.append(ContextItem(kind, passage))

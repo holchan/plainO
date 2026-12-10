@@ -1,5 +1,8 @@
 from dataclasses import FrozenInstanceError, asdict
 import json
+from pathlib import Path
+import subprocess
+import sys
 import traceback
 
 import pytest
@@ -14,6 +17,169 @@ def record(text, *, scope="chat", key="input", revision="1", role="user"):
 
 def whole(original):
     return select(original, start=0, end=len(original.text))
+
+
+@pytest.mark.parametrize("max_bytes", [2_000_000, 8_000_000, 7_999_999])
+def test_large_supplementary_body_accounting_uses_bounded_scratch_in_isolated_process(max_bytes):
+    probe = r'''
+import json
+import sys
+import tracemalloc
+
+sys.path.insert(0, sys.argv[1])
+from plaino import Record, Source, assemble, select
+
+limit = int(sys.argv[2])
+body = "\U0001f642" * 2_000_000
+source = Source("archive", "large", "r1", "document")
+original = Record(source, body)
+passage = select(original, start=0, end=2_000_000)
+inputs = (passage,)
+returned = None
+error = None
+tracemalloc.start()
+try:
+    returned = assemble("chat", selected=inputs, max_items=1, max_bytes=limit)
+except ValueError as exc:
+    assert type(exc) is ValueError
+    error = str(exc)
+finally:
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+assert original.source is passage.source is source
+assert original.text is passage.text is body
+assert body == "\U0001f642" * 2_000_000
+assert (passage.start, passage.end) == (0, 2_000_000)
+assert source == Source("archive", "large", "r1", "document")
+if limit == 8_000_000:
+    assert error is None
+    assert type(returned) is tuple and len(returned) == 1
+    assert returned[0].kind == "evidence" and returned[0].passage is passage
+else:
+    assert error == "context exceeds max_bytes; select less text"
+    assert returned is None
+print(json.dumps({"peak": peak, "returned": returned is not None, "error": error}))
+'''
+    process = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(Path(__file__).resolve().parents[1] / "src"),
+         str(max_bytes)], capture_output=True, text=True, timeout=60,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    report = json.loads(process.stdout)
+    assert report["returned"] is (max_bytes == 8_000_000)
+    assert report["error"] == (None if max_bytes == 8_000_000 else
+                               "context exceeds max_bytes; select less text")
+    assert report["peak"] < 512 * 1024, report
+
+
+@pytest.mark.parametrize("group,kind", [
+    ("instructions", "instruction"), ("selected", "evidence"), ("messages", "message"),
+])
+@pytest.mark.parametrize("text,repeats,total", [
+    ("", 2, 0), ("ASCII", 1, 5), ("\u00e9", 1, 2), ("\u4e2d", 1, 3),
+    ("\U0001f642", 1, 4), ("e\u0301", 1, 3), ("\x00\n\t\r\x1f\x7f", 1, 6),
+    ("\u00e9\u4e2d\U0001f642e\u0301", 3, 36), ("\u00e9" * 8193, 1, 16386),
+], ids=["empty-repeated", "ascii", "two-byte", "three-byte", "four-byte", "combining",
+        "controls", "mixed-repeated", "multiple-chunks"])
+def test_literal_utf8_totals_preserve_each_required_occurrence(group, kind, text, repeats, total):
+    original = record(text, scope="archive" if group == "selected" else "chat")
+    passage = whole(original)
+    groups = {group: [passage] * repeats}
+    items = assemble("chat", **groups, max_items=repeats, max_bytes=total)
+    assert type(items) is tuple
+    assert [(item.kind, item.passage) for item in items] == [(kind, passage)] * repeats
+    assert all(item.passage is passage for item in items)
+    if total:
+        published = []
+        with pytest.raises(ValueError, match="^context exceeds max_bytes; select less text$"):
+            published.append(assemble("chat", **groups, max_items=repeats, max_bytes=total - 1))
+        assert published == []
+    assert original.text == passage.text == text
+    assert [(item.kind, item.passage.text) for item in items] == [(kind, text)] * repeats
+
+
+@pytest.mark.parametrize("group", ["instructions", "selected", "messages"])
+@pytest.mark.parametrize("tail,error_range,obvious_overflow", [
+    ("\ud800z", (12287, 12288), False),
+    ("\udfffz", (12287, 12288), False),
+    ("\ud83d\ude42z", (12287, 12289), False),
+    ("\ud800" * 9000 + "z", (12287, 21287), False),
+    ("valid", None, False),
+    ("\ud800z", None, True),
+], ids=["high", "low", "adjacent-code-units", "surrogate-run", "byte-overflow", "character-precheck"])
+def test_body_rejection_stops_consumption_and_preserves_originals_and_previous_context(
+    group, tail, error_range, obvious_overflow,
+):
+    # This valid prefix already exceeds the byte allowance before the invalid tail.
+    body = "\U0001f642" * 12287 + tail
+    original = record("outside|" + body + "|outside")
+    bad = select(original, start=8, end=8 + len(body))
+    prefix_original = record("ok")
+    prefix = whole(prefix_original)
+    originals_before = [asdict(original), asdict(prefix_original)]
+    previous = assemble("chat", messages=[prefix], max_items=1, max_bytes=2)
+    previous_before = [asdict(item) for item in previous]
+    visited = []
+
+    def failing_group():
+        visited.append("prefix")
+        yield prefix
+        visited.append("bad")
+        yield bad
+        pytest.fail("requested a later item after body rejection")
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("opened a later group after body rejection")
+
+    groups = {}
+    reached_target = False
+    for name in ("instructions", "selected", "messages"):
+        if name == group:
+            groups[name] = failing_group()
+            reached_target = True
+        else:
+            groups[name] = Unopened() if reached_target else [prefix]
+    earlier_items = ("instructions", "selected", "messages").index(group) + 1
+    limit = 2 * earlier_items + len(body) - int(obvious_overflow)
+    published = []
+    with pytest.raises(UnicodeEncodeError if error_range else ValueError) as caught:
+        published.append(assemble("chat", **groups, max_items=10, max_bytes=limit))
+    if error_range:
+        error = caught.value
+        assert error.object is bad.text
+        assert (error.start, error.end) == error_range
+        assert (error.encoding, error.reason) == ("utf-8", "surrogates not allowed")
+    else:
+        assert type(caught.value) is ValueError
+        assert str(caught.value) == "context exceeds max_bytes; select less text"
+    assert published == []
+    assert visited == ["prefix", "bad"]
+    assert [asdict(original), asdict(prefix_original)] == originals_before
+    assert [asdict(item) for item in previous] == previous_before
+    recovery = select(original, start=0, end=7)
+    subsequent = assemble("chat", messages=[prefix, recovery], max_items=2, max_bytes=9)
+    assert [(item.kind, item.passage.text) for item in subsequent] == [
+        ("message", "ok"), ("message", "outside"),
+    ]
+
+
+def test_item_type_metadata_and_local_scope_rejections_precede_body_accounting():
+    invalid_original = record("\ud800", scope="foreign", key="\ud800")
+    invalid = whole(invalid_original)
+    cases = [
+        (invalid, 0, ValueError, "context exceeds max_items; select fewer passages"),
+        (invalid_original, 1, TypeError, "context inputs must contain Passage values"),
+        (invalid, 1, ValueError, "source key must contain only Unicode scalar values"),
+        (whole(record("\ud800", scope="foreign")), 1, ValueError,
+         "instruction scope must match the context scope"),
+    ]
+    for value, max_items, error, message in cases:
+        with pytest.raises(error) as caught:
+            assemble("chat", instructions=[value], max_items=max_items, max_bytes=0)
+        assert type(caught.value) is error
+        assert str(caught.value) == message
 
 
 def test_current_correction_does_not_promote_rejected_brainstorm_or_rewrite_evidence():
@@ -307,28 +473,35 @@ def test_valid_unicode_metadata_survives_assembly_and_real_request_preparation()
     instruction_source = Source(scope, "rule/" + label, "revision/" + label, "author/" + label)
     evidence_source = Source("archive/" + label, "note/" + label, "saved/" + label, "system/" + label)
     message_source = Source(scope, "question/" + label, "draft/" + label, "user")
-    instruction = select(Record(instruction_source, "[Rule]"), start=1, end=5)
+    reply_source = Source(scope, "reply/" + label, "sent/" + label, "assistant")
+    instruction = select(Record(instruction_source, "[R\U0001f642e\u0301]"), start=1, end=5)
     original = Record(evidence_source, "\ud800|\U0001f642e\u0301|\udfff")
     evidence = select(original, start=2, end=5)
     empty = select(original, start=5, end=5)
-    message = select(Record(message_source, "[Ask]"), start=1, end=4)
+    message = select(Record(message_source, "[A\U0001f642]"), start=1, end=3)
+    reply = select(Record(reply_source, "[e\u0301]"), start=1, end=3)
     items = assemble(
-        scope, instructions=[instruction], selected=[evidence, evidence, empty], messages=[message],
-        max_items=5, max_bytes=21,
+        scope, instructions=[instruction], selected=[evidence, evidence, empty], messages=[message, reply],
+        max_items=6, max_bytes=30,
     )
-    expected_passages = [instruction, evidence, evidence, empty, message]
-    assert [item.kind for item in items] == ["instruction", "evidence", "evidence", "evidence", "message"]
+    expected_passages = [instruction, evidence, evidence, empty, message, reply]
+    assert [item.kind for item in items] == [
+        "instruction", "evidence", "evidence", "evidence", "message", "message",
+    ]
     assert [item.passage for item in items] == expected_passages
     assert [(item.passage.start, item.passage.end) for item in items] == [
-        (1, 5), (2, 5), (2, 5), (5, 5), (1, 4),
+        (1, 5), (2, 5), (2, 5), (5, 5), (1, 3), (1, 3),
     ]
-    # Only 21 body bytes are charged, regardless of metadata and repeated identities.
+    # Literal body totals: instruction 8, evidence 7 + 7 + 0, user 5, assistant 3.
+    # Metadata and provider framing do not consume assemble's shared 30-byte budget.
+    published = []
     with pytest.raises(ValueError, match="max_bytes"):
-        assemble(
-            scope, instructions=[instruction], selected=[evidence, evidence, empty], messages=[message],
-            max_items=5, max_bytes=20,
-        )
-    prepared = prepare_context_request(scope, items, model="example-model", max_items=5, max_bytes=10_000)
+        published.append(assemble(
+            scope, instructions=[instruction], selected=[evidence, evidence, empty], messages=[message, reply],
+            max_items=6, max_bytes=29,
+        ))
+    assert published == []
+    prepared = prepare_context_request(scope, items, model="example-model", max_items=6, max_bytes=10_000)
     envelope_prefix = (
         '{"kind":"evidence","source":{"scope":"archive/\U0001f642e\u0301\\\\ud800",'
         '"key":"note/\U0001f642e\u0301\\\\ud800","revision":"saved/\U0001f642e\u0301\\\\ud800",'
@@ -338,11 +511,14 @@ def test_valid_unicode_metadata_survives_assembly_and_real_request_preparation()
     empty_envelope = envelope_prefix + '"start":5,"end":5,"text":""}'
     expected_envelopes = [quote_envelope, quote_envelope, empty_envelope]
     assert prepared.payload == {
-        "model": "example-model", "instructions": "Rule",
+        "model": "example-model", "instructions": "R\U0001f642e\u0301",
         "input": [
             {"role": "user", "content": [{"type": "input_text", "text": envelope}]}
             for envelope in expected_envelopes
-        ] + [{"role": "user", "content": [{"type": "input_text", "text": "Ask"}]}],
+        ] + [
+            {"role": "user", "content": [{"type": "input_text", "text": "A\U0001f642"}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": "e\u0301"}]},
+        ],
     }
     wire_messages = prepared.payload["input"]
     for index, (text, start, end) in enumerate([
@@ -356,20 +532,30 @@ def test_valid_unicode_metadata_survives_assembly_and_real_request_preparation()
                        "revision": "saved/" + label, "role": "system/" + label},
             "start": start, "end": end, "text": text,
         }
-    assert wire_messages[3] == {"role": "user", "content": [{"type": "input_text", "text": "Ask"}]}
-    assert len(wire_messages) == 4
+    assert len(wire_messages) == 5
     assert [asdict(entry) for entry in prepared.provenance] == [
-        {"item_index": 0, "kind": "instruction", "source": asdict(instruction_source),
+        {"item_index": 0, "kind": "instruction",
+         "source": {"scope": scope, "key": "rule/" + label,
+                    "revision": "revision/" + label, "role": "author/" + label},
          "start": 1, "end": 5, "request_path": ("instructions",), "request_start": 0, "request_end": 4},
         *[
-            {"item_index": index + 1, "kind": "evidence", "source": asdict(evidence_source),
+            {"item_index": index + 1, "kind": "evidence",
+             "source": {"scope": "archive/" + label, "key": "note/" + label,
+                        "revision": "saved/" + label, "role": "system/" + label},
              "start": start, "end": end, "request_path": ("input", index, "content", 0, "text"),
              "request_start": 0, "request_end": len(expected_envelopes[index])}
             for index, (start, end) in enumerate([(2, 5), (2, 5), (5, 5)])
         ],
-        {"item_index": 4, "kind": "message", "source": asdict(message_source),
-         "start": 1, "end": 4, "request_path": ("input", 3, "content", 0, "text"),
-         "request_start": 0, "request_end": 3},
+        {"item_index": 4, "kind": "message",
+         "source": {"scope": scope, "key": "question/" + label,
+                    "revision": "draft/" + label, "role": "user"},
+         "start": 1, "end": 3, "request_path": ("input", 3, "content", 0, "text"),
+         "request_start": 0, "request_end": 2},
+        {"item_index": 5, "kind": "message",
+         "source": {"scope": scope, "key": "reply/" + label,
+                    "revision": "sent/" + label, "role": "assistant"},
+         "start": 1, "end": 3, "request_path": ("input", 4, "content", 0, "text"),
+         "request_start": 0, "request_end": 2},
     ]
     assert original.text == "\ud800|\U0001f642e\u0301|\udfff"
     assert [item.passage for item in items] == expected_passages

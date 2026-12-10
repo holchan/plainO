@@ -62,18 +62,24 @@ provider-ready request.
 Both limits are mandatory nonnegative integers. `max_items` bounds the number of
 items; `max_bytes` bounds the sum of selected text encoded as strict UTF-8. Metadata,
 provider framing and tokens are excluded; metadata admission does not charge bytes
-against this text-only budget. Invalid Unicode in selected body text still raises
-`UnicodeEncodeError` at encoding. An excess raises `ValueError` naming the limit, before any
-result is returned. Every supplied passage is required: there is no silent
+against this text-only budget. A body whose character count already exceeds the
+remaining byte allowance is rejected without scanning its Unicode. Otherwise the
+entire body receives strict UTF-8 validation: invalid Unicode raises
+`UnicodeEncodeError` even after a valid prefix exceeds the byte allowance. The
+error retains the full selected body and absolute, half-open character offsets
+within that body, including adjacent surrogate code units without repair.
+An excess raises `ValueError` naming the limit, before any result is returned.
+Every supplied passage is required: there is no silent
 truncation or optional-history dropping. Select fewer/smaller passages or deliberately
 increase the limit. Empty text still counts as an item.
 
 Assembly visits at most `max_items + 1` input items before rejecting excess count,
-and holds only the bounded result and selected-text references. Encoding one
-passage can temporarily allocate up to four times its character count. Bounds
-apply to assembly's output, not the caller's original archive, preconstructed
-passages, metadata sizes or time spent inside a caller-supplied iterator. No archive
-scan or persistent cache occurs.
+and holds only the bounded result and selected-text references. Strict UTF-8 body
+accounting uses at most 64 KiB of live scratch independently of passage length;
+it never encodes a whole large passage at once. This bounds accounting scratch,
+not caller-owned text or metadata, result bookkeeping, execution inside a
+caller-supplied iterator, or total process memory. No archive scan or persistent
+cache occurs.
 
 Run [the focused example](../examples/context.py) after the local installation in
 the [README](../README.md). It leaves a rejected cloud-database brainstorm among
