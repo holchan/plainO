@@ -312,6 +312,7 @@ class _StreamingReplyClient(_ReplyClient):
         super().__init__(client, secret)
         self.compose = compose
         self.pending = ""
+        self.preview_received = False
 
     def _text(self, text):
         text = (self.pending + text).replace(self.secret, "[redacted]")
@@ -331,6 +332,8 @@ class _StreamingReplyClient(_ReplyClient):
                 # presentation. Rejection closes this generator at the yield.
                 yield event
                 if event["type"] in ("response.output_text.delta", "response.refusal.delta"):
+                    if event["delta"]:
+                        self.preview_received = True
                     print(self._text(event["delta"]), end="", flush=True)
         finally:
             events.close()
@@ -338,6 +341,7 @@ class _StreamingReplyClient(_ReplyClient):
     def create(self, payload):
         self.response = None
         self.pending = ""
+        self.preview_received = False
         if _redact(payload, self.secret) != payload:
             raise ValueError("credential found in model input")
         result = self.compose(self, payload).run()
@@ -357,7 +361,7 @@ class _StreamingReplyClient(_ReplyClient):
         return self.response
 
 
-def _reply_text(response) -> str:
+def _reply_text(response, *, allow_empty=False) -> str:
     if not isinstance(response, dict) or response.get("status") != "completed":
         raise ValueError("turn did not produce a completed response")
     output = response.get("output")
@@ -379,7 +383,7 @@ def _reply_text(response) -> str:
                 if not isinstance(part.get(field), str):
                     raise ValueError("invalid assistant text")
                 parts.append(part[field])
-    if not parts:
+    if not parts and not allow_empty:
         raise ValueError("response contains no assistant text")
     return "".join(parts)
 
@@ -499,12 +503,13 @@ def main(argv=None, *, components=None) -> int:
                               file=sys.stderr)
                         return 0
                     raise
-                reply = None if args.stream else _reply_text(client.response)
+                # A nonempty accepted delta owns presentation even when its
+                # credential-prefix suffix was held back. Otherwise use the
+                # admitted snapshot only after the runner has published it.
+                reply = ("" if args.stream and client.preview_received else
+                         _reply_text(client.response, allow_empty=args.stream))
                 stage = "output"
-                if args.stream:
-                    print(flush=True)
-                else:
-                    print(reply, flush=True)
+                print(reply, flush=True)
                 stage = "input"
             stage = "state"
         return 0

@@ -938,6 +938,7 @@ def sse_reply(wire, *, before_terminal=None):
 @pytest.mark.parametrize("mode,status", [
     ("direct", "completed"), ("direct", "failed"),
     ("stream", "completed"), ("stream", "incomplete"),
+    ("terminal-stream", "completed"), ("terminal-stream", "incomplete"),
 ])
 def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
     streaming_components, command, provider, tmp_path, colliding_members, mode, status, caplog,
@@ -964,10 +965,12 @@ def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
     response.update(collision_evidence(colliding_members, "array", False, False))
     if status == "failed":
         response["error"] = {"code": "provider_error", "message": "payload-marker " + KEY}
-    options = ["--stream"] if mode == "stream" else []
-    if mode == "stream":
+    options = ["--stream"] if mode != "direct" else []
+    if mode != "direct":
         events = stream_events("Safe preview.", status=status)
         events[-1]["response"] = response
+        if mode == "terminal-stream":
+            events = events[-1:]
         provider[2].append(sse_reply(sse_wire(events)))
     else:
         provider[2].append(response)
@@ -977,7 +980,7 @@ def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
     assert result.stdout == ("Safe preview." if mode == "stream" else "")
     assert result.stderr == (
         "plaino: stream failed; displayed text is partial. Check provider availability and local state. "
-        "No automatic retry.\n" if mode == "stream" else
+        "No automatic retry.\n" if mode != "direct" else
         "plaino: turn failed; check provider availability and local state. No automatic retry.\n"
     )
     assert len(provider[1]) == posts_before + 1
@@ -1277,9 +1280,292 @@ def test_product_stream_does_not_repeat_terminal_text(streaming_components, comm
     provider[2].append(sse_reply(sse_wire(events)))
     result = command("--stream", "Question", inject=False)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == ("Cannot do that.\n" if refusal else "\n")
+    assert result.stdout == "Cannot do that.\n"
     assert result.stderr == ""
     assert len(provider[1]) == 1
+
+
+@pytest.mark.parametrize("content", [
+    [{"type": "output_text", "text": "Terminal \U0001f642 e\u0301", "annotations": []}],
+    [{"type": "refusal", "refusal": "Cannot comply \U0001f6ab e\u0301"}],
+])
+@pytest.mark.parametrize("prefix", ["none", "empty-deltas", "done-events"])
+def test_product_stream_displays_terminal_answer_without_nonempty_preview(
+    streaming_components, command, provider, tmp_path, content, prefix,
+):
+    from plaino.store import TurnStore
+
+    response = completed()
+    response["output"][0]["content"] = content
+    events = [{"type": "response.completed", "response": response}]
+    if prefix != "none":
+        events[:0] = [
+            {"type": "response.created", "response": {"id": "resp_fixture", "status": "in_progress"}},
+            {"type": "provider.future", "text": "HIDDEN"},
+        ]
+    if prefix == "empty-deltas":
+        events[-1:-1] = [
+            {"type": kind, "item_id": "msg_fixture", "output_index": 0,
+             "content_index": 0, "delta": ""}
+            for kind in ("response.output_text.delta", "response.refusal.delta")
+        ]
+    elif prefix == "done-events":
+        events[-1:-1] = [
+            {"type": "response.output_text.done", "text": "HIDDEN DONE TEXT",
+             "item_id": "msg_fixture", "output_index": 0, "content_index": 0},
+            {"type": "response.output_item.done", "output_index": 0, "item": response["output"][0]},
+        ]
+    state = tmp_path / "terminal.sqlite3"
+    provider[2].append(sse_reply(sse_wire(events)))
+    result = command("--stream", "--state", state, "Question", inject=False)
+    expected_text = ("Terminal \U0001f642 e\u0301" if content[0]["type"] == "output_text"
+                     else "Cannot comply \U0001f6ab e\u0301")
+    assert (result.returncode, result.stdout, result.stderr) == (0, expected_text + "\n", "")
+    assert [request["body"] for request in provider[1]] == [{
+        "model": "fixture-model", "input": [{"role": "user", "content": "Question"}], "stream": True,
+    }]
+    with TurnStore(state) as store:
+        events = store.events("chat")
+        messages = store.messages("chat")
+    assert [event["type"] for event in events] == ["proposal", "attempt", "observation", "published"]
+    assert events[2]["data"] == {"type": "model_response", "response": response}
+    assert json.loads(messages[0]["content"])["messages"] == [
+        {"role": "user", "content": "Question"}, {"role": "assistant", "content": expected_text},
+    ]
+
+
+def test_product_stream_terminal_fallback_resets_between_prompts_and_reopens_sanitized_history(
+    streaming_components, command, provider, tmp_path,
+):
+    from plaino.store import TurnStore
+
+    response = completed(response_id="resp_terminal")
+    response["output"] = [
+        {"id": "msg_one", "type": "message", "role": "assistant", "status": "completed", "content": [
+            {"type": "output_text", "text": "\U0001f642 e\u0301 Echo " + KEY[:8], "annotations": []},
+            {"type": "refusal", "refusal": KEY[8:17]},
+            {"type": "future_content", "text": "HIDDEN"},
+        ]},
+        {"id": "reasoning_one", "type": "reasoning", "summary": [{"type": "summary_text", "text": "HIDDEN"}]},
+        {"id": "msg_two", "type": "message", "role": "assistant", "status": "completed", "content": [
+            {"type": "refusal", "refusal": KEY[17:] + " safely. "},
+            {"type": "output_text", "text": "Next \U0001f680.", "annotations": []},
+        ]},
+    ]
+    expected_response = deepcopy(response)
+    expected_response["output"][0]["content"][0]["text"] = "\U0001f642 e\u0301 Echo [redacted]"
+    expected_response["output"][0]["content"][1]["refusal"] = ""
+    expected_response["output"][2]["content"][0]["refusal"] = " safely. "
+    provider[2].extend([
+        sse_reply(sse_wire(stream_events("First."))),
+        sse_reply(sse_wire([{"type": "response.completed", "response": response}])),
+        sse_reply(sse_wire(stream_events("Third."))),
+    ])
+    state = tmp_path / "sequence.sqlite3"
+    result = command("--stream", "--state", state, input="First?\nSecond?\nThird?\n", inject=False)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "First.\n\U0001f642 e\u0301 Echo [redacted] safely. Next \U0001f680.\nThird.\n", "",
+    )
+    provider[2].append(sse_reply(sse_wire(stream_events("Reopened."))))
+    reopened = command("--stream", "--state", state, "Continue?", inject=False)
+    assert (reopened.returncode, reopened.stdout, reopened.stderr) == (0, "Reopened.\n", "")
+    first_history = [
+        {"role": "user", "content": "First?"}, {"role": "assistant", "content": "First."},
+    ]
+    second_history = [
+        *first_history, {"role": "user", "content": "Second?"},
+        {"role": "assistant", "content": "\U0001f642 e\u0301 Echo [redacted]"},
+        {"role": "assistant", "content": " safely. Next \U0001f680."},
+    ]
+    third_history = [
+        *second_history, {"role": "user", "content": "Third?"},
+        {"role": "assistant", "content": "Third."},
+    ]
+    assert [request["body"] for request in provider[1]] == [
+        {"model": "fixture-model", "stream": True, "input": [{"role": "user", "content": "First?"}]},
+        {"model": "fixture-model", "stream": True,
+         "input": [*first_history, {"role": "user", "content": "Second?"}]},
+        {"model": "fixture-model", "stream": True,
+         "input": [*second_history, {"role": "user", "content": "Third?"}]},
+        {"model": "fixture-model", "stream": True,
+         "input": [*third_history, {"role": "user", "content": "Continue?"}]},
+    ]
+    with TurnStore(state) as store:
+        events = store.events("chat")
+        messages = store.messages("chat")
+    observations = [event["data"]["response"] for event in events if event["type"] == "observation"]
+    assert observations == [completed("First."), expected_response, completed("Third."), completed("Reopened.")]
+    assert [json.loads(message["content"])["messages"] for message in messages] == [
+        first_history, second_history[len(first_history):], third_history[len(second_history):],
+        [{"role": "user", "content": "Continue?"}, {"role": "assistant", "content": "Reopened."}],
+    ]
+    assert KEY not in json.dumps(events) + json.dumps(messages)
+    assert KEY.encode() not in state.read_bytes()
+
+
+@pytest.mark.parametrize("preview", ["Preview.", KEY[:8]])
+def test_product_stream_nonempty_preview_suppresses_different_terminal_snapshot(
+    streaming_components, command, provider, preview,
+):
+    events = stream_events(preview)
+    events[-1]["response"] = completed("Different completed answer.")
+    provider[2].append(sse_reply(sse_wire(events)))
+    result = command("--stream", "Question", inject=False)
+    assert (result.returncode, result.stdout, result.stderr) == (0, preview + "\n", "")
+    assert len(provider[1]) == 1
+
+
+@pytest.mark.parametrize("output,exit_code,stdout", [
+    ([], 0, "\n"),
+    ([{"id": "tool_fixture", "type": "function_call", "call_id": "call_fixture", "name": "never_dispatch",
+       "arguments": "{}"}], 1, ""),
+])
+def test_product_stream_terminal_without_text_preserves_empty_and_tool_behavior(
+    streaming_components, command, provider, tmp_path, output, exit_code, stdout,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "no-text.sqlite3"
+    response = {**completed(), "output": output}
+    provider[2].append(sse_reply(sse_wire([{"type": "response.completed", "response": response}])))
+    result = command("--stream", "--state", state, "Question", inject=False)
+    diagnostic = ("plaino: stream failed; displayed text is partial. Check provider availability and local state. "
+                  "No automatic retry.\n")
+    assert (result.returncode, result.stdout, result.stderr) == (exit_code, stdout, diagnostic if output else "")
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        events = store.events("chat")
+        messages = store.messages("chat")
+    assert [event["type"] for event in events] == (
+        ["proposal", "attempt", "observation"] if output else ["proposal", "attempt", "observation", "published"]
+    )
+    assert events[2]["data"]["response"] == response
+    assert len(messages) == (0 if output else 1)
+    if not output:
+        assert json.loads(messages[0]["content"])["messages"] == [{"role": "user", "content": "Question"}]
+
+
+@pytest.mark.parametrize("failure", [
+    "observation-write", "publication-write", "malformed-json", "missing-output",
+    "status-mismatch", "provider-failed", "completed-error", "invalid-message",
+    "oversized-terminal", "no-terminal",
+])
+def test_product_stream_terminal_failure_never_displays_unpublished_answer(
+    streaming_components, command, provider, tmp_path, failure,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "terminal-failure.sqlite3"
+    provider[2].append(completed("Earlier answer."))
+    earlier = command("--state", state, "Earlier question?", inject=False)
+    assert (earlier.returncode, earlier.stdout, earlier.stderr) == (0, "Earlier answer.\n", "")
+    with sqlite3.connect(state) as connection:
+        before = {
+            table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in ("turns", "effects", "events", "messages")
+        }
+        if failure in ("observation-write", "publication-write"):
+            kind = "observation" if failure == "observation-write" else "published"
+            connection.executescript(f"""
+                CREATE TRIGGER reject_terminal_write BEFORE INSERT ON events
+                WHEN NEW.kind = '{kind}'
+                BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+            """)
+    response = completed("Do not display this answer.")
+    event = {"type": "response.completed", "response": response}
+    if failure == "missing-output":
+        del response["output"]
+    elif failure == "status-mismatch":
+        response["status"] = "incomplete"
+    elif failure == "provider-failed":
+        event["type"] = "response.failed"
+        response["status"] = "failed"
+        response["error"] = {"code": "provider_error", "message": "Echo " + KEY}
+    elif failure == "completed-error":
+        response["error"] = {"code": "provider_error", "message": "Echo " + KEY}
+    elif failure == "invalid-message":
+        # The stream admits this observation, but the runner must reject its
+        # incomplete assistant message before publishing or displaying it.
+        response["output"][0]["status"] = "in_progress"
+    elif failure == "oversized-terminal":
+        response["output"][0]["content"][0]["text"] = "x" * 100_001
+    wire = sse_wire([event])
+    if failure == "malformed-json":
+        wire = b'data: {broken\n\n'
+    elif failure == "no-terminal":
+        wire = sse_wire([{"type": "response.output_text.done", "item_id": "msg_fixture",
+                          "output_index": 0, "content_index": 0, "text": "Do not display"}])
+    provider[2].append(sse_reply(wire))
+    result = command("--stream", "--state", state, input="Rejected question?\nDo not submit\n", inject=False)
+    diagnostic = ("plaino: stream failed; displayed text is partial. Check provider availability and local state. "
+                  "No automatic retry.\n")
+    assert (result.returncode, result.stdout, result.stderr) == (1, "", diagnostic)
+    assert [request["body"] for request in provider[1]] == [
+        {"model": "fixture-model", "stream": False,
+         "input": [{"role": "user", "content": "Earlier question?"}]},
+        {"model": "fixture-model", "stream": True, "input": [
+            {"role": "user", "content": "Earlier question?"},
+            {"role": "assistant", "content": "Earlier answer."},
+            {"role": "user", "content": "Rejected question?"},
+        ]},
+    ]
+    observed = failure in ("publication-write", "invalid-message")
+    with sqlite3.connect(state) as connection:
+        after = {
+            table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in before
+        }
+    assert after["messages"] == before["messages"]
+    assert after["turns"][:-1] == before["turns"]
+    assert after["effects"][:-1] == before["effects"]
+    added_events = after["events"][len(before["events"]):]
+    assert after["events"][:len(before["events"])] == before["events"]
+    assert [row[-2] for row in added_events] == ["proposal", "attempt"] + (["observation"] if observed else [])
+    assert all(row[2] == after["turns"][-1][0] for row in added_events)
+    assert after["turns"][-1][-1] is None
+    assert after["effects"][-1][1] == after["turns"][-1][0]
+    if observed:
+        assert json.loads(after["effects"][-1][-1]) == {"type": "model_response", "response": response}
+        assert json.loads(added_events[-1][-1]) == {"type": "model_response", "response": response}
+    else:
+        assert after["effects"][-1][-1] is None
+    with TurnStore(state) as store:
+        recovery = store.recover("chat")
+    assert [turn["status"] for turn in recovery] == ["published", "proposed" if observed else "needs_reconciliation"]
+    assert [effect["status"] for effect in recovery[-1]["effects"]] == ["observed" if observed else "unknown"]
+    if not observed:
+        fenced = command("--stream", "--state", state, "Later invocation", inject=False)
+        assert (fenced.returncode, fenced.stdout, fenced.stderr) == (1, "", diagnostic)
+        assert len(provider[1]) == 2
+        with sqlite3.connect(state) as connection:
+            for table, rows in after.items():
+                assert connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows
+    assert KEY not in json.dumps(after)
+    assert KEY.encode() not in state.read_bytes()
+
+
+def test_product_terminal_only_incomplete_stream_keeps_preview_only_stop(
+    streaming_components, command, provider, tmp_path,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "terminal-incomplete.sqlite3"
+    response = completed("Do not display incomplete terminal text.")
+    response["status"] = response["output"][0]["status"] = "incomplete"
+    provider[2].append(sse_reply(sse_wire([{"type": "response.incomplete", "response": response}])))
+    result = command("--stream", "--state", state, input="Question\nDo not submit\n", inject=False)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "\n", "plaino: provider returned an incomplete response; chat stopped. No automatic retry.\n",
+    )
+    assert [request["body"] for request in provider[1]] == [{
+        "model": "fixture-model", "stream": True, "input": [{"role": "user", "content": "Question"}],
+    }]
+    with TurnStore(state) as store:
+        assert store.messages("chat") == []
+        events = store.events("chat")
+        assert [event["type"] for event in events] == ["proposal", "attempt", "observation"]
+        assert events[-1]["data"] == {"type": "model_response", "response": response}
+        assert store.recover("chat")[0]["status"] == "proposed"
 
 
 @pytest.mark.parametrize("budget", ["per-event", "cumulative-raw", "selected-output"])
