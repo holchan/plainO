@@ -151,6 +151,7 @@ def export_jsonl(
     """Validate and atomically replace one file; return its evidence record count.
 
     Validation/iteration/write failures leave an existing destination unchanged.
+    The destination is made absolute before consuming caller-supplied records.
     The temporary file is flushed and fsynced before replacement. The parent
     directory must exist. Filesystem errors propagate to the caller.
     """
@@ -160,7 +161,7 @@ def export_jsonl(
     header = _encode(_HEADER, limits.max_record_bytes)
     if len(header) > limits.max_bytes:
         raise TranscriptError("transcript exceeds max_bytes")
-    destination = Path(path)
+    destination = Path(path).absolute()
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent,
