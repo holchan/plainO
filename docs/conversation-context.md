@@ -1,0 +1,192 @@
+# Prepare governing conversation context
+
+`plaino.conversation_context.prepare_conversation_context` prepares a detached
+Responses request for a session governed by an explicitly chosen project
+authority revision. Inspect the payload and its local provenance before deciding
+whether to submit it. Preparation does not call a provider, dispatch a tool,
+adopt a proposal, reconcile an effect, save a message or extract memory.
+
+The caller supplies an immutable `Authority`, recent conversation passages,
+explicitly selected optional evidence and any required unresolved-effect facts.
+Use `GoverningStore.load` to obtain a durable authority snapshot and
+`select_records` to resolve exact evidence revisions and ranges. Neither store
+is opened by preparation. Ordinary chat also works with an empty `Authority`
+and just the current input; no store or workflow is required.
+
+## Example
+
+Run this example from a writable directory with plainO installed or `src` on
+the Python import path. Adoption below represents an earlier explicit user
+action, separate from request preparation. The temporary database is reopened
+before preparing for a different session.
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.context_budget import OptionalEvidence
+from plaino.context_selection import RecordSelection, select_records
+from plaino.conversation_context import (
+    ConversationBinding, prepare_conversation_context,
+)
+from plaino.governing_state import GoverningStore
+
+def whole(record):
+    return select(record, start=0, end=len(record.text))
+
+rule = Record(Source("catalogue", "storage-rule", "r2", "user"),
+              "Keep drafts private.")
+decision = Record(Source("catalogue", "approval", "r1", "user"),
+                  "Adopt the private storage rule.")
+archive = Record(Source("old-chat", "suggestion", "saved-1", "assistant"),
+                 "Publish drafts.")
+question = Record(Source("chat-2", "draft", "edit-3", "user"),
+                  "Where do drafts go?")
+unknown = Record(Source("chat-2", "publish/42", "attempt-3", "tool"),
+                 "Publishing outcome unknown; reconcile before retry.")
+
+with TemporaryDirectory(dir=".") as directory:
+    path = Path(directory) / "governing.sqlite"
+    store = GoverningStore(path)
+    original = store.load("catalogue")
+    store.record_proposal("storage-r2", propose(original, "storage", whole(rule)),
+                          original_record=rule)
+    store.adopt("catalogue", "storage-r2", expected_revision=0,
+                decision=whole(decision), current_record=rule)
+
+    snapshot = GoverningStore(path).load("catalogue")
+    evidence = select_records((archive,), (
+        RecordSelection("old-chat", "suggestion", "saved-1", 0, 15),
+    ))
+    prepared = prepare_conversation_context(
+        ConversationBinding("catalogue", "chat-2", 1),
+        authority=snapshot, current_input=whole(question),
+        selected=(OptionalEvidence(evidence[0]),),
+        required_effects=(whole(unknown),),
+        model="example-model", max_items=5, max_bytes=300,
+        max_request_bytes=4000,
+    )
+
+    assert prepared.request.payload["instructions"] == "Keep drafts private."
+    assert prepared.origins == (
+        "governing", "selected", "required_effect", "current_input",
+    )
+    assert prepared.request.provenance[0].source == rule.source
+    assert json.loads(prepared.request.payload["input"][0]["content"][0]["text"])["text"] == "Publish drafts."
+    assert prepared.plan.omitted == ()
+    assert store.load("catalogue").revision == 1
+```
+
+## Scope, order and provenance
+
+`ConversationBinding(project_scope, session_scope, authority_revision)` is an
+explicit application of all current rules from that project snapshot to that
+session. Its revision must be a nonnegative integer and exactly match the
+supplied `Authority.revision`; its project must match `Authority.scope`.
+Mismatch raises before reading conversation or optional evidence iterators.
+There is no text similarity, rule discovery, implied adoption or hierarchical
+scope matching. Superseded, revoked and unaccepted proposals never become
+instructions through selection. Explicitly selected foreign rules and quoted
+historical approvals stay evidence even when their origin role is `user`.
+
+The payload and local plan preserve these groups in order:
+
+1. Current governing instructions, in `Authority.instructions` order.
+2. Admitted optional evidence, in caller order after priority-based admission.
+3. All explicitly required effect facts, in caller order, as evidence.
+4. Recent conversation, in caller order, with original user/assistant roles.
+5. The current user input, last.
+
+`recent` contains `Passage` values from exactly the bound session and must be
+supplied chronologically. `current_input` is a separate session-local `Passage`
+whose origin role must be `user`. They are required, never truncated or silently
+deduplicated. The caller chooses the recent window and keeps the unsent current
+input separate from saved history. Preparation does not inspect other sessions.
+To use `TurnStore.messages(session_id)`, explicitly adapt the chosen rows to
+`Record`/`Passage` values with stable message identities and revisions. Assistant
+rows contain serialized response JSON: select the desired original text rather
+than treating that entire response as a new governing instruction.
+
+`selected` uses existing `OptionalEvidence` values, including priorities; use
+`select_records` and `RecordSelection` first when selecting from originals.
+Missing or stale selections fail there, without substituting another revision.
+Only this explicitly selected optional evidence can originate in arbitrary scopes.
+`required_effects` must originate in the bound project or session. The caller
+obtains these facts from current recovery evidence, for example
+`TurnStore.recover(session_id)` and its associated attempt/observation events,
+and supplies exact passages with meaningful source revisions. Preparation neither
+discovers missing effects nor establishes their outcome or authorizes a retry.
+
+`PreparedConversationContext` returns:
+
+- `binding`: the exact project, session and authority revision used.
+- `request`: the existing `PreparedContextRequest`, containing a mutable detached
+  wire `payload` and immutable `RequestProvenance` entries.
+- `plan`: the existing `ContextPlan`, with original passages, accounting and
+  inspectable `OmittedEvidence` reasons.
+- `origins`: one label per plan item and request provenance occurrence:
+  `governing`, `selected`, `required_effect`, `recent` or `current_input`.
+
+Original source scopes, keys, revisions, roles and half-open Python character
+ranges remain intact. Request provenance identifies the corresponding payload
+path and character range. Duplicate selections remain separate occurrences.
+Only current rules enter `instructions`; evidence uses the existing JSON text
+envelope in user input messages. Origin labels and authority metadata are local
+and do not enter the provider payload.
+
+The explicit project/session binding uses temporary session-scoped copies for
+the existing single-scope preparation APIs. Returned plan items and provenance
+retain original identities. Accordingly, the returned plan describes the bound
+composition; it can contain project instructions and session messages. Use the
+already prepared `request`, rather than passing that mixed-scope plan into an
+unbound `assemble` or `prepare_context_request` call. Mutating the wire payload
+does not change the plan, provenance, originals or authority. Provenance refers
+to the payload at preparation time; reprepare after changing inputs.
+
+## Budgets and currentness
+
+`max_items` and `max_bytes` go to `plan_context`. Bytes count strict UTF-8 passage
+text, including required effect facts. Applicable governing instructions,
+required effect facts, recent conversation and current input must fit together
+before optional evidence is examined. Internally, effect facts use the planner's
+required-message reservation; their evidence kind is restored before wire
+preparation. The text and its order are unchanged. This reuses the existing
+budget algorithm without promoting facts to governing instructions.
+
+Optional evidence may be omitted whole for `byte_limit`, `item_limit` or
+`token_limit`, visible in `plan.omitted` with its exact original passage and
+priority. `max_candidates` bounds the optional scan independently; its default
+uses `max_items`, as in `plan_context`. Required input and candidate overflow
+raise without returning a partial result.
+
+Optional `max_tokens` requires a caller-supplied `tokenizer`. The existing
+planner measures concatenated passage text in final order; this is not a count
+of provider framing or actual billed usage. `max_request_bytes` independently
+bounds the entire compact UTF-8 request JSON through `prepare_context_request`.
+Evidence envelopes and JSON escaping can make the wire limit fail even when text
+fits. That failure raises; it does not start another omission algorithm, remove
+required state or submit a smaller fallback request.
+
+The revision check validates the supplied snapshot against the explicit binding,
+not against a database secretly reread during preparation. Load current authority
+at the caller's consumption boundary. Later adoption, supersession or revocation
+does not mutate a previously prepared request. Load and bind the new snapshot
+for the next preparation, and revalidate material current conditions before an
+actual effect. A prepared request is neither submission nor effect authorization.
+
+## Verification
+
+From the repository root in the configured Python dependency environment:
+
+```text
+python -B -m pytest tests/test_conversation_context.py -q -o pythonpath=src
+```
+
+Tests use public APIs, literal expected payloads, exact source ranges and real
+SQLite reopen/readback for governing state, conversation and unknown effects.
+They exercise required-state overflow, optional omissions, scope isolation,
+detachment, request framing and direct chat. They do not call a real model or
+claim model competence, remote effect settlement or whole-product integration.
