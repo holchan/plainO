@@ -1,0 +1,192 @@
+# Retrieve historical evidence
+
+`plaino.retrieval` searches an explicit collection of original `context.Record`
+values through a replaceable index. Results retain `context.Passage` source pins,
+original roles and exact character ranges. Retrieval does not adopt instructions,
+grant tools, execute skills, submit a turn or change a conversation. Ordinary chat
+does not require an index.
+
+## Select and read back evidence
+
+Run from the repository with `src` on `PYTHONPATH`, or with plainO installed:
+
+```python
+from plaino.context import Record, Source, assemble
+from plaino.context_selection import RecordSelection, select_records
+from plaino.retrieval import (
+    LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve,
+)
+
+originals = (
+    Record(Source("project", "deployment", "old", "user"),
+           "Falcon timeout is ten seconds."),
+    Record(Source("project", "deployment", "corrected", "user"),
+           "Falcon timeout is thirty seconds, but only for staging."),
+)
+limits = RetrievalLimits(
+    max_records=100, max_archive_bytes=100_000, max_candidates=20,
+    max_results=3, max_context_bytes=2000,
+)
+index = LexicalIndex()
+index.rebuild(originals, limits=limits)
+query = RetrievalQuery(
+    text="Falcon timeout", allowed_scopes=("project",),
+    revision_policy="current", pins=(originals[1].source,), limits=limits,
+)
+result = retrieve(originals, query, index)
+assert result.passages[0].text == (
+    "Falcon timeout is thirty seconds, but only for staging."
+)
+passage = result.passages[0]
+readback = select_records(originals, (RecordSelection(
+    passage.source.scope, passage.source.key, passage.source.revision,
+    passage.start, passage.end,
+),))
+assert readback == result.passages
+items = assemble("chat", selected=result.passages, max_items=3, max_bytes=2000)
+assert items[0].kind == "evidence"
+```
+
+The caller supplies the originals on every retrieval. Keys are opaque identities,
+never filesystem paths to open. Import a [transcript archive](transcript.md)
+explicitly before adapting its selected content to records. For a transcript whose
+`Evidence.content` is a string, one possible explicit mapping is
+`Record(Source(scope, item.identity, item.sha256, item.role), item.content)` after
+export/import with hashes. Keep the chosen scope and mapping stable for readback.
+The transcript digest pins the entire original evidence object, while a retrieval
+hit's `sha256` covers only its complete original text encoded as UTF-8. Structured
+content needs a deliberate mapping with its own exact text provenance; retrieval
+does not guess a text field or flatten JSON into a new original.
+
+## Scopes and revisions
+
+`RetrievalQuery(text, allowed_scopes, revision_policy, limits, pins=())` requires
+explicit tuples of scope names and source pins. An empty scope tuple selects
+nothing. Duplicate scopes or pins fail. Revision policies are:
+
+| Policy | Eligible originals |
+| --- | --- |
+| `all` | Every revision in the allowed scopes. Pins must be empty. |
+| `pinned` | Only the exact supplied `Source` values, including origin roles. |
+| `current` | Only the explicitly supplied current heads, at most one revision per scope/key. |
+
+Revision labels are opaque: neither numeric/lexical ordering, archive position,
+repeated statements nor index metadata establishes currentness. The owner supplies
+the actual current heads; an empty head tuple selects nothing. A correction can
+coexist with its historical original. Current evidence still has no current
+instruction authority. Use the separate [authority API](authority.md) for an
+explicit adoption decision against current conditions.
+
+Every requested pin must exist in the supplied originals, even when search would
+produce no hits or output budgets are zero. A missing scope/key raises
+`context_selection.MissingSourceError`; a missing revision or mismatched source
+role raises `StaleSourceError`. There is no substitution with a newer revision.
+Duplicate archive scope/key/revision identities are ambiguous and fail even when
+their roles differ. Diagnostics omit original text and identities.
+
+## Replace or rebuild an index
+
+`RetrievalProvider` defines two methods:
+
+- `rebuild(records, *, limits)` explicitly replaces derived index contents.
+- `search(query)` offers an iterable of `Candidate(source, start, end, sha256,
+  score)` claims, preferably in descending score order. Higher finite nonnegative
+  scores rank first. A provider may offer a ranked prefix as long as the candidate
+  budget; ending before that budget must mean exhaustion of available matches.
+  The retrieval consumer stops at its candidate budget.
+
+The archive and conversation APIs are unchanged when the provider is swapped.
+Provider scores are provider-specific, not comparable calibrated probabilities.
+Custom providers own their I/O, scan/time limits and iterator behavior; the
+protocol is an extension boundary, not a sandbox for hostile Python code.
+
+The built-in `LexicalIndex` stores paragraph ranges, original text digests and
+distinct word sets. It splits on blank LF or CRLF lines, preserves each selected
+paragraph exactly and does not normalize, summarize or clip its text. Search uses
+Unicode word runs excluding underscores, case folding and distinct query word
+overlap divided by distinct query word count. No stemming, synonyms or stop-word
+list is applied. Zero-overlap paragraphs are excluded; punctuation-only queries
+have no results. Ties use scope, key, revision, role, start and end, independent of
+corpus insertion order. Query scope and revision policy are applied before ranking.
+
+Rebuild is explicit and process-local. A failed lexical rebuild preserves its
+previous index. Added originals are undiscoverable until indexed. Removed sources,
+old revisions, changed roles, out-of-range rows and same-revision text changes are
+excluded at retrieval and counted as stale. The index cannot return its own text
+as an original: every admitted range comes from the supplied archive snapshot,
+after matching identity, role and SHA-256 of the full original text. An index can
+still miss relevant material or rank it badly; archive validation cannot prove
+search recall. Rebuild and repeat retrieval when stale rows or corpus changes
+matter. No implicit rebuild, repair or fallback provider runs.
+
+## Budgets, results and completeness
+
+`RetrievalLimits` requires finite nonnegative integer allowances, excluding bools:
+
+| Limit | Accounting |
+| --- | --- |
+| `max_records` | Full caller-supplied record scan, including other scopes. At most one excess record is consumed before failure. |
+| `max_archive_bytes` | Strict UTF-8 bytes of every original's scope, key, revision, role and full text; excludes framing. |
+| `max_candidates` | Maximum provider rows examined, including stale, filtered and duplicate rows. No overflow probe is consumed. |
+| `max_results` | Maximum admitted passages. |
+| `max_context_bytes` | Sum of admitted passage text UTF-8 bytes; excludes source metadata and subsequent request framing. |
+| `max_query_bytes` | Query text plus scope names and all pin fields; defaults to 4096 bytes. |
+
+Archive/query overflow, invalid Unicode and duplicate identities fail without a
+partial result. Invalid protocol values fail explicitly; iterator/provider errors
+propagate. No automatic retry occurs. Candidate score/range/digest validation is
+performed by `Candidate` construction. Retrieval additionally validates claims
+against the originals, filters disallowed scopes/revisions, deduplicates identical
+ranges and sorts admitted candidates deterministically. Overlapping distinct
+ranges are distinct evidence and charge their bytes independently.
+
+Selection considers whole ranges in ranking order. A range that exceeds remaining
+context space is omitted; a smaller later range may fit. Result-count overflow
+omits remaining valid ranges. No qualifier is cut to fit. Context assembly and
+provider-request framing retain their own separate budgets.
+
+Each `RetrievalHit` includes its exact passage, full-original text digest, provider
+score, lexically matched query terms and their coverage, and booleans for covering
+the whole record or one whole paragraph. These flags describe text boundaries,
+not semantic completeness. A custom provider may select a partial paragraph;
+the flag then reports false. No model is consulted to judge relevance or whether
+all necessary facts were found.
+
+`RetrievalMetrics` counts examined, filtered, stale and duplicate candidates,
+context/result omissions, and admitted context bytes. `provider_exhausted` means
+the offered stream ended before the candidate budget. It is conservatively false
+at the exact budget, including zero, even if there were no further rows. Exhausting
+an index stream does **not** establish complete corpus coverage, index freshness
+or semantic completeness. Stale or filtered rows consume budget and may hide later
+valid candidates. Results never claim recall of unexamined rows.
+
+The reference index scans its bounded derived rows and retains at most candidate
+budget ranking rows. Original scan/index memory grows with configured
+archive size; word sets and paragraph objects add overhead. Encoding uses small
+chunks. Budgets exclude caller-owned objects and time spent inside iterators or
+custom providers. There is no persistent index, concurrent writer coordination or
+archive subscription; callers own snapshot selection and publication.
+
+## Verification and limits of the evidence
+
+From the checkout root, run:
+
+```text
+python -B -m pytest tests/test_retrieval.py -q -o pythonpath=src
+```
+
+The small independent corpus asserts expected source recall of 2/2 and zero
+irrelevant selected passages in its two-result current-evidence query (153 text
+bytes). It includes historical corrections, near matches, unrelated text, foreign
+scopes and hostile quoted instructions. Tests assert exact qualifiers/ranges,
+budget omissions, deterministic ordering, current/pinned failures, corpus changes,
+rebuilds and stale rows. Real JSONL export/import and independent selection
+readback exercise archive boundaries; context request preparation keeps hostile
+quotes in evidence envelopes and creates no tools or instructions.
+
+The second provider is a deterministic fixture establishing replacement protocol
+behavior, not search quality. No real model, embedding service, FTS, relation or
+dense/hybrid provider has been measured here. Those remain alternatives requiring
+their own implementation and representative comparative evidence. These lexical
+fixture metrics do not establish semantic performance on other corpora or model
+obedience to evidence boundaries.
