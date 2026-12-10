@@ -1,5 +1,10 @@
 from copy import deepcopy
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import venv
 
 import pytest
 
@@ -357,3 +362,71 @@ def test_binding_rejects_invalid_scopes_without_echoing_them(scope):
     with pytest.raises(ValueError) as caught:
         ConversationBinding(scope, "session", 0)
     assert "private" not in str(caught.value)
+
+
+def test_installed_wheel_prepares_documented_context_in_isolated_interpreter(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    environment = tmp_path / "environment"
+
+    def run(executable, *arguments):
+        result = subprocess.run(
+            [str(executable), *map(str, arguments)], cwd=tmp_path,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    venv.EnvBuilder(with_pip=False).create(environment)
+    executable = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    run(sys.executable, "-m", "pip", "--python", executable, "install",
+        "--no-index", "--no-deps", wheel)
+    guide = (root / "docs/conversation-context.md").read_text(encoding="utf-8")
+    example = guide.split("```python\n", 1)[1].split("```", 1)[0]
+    probe = """
+import json
+from importlib.metadata import metadata
+from pathlib import Path
+import sys
+import plaino.conversation_context as module
+exec(sys.argv[1])
+print(json.dumps({
+    "module": str(Path(module.__file__).resolve()),
+    "payload": prepared.request.payload,
+    "origins": prepared.origins,
+    "sources": [
+        [p.source.scope, p.source.key, p.source.revision, p.source.role, p.start, p.end]
+        for p in prepared.request.provenance
+    ],
+    "runtime_dependencies": [
+        requirement for requirement in metadata("plaino").get_all("Requires-Dist", [])
+        if "extra ==" not in requirement
+    ],
+}))
+"""
+    result = json.loads(run(executable, "-I", "-B", "-X", "utf8", "-c", probe, example))
+    assert Path(result["module"]).is_relative_to(environment)
+    assert result["runtime_dependencies"] == []
+    assert result["payload"] == {
+        "model": "example-model", "instructions": "Keep drafts private.",
+        "input": [
+            message("user", '{"kind":"evidence","source":{"scope":"old-chat",'
+                    '"key":"suggestion","revision":"saved-1","role":"assistant"},'
+                    '"start":0,"end":15,"text":"Publish drafts."}'),
+            message("user", '{"kind":"evidence","source":{"scope":"chat-2",'
+                    '"key":"publish/42","revision":"attempt-3","role":"tool"},'
+                    '"start":0,"end":51,'
+                    '"text":"Publishing outcome unknown; reconcile before retry."}'),
+            message("user", "Where do drafts go?"),
+        ],
+    }
+    assert result["origins"] == ["governing", "selected", "required_effect", "current_input"]
+    assert result["sources"] == [
+        ["catalogue", "storage-rule", "r2", "user", 0, 20],
+        ["old-chat", "suggestion", "saved-1", "assistant", 0, 15],
+        ["chat-2", "publish/42", "attempt-3", "tool", 0, 51],
+        ["chat-2", "draft", "edit-3", "user", 0, 19],
+    ]

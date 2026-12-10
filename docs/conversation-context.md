@@ -190,3 +190,11 @@ SQLite reopen/readback for governing state, conversation and unknown effects.
 They exercise required-state overflow, optional omissions, scope isolation,
 detachment, request framing and direct chat. They do not call a real model or
 claim model competence, remote effect settlement or whole-product integration.
+
+The suite also builds a wheel offline, installs it without dependencies into a
+fresh temporary virtual environment and launches that environment's Python with
+`-I` outside the checkout. It runs the example above and checks the complete
+payload and original provenance against literal expected values. A failed build,
+installation or interpreter launch fails the test; it has no source-import
+fallback. This checks installed preparation independently of source-path tests.
+It does not replace the configured whole-product verification gate.
