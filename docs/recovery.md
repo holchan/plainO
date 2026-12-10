@@ -34,6 +34,48 @@ They do not include arbitrary evidence keys, values or identities, including in
 formatted exception chains. Locate invalid payload contents in the caller-owned
 original snapshot rather than relying on a diagnostic path through private keys.
 
+### Structural admission limits
+
+Each JSON admission traversal allows a maximum nesting depth of **64** and
+**200000 visited nodes**. The root is depth zero and counts as one node. Every
+mapping key, mapping value and list element counts as another node at its
+parent's depth plus one, including scalar values and empty containers. All
+recursive children share that traversal's counter. For example, a root mapping
+`{"items": [None, None]}` has five nodes and maximum depth two. The limits are
+inclusive; depth 65 or node 200001 raises `ValueError` before a copy,
+classification or plan is returned.
+
+Revisiting a mapping or list on the active ancestor path is a cycle and raises
+`ValueError`. A shared subtree reached through different completed branches is
+valid: each occurrence counts in full against the same node budget and is
+copied independently. A compact graph with exponentially many serialized
+occurrences therefore fails at the node ceiling rather than expanding fully.
+Checks stop at the first excess node; an excess mapping key is rejected before
+requesting its value, and later keys/elements are not requested.
+
+The fixed, payload-free structural error messages are
+`recovery JSON depth limit exceeded`, `recovery JSON node limit exceeded` and
+`recovery JSON container cycle`. Admission does not change the original input or
+infer a recovery action on rejection. An invalid readback leaves an unknown
+attempt unknown; supply valid explicit readback in a separate call to reconcile.
+
+`from_mapping` traverses the entire supplied record, including uninterpreted
+extension fields, before interpreting it. Constructors also admit their JSON
+proposal/request/evidence fields, and re-admit typed children. Classification,
+planning and plan construction recheck caller-mutated typed evidence. Each
+admission traversal starts its own budget; these are structural limits per
+traversal, not a cumulative quota for an API call or its returned plan.
+
+These limits bound the copier's structural traversal and expansion. They do not
+bound caller-owned input allocation, string/key lengths or Unicode scanning,
+integer magnitude, the aggregate cost of multiple admissions, or work performed
+inside caller-defined mapping lookups, iterators and scalar methods. The copier
+must request the first excess key/element to detect it; custom input code may
+itself allocate, block, mutate state or raise while yielding that item. This pure
+API does not sandbox that code or enforce a byte/time budget.
+
+### Record spellings and classification
+
 Each semantic field accepts at most one recognized spelling in a mapping. Use
 either the canonical name or its supported alias, including in nested attempts,
 observations, publications and readback evidence. For example, `attempts` and
@@ -149,5 +191,9 @@ Scalar admission tests cover identities, nested payloads, extension fields and
 typed evidence modified after construction. They inspect formatted exception
 chains for private markers, independently encode plans as strict UTF-8 JSON and
 check that source and returned mappings remain detached.
+Structural admission tests exercise exact depth/node boundaries, guarded mapping
+and list traversal, cycles, repeated acyclic subtrees and mutable typed evidence.
+They also check rejection preserves original snapshots and the unknown-effect
+fence, followed by deliberate success/failure reconciliation with valid evidence.
 They are pure boundary tests; they do not establish a store transaction or a real
 external system's readback semantics.

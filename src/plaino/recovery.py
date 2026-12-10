@@ -19,6 +19,9 @@ from typing import Any, Literal, TypeAlias
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
 JSONMapping: TypeAlias = dict[str, JSONValue]
 
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 200_000
+
 
 class EffectClassification(str, Enum):
     """The durable facts currently known about one proposed effect."""
@@ -71,27 +74,55 @@ def _scalar_text(value: str, *, name: str) -> str:
 
 
 def _json_value(value: Any, *, path: str = "value") -> JSONValue:
-    """Copy and validate a JSON value, rejecting Python-only objects."""
-    if isinstance(value, str):
-        return _scalar_text(value, name=path)
-    if value is None or isinstance(value, (bool, int)):
-        return deepcopy(value)
-    if isinstance(value, float):
-        if not isfinite(value):
-            raise ValueError(f"{path} must contain finite JSON numbers")
-        return value
-    if isinstance(value, Mapping):
-        result: JSONMapping = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError(f"{path} mapping keys must be strings")
-            _scalar_text(key, name=path)
-            # Evidence keys are caller-owned data, never diagnostic paths.
-            result[key] = _json_value(item, path=path)
-        return result
-    if isinstance(value, list):
-        return [_json_value(item, path=path) for item in value]
-    raise TypeError(f"{path} must be JSON-compatible")
+    """Copy JSON with one depth/node budget and active path per traversal.
+
+    The root is depth zero and one node. Each mapping key/value and list
+    element adds a node at its parent's depth + 1, including shared occurrences.
+    """
+    nodes = 0
+    ancestors: set[int] = set()
+
+    def visit(depth: int) -> None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > _MAX_JSON_NODES:
+            raise ValueError("recovery JSON node limit exceeded")
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError("recovery JSON depth limit exceeded")
+
+    def copy(item: Any, depth: int) -> JSONValue:
+        visit(depth)
+        if isinstance(item, str):
+            return _scalar_text(item, name=path)
+        if item is None or isinstance(item, (bool, int)):
+            return deepcopy(item)
+        if isinstance(item, float):
+            if not isfinite(item):
+                raise ValueError(f"{path} must contain finite JSON numbers")
+            return item
+        if isinstance(item, (Mapping, list)):
+            identity = id(item)
+            if identity in ancestors:
+                raise ValueError("recovery JSON container cycle")
+            ancestors.add(identity)
+            try:
+                if isinstance(item, Mapping):
+                    result: JSONMapping = {}
+                    for key in item:
+                        # Admit keys before requesting their values. Evidence
+                        # keys are data, never diagnostic paths.
+                        visit(depth + 1)
+                        if not isinstance(key, str):
+                            raise TypeError(f"{path} mapping keys must be strings")
+                        _scalar_text(key, name=path)
+                        result[key] = copy(item[key], depth + 1)
+                    return result
+                return [copy(child, depth + 1) for child in item]
+            finally:
+                ancestors.remove(identity)
+        raise TypeError(f"{path} must be JSON-compatible")
+
+    return copy(value, 0)
 
 
 def _mapping(value: Any, *, name: str) -> Mapping[str, Any]:
