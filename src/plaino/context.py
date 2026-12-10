@@ -12,6 +12,12 @@ def _bound(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a nonnegative integer")
 
 
+def _scalar_text(name: str, value: str) -> None:
+    # Scan directly so diagnostics never chain an encoding error carrying labels.
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values")
+
+
 @dataclass(frozen=True, slots=True)
 class Source:
     """Caller-supplied identity of an original revision, including its origin role."""
@@ -97,10 +103,12 @@ def assemble(
     Order within each input is preserved. Only explicitly selected evidence can
     cross scopes. Every supplied passage is required: excess size raises instead
     of dropping or truncating content. Limits count items and UTF-8 text bytes,
-    excluding metadata and any later provider framing.
+    excluding metadata and any later provider framing. Scope and retained source
+    fields must contain only Unicode scalar values; originals remain caller-owned.
     """
     if not isinstance(scope, str) or not scope.strip():
         raise ValueError("scope must be a nonempty string")
+    _scalar_text("scope", scope)
     _bound("max_items", max_items)
     _bound("max_bytes", max_bytes)
     items: list[ContextItem] = []
@@ -114,6 +122,8 @@ def assemble(
                 raise ValueError("context exceeds max_items; select fewer passages")
             if not isinstance(passage, Passage):
                 raise TypeError("context inputs must contain Passage values")
+            for name in ("scope", "key", "revision", "role"):
+                _scalar_text(f"source {name}", getattr(passage.source, name))
             if kind != "evidence" and passage.source.scope != scope:
                 raise ValueError(f"{kind} scope must match the context scope")
             # Reject obvious overflow before allocating a UTF-8 encoding.

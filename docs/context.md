@@ -28,6 +28,22 @@ Only `selected` permits deliberate evidence from another scope. Repeated passage
 are retained and counted each time. Calling again starts from the supplied inputs;
 there is no global conversation, inherited batch or implicit archive selection.
 
+Assembly admits only Unicode scalar text in its `scope` and every retained source's
+`scope`, `key`, `revision` and `role`. It checks the assembly scope before opening
+any group iterator, even for empty context. It checks source fields as each passage
+is consumed, including empty passages in all three groups, before comparing scopes
+or encoding body text. Lone high/low surrogates and adjacent Python surrogate code
+units raise `ValueError` naming only the field category, without source labels or
+payload-bearing displayed exception chains. Rejection stops consumption without
+returning a partial tuple. Valid supplementary characters, combining sequences and
+literal backslash-u names are preserved exactly, without normalization or repair.
+
+This admission belongs to `assemble`, not the original-value constructors or
+`select`. Callers may retain original records and source labels containing
+surrogates; selection still copies the exact requested range. Assembly checks no
+unselected text, so a valid passage remains usable when its original record contains
+surrogate text elsewhere. Originals and previously returned contexts are unchanged.
+
 The caller owns the current instruction snapshot. To apply a correction, pass the
 new current passages on the next call; keep the former records separately as
 evidence. Assembly does not infer acceptance, resolve conflicting instructions,
@@ -45,8 +61,9 @@ provider-ready request.
 
 Both limits are mandatory nonnegative integers. `max_items` bounds the number of
 items; `max_bytes` bounds the sum of selected text encoded as strict UTF-8. Metadata,
-provider framing and tokens are excluded. Invalid Unicode raises
-`UnicodeEncodeError`. An excess raises `ValueError` naming the limit, before any
+provider framing and tokens are excluded; metadata admission does not charge bytes
+against this text-only budget. Invalid Unicode in selected body text still raises
+`UnicodeEncodeError` at encoding. An excess raises `ValueError` naming the limit, before any
 result is returned. Every supplied passage is required: there is no silent
 truncation or optional-history dropping. Select fewer/smaller passages or deliberately
 increase the limit. Empty text still counts as an item.
