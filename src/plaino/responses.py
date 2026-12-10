@@ -42,8 +42,8 @@ class ResponsesProviderError(ResponsesError):
         super().__init__("Responses provider reported a failed or cancelled turn")
 
 
-class _DirectHTTPResponse(http.client.HTTPResponse):
-    """Keep malformed chunk sizes from defeating bounded direct-body reads."""
+class _ResponsesHTTPResponse(http.client.HTTPResponse):
+    """Reject negative transfer-chunk sizes before reading response body data."""
 
     def _read_next_chunk_size(self):
         size = super()._read_next_chunk_size()
@@ -188,8 +188,7 @@ class ResponsesClient:
     def _post(self, body, stream):
         connection_type = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
         connection = connection_type(self._host, self._port, timeout=self._timeout)
-        if not stream:
-            connection.response_class = _DirectHTTPResponse
+        connection.response_class = _ResponsesHTTPResponse
         response = None
         headers = {
             "Content-Type": "application/json",

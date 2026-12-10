@@ -92,10 +92,15 @@ accepted. The client reads at most the budget plus one detection byte, regardles
 of `Content-Length`, including chunked responses and responses without a declared
 length. Overflow raises `ResponsesProtocolError` while reading, without waiting
 for the remaining body or returning a partial response.
-Negative HTTP chunk sizes also raise `ResponsesProtocolError` before reading
-chunk data, so malformed framing cannot turn a bounded read into a read until
-EOF. This rejection releases the HTTP response and connection without waiting
-for the body or retrying, even after a complete JSON value was received.
+
+For both `create` and `stream`, negative HTTP transfer-chunk sizes raise
+`ResponsesProtocolError("Invalid negative HTTP chunk size")` before reading any
+data belonging to that chunk. This applies to successful bodies and non-success
+HTTP-error evidence reads, so malformed framing cannot turn a bounded read into
+a read until EOF. The fixed diagnostic omits body data, chunk extensions and
+credentials. Rejection releases the HTTP response and connection without waiting
+for chunk data or retrying, even after a complete direct JSON value was received.
+Valid HTTP-error bodies retain their existing 64 KiB evidence limit.
 
 Direct JSON decoding rejects duplicate object members at every nesting level,
 including names equal after JSON escape decoding. It also rejects `NaN`,
@@ -132,7 +137,7 @@ All client errors inherit from `ResponsesError`:
 | --- | --- |
 | `ResponsesHTTPError` | Non-success status, including redirects. `status_code` and up to 64 KiB of raw `body` bytes are retained. |
 | `ResponsesTransportError` | Connection failure, timeout or interrupted HTTP message. The remote turn may already have been accepted. |
-| `ResponsesProtocolError` | Oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
+| `ResponsesProtocolError` | Negative HTTP transfer-chunk size, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
 | `ResponsesProviderError` | Provider-declared failure or cancellation. Original `response` and/or `event` are retained. |
 
 Invalid local configuration/payloads raise `ValueError` or `TypeError` before
@@ -154,6 +159,13 @@ nonempty string `type`. Text, tool, usage and unfamiliar typed events retain
 their original dictionaries and order. Nothing aggregates deltas or executes
 tool calls.
 
+If consumption encounters a negative HTTP transfer chunk, earlier valid events
+remain delivered once and unchanged, and iteration fails visibly before any data
+from that chunk can reach the SSE parser. A terminal event carried by malformed
+chunk framing is never accepted, including when it would otherwise complete an
+empty-output response. This validation covers only transfer chunks encountered
+during consumption; the client does not read beyond an accepted terminal event.
+
 `response.completed` and `response.incomplete` must contain a valid `response`
 with the matching status. Their events are yielded and then iteration ends.
 An EOF or `[DONE]` without either terminal response is an explicit protocol
@@ -174,8 +186,7 @@ From the repository root, using an environment with pytest and the source tree
 on `PYTHONPATH`:
 
 ```powershell
-$env:PYTHONPATH = (Join-Path (Get-Location) 'src')
-python -m pytest tests/test_responses.py tests/test_streaming_turn.py -q
+python -m pytest tests/test_responses.py tests/test_streaming.py tests/test_streaming_turn.py -q -o pythonpath=src
 ```
 
 The tests use an explicit provider simulation on real ephemeral loopback HTTP
@@ -186,7 +197,10 @@ direct JSON decoding, recursive request-key rejection before any connection,
 decoded scalar validation before envelope interpretation, exact Unicode and
 provider-error evidence preservation, excessive nesting, incremental delivery,
 interruption and socket release.
-The client-only streaming tests inject a small parser boundary
+Streaming tests for negative transfer chunks and valid chunked Unicode events
+use the real SSE parser, including success/error reads held open without chunk
+data or EOF, earlier-event preservation and rejection of malformed completion.
+Tests explicitly named `with_injected_parser` inject a small parser boundary
 for their LF-delimited fixtures; those cases do not establish real parser
 behavior. `tests/test_streaming_turn.py` also exercises the real client/parser
 composition over loopback HTTP, including resource release without resubmission.
