@@ -8,6 +8,10 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 
+MAX_DIRECT_BODY_BYTES = 8 * 1024 * 1024
+"""Maximum successful direct response body size, in bytes before UTF-8 decoding."""
+
+
 class ResponsesError(Exception):
     """Base class for client failures; messages omit request and provider contents."""
 
@@ -38,8 +42,36 @@ class ResponsesProviderError(ResponsesError):
         super().__init__("Responses provider reported a failed or cancelled turn")
 
 
+class _DirectHTTPResponse(http.client.HTTPResponse):
+    """Keep malformed chunk sizes from defeating bounded direct-body reads."""
+
+    def _read_next_chunk_size(self):
+        size = super()._read_next_chunk_size()
+        # CPython can parse a negative hex size and pass it to fp.read(), where
+        # -1 means read until EOF even when HTTPResponse.read(n) was bounded.
+        if size < 0:
+            raise ResponsesProtocolError("Invalid negative HTTP chunk size")
+        return size
+
+
 def _invalid_constant(value):
     raise ValueError("Non-finite JSON number")
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def _unique_members(pairs):
+    value = {}
+    for name, member in pairs:
+        if name in value:
+            raise ValueError("Duplicate JSON member")
+        value[name] = member
+    return value
 
 
 def _response(value):
@@ -115,6 +147,8 @@ class ResponsesClient:
     def _post(self, body, stream):
         connection_type = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
         connection = connection_type(self._host, self._port, timeout=self._timeout)
+        if not stream:
+            connection.response_class = _DirectHTTPResponse
         response = None
         headers = {
             "Content-Type": "application/json",
@@ -148,9 +182,16 @@ class ResponsesClient:
         """POST once with stream=false and return the validated provider object."""
         body = self._body(payload, False)
         with self._post(body, False) as response:
-            raw = response.read()
+            # One extra byte detects overflow without waiting for the whole body.
+            raw = response.read(MAX_DIRECT_BODY_BYTES + 1)
+            if len(raw) > MAX_DIRECT_BODY_BYTES:
+                raise ResponsesProtocolError(f"Responses body exceeds the {MAX_DIRECT_BODY_BYTES}-byte limit")
+            # Unlike read(), read(n) does not raise on a short Content-Length body.
+            if response.length not in (None, 0):
+                raise http.client.IncompleteRead(raw)
         try:
-            value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
+            value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant,
+                               parse_float=_finite_float, object_pairs_hook=_unique_members)
         except (ValueError, UnicodeError, RecursionError):
             raise ResponsesProtocolError("Expected a UTF-8 JSON response") from None
         return _response(value)

@@ -1,4 +1,4 @@
-"""Real loopback HTTP simulations; streaming tests inject the pending SSE boundary.
+"""Real loopback HTTP simulations; streaming tests inject a small SSE boundary.
 
 The injected parser covers only these LF-delimited fixtures. It is not evidence
 for the separate parser's UTF-8, framing, bounds or provider-error behavior.
@@ -9,6 +9,7 @@ import json
 import socket
 import sys
 import threading
+import traceback
 import types
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,7 +99,7 @@ def frame(value):
 
 @pytest.fixture
 def parser_boundary(monkeypatch):
-    """Explicit injected boundary: the supplier module is not present locally."""
+    """Isolate HTTP streaming tests; real parser integration lives in streaming_turn tests."""
     observed = []
 
     def iter_sse(chunks):
@@ -189,6 +190,175 @@ def test_invalid_wire_response_is_visible_without_retry(body, media_type):
         assert len(requests) == 1
 
 
+DIRECT_BODY_LIMIT = 8 * 1024 * 1024
+
+
+def padded_response(size):
+    value = {**RESULT, "provider_extra": "caf\u00e9-fake-body-secret"}
+    raw = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    padding = size - len(raw)
+    value["provider_extra"] += "x" * padding
+    return json.dumps(value, ensure_ascii=False).encode("utf-8"), value
+
+
+def direct_headers(handler, framing, size):
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    if framing == "length":
+        handler.send_header("Content-Length", str(size))
+    elif framing == "chunked":
+        handler.send_header("Transfer-Encoding", "chunked")
+        # Transfer-Encoding takes precedence: the byte budget cannot trust this.
+        handler.send_header("Content-Length", "1")
+    handler.end_headers()
+
+
+def write_direct_body(handler, framing, body, *, terminal=True):
+    if framing == "chunked":
+        handler.wfile.write(f"{len(body):x}\r\n".encode("ascii"))
+        handler.wfile.write(body + b"\r\n")
+        if terminal:
+            handler.wfile.write(b"0\r\n\r\n")
+    else:
+        handler.wfile.write(body)
+    handler.wfile.flush()
+
+
+def observe_disconnect(handler, disconnected):
+    handler.connection.settimeout(3)
+    try:
+        if handler.rfile.read(1) == b"":
+            disconnected.set()
+    except ConnectionResetError:
+        disconnected.set()
+    finally:
+        handler.close_connection = True
+
+
+@pytest.mark.parametrize("framing", ["length", "eof", "chunked"])
+@pytest.mark.parametrize("size", [DIRECT_BODY_LIMIT - 1, DIRECT_BODY_LIMIT])
+def test_direct_body_byte_budget_accepts_finite_json_through_limit(framing, size):
+    body, expected = padded_response(size)
+    assert len(body) == size
+
+    def respond(handler):
+        direct_headers(handler, framing, len(body))
+        write_direct_body(handler, framing, body)
+        if framing == "eof":
+            handler.close_connection = True
+
+    with provider(respond) as (base, requests):
+        assert ResponsesClient(base).create(PAYLOAD) == expected
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("framing", ["length", "eof", "chunked"])
+def test_direct_body_overflow_fails_before_eof_and_releases_socket(framing, capsys, caplog):
+    body, _ = padded_response(DIRECT_BODY_LIMIT + 1)
+    disconnected = threading.Event()
+    api_key = "fake-key-secret"
+
+    def respond(handler):
+        # Leave the body unfinished so rejection must happen while reading.
+        direct_headers(handler, framing, len(body) + 4096)
+        write_direct_body(handler, framing, body, terminal=False)
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        with pytest.raises(ResponsesProtocolError, match="byte limit") as caught:
+            ResponsesClient(base, api_key=api_key, timeout=2).create(PAYLOAD)
+        assert disconnected.wait(3), "Overflow must release the HTTP socket before EOF"
+        assert len(requests) == 1
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    assert "fake-key-secret" not in diagnostic
+    assert "fake-body-secret" not in diagnostic
+    assert "fake-body-secret" not in repr(caught.value)
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("chunk_size", [b"-1", b"-10;fake-body-secret=1"])
+@pytest.mark.parametrize("completed_prefix", [False, True])
+def test_negative_chunk_size_is_rejected_before_body_read_and_releases_socket(
+    chunk_size, completed_prefix, capsys, caplog,
+):
+    disconnected = threading.Event()
+    api_key = "fake-key-secret"
+
+    def respond(handler):
+        direct_headers(handler, "chunked", 0)
+        if completed_prefix:
+            # Even a complete JSON value cannot be returned before HTTP framing ends.
+            write_direct_body(handler, "chunked", json.dumps(RESULT).encode("utf-8"), terminal=False)
+        handler.wfile.write(chunk_size + b"\r\n")
+        handler.wfile.flush()
+        # Supply neither chunk data nor EOF: a negative size must be rejected
+        # before stdlib HTTPResponse can interpret it as an unbounded read(-1).
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        with pytest.raises(ResponsesProtocolError, match="chunk") as caught:
+            ResponsesClient(base, api_key=api_key, timeout=0.75).create(PAYLOAD)
+        assert disconnected.wait(3), "Malformed framing must release the HTTP socket before EOF"
+        assert len(requests) == 1
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    assert "fake-key-secret" not in diagnostic
+    assert "fake-body-secret" not in diagnostic
+    assert "fake-body-secret" not in repr(caught.value)
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("members", [
+    '"status":"queued","status":"completed"',
+    '"provider_extra":{"fake-body-secret":1,"fake-body-secret":2}',
+    '"provider_extra":[{"nested":{"a":1,"a":2}}]',
+    r'"provider_extra":{"name":1,"na\u006de":2}',
+    r'"provider_extra":{"\u0061":1,"a":2}',
+    '"provider_extra":1e400',
+    '"provider_extra":[{"value":-1e400}]',
+    '"provider_extra":NaN',
+    '"provider_extra":Infinity',
+    '"provider_extra":-Infinity',
+])
+def test_ambiguous_direct_json_never_returns_completion_and_releases_socket(members, capsys, caplog):
+    body = ('{"id":"resp_test","status":"completed","output":[], '
+            '"diagnostic":"fake-body-secret",' + members + '}').encode("utf-8")
+    disconnected = threading.Event()
+    api_key = "fake-key-secret"
+
+    def respond(handler):
+        reply(handler, body)
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        with pytest.raises(ResponsesProtocolError) as caught:
+            ResponsesClient(base, api_key=api_key).create(PAYLOAD)
+        assert disconnected.wait(3), "Rejected JSON must release the HTTP socket"
+        assert len(requests) == 1
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    assert "fake-key-secret" not in diagnostic
+    assert "fake-body-secret" not in diagnostic
+    assert "fake-body-secret" not in repr(caught.value)
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+def test_direct_json_preserves_finite_numbers_and_distinct_provider_members():
+    body = (r'{"id":"resp_test","status":"completed","output":[],'
+            r'"provider_extra":{"a":1,"A":2,"caf\u00e9":3,'
+            r'"values":[1.7976931348623157e308,-1e308,1e-300,0.0,12345678901234567890]}}')
+    expected = {
+        "id": "resp_test", "status": "completed", "output": [],
+        "provider_extra": {"a": 1, "A": 2, "caf\u00e9": 3, "values": [
+            1.7976931348623157e308, -1e308, 1e-300, 0.0, 12345678901234567890,
+        ]},
+    }
+    with provider(lambda handler: reply(handler, body.encode("utf-8"))) as (base, requests):
+        assert ResponsesClient(base).create(PAYLOAD) == expected
+        assert len(requests) == 1
+
+
 @pytest.mark.parametrize("change", [{"id": ""}, {"status": "invented"}, {"status": None}, {"output": {}}])
 def test_invalid_response_shape_and_status_are_rejected(change):
     with provider(json_reply({**RESULT, **change})) as (base, requests):
@@ -245,13 +415,17 @@ def test_connection_refusal_is_a_transport_error():
             ResponsesClient(f"http://127.0.0.1:{reservation.getsockname()[1]}").create(PAYLOAD)
 
 
-def test_lost_response_after_submission_is_not_retried():
+@pytest.mark.parametrize("body", [
+    b'{"id":',
+    b'{"id":"resp_test","status":"completed","output":[]}',
+])
+def test_lost_response_after_submission_is_not_retried(body):
     def interrupt(handler):
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", "500")
         handler.end_headers()
-        handler.wfile.write(b'{"id":')
+        handler.wfile.write(body)
         handler.wfile.flush()
         handler.connection.shutdown(socket.SHUT_RDWR)
         handler.close_connection = True

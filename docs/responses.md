@@ -73,13 +73,37 @@ callers must inspect status before claiming completion. There is no automatic
 polling of queued responses. `failed`, `cancelled`, or a non-null top-level
 `error` raises `ResponsesProviderError`.
 
+`create` has a fixed successful-body budget of **8 MiB (8,388,608 bytes)**,
+defined by `plaino.responses.MAX_DIRECT_BODY_BYTES`; there is no constructor or
+environment setting. The budget counts body bytes before UTF-8 decoding, after
+HTTP transfer framing is removed. A valid JSON body exactly at the limit is
+accepted. The client reads at most the budget plus one detection byte, regardless
+of `Content-Length`, including chunked responses and responses without a declared
+length. Overflow raises `ResponsesProtocolError` while reading, without waiting
+for the remaining body or returning a partial response.
+Negative HTTP chunk sizes also raise `ResponsesProtocolError` before reading
+chunk data, so malformed framing cannot turn a bounded read into a read until
+EOF. This rejection releases the HTTP response and connection without waiting
+for the body or retrying, even after a complete JSON value was received.
+
+Direct JSON decoding rejects duplicate object members at every nesting level,
+including names equal after JSON escape decoding. It also rejects `NaN`,
+`Infinity`, `-Infinity` and numeric literals such as `1e400` that overflow to a
+non-finite float. Finite numbers and additional provider fields are preserved.
+Ambiguous JSON raises `ResponsesProtocolError` before response validation, even
+if one interpretation would report completion or a provider error. The HTTP
+response and connection are released on overflow or decoding failure; diagnostics
+omit body contents and credentials. No retry, polling or tool execution follows.
+Truncated HTTP messages remain transport errors; the separate 64 KiB HTTP-error
+evidence limit and valid provider-error evidence are unchanged.
+
 All client errors inherit from `ResponsesError`:
 
 | Error | Meaning and evidence |
 | --- | --- |
 | `ResponsesHTTPError` | Non-success status, including redirects. `status_code` and up to 64 KiB of raw `body` bytes are retained. |
 | `ResponsesTransportError` | Connection failure, timeout or interrupted HTTP message. The remote turn may already have been accepted. |
-| `ResponsesProtocolError` | Invalid media type, response shape/status, JSON, stream event or missing terminal event. |
+| `ResponsesProtocolError` | Oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
 | `ResponsesProviderError` | Provider-declared failure or cancellation. Original `response` and/or `event` are retained. |
 
 Invalid local configuration/payloads raise `ValueError` or `TypeError` before
@@ -122,15 +146,17 @@ on `PYTHONPATH`:
 
 ```powershell
 $env:PYTHONPATH = (Join-Path (Get-Location) 'src')
-python -m pytest tests/test_responses.py -q
+python -m pytest tests/test_responses.py tests/test_streaming_turn.py -q
 ```
 
 The tests use an explicit provider simulation on real ephemeral loopback HTTP
 sockets. They verify headers, payloads, status/error handling, no redirects or
-retries, incremental delivery, interruption and socket release. Streaming tests
-inject a small parser boundary for their LF-delimited fixtures because the
-separately owned `plaino.streaming` module is absent from this candidate's base.
-They do not establish the real parser's decoding, framing, limits or integration.
-Combined client/parser verification remains required after that prerequisite
-is available. No live-provider conformance, billing, remote cancellation or
-tool-execution claim is made by these tests.
+retries, direct-body byte limits (with declared length, EOF framing and chunked
+transfer), rejection of negative chunk sizes before chunk data arrives, strict
+direct JSON decoding, incremental delivery, interruption and socket release.
+The client-only streaming tests inject a small parser boundary
+for their LF-delimited fixtures; those cases do not establish real parser
+behavior. `tests/test_streaming_turn.py` also exercises the real client/parser
+composition over loopback HTTP, including resource release without resubmission.
+No live-provider conformance, billing, remote cancellation or tool-execution claim
+is made by these tests.
