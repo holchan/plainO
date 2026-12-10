@@ -1,0 +1,853 @@
+"""Protocol fixtures use real grants, SQLite, files and bounded child processes.
+
+The local handlers below are explicit fixture bindings, not production search,
+editing or process adapters and not evidence of real-model competence.
+"""
+
+from copy import deepcopy
+from dataclasses import replace
+from functools import partial
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from plaino.file_tools import ScopedFiles
+from plaino.grant_store import GrantStore
+from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.tool_permissions import PermissionProposal, grant_permission
+from plaino.tools import ObservationError
+from plaino.world_tools import (
+    GrantSelection, WorldDispatchError, WorldPreconditionError, WorldTool, WorldTools,
+)
+
+
+def schema(**properties):
+    return {"type": "object", "properties": {key: {"type": value} for key, value in properties.items()},
+            "required": list(properties), "additionalProperties": False}
+
+
+def call(name, arguments, identifier="call-1"):
+    return {"type": "function_call", "call_id": identifier, "name": name,
+            "arguments": json.dumps(arguments)}
+
+
+def refusal(code):
+    return {"error": {"code": code, "message": "World tool refused before provider execution."}}
+
+
+def file_revision(raw):
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+class LocalProviders:
+    """Small deterministic provider fixtures with native file/process boundaries."""
+
+    def __init__(self, root):
+        self.root = root
+        self.files = ScopedFiles(root)
+        self.executed = []
+        self.lose_process_ack = False
+        self.command = [sys.executable, "-B", "-c",
+                        "from pathlib import Path; "
+                        "p=Path('runs.txt'); "
+                        "p.write_text(p.read_text()+'run\\n' if p.exists() else 'run\\n'); "
+                        "assert Path('note.txt').read_bytes()==b'new\\n'; print('verified')"]
+
+    def target(self, path):
+        if path not in ("note.txt", "other.txt"):
+            raise WorldPreconditionError("denied_path")
+        target = self.root / path
+        if target.is_symlink() or target.resolve().parent != self.root.resolve():
+            raise WorldPreconditionError("denied_path")
+        return target
+
+    def check_search(self, query):
+        if query != "old":
+            raise WorldPreconditionError("denied_query")
+
+    def search(self, query):
+        self.check_search(query)
+        self.executed.append("search")
+        metadata = self.files.inspect_file("note.txt")["source"]
+        evidence = self.files.read_file("note.txt", metadata["revision"], 0, metadata["characters"], 65536)
+        return {"matches": [{"path": "note.txt", "line": index, "text": line}
+                            for index, line in enumerate(evidence["text"].splitlines(), 1) if query in line]}
+
+    def check_inspect(self, path):
+        self.target(path)
+
+    def inspect(self, path):
+        self.check_inspect(path)
+        self.executed.append("inspect")
+        metadata = self.files.inspect_file(path)["source"]
+        return self.files.read_file(path, metadata["revision"], 0, metadata["characters"], 65536)
+
+    def check_edit(self, path, revision, text):
+        target = self.target(path)
+        if text != "new\n":
+            raise WorldPreconditionError("denied_text")
+        if file_revision(target.read_bytes()) != revision:
+            raise WorldPreconditionError("stale_revision")
+
+    def edit(self, path, revision, text):
+        self.check_edit(path, revision, text)
+        self.executed.append("edit")
+        self.target(path).write_bytes(text.encode("utf-8"))
+        return {"path": path, "revision": file_revision(b"new\n"), "applied": True}
+
+    def check_process(self, command, revision):
+        if command != "verify-note":
+            raise WorldPreconditionError("denied_command")
+        if file_revision(self.target("note.txt").read_bytes()) != revision:
+            raise WorldPreconditionError("stale_revision")
+
+    def process(self, command, revision):
+        self.check_process(command, revision)
+        self.executed.append("process")
+        completed = subprocess.run(self.command, cwd=self.root, timeout=10, capture_output=True,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if self.lose_process_ack:
+            raise TimeoutError("fixture loses acknowledgement after child exit")
+        return {"exit_code": completed.returncode, "stdout": completed.stdout.decode(),
+                "stderr": completed.stderr.decode()}
+
+    def tools(self):
+        binding = "fixture-local-v1:" + str(self.root.resolve())
+        return [
+            WorldTool("search", "Search the selected source", schema(query="string"), "read",
+                      binding, self.check_search, self.search),
+            WorldTool("inspect", "Inspect selected evidence", schema(path="string"), "read",
+                      binding, self.check_inspect, self.inspect),
+            WorldTool("edit", "Apply a revision-checked edit", schema(path="string", revision="string", text="string"),
+                      "write", binding, self.check_edit, self.edit),
+            WorldTool("process", "Run bounded verification", schema(command="string", revision="string"),
+                      "external", binding, self.check_process, self.process),
+        ]
+
+
+class FixtureModel:
+    def __init__(self, *calls):
+        self.calls = iter(calls)
+        self.requests = []
+
+    def create(self, request):
+        self.requests.append(deepcopy(request))
+        proposed = next(self.calls, None)
+        output = [proposed] if proposed else [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Verified."}]}]
+        return {"id": f"response-{len(self.requests)}", "status": "completed", "output": output}
+
+
+class Harness:
+    def __init__(self, tmp_path, store_type=TurnStore, observations=None):
+        self.root = tmp_path / "workspace"
+        self.root.mkdir()
+        (self.root / "note.txt").write_bytes(b"old\n")
+        (self.root / "other.txt").write_bytes(b"other\n")
+        self.db = tmp_path / "turns.sqlite"
+        self.store = store_type(self.db)
+        self.store.create_session("chat")
+        self.grants = GrantStore(tmp_path / "grants.sqlite")
+        self.providers = LocalProviders(self.root)
+        self.selected = {}
+        self.observations = observations or ToolObservations()
+        self.tools = self.compose()
+
+    def compose(self):
+        return WorldTools(session_id="chat", store=self.store, grants=self.grants,
+                          tools=self.providers.tools(), select_grant=lambda item: self.selected.get(item["call_id"]),
+                          observations=self.observations, clock=lambda: 110)
+
+    def permit(self, item, *, proposal=None, expires=200, one_use=True):
+        grant_id = "grant-" + item["call_id"]
+        proposal = proposal or self.tools.proposal(item["name"], json.loads(item["arguments"]))
+        self.grants.create(grant_permission(proposal, source="user", user_event_id="user-" + grant_id,
+                                           grant_id=grant_id, now=100, expires_at=expires, one_use=one_use))
+        self.selected[item["call_id"]] = GrantSelection(grant_id, 1)
+        return grant_id
+
+    def owned_dispatch(self, item, turn="turn-1", effect="effect-1"):
+        self.store.begin_turn("chat", turn, {"model": "fixture"})
+        self.store.record_attempt(turn, effect, item)
+        result = self.tools.dispatch(item)
+        self.store.record_observation(turn, effect, result)
+        return result
+
+    def runner(self, model):
+        return TurnRunner(model, self.tools, self.store, tool_observations=self.observations)
+
+    def reopen(self):
+        self.store.close()
+        self.store = TurnStore(self.db)
+        self.grants = GrantStore(self.grants.db_path)
+        self.observations = ToolObservations()
+        self.tools = self.compose()
+
+
+@pytest.fixture
+def harness(tmp_path):
+    value = Harness(tmp_path)
+    try:
+        yield value
+    finally:
+        value.store.close()
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("missing", "no_grant"), ("expired", "expired"), ("revoked", "revoked"),
+    ("broad", "scope_mismatch"), ("changed_argument", "scope_mismatch"),
+    ("denied_path", "denied_path"), ("denied_text", "denied_text"),
+    ("stale_file", "stale_revision"), ("stale_grant", "stale_grant_revision"),
+])
+def test_refused_calls_have_exact_receipts_and_zero_effects(harness, case, expected):
+    h = harness
+    original = call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"})
+    item = deepcopy(original)
+    proposal = PermissionProposal("chat", "edit", "write") if case == "broad" else None
+    if case != "missing":
+        grant_id = h.permit(original, proposal=proposal, expires=105 if case == "expired" else 200)
+    if case == "revoked":
+        h.grants.revoke(grant_id, expected_revision=1, source="user", user_event_id="revoke", now=109)
+        h.selected[item["call_id"]] = GrantSelection(grant_id, 2)
+    if case == "stale_grant":
+        h.grants.revoke(grant_id, expected_revision=1, source="user", user_event_id="revoke", now=109)
+    args = json.loads(item["arguments"])
+    if case == "changed_argument":
+        (h.root / "other.txt").write_bytes(b"old\n")
+        args["path"] = "other.txt"
+    if case == "denied_path":
+        args["path"] = "../outside.txt"
+    if case == "denied_text":
+        args["text"] = "unapproved"
+    if case == "stale_file":
+        (h.root / "note.txt").write_bytes(b"changed outside\n")
+    item["arguments"] = json.dumps(args)
+    before = {p.name: p.read_bytes() for p in h.root.iterdir()}
+    result = h.owned_dispatch(item)
+    assert result == {"type": "function_call_output", "call_id": "call-1",
+                      "output": json.dumps(refusal(expected), separators=(",", ":"))}
+    assert h.providers.executed == []
+    assert {p.name: p.read_bytes() for p in h.root.iterdir()} == before
+    assert h.grants.get_receipt("effect-1", "call-1") is None
+    h.reopen()
+    effects = h.store.recover("chat")[0]["effects"]
+    assert [(e["effect_id"], e["status"], e["result"]) for e in effects] == [("effect-1", "observed", result)]
+
+
+def test_one_use_grant_cannot_authorize_a_second_call_after_reopen(harness):
+    h = harness
+    first = call("inspect", {"path": "note.txt"}, "first")
+    grant_id = h.permit(first)
+    h.owned_dispatch(first)
+    h.reopen()
+    second = call("inspect", {"path": "note.txt"}, "second")
+    h.selected["second"] = GrantSelection(grant_id, 2)
+    result = h.owned_dispatch(second, "turn-2", "effect-2")
+    assert json.loads(result["output"]) == refusal("already_used")
+    assert h.providers.executed == ["inspect"]
+    receipt = h.grants.get_receipt("effect-1", "first")
+    assert (receipt.attempt_id, receipt.call_id, receipt.revision, receipt.claimed_at,
+            receipt.grant.consumed_at) == ("effect-1", "first", 2, 110, 110)
+    assert h.grants.get_receipt("effect-2", "second") is None
+
+
+def test_deterministic_model_search_inspect_edit_and_real_verification(harness):
+    h = harness
+    items = [call("search", {"query": "old"}, "search-1"),
+             call("inspect", {"path": "note.txt"}, "inspect-1"),
+             call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"}, "edit-1"),
+             call("process", {"command": "verify-note", "revision": file_revision(b"new\n")}, "process-1")]
+    for item in items:
+        h.permit(item)
+    assert h.providers.executed == []  # Selection, grant creation and preview never send work.
+    model = FixtureModel(*items)
+    result = h.runner(model).run("chat", "Find old, inspect it, apply the approved edit and verify.", model="fixture")
+    definitions = h.tools.specifications()
+    assert [d["name"] for d in definitions] == ["search", "inspect", "edit", "process"]
+    assert model.requests[0] == {"model": "fixture", "input": [{"role": "user", "content":
+        "Find old, inspect it, apply the approved edit and verify."}], "tools": definitions}
+    expected = [
+        {"matches": [{"path": "note.txt", "line": 1, "text": "old"}]},
+        {"kind": "evidence", "source": {"path": "note.txt", "revision": file_revision(b"old\n"),
+            "encoding": "utf-8", "bytes": 4, "characters": 4}, "start": 0, "end": 4,
+            "text": "old\n", "selected_bytes": 4},
+        {"path": "note.txt", "revision": file_revision(b"new\n"), "applied": True},
+        {"exit_code": 0, "stdout": "verified\r\n" if os.name == "nt" else "verified\n", "stderr": ""},
+    ]
+    for index, (item, outcome) in enumerate(zip(items, expected), 1):
+        assert model.requests[index] == {"model": "fixture", "previous_response_id": f"response-{index}",
+            "input": [{"type": "function_call_output", "call_id": item["call_id"],
+                       "output": json.dumps(outcome, separators=(",", ":"))}], "tools": definitions}
+    assert h.providers.executed == ["search", "inspect", "edit", "process"]
+    assert (h.root / "note.txt").read_bytes() == b"new\n"
+    assert (h.root / "runs.txt").read_text() == "run\n"
+    assert result.telemetry["status"] == "completed"
+    h.reopen()
+    turn = h.store.recover("chat")[0]
+    assert turn["status"] == "published"
+    originals = [e for e in turn["effects"] if e["tool_call"]["name"] in ("search", "inspect", "edit", "process")]
+    assert len(originals) == 4
+    for effect, item in zip(originals, items):
+        admission = next(e for e in turn["effects"] if e["effect_id"] == effect["effect_id"] + ":world-admission")
+        evidence = admission["result"]["evidence"]
+        assert evidence["call_id"] == item["call_id"]
+        assert evidence["attempt_id"] == evidence["effect_id"] == effect["effect_id"]
+        assert evidence["arguments"] == json.loads(item["arguments"])
+        assert evidence["claim"]["revision"] == 2
+        assert evidence["claim"]["claimed_at"] == 110
+        assert evidence["claim"]["grant"]["consumed_at"] == 110
+        assert h.grants.get_receipt(effect["effect_id"], item["call_id"]).grant.grant_id == "grant-" + item["call_id"]
+
+
+class FailingAdmissionStore(TurnStore):
+    def record_observation(self, turn_id, effect_id, result):
+        if result.get("type") == "world_admission":
+            raise OSError("injected persistence failure before dispatch")
+        return super().record_observation(turn_id, effect_id, result)
+
+
+def test_admission_persistence_failure_dispatches_zero_effects(tmp_path):
+    h = Harness(tmp_path, FailingAdmissionStore)
+    item = call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"})
+    h.permit(item)
+    try:
+        with pytest.raises(TurnError) as failure:
+            h.runner(FixtureModel(item)).run("chat", "Apply the approved edit", model="fixture")
+        assert failure.value.code == "needs_reconciliation"
+        assert json.loads(failure.value.pending_observation["result"]["output"]) == {
+            "error": {"code": "handler_error", "message": "Handler raised an exception; effects may have occurred.",
+                      "exception_type": "OSError"}}
+        assert h.providers.executed == []
+        assert (h.root / "note.txt").read_bytes() == b"old\n"
+        h.reopen()
+        turn = h.store.recover("chat")[0]
+        unknown = [e for e in turn["effects"] if e["status"] == "unknown"]
+        assert [e["tool_call"]["name"] for e in unknown] == ["edit", "world.admission"]
+        original = unknown[0]
+        receipt = h.grants.get_receipt(original["effect_id"], "call-1")
+        assert (receipt.revision, receipt.claimed_at, receipt.grant.consumed_at) == (2, 110, 110)
+        model = FixtureModel(item)
+        with pytest.raises(TurnError, match="reconciliation"):
+            h.runner(model).run("chat", "Try again")
+        assert model.requests == []
+    finally:
+        h.store.close()
+
+
+@pytest.mark.parametrize("retry_authority", ["stale", "current", "replacement"])
+def test_claim_without_admission_journal_requires_reconciliation_after_reopen(tmp_path, retry_authority):
+    class FailingAdmissionAttemptStore(TurnStore):
+        def record_attempt(self, turn_id, effect_id, tool_call):
+            if tool_call.get("type") == "world_admission":
+                raise OSError("injected failure before admission attempt commit")
+            return super().record_attempt(turn_id, effect_id, tool_call)
+
+    h = Harness(tmp_path, FailingAdmissionAttemptStore)
+    item = call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"})
+    grant_id = h.permit(item, one_use=False)
+    try:
+        h.store.begin_turn("chat", "turn-1", {})
+        h.store.record_attempt("turn-1", "effect-1", item)
+        result = h.tools.dispatch(item)
+        assert json.loads(result["output"]) == {
+            "error": {"code": "handler_error", "message": "Handler raised an exception; effects may have occurred.",
+                      "exception_type": "OSError"}}
+        assert h.providers.executed == []
+        assert (h.root / "note.txt").read_bytes() == b"old\n"
+        h.reopen()
+        receipt = h.grants.get_receipt("effect-1", "call-1")
+        assert (receipt.grant.grant_id, receipt.revision, receipt.claimed_at) == (grant_id, 2, 110)
+        assert [(e["effect_id"], e["status"]) for e in h.store.recover("chat")[0]["effects"]] == [
+            ("effect-1", "unknown")]
+        if retry_authority == "current":
+            h.selected["call-1"] = GrantSelection(grant_id, 2)
+        elif retry_authority == "replacement":
+            h.grants.create(grant_permission(
+                h.tools.proposal("edit", json.loads(item["arguments"])), source="user",
+                user_event_id="replacement-approval", grant_id="replacement", now=100, expires_at=200))
+            h.selected["call-1"] = GrantSelection("replacement", 1)
+        # A retry must not turn the unresolved effect into an ordinary refusal
+        # that a direct owner could accidentally publish as its settled outcome.
+        with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+            h.tools.dispatch(item)
+        assert h.providers.executed == []
+        assert (h.root / "note.txt").read_bytes() == b"old\n"
+        assert h.grants.get_receipt("effect-1", "call-1") == receipt
+        model = FixtureModel(item)
+        with pytest.raises(TurnError) as blocked:
+            h.runner(model).run("chat", "Retry the edit", model="fixture")
+        assert blocked.value.code == "needs_reconciliation"
+        assert model.requests == []
+        readback = {"type": "readback", "call_id": "call-1", "outcome": "not_applied",
+                    "evidence": {"text": (h.root / "note.txt").read_text()}}
+        h.store.record_observation("turn-1", "effect-1", readback)
+        h.reopen()
+        assert h.store.recover("chat")[0]["effects"][0]["result"] == readback
+        with pytest.raises(WorldDispatchError, match="already_observed"):
+            h.tools.dispatch(item)
+        later = call("edit", json.loads(item["arguments"]), "edit-after-readback")
+        h.permit(later)
+        applied = h.owned_dispatch(later, "turn-2", "effect-2")
+        assert json.loads(applied["output"]) == {
+            "path": "note.txt", "revision": file_revision(b"new\n"), "applied": True}
+        assert h.providers.executed == ["edit"]
+        assert (h.root / "note.txt").read_bytes() == b"new\n"
+    finally:
+        h.store.close()
+
+
+def test_failed_registry_observer_never_enters_provider(tmp_path):
+    class FailingObserver(ToolObservations):
+        def __call__(self, event):
+            raise OSError("observer persistence unavailable")
+
+    h = Harness(tmp_path, observations=FailingObserver())
+    item = call("inspect", {"path": "note.txt"})
+    h.permit(item)
+    try:
+        h.store.begin_turn("chat", "turn-1", {})
+        h.store.record_attempt("turn-1", "effect-1", item)
+        with pytest.raises(ObservationError) as failure:
+            h.tools.dispatch(item)
+        assert failure.value.observation == {"phase": "attempted", "call": {
+            key: item[key] for key in ("call_id", "name", "arguments")}}
+        assert h.providers.executed == []
+        assert h.grants.get_receipt("effect-1", "call-1") is None
+        assert h.grants.get("grant-call-1").revision == 1
+    finally:
+        h.store.close()
+
+
+@pytest.mark.parametrize("changed_precondition", [False, True])
+def test_ambiguous_real_process_cannot_repeat_after_reopen_until_readback(harness, changed_precondition):
+    h = harness
+    (h.root / "note.txt").write_bytes(b"new\n")
+    item = call("process", {"command": "verify-note", "revision": file_revision(b"new\n")})
+    h.providers.lose_process_ack = True
+    h.permit(item, one_use=False)
+    with pytest.raises(TurnError) as failure:
+        h.runner(FixtureModel(item)).run("chat", "Verify once", model="fixture")
+    assert failure.value.code == "needs_reconciliation"
+    assert (h.root / "runs.txt").read_text() == "run\n"
+    if changed_precondition:
+        (h.root / "note.txt").write_bytes(b"changed after attempt\n")
+    h.reopen()
+    turn = h.store.recover("chat")[0]
+    unknown = [e for e in turn["effects"] if e["status"] == "unknown"]
+    assert len(unknown) == 1
+    assert unknown[0]["tool_call"] == item
+    assert h.grants.get_receipt(unknown[0]["effect_id"], "call-1").revision == 2
+    with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+        h.tools.dispatch(item)
+    model = FixtureModel(call("process", json.loads(item["arguments"]), "different-call"))
+    with pytest.raises(TurnError) as blocked:
+        h.runner(model).run("chat", "Try again")
+    assert blocked.value.code == "needs_reconciliation"
+    assert model.requests == []
+    assert (h.root / "runs.txt").read_text() == "run\n"
+    # Explicit independent readback, recorded through the existing effect owner.
+    readback = {"type": "readback", "call_id": "call-1", "outcome": "success",
+                "evidence": {"runs": (h.root / "runs.txt").read_text(),
+                             "file_revision": file_revision((h.root / "note.txt").read_bytes())}}
+    h.store.record_observation(turn["turn_id"], unknown[0]["effect_id"], readback)
+    h.reopen()
+    assert h.store.recover("chat")[0]["effects"][1]["result"] == readback
+    h.runner(FixtureModel()).run("chat", "Report the readback", model="fixture")
+    assert (h.root / "runs.txt").read_text() == "run\n"
+    with pytest.raises(WorldDispatchError, match="already_observed"):
+        h.tools.dispatch(item)
+
+
+@pytest.mark.parametrize("change,code", [("file", "stale_revision"), ("revoke", "revoked"),
+                                        ("expire", "expired")])
+def test_current_conditions_are_rechecked_after_admission_persistence(tmp_path, change, code):
+    class ChangedConditionsStore(TurnStore):
+        after_admission = None
+
+        def record_observation(self, turn_id, effect_id, result):
+            receipt = super().record_observation(turn_id, effect_id, result)
+            if result.get("type") == "world_admission":
+                self.after_admission()
+            return receipt
+
+    h = Harness(tmp_path, ChangedConditionsStore)
+    item = call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"})
+    grant_id = h.permit(item)
+
+    def change_condition():
+        if change == "file":
+            (h.root / "note.txt").write_bytes(b"changed outside\n")
+        elif change == "revoke":
+            h.grants.revoke(grant_id, expected_revision=2, source="user", user_event_id="revoke", now=111)
+
+    h.store.after_admission = change_condition
+    if change == "expire":
+        samples = iter([110, 201])
+        h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                             tools=h.providers.tools(), select_grant=lambda item: h.selected[item["call_id"]],
+                             observations=h.observations, clock=lambda: next(samples))
+    try:
+        result = h.owned_dispatch(item)
+        assert json.loads(result["output"]) == refusal(code)
+        assert h.providers.executed == []
+        assert (h.root / "note.txt").read_bytes() == (b"changed outside\n" if change == "file" else b"old\n")
+        receipt = h.grants.get_receipt("effect-1", "call-1")
+        assert (receipt.revision, receipt.claimed_at, receipt.grant.consumed_at) == (2, 110, 110)
+        h.reopen()
+        with pytest.raises(WorldDispatchError, match="already_observed"):
+            h.tools.dispatch(item)
+        # An old process command/revision cannot cross this changed boundary.
+        process = call("process", {"command": "verify-note", "revision": file_revision(b"new\n")}, "process-2")
+        h.permit(process)
+        denied = h.owned_dispatch(process, "turn-2", "effect-2")
+        assert json.loads(denied["output"]) == refusal("stale_revision")
+        assert not (h.root / "runs.txt").exists()
+    finally:
+        h.store.close()
+
+
+@pytest.mark.parametrize("name", ["edit", "process"])
+def test_native_revision_refusal_after_final_preflight_is_a_settled_zero_effect_result(harness, name):
+    h = harness
+    original = b"old\n" if name == "edit" else b"new\n"
+    (h.root / "note.txt").write_bytes(original)
+    arguments = ({"path": "note.txt", "revision": file_revision(original), "text": "new\n"}
+                 if name == "edit" else {"command": "verify-note", "revision": file_revision(original)})
+    item = call(name, arguments)
+    grant_id = h.permit(item)
+    clock_reads = []
+
+    def clock():
+        clock_reads.append(110)
+        if len(clock_reads) == 2:
+            # The admission claim and both preflights have finished. Simulate an
+            # independent writer before the provider's final native revision check.
+            (h.root / "note.txt").write_bytes(b"changed before consequence\n")
+        return 110
+
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=h.providers.tools(), select_grant=lambda call: h.selected[call["call_id"]],
+                         observations=h.observations, clock=clock)
+    model = FixtureModel(item)
+    result = h.runner(model).run("chat", "Execute the approved call", model="fixture")
+    expected = {"type": "function_call_output", "call_id": "call-1",
+                "output": json.dumps(refusal("stale_revision"), separators=(",", ":"))}
+    assert model.requests[1]["input"] == [expected]
+    assert result.telemetry["status"] == "completed"
+    assert clock_reads == [110, 110]
+    assert h.providers.executed == []
+    assert (h.root / "note.txt").read_bytes() == b"changed before consequence\n"
+    assert not (h.root / "runs.txt").exists()
+    h.reopen()
+    turn = h.store.recover("chat")[0]
+    assert turn["status"] == "published"
+    original_effect = next(e for e in turn["effects"] if e["tool_call"] == item)
+    assert (original_effect["status"], original_effect["result"]) == ("observed", expected)
+    receipt = h.grants.get_receipt(original_effect["effect_id"], "call-1")
+    assert (receipt.grant.grant_id, receipt.revision, receipt.claimed_at,
+            receipt.grant.consumed_at) == (grant_id, 2, 110, 110)
+    with pytest.raises(WorldDispatchError, match="already_observed"):
+        h.tools.dispatch(item)
+    h.runner(FixtureModel()).run("chat", "Report the refusal", model="fixture")
+    assert h.providers.executed == []
+    assert not (h.root / "runs.txt").exists()
+
+
+@pytest.mark.parametrize("arguments,expected", [
+    ('{"path":"note.txt","path":"other.txt"}', "invalid_arguments"),
+    ('{"path":"note.txt","grant_id":"injected"}', "invalid_arguments"),
+    ('{"path":42}', "invalid_arguments"),
+    ('{"path":"note.txt"}', "unknown_tool"),
+])
+def test_registry_admission_precedes_provider_dispatch(harness, arguments, expected):
+    h = harness
+    item = call("inspect", {"path": "note.txt"})
+    h.permit(item)
+    item["arguments"] = arguments
+    if expected == "unknown_tool":
+        item["name"] = "unselected-provider"
+    result = h.owned_dispatch(item)
+    messages = {"invalid_arguments": "Arguments must be finite JSON matching the schema and handler signature.",
+                "unknown_tool": "Tool name is not registered."}
+    assert json.loads(result["output"]) == {"error": {"code": expected, "message": messages[expected]}}
+    assert h.providers.executed == []
+    assert h.grants.get_receipt("effect-1", "call-1") is None
+    assert h.grants.get("grant-call-1").revision == 1
+
+
+@pytest.mark.parametrize("field", ["binding", "parameters", "effect", "session_id"])
+def test_changed_provider_configuration_does_not_reuse_authority(harness, field):
+    h = harness
+    item = call("inspect", {"path": "note.txt"})
+    h.permit(item)
+    selected = h.providers.tools()[1]
+    session_id = "chat"
+    if field == "binding":
+        selected = replace(selected, binding="another-provider:another-root")
+    elif field == "parameters":
+        selected = replace(selected, parameters={**selected.parameters, "description": "changed contract"})
+    elif field == "effect":
+        selected = replace(selected, effect="external")
+    else:
+        session_id = "other-chat"
+        h.store.create_session(session_id)
+    h.tools = WorldTools(session_id=session_id, store=h.store, grants=h.grants,
+                         tools=[selected], select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    h.store.begin_turn(session_id, "turn-1", {})
+    h.store.record_attempt("turn-1", "effect-1", item)
+    result = h.tools.dispatch(item)
+    assert json.loads(result["output"]) == refusal("scope_mismatch")
+    assert h.providers.executed == []
+    assert h.grants.get("grant-call-1").revision == 1
+
+
+def test_dispatch_requires_an_existing_exact_owned_attempt(harness):
+    h = harness
+    item = call("inspect", {"path": "note.txt"})
+    h.permit(item)
+    with pytest.raises(WorldDispatchError, match="missing_owned_attempt"):
+        h.tools.dispatch(item)
+    h.store.begin_turn("chat", "turn-1", {})
+    h.store.record_attempt("turn-1", "effect-1", item)
+    with pytest.raises(WorldDispatchError, match="missing_owned_attempt"):
+        h.tools.dispatch(call("inspect", {"path": "other.txt"}))
+    assert h.providers.executed == []
+
+
+def test_observed_admission_is_not_remote_completion(harness):
+    h = harness
+    item = call("inspect", {"path": "note.txt"})
+    h.permit(item)
+    h.store.begin_turn("chat", "turn-1", {})
+    h.store.record_attempt("turn-1", "effect-1", item)
+    result = h.tools.dispatch(item)
+    assert json.loads(result["output"])["text"] == "old\n"
+    # A registry result and committed grant claim cannot settle the owner's effect.
+    h.reopen()
+    assert h.store.recover("chat")[0]["status"] == "needs_reconciliation"
+    with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+        h.tools.dispatch(item)
+    assert h.providers.executed == ["inspect"]
+
+
+def test_provider_entry_observes_durable_identity_arguments_and_authority(harness):
+    h = harness
+    item = call("inspect", {"path": "note.txt"})
+    grant_id = h.permit(item)
+    entered = []
+
+    def inspect_with_readback(path):
+        with TurnStore(h.db, read_only=True) as independent:
+            turn = independent.recover("chat")[0]
+        assert turn["status"] == "needs_reconciliation"
+        assert [(e["effect_id"], e["status"]) for e in turn["effects"]] == [
+            ("effect-1", "unknown"), ("effect-1:world-admission", "observed")]
+        evidence = turn["effects"][1]["result"]["evidence"]
+        assert evidence["arguments"] == {"path": "note.txt"}
+        assert (evidence["effect_id"], evidence["attempt_id"], evidence["call_id"]) == (
+            "effect-1", "effect-1", "call-1")
+        receipt = GrantStore(h.grants.db_path).get_receipt("effect-1", "call-1")
+        assert (receipt.grant.grant_id, receipt.grant.consumed_at, receipt.revision) == (grant_id, 110, 2)
+        entered.append(True)
+        return h.providers.inspect(path)
+
+    selected = replace(h.providers.tools()[1], execute=inspect_with_readback)
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[selected], select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    result = h.owned_dispatch(item)
+    assert entered == [True]
+    assert json.loads(result["output"])["text"] == "old\n"
+
+
+@pytest.mark.parametrize("field", ["preflight", "execute"])
+def test_deferred_handlers_are_rejected_at_composition(harness, field):
+    async def deferred(**arguments):
+        return None
+
+    tool = replace(harness.providers.tools()[1], **{field: deferred})
+    with pytest.raises(TypeError, match="synchronous"):
+        WorldTools(session_id="chat", store=harness.store, grants=harness.grants,
+                   tools=[tool], select_grant=lambda item: None, observations=harness.observations)
+    assert harness.providers.executed == []
+
+
+def test_provider_argument_names_do_not_collide_with_adapter_parameters(harness):
+    h = harness
+    executed = []
+
+    def check(tool):
+        if tool != "catalogue":
+            raise WorldPreconditionError("denied_catalogue")
+
+    def lookup(tool):
+        executed.append(tool)
+        return {"count": 3}
+
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[WorldTool("lookup", "Read catalogue count", schema(tool="string"),
+                                          "read", "catalogue-v1", check, lookup)],
+                         select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    item = call("lookup", {"tool": "catalogue"})
+    h.permit(item)
+    assert json.loads(h.owned_dispatch(item)["output"]) == {"count": 3}
+    assert executed == ["catalogue"]
+
+
+@pytest.mark.parametrize("arguments", [{}, {"path": "note.txt", "extra": "unaccepted"}])
+def test_provider_signature_denials_settle_without_grant_or_recovery_fence(harness, arguments):
+    h = harness
+    preflights = []
+    selected = replace(h.providers.tools()[1], parameters={"type": "object"},
+                       preflight=lambda **values: preflights.append(values))
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[selected], select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    item = call("inspect", arguments)
+    grant_id = h.permit(item)
+    model = FixtureModel(item)
+    result = h.runner(model).run("chat", "Inspect the proposed path", model="fixture")
+    expected = {"type": "function_call_output", "call_id": "call-1", "output":
+        '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+    assert model.requests[1]["input"] == [expected]
+    assert result.telemetry["status"] == "completed"
+    observed_call = {key: item[key] for key in ("call_id", "name", "arguments")}
+    assert h.observations.events() == [
+        {"phase": "attempted", "call": observed_call},
+        {"phase": "failed", "call": observed_call, "result": expected, "handler_started": False},
+    ]
+    assert preflights == h.providers.executed == []
+    assert (h.root / "note.txt").read_bytes() == b"old\n"
+    h.reopen()
+    turn = h.store.recover("chat")[0]
+    assert turn["status"] == "published"
+    assert [(e["status"], e["tool_call"]["name"]) for e in turn["effects"]] == [
+        ("observed", "responses.create"), ("observed", "inspect"), ("observed", "responses.create")]
+    effect = turn["effects"][1]
+    assert (effect["tool_call"], effect["result"]) == (item, expected)
+    assert h.grants.get_receipt(effect["effect_id"], "call-1") is None
+    assert h.grants.get(grant_id).revision == 1
+    assert (h.root / "note.txt").read_bytes() == b"old\n"
+    assert h.runner(FixtureModel()).run("chat", "Continue chatting", model="fixture").telemetry["status"] == "completed"
+
+
+@pytest.mark.parametrize("form", ["instance", "inherited", "outer", "outer_default"])
+def test_partial_override_signature_controls_world_admission_and_invocation(harness, form):
+    h = harness
+    underlying, entered, preflights = [], [], []
+
+    def wrapped(amount):
+        underlying.append(amount)
+        return {"amount": amount}
+
+    class EditPartial(partial):
+        def __call__(self, *, text):
+            entered.append(text)
+            (h.root / "note.txt").write_bytes(text.encode("utf-8"))
+            return {"applied": text}
+
+    class InheritedEditPartial(EditPartial):
+        pass
+
+    cls = InheritedEditPartial if form == "inherited" else EditPartial
+    handler = cls(wrapped, amount=17)
+    handler.description = "Preserve the actual overridden callable in outer partials"
+    instance = handler
+    if form.startswith("outer"):
+        handler = partial(handler, text="new\n")
+        assert handler.func is instance
+    state = (instance.func, instance.args, dict(instance.keywords), dict(instance.__dict__))
+
+    def preflight(**values):
+        preflights.append(values)
+
+    selected = WorldTool("edit", "Apply selected text", {"type": "object"}, "write",
+                         "fixture-override-v1:" + str(h.root), preflight, handler)
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[selected], select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    assert underlying == entered == preflights == []
+    invalid = call("edit", {"amount": 2}, "invalid")
+    text = "new\n" if form == "outer_default" else "approved\n"
+    valid_arguments = {} if form == "outer_default" else {"text": text}
+    valid = call("edit", valid_arguments, "valid")
+    invalid_grant, valid_grant = h.permit(invalid), h.permit(valid)
+    model = FixtureModel(invalid, valid)
+    result = h.runner(model).run("chat", "Apply only the valid edit", model="fixture")
+    denied = {"type": "function_call_output", "call_id": "invalid", "output":
+        '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+    applied = {"type": "function_call_output", "call_id": "valid",
+               "output": json.dumps({"applied": text}, separators=(",", ":"))}
+    assert model.requests[1]["input"] == [denied]
+    assert model.requests[2]["input"] == [applied]
+    assert result.telemetry["status"] == "completed"
+    assert [(e["phase"], e.get("handler_started")) for e in h.observations.events()] == [
+        ("attempted", None), ("failed", False), ("attempted", None), ("completed", True)]
+    assert underlying == []
+    assert entered == [text]
+    assert preflights == [valid_arguments, valid_arguments]
+    assert (instance.func, instance.args, instance.keywords, instance.__dict__) == state
+    assert (h.root / "note.txt").read_bytes() == text.encode("utf-8")
+    h.reopen()
+    turn = h.store.recover("chat")[0]
+    assert turn["status"] == "published"
+    originals = [e for e in turn["effects"] if e["tool_call"]["name"] == "edit"]
+    assert [(e["status"], e["result"]) for e in originals] == [("observed", denied), ("observed", applied)]
+    assert h.grants.get_receipt(originals[0]["effect_id"], "invalid") is None
+    assert h.grants.get(invalid_grant).revision == 1
+    receipt = h.grants.get_receipt(originals[1]["effect_id"], "valid")
+    assert (receipt.grant.grant_id, receipt.revision, receipt.grant.consumed_at) == (valid_grant, 2, 110)
+
+
+def test_type_error_inside_partial_provider_keeps_effect_unknown_after_reopen(harness):
+    h = harness
+    entered, underlying = [], []
+
+    def wrapped(amount):
+        underlying.append(amount)
+
+    class FailingEdit(partial):
+        def __call__(self, *, text):
+            entered.append(text)
+            (h.root / "note.txt").write_bytes(text.encode("utf-8"))
+            raise TypeError("injected failure after provider effect")
+
+    selected = WorldTool("edit", "Apply selected text", schema(text="string"), "write",
+                         "fixture-failing-v1:" + str(h.root), lambda **values: None, FailingEdit(wrapped))
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[selected], select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    item = call("edit", {"text": "new\n"})
+    grant_id = h.permit(item)
+    with pytest.raises(TurnError) as failure:
+        h.runner(FixtureModel(item)).run("chat", "Apply the approved text", model="fixture")
+    assert failure.value.code == "needs_reconciliation"
+    expected = {"type": "function_call_output", "call_id": "call-1", "output":
+        '{"error":{"code":"handler_error","message":"Handler raised an exception; effects may have occurred.","exception_type":"TypeError"}}'}
+    assert failure.value.pending_observation["result"] == expected
+    assert h.observations.events()[-1]["handler_started"] is True
+    assert underlying == []
+    assert entered == ["new\n"]
+    assert (h.root / "note.txt").read_bytes() == b"new\n"
+    h.reopen()
+    turn = h.store.recover("chat")[0]
+    unknown = [e for e in turn["effects"] if e["status"] == "unknown"]
+    assert len(unknown) == 1
+    assert unknown[0]["tool_call"] == item
+    receipt = h.grants.get_receipt(unknown[0]["effect_id"], "call-1")
+    assert (receipt.grant.grant_id, receipt.revision) == (grant_id, 2)
+    with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+        h.tools.dispatch(item)
+    model = FixtureModel(item)
+    with pytest.raises(TurnError, match="reconciliation"):
+        h.runner(model).run("chat", "Try again", model="fixture")
+    assert model.requests == []
+    assert entered == ["new\n"]
+    assert (h.root / "note.txt").read_bytes() == b"new\n"

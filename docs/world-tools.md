@@ -1,0 +1,225 @@
+# Authorized world tools
+
+`plaino.world_tools.WorldTools` composes explicitly selected synchronous providers
+with `ToolRegistry`, `GrantStore`, `tool_permissions` and the existing turn/effect
+owner. It implements the registry's `specifications()` and `dispatch(call)` APIs;
+it does not run another conversation loop. Ordinary `TurnRunner(client)` chat
+remains available without this composition or any grants.
+
+## Select providers and authorize exact inputs
+
+Supply one `WorldTool` per active tool name. Each definition contains the normal
+registry name, description, parameter schema and handler, plus:
+
+- `effect`: trusted `read`, `write` or `external` classification.
+- `binding`: a stable host-owned identity for this provider implementation and
+  configuration revision, including allowed root, revision semantics, command
+  allowlist, timeout/output limits and process ownership policy. Changing any of
+  those requires a new binding identity and new authority.
+- `preflight(**arguments)`: a synchronous, side-effect-free check of current
+  arguments, root and target revisions. Return `None` or raise
+  `WorldPreconditionError("static_error_code")` before any consequence.
+- `execute(**arguments)`: the selected provider's synchronous handler. It must
+  enforce its own native preconditions at its consequential boundary. A separate
+  preflight cannot make a filesystem read and a later replacement atomic. If
+  that final check refuses before any effect starts, raise
+  `WorldPreconditionError("static_error_code")` to return a settled refusal.
+  Never raise this error after an effect may have started; use another exception
+  for an ambiguous outcome so the owner requires reconciliation.
+
+The provider owns traversal/link protection, revision-checked replacement,
+process lifetime, bounded output, deadlines and remote result interpretation.
+Use adapters around providers' public APIs when their argument conventions differ;
+this composition does not impose a new provider inheritance hierarchy. Binding
+identity is an explicit host assertion, not an implementation hash or a sandbox.
+Provider configuration and handler closures must stay fixed for that identity.
+
+Select search, evidence inspection, editing and verification by passing their
+definitions in the desired presentation order. Unselected providers are absent
+from model specifications and cannot be dispatched. Construction and
+`specifications()` do not invoke providers. Definitions are captured independently
+of caller-owned schema dictionaries. There is no automatic provider fallback.
+
+Registry admission checks the provider's effective Python signature before
+preflight, grant selection or consumption, including `partial` subclasses with
+an overridden `__call__` and bindings on outer partials. A schema-valid call with
+missing or extra handler arguments returns `invalid_arguments` with
+`handler_started: false`. The turn owner can retain that settled refusal and
+continue without reconciliation; the grant remains unused. The original
+provider callable is invoked after authorization. A `TypeError` raised inside
+that invocation remains `handler_error` with `handler_started: true` and requires
+effect reconciliation, even if argument binding succeeded.
+
+Call `world.proposal(name, arguments)` with the exact proposed JSON arguments.
+This is pure preview, not permission. After authenticating the user's approval,
+create the grant with `grant_permission` and persist it with `GrantStore.create`.
+The host's `select_grant(call)` callback selects a `GrantSelection(grant_id,
+revision)` or returns `None`; model arguments never select authority. The host
+owns user authentication, conversation ownership and a trustworthy epoch clock.
+
+The permission's opaque tool name is `<name>@sha256:<digest>`. The digest covers
+compact, sorted-key ASCII-escaped JSON containing `schema="plaino.world.scope/1"`,
+`name`, `binding`, `parameters`, `effect` and `arguments`. This uses the existing
+permission API's exact opaque-name equality. Object key order is immaterial;
+different JSON values, including `1`, `1.0` and `true`, remain distinct.
+A plain grant for `edit` or an entire conversation cannot authorize these calls.
+Exact arguments include the path, expected revision and replacement text, or
+the verification command and its source revision. Do not omit material
+preconditions from provider arguments/configuration. No second permission
+database or scope store is created.
+
+## Run a small composition
+
+This complete example uses the existing bounded file evidence API. The same
+binding mechanism accepts explicitly supplied search/edit/process handlers;
+this module does not bundle those provider implementations.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.file_tools import ScopedFiles
+from plaino.grant_store import GrantStore
+from plaino.session import ToolObservations, TurnRunner
+from plaino.store import TurnStore
+from plaino.tool_permissions import grant_permission
+from plaino.world_tools import GrantSelection, WorldPreconditionError, WorldTool, WorldTools
+
+
+class ExampleModel:
+    # Deterministic protocol fixture, not a real model or provider competency claim.
+    def __init__(self):
+        self.requests = 0
+
+    def create(self, payload):
+        self.requests += 1
+        output = [{"type": "function_call", "call_id": "inspect-1", "name": "inspect",
+                   "arguments": '{"path":"note.txt"}'}] if self.requests == 1 else []
+        return {"id": f"example-{self.requests}", "status": "completed", "output": output}
+
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "note.txt").write_bytes(b"Review this note.\n")
+    files = ScopedFiles(root)
+
+    def check(path):
+        if path != "note.txt":
+            raise WorldPreconditionError("denied_path")
+
+    selected = WorldTool(
+        "inspect", "Inspect the selected UTF-8 file",
+        {"type": "object", "properties": {"path": {"type": "string"}},
+         "required": ["path"], "additionalProperties": False},
+        "read", f"scoped-files-v1:{root.resolve()}", check, files.inspect_file,
+    )
+    grants = GrantStore(root / "grants.sqlite")
+    observations = ToolObservations()
+    with TurnStore(root / "turns.sqlite") as store:
+        store.create_session("chat")
+        world = WorldTools(
+            session_id="chat", store=store, grants=grants, tools=[selected],
+            select_grant=lambda call: GrantSelection("approval-1", 1),
+            observations=observations, clock=lambda: 110,
+        )
+        grants.create(grant_permission(
+            world.proposal("inspect", {"path": "note.txt"}), source="user",
+            user_event_id="approved-1", grant_id="approval-1", now=100, expires_at=160,
+        ))
+        result = TurnRunner(ExampleModel(), world, store,
+                            tool_observations=observations).run("chat", "Inspect note.txt", model="fixture")
+        assert result.telemetry["status"] == "completed"
+        assert store.recover("chat")[0]["status"] == "published"
+```
+
+Use the same store, session ID and `ToolObservations` bridge in the composition
+and runner. Serialize calls for a session, including grant selection and
+reconciliation; this adapter does not implement a session lease. Direct callers
+must first use the owner's `begin_turn` and `record_attempt`, then record the
+returned observation themselves. Dispatch refuses a missing/mismatched original
+call, an already observed call, or another unresolved attempt.
+
+## Evidence and recovery
+
+The existing owner retains the model's original call and assigns its effect ID.
+That ID is also the grant claim's attempt ID; the provider call ID is retained
+unchanged. Registry validation and provider preflight precede grant consumption.
+After a successful atomic claim, the adapter records an auxiliary effect with
+ID `<effect_id>:world-admission` in the same turn store. Its attempt and observed
+evidence retain the binding, exact arguments, permission scope and committed
+claim receipt. Both writes must acknowledge before provider execution.
+Preflight and current grant lifecycle/revision are checked again after those
+writes. This orders local admission; it is not a transaction with the external
+world, nor a remote idempotency guarantee.
+
+Preflight and grant denials return a correlated `function_call_output` whose JSON
+value is `{"error":{"code":"expired","message":"World tool refused before provider execution."}}`
+(with the relevant code). Expired, revoked, used, stale or mismatched grants
+dispatch zero provider effects. Registry schema errors use the registry's existing
+receipts. A refusal after consumption can leave a spent grant without any
+consequence; do not recreate it automatically. Provider exceptions and invalid
+results use the registry's ambiguity semantics, preserving the original effect
+as unknown through `TurnRunner`, except for the provider's explicit
+`WorldPreconditionError` assertion that its native guard refused before any
+consequence. That refusal is recorded as the original effect's observation and
+can be reported by the model without unnecessary reconciliation. Its consumed
+grant stays spent, and reopening cannot replay the observed call.
+
+A handler must raise when its result is ambiguous, including an accepted remote
+operation whose completion cannot be observed. Translate provider-specific
+pending/unknown return values to that failure boundary before binding the
+handler. Returning a local queue/registry acknowledgement as a settled result
+would violate the provider contract. Observed read evidence and nonzero process
+exit status are facts, not an assertion that the user's goal succeeded.
+
+Persistence/observer failure before provider entry executes zero provider effects;
+a claim may already be durable. Failure after provider entry may have crossed the
+world boundary. Reopening `TurnStore` exposes unknown effects; the runner blocks
+new model requests, and the adapter blocks replay when admission evidence already
+exists. Neither a local claim nor an observed admission settles the original
+effect. A changed call ID, new grant or changed target revision does not clear
+the owner's unresolved-effect fence.
+
+The grant claim and admission journal are separate local transactions. A claim
+can therefore survive even when no admission journal entry exists. Dispatch
+checks for that receipt before registry entry or grant selection and requires
+reconciliation; it cannot return a fresh grant refusal as the original attempt's
+outcome. Selecting an updated or replacement grant does not bypass this check.
+
+Read back the actual file revision or process/remote result using an independent
+observation, correlate it with the original turn, effect and call IDs, then use
+the existing owner's `record_observation` to append explicit reconciliation
+evidence. Inspect `recover()` and the original records first: a lost write
+acknowledgement may mean the observation already committed. Never overwrite an
+observation, blindly redispatch, or infer remote completion from grant receipts.
+If an admission write is itself unknown, reconcile that auxiliary record too.
+Reconciliation does not replay an old call; deliberate later work is a new call
+with current preconditions and explicit authority.
+
+## Verification scope
+
+From the repository root, with the configured Python environment:
+
+```text
+python -B -m pytest tests/test_world_tools.py -q -o pythonpath=src
+```
+
+The suite uses real SQLite reopen/readback, `ScopedFiles`, temporary file edits
+and a real bounded verification child, with deterministic model/provider fixtures.
+It checks exact refusal receipts and model continuation requests, effect counts,
+pre-dispatch durability from a separate connection, expired/revoked/one-use grants,
+argument/schema/binding changes, stale revisions, failed observers/persistence,
+claims surviving a failed admission journal write, and ambiguous process
+completion before and after target changes/reopen. Revision changes after the
+last preflight exercise the native edit/process guards, exact refusal output,
+zero consequences and durable settlement after reopen. Claim-only recovery checks
+stale, current and replacement authority, explicit file readback, and a deliberate
+new authorized edit after reconciliation.
+Signature regressions check missing/extra arguments, overridden partial
+invocation and outer defaults through `TurnRunner`, unused denied grants,
+settlement after reopen, and a provider `TypeError` after a real file write that
+keeps the original effect unknown and prevents replay.
+Fixture-provider evidence establishes composition protocol behavior, not live
+model competence or production provider conformance. Production adapters require
+their own root/revision/process qualification, followed by combined installed
+product verification with the selected bindings.
