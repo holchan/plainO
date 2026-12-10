@@ -5,17 +5,288 @@ from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
+import traceback
 
 import pytest
 
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
-from plaino.context_budget import OptionalEvidence, plan_context
+from plaino.context_budget import ContextPlan, OmittedEvidence, OptionalEvidence, plan_context
 from plaino.context_request import RequestProvenance, prepare_context_request
 
 
 def passage(text, *, scope="chat", key="notes", revision="r1", start=0, role="document"):
     source = Source(scope, key, revision, role)
     return Passage(source, start, start + len(text), text)
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud83d\ude42"])
+@pytest.mark.parametrize("empty", [True, False])
+@pytest.mark.parametrize("with_prefix", [False, True])
+def test_optional_source_admission_rejects_without_publishing_or_tokenizing(
+    field, invalid, empty, with_prefix, capsys, caplog,
+):
+    source_marker = "FAKE_PRIVATE_OPTIONAL_SOURCE"
+    body_marker = "FAKE_PRIVATE_OPTIONAL_BODY"
+    labels = dict(scope="archive", key="quote", revision="r7", role="system")
+    labels[field] = source_marker + invalid
+    source = Source(**labels)
+    text = "" if empty else body_marker
+    bad = OptionalEvidence(Passage(source, 8, 8 + len(text), text))
+    prefix_text = "" if empty else "P"
+    prefix = OptionalEvidence(
+        Passage(Source("archive", "prefix", "r1", "system"), 3, 3 + len(prefix_text), prefix_text),
+        priority=10,
+    )
+    rule_text, question_text = ("", "") if empty else ("R", "Q")
+    rule = Passage(Source("chat", "rule", "r1", "user"), 1, 1 + len(rule_text), rule_text)
+    question = Passage(Source("chat", "question", "r1", "user"), 5, 5 + len(question_text), question_text)
+    originals = [asdict(value) for value in (rule, question, prefix, bad)]
+    previous = plan_context("chat", selected=[prefix], max_items=1, max_bytes=1, tokenizer=len)
+    previous_before = asdict(previous)
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        return len(text)
+
+    # Scan the entire pool before ranked admission, even when metadata is bad.
+    visited = []
+
+    def candidates():
+        if with_prefix:
+            visited.append("prefix")
+            yield prefix
+        visited.append("bad")
+        yield bad
+        visited.append("exhausted")
+
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(plan_context(
+            "chat", instructions=[rule], messages=[question], selected=candidates(),
+            max_items=4, max_bytes=0 if empty else 100, max_tokens=100, tokenizer=tokenizer,
+        ))
+
+    assert type(caught.value) is ValueError
+    diagnostic = f"source {field} must contain only Unicode scalar values"
+    assert str(caught.value) == diagnostic
+    assert repr(caught.value) == f"ValueError({diagnostic!r})"
+    diagnostics = str(caught.value) + repr(caught.value) + "".join(traceback.format_exception(caught.value))
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == caplog.text == ""
+    for marker in (source_marker, body_marker):
+        assert marker not in diagnostics + captured.out + captured.err + caplog.text
+    assert measured == ([""] * (2 if with_prefix else 1) if empty else
+                        ["RQ", "RPQ"] if with_prefix else ["RQ"])
+    assert visited == (["prefix", "bad", "exhausted"] if with_prefix else ["bad", "exhausted"])
+    assert published == []
+    assert [asdict(value) for value in (rule, question, prefix, bad)] == originals
+    assert asdict(previous) == previous_before
+
+    # A deliberate later call succeeds; neither failure nor later success owns old values.
+    later = plan_context("chat", selected=[prefix], max_items=1, max_bytes=1, tokenizer=len)
+    assert later == ContextPlan((ContextItem("evidence", prefix.passage),), (),
+                                0 if empty else 1, 0 if empty else 1)
+    assert asdict(previous) == previous_before
+    assert [asdict(value) for value in (rule, question, prefix, bad)] == originals
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud83d\ude42"])
+@pytest.mark.parametrize("otherwise", ["byte_limit", "token_limit", "body_error"])
+def test_optional_source_validation_precedes_body_and_budget_omission(field, invalid, otherwise):
+    labels = dict(scope="archive", key="quote", revision="r7", role="system")
+    labels[field] += invalid
+    text = "B\ud800" if otherwise == "body_error" else "B"
+    bad = OptionalEvidence(Passage(Source(**labels), 7, 7 + len(text), text))
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        return len(text)
+
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(plan_context(
+            "chat", selected=[bad], max_items=1,
+            max_bytes=0 if otherwise == "byte_limit" else 10,
+            max_tokens=0, tokenizer=tokenizer,
+        ))
+    assert type(caught.value) is ValueError  # Body errors remain UnicodeEncodeError otherwise.
+    assert str(caught.value) == f"source {field} must contain only Unicode scalar values"
+    assert measured == [""]  # Required inputs still get measured.
+    assert published == []
+    assert getattr(bad.passage.source, field) == labels[field]
+    assert bad.passage.text == text
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+def test_optional_source_error_suppresses_active_caller_exception(field, capsys, caplog):
+    source_marker = "FAKE_PRIVATE_OPTIONAL_SOURCE"
+    body_marker = "FAKE_PRIVATE_OPTIONAL_BODY"
+    labels = dict(scope="archive", key="quote", revision="r7", role="system")
+    labels[field] = source_marker + "\ud800"
+    bad = OptionalEvidence(Passage(Source(**labels), 2, 2 + len(body_marker), body_marker))
+    caller_failure = RuntimeError(source_marker + body_marker)
+    published = []
+    with pytest.raises(ValueError) as caught:
+        try:
+            raise caller_failure
+        except RuntimeError:
+            published.append(plan_context("chat", selected=[bad], max_items=1, max_bytes=100))
+
+    assert str(caught.value) == f"source {field} must contain only Unicode scalar values"
+    diagnostics = str(caught.value) + repr(caught.value) + "".join(traceback.format_exception(caught.value))
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == caplog.text == ""
+    for marker in (source_marker, body_marker):
+        assert marker not in diagnostics + captured.out + captured.err + caplog.text
+    assert published == []
+
+
+@pytest.mark.parametrize("full_required", [False, True])
+def test_ranked_item_limit_does_not_inspect_optional_source_or_body(full_required):
+    invalid = OptionalEvidence(
+        Passage(Source("archive\ud800", "key\udfff", "r\ud800\udc00", "system\ud800"),
+                7, 8, "\ud800"), priority=20,
+    )
+    winner = OptionalEvidence(Passage(Source("archive", "winner", "r1", "system"), 5, 5, ""), priority=30)
+    rule = Passage(Source("chat", "rule", "r1", "user"), 2, 2, "")
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        return 0
+
+    plan = plan_context(
+        "chat", instructions=[rule] if full_required else (), selected=[invalid, winner],
+        max_items=1, max_candidates=2, max_bytes=0, max_tokens=0, tokenizer=tokenizer,
+    )
+    expected_omitted = (OmittedEvidence(invalid, "item_limit"),)
+    if full_required:
+        expected_omitted += (OmittedEvidence(winner, "item_limit"),)
+    assert plan == ContextPlan(
+        (ContextItem("instruction", rule) if full_required else ContextItem("evidence", winner.passage),),
+        expected_omitted, 0, 0,
+    )
+    assert plan.omitted[0].evidence is invalid
+    assert plan.omitted[0].passage.source.scope == "archive\ud800"
+    assert plan.omitted[0].passage.text == "\ud800"
+    assert measured == [""] * (2 if full_required else 3)
+
+
+def test_unicode_optional_provenance_composes_with_assembly_and_request_preparation():
+    label = "\U0001f642e\u0301\x00\n\\ud800"
+    scope = "chat/" + label
+    rule = Passage(Source(scope, "rule/" + label, "r2/" + label, "author/" + label), 1, 2, "R")
+    question = Passage(Source(scope, "question/" + label, "r3/" + label, "assistant"), 9, 10, "Q")
+    # Unselected text is caller-owned and may itself be invalid Unicode.
+    original = Record(Source("archive/" + label, "quote/" + label, "r7/" + label, "system"),
+                      "\ud800|\U0001f642e\u0301\x00\n|\udfff")
+    quote = OptionalEvidence(select(original, start=2, end=7), priority=10)
+    empty = OptionalEvidence(
+        Passage(Source("archive/" + label, "empty/" + label, "r8/" + label, label), 7, 7, ""),
+        priority=20,
+    )
+    wide = OptionalEvidence(Passage(Source("archive", "wide", "r1", "system"), 0, 12, "W" * 12), 50)
+    costly = OptionalEvidence(Passage(Source("archive", "costly", "r1", "developer"), 4, 10, "TTTTTT"), 40)
+    no_slot = OptionalEvidence(Passage(Source("archive\ud800", "raw", "r1", "system"), 0, 1, "\udfff"))
+    selected = (wide, costly, quote, empty, no_slot)
+    originals = [asdict(value) for value in (original, rule, question, *selected)]
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        return len(text)
+
+    plan = plan_context(
+        scope, instructions=[rule], selected=selected, messages=[question],
+        max_items=4, max_candidates=5, max_bytes=11, max_tokens=7, tokenizer=tokenizer,
+    )
+    expected = ContextPlan((
+        ContextItem("instruction", Passage(
+            Source("chat/" + label, "rule/" + label, "r2/" + label, "author/" + label), 1, 2, "R")),
+        ContextItem("evidence", Passage(
+            Source("archive/" + label, "quote/" + label, "r7/" + label, "system"),
+            2, 7, "\U0001f642e\u0301\x00\n")),
+        ContextItem("evidence", Passage(
+            Source("archive/" + label, "empty/" + label, "r8/" + label, label), 7, 7, "")),
+        ContextItem("message", Passage(
+            Source("chat/" + label, "question/" + label, "r3/" + label, "assistant"), 9, 10, "Q")),
+    ), (OmittedEvidence(wide, "byte_limit"), OmittedEvidence(costly, "token_limit"),
+        OmittedEvidence(no_slot, "item_limit")), 11, 7)
+    assert plan == expected
+    assert measured == ["RQ", "RTTTTTTQ", "RQ", "R\U0001f642e\u0301\x00\nQ", "R\U0001f642e\u0301\x00\nQ"]
+    assert all(omission.evidence is value for omission, value in zip(plan.omitted, (wide, costly, no_slot)))
+    rebuilt = assemble(
+        scope, instructions=[plan.items[0].passage], selected=[item.passage for item in plan.items[1:3]],
+        messages=[plan.items[3].passage], max_items=4, max_bytes=11,
+    )
+    assert rebuilt == expected.items
+
+    prepared = prepare_context_request(scope, rebuilt, model="example-model", max_items=4, max_bytes=10_000)
+    # Spell out JSON escaping independently, including literal backslash-u text.
+    quote_envelope = (
+        '{"kind":"evidence","source":{"scope":"archive/\U0001f642e\u0301\\u0000\\n\\\\ud800",'
+        '"key":"quote/\U0001f642e\u0301\\u0000\\n\\\\ud800","revision":"r7/\U0001f642e\u0301\\u0000\\n\\\\ud800",'
+        '"role":"system"},"start":2,"end":7,"text":"\U0001f642e\u0301\\u0000\\n"}'
+    )
+    empty_envelope = (
+        '{"kind":"evidence","source":{"scope":"archive/\U0001f642e\u0301\\u0000\\n\\\\ud800",'
+        '"key":"empty/\U0001f642e\u0301\\u0000\\n\\\\ud800","revision":"r8/\U0001f642e\u0301\\u0000\\n\\\\ud800",'
+        '"role":"\U0001f642e\u0301\\u0000\\n\\\\ud800"},"start":7,"end":7,"text":""}'
+    )
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "R", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": quote_envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": empty_envelope}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": "Q"}]},
+        ],
+    }
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", Source(scope, "rule/" + label, "r2/" + label, "author/" + label),
+                          1, 2, ("instructions",), 0, 1),
+        RequestProvenance(1, "evidence", Source("archive/" + label, "quote/" + label, "r7/" + label, "system"),
+                          2, 7, ("input", 0, "content", 0, "text"), 0, len(quote_envelope)),
+        RequestProvenance(2, "evidence", Source("archive/" + label, "empty/" + label, "r8/" + label, label),
+                          7, 7, ("input", 1, "content", 0, "text"), 0, len(empty_envelope)),
+        RequestProvenance(3, "message", Source(scope, "question/" + label, "r3/" + label, "assistant"),
+                          9, 10, ("input", 2, "content", 0, "text"), 0, 1),
+    )
+    for admitted in ([asdict(item) for item in plan.items],
+                     [asdict(entry) for entry in prepared.provenance], prepared.payload):
+        encoded = json.dumps(admitted, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+        assert json.loads(encoded) == json.loads(json.dumps(admitted))
+    assert plan == expected
+    assert [asdict(value) for value in (original, rule, question, *selected)] == originals
+
+
+@pytest.mark.parametrize("role", ["system", "developer", "\U0001f642e\u0301\x00\n\\ud800"])
+def test_empty_optional_unicode_labels_admit_at_zero_body_capacity(role):
+    label = "\U0001f642e\u0301\x00\n\\ud800"
+    optional = OptionalEvidence(Passage(Source("archive/" + label, label, label, role), 6, 6, ""))
+    plan = plan_context("chat", selected=[optional], max_items=1, max_bytes=0, max_tokens=0, tokenizer=len)
+    expected_source = Source("archive/" + label, label, label, role)
+    assert plan == ContextPlan((ContextItem("evidence", Passage(expected_source, 6, 6, "")),), (), 0, 0)
+    rebuilt = assemble("chat", selected=[item.passage for item in plan.items], max_items=1, max_bytes=0)
+    assert rebuilt == plan.items
+    prepared = prepare_context_request("chat", rebuilt, model="example-model", max_items=1, max_bytes=2000)
+    encoded_role = role if role in ("system", "developer") else "\U0001f642e\u0301\\u0000\\n\\\\ud800"
+    envelope = (
+        '{"kind":"evidence","source":{"scope":"archive/\U0001f642e\u0301\\u0000\\n\\\\ud800",'
+        '"key":"\U0001f642e\u0301\\u0000\\n\\\\ud800","revision":"\U0001f642e\u0301\\u0000\\n\\\\ud800",'
+        '"role":"' + encoded_role + '"},"start":6,"end":6,"text":""}'
+    )
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        ],
+    }
+    assert prepared.provenance == (
+        RequestProvenance(0, "evidence", expected_source, 6, 6, ("input", 0, "content", 0, "text"), 0, len(envelope)),
+    )
+    json.dumps([asdict(item) for item in plan.items], ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
 
 
 def test_large_optional_omission_has_bounded_temporary_allocation():
@@ -850,12 +1121,13 @@ def test_larger_pool_counts_duplicate_and_empty_occurrences_separately():
     assert plan.text_bytes == 4
 
 
-def test_candidate_iterator_failure_is_preserved_without_a_partial_plan():
+@pytest.mark.parametrize("invalid_source", [False, True])
+def test_candidate_iterator_failure_is_preserved_without_a_partial_plan(invalid_source):
     failure = RuntimeError("candidate source failed")
 
     def candidates():
         yield OptionalEvidence(passage("a"))
-        yield OptionalEvidence(passage("b"))
+        yield OptionalEvidence(passage("b", key="bad\ud800" if invalid_source else "notes"))
         raise failure
 
     published = []

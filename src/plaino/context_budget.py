@@ -155,6 +155,12 @@ def plan_context(
         if len(required) + len(accepted) >= max_items:
             omitted[index] = OmittedEvidence(candidate, "item_limit")
             continue
+        for name in ("scope", "key", "revision", "role"):
+            # Scan labels locally without encoding or chaining payload-bearing
+            # exceptions, including a caller exception currently being handled.
+            value = getattr(candidate.passage.source, name)
+            if any("\ud800" <= char <= "\udfff" for char in value):
+                raise ValueError(f"source {name} must contain only Unicode scalar values") from None
         passage_bytes = _optional_text_bytes(candidate.passage.text)
         if used_bytes + passage_bytes > max_bytes:
             omitted[index] = OmittedEvidence(candidate, "byte_limit")
