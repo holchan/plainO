@@ -1,6 +1,7 @@
 """Direct terminal chat. Importing this module does not start a session or I/O."""
 
 import argparse
+import codecs
 from contextlib import ExitStack
 from copy import deepcopy
 import json
@@ -46,6 +47,16 @@ def _timeout(value: str) -> float:
     return seconds
 
 
+def _positive_integer(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def _base_url(value: str) -> str:
     try:
         url = urlsplit(value)
@@ -72,6 +83,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help="explicit provider model name (required for chat)")
     parser.add_argument("--base-url", type=_base_url, help="API base URL (required for chat, before /responses)")
     parser.add_argument("--timeout", type=_timeout, default=60.0, metavar="SECONDS")
+    parser.add_argument("--max-prompt-bytes", type=_positive_integer, default=1048576,
+                        metavar="BYTES", help="positive UTF-8 byte limit per new prompt (default: 1048576)")
     parser.add_argument("--stream", action="store_true",
                         help="opt in to bounded streaming assistant text previews")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
@@ -84,8 +97,58 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _prompts(prompt: str | None):
+class _PromptTooLarge(ValueError):
+    """New input exceeded CLI admission, before any turn was proposed."""
+
+
+def _input_characters():
+    """Acquire one scalar without text-wrapper or binary-buffer prefetch."""
+    binary = getattr(sys.stdin, "buffer", None)
+    if binary is None:
+        # Embedders and text-only test streams already supply decoded scalars.
+        while part := sys.stdin.readline(1):
+            yield part
+        return
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+    while True:
+        # BufferedReader.read(1) can refill its whole buffer. read1(1) instead
+        # requests at most one byte from the underlying stream, including pipes.
+        byte = binary.read1(1)
+        part = decoder.decode(byte, final=not byte)
+        if part:
+            yield part
+        if not byte:
+            return
+
+
+def _prompt_line(max_bytes: int) -> str:
+    """Read one finite line, allowing two framing bytes and one scalar lookahead.
+
+    UTF-8 uses at most four bytes per scalar. Check each scalar before acquiring
+    another so established overflow cannot trigger further reading or decoding.
+    Never drain a rejected line, even if it is all whitespace.
+    """
+    parts = []
+    byte_count = trailing_endings = 0
+    for part in _input_characters():
+        byte_count += len(part.encode("utf-8", errors="strict"))
+        parts.append(part)
+        content = part.rstrip("\r\n")
+        if content:
+            trailing_endings = len(part) - len(content)
+        else:
+            trailing_endings += len(part)
+        if byte_count - trailing_endings > max_bytes or byte_count > max_bytes + 2:
+            raise _PromptTooLarge
+        if part.endswith("\n"):
+            return "".join(parts)
+    return "".join(parts)
+
+
+def _prompts(prompt: str | None, max_bytes: int):
     if prompt is not None:
+        if len(prompt.encode("utf-8", errors="strict")) > max_bytes:
+            raise _PromptTooLarge
         if not prompt.strip():
             raise ValueError("prompt must not be blank")
         yield prompt
@@ -93,7 +156,7 @@ def _prompts(prompt: str | None):
     while True:
         if sys.stdin.isatty():
             print("You> ", end="", file=sys.stderr, flush=True)
-        line = sys.stdin.readline()
+        line = _prompt_line(max_bytes)
         if not line:
             return
         text = line.rstrip("\r\n")
@@ -377,7 +440,7 @@ def main(argv=None, *, components=None) -> int:
         with ExitStack() as resources:
             runner = client = None
             secret = None
-            for prompt in _prompts(args.prompt):
+            for prompt in _prompts(args.prompt, args.max_prompt_bytes):
                 if runner is None:
                     stage = "configuration"
                     secret = os.environ.get(args.api_key_env)
@@ -437,6 +500,10 @@ def main(argv=None, *, components=None) -> int:
         detail = "; remote completion is unknown" if stage == "turn" else ""
         print(f"\nplaino: interrupted{detail}. No automatic retry.", file=sys.stderr)
         return 130
+    except _PromptTooLarge:
+        print("plaino: prompt exceeds --max-prompt-bytes; chat stopped. No automatic retry.",
+              file=sys.stderr)
+        return 1
     except Exception:
         # Provider bodies, exception strings and paths can contain credentials.
         # Keep diagnostics stable; detailed original evidence belongs to its owner.
