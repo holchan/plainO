@@ -289,6 +289,59 @@ def test_empty_optional_unicode_labels_admit_at_zero_body_capacity(role):
     json.dumps([asdict(item) for item in plan.items], ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
 
 
+@pytest.mark.parametrize("groups", ["instructions", "messages", "mixed"])
+def test_large_required_passages_have_bounded_temporary_allocation(groups):
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", dedent(r'''
+            import json
+            import sys
+            import tracemalloc
+
+            sys.path.insert(0, sys.argv[1])
+            from plaino.context import ContextItem, Passage, Source
+            from plaino.context_budget import ContextPlan, plan_context
+
+            groups = sys.argv[2]
+            body = "\U0001f642" * 2_000_000
+            original = Passage(Source("chat", "large", "r7", "user"),
+                               3, 2_000_003, body)
+            inputs = (original,)
+            instructions = inputs if groups in ("instructions", "mixed") else ()
+            messages = inputs if groups in ("messages", "mixed") else ()
+            selected = ()
+            expected_items = (
+                (ContextItem("instruction", original), ContextItem("message", original))
+                if groups == "mixed" else
+                (ContextItem("instruction" if groups == "instructions" else "message", original),)
+            )
+            max_items = 2 if groups == "mixed" else 1
+            max_bytes = 16_000_000 if groups == "mixed" else 8_000_000
+            expected = ContextPlan(expected_items, (), max_bytes, None)
+
+            tracemalloc.start()
+            plan = plan_context(
+                "chat", instructions=instructions, messages=messages, selected=selected,
+                max_items=max_items, max_bytes=max_bytes, tokenizer=None,
+            )
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            assert plan == expected
+            assert all(item.passage is original for item in plan.items)
+            assert original.text is body
+            assert body == "\U0001f642" * 2_000_000
+            assert (original.source, original.start, original.end) == (
+                Source("chat", "large", "r7", "user"), 3, 2_000_003)
+            assert inputs == (original,)
+            print(json.dumps({"peak": peak}))
+        '''), str(Path(__file__).resolve().parents[1] / "src"), groups],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    peak = json.loads(result.stdout)["peak"]
+    assert peak < 512 * 1024, f"planner allocated {peak} additional traced bytes"
+
+
 def test_large_optional_omission_has_bounded_temporary_allocation():
     # A fresh interpreter keeps imports, caller storage, and pytest's own
     # allocations out of the measured planner boundary.
@@ -330,6 +383,226 @@ def test_large_optional_omission_has_bounded_temporary_allocation():
     assert result.returncode == 0, result.stdout + result.stderr
     peak = json.loads(result.stdout)["peak"]
     assert peak < 512 * 1024, f"planner allocated {peak} additional traced bytes"
+
+
+@pytest.mark.parametrize("group", ["instructions", "messages"])
+@pytest.mark.parametrize("text,body_bytes", [
+    ("ab", 2), ("\u00e9", 2), ("\u20ac", 3), ("\U0001f642", 4),
+    ("e\u0301", 3), ("\x00\n\t\x7f", 4), ("", 0),
+    ("\U0001f642" * 4095 + "\u00e9\u20ace\u0301\x00\n", 16_390),
+], ids=["ascii", "two-byte", "three-byte", "four-byte", "combining", "controls",
+        "empty", "chunk-boundary"])
+def test_required_repeated_utf8_totals_fit_exactly_or_fail_before_optional_iteration(
+    group, text, body_bytes,
+):
+    original = passage(text, start=7, role="user")
+    empty = passage("", key="empty", start=9, role="assistant")
+    marker = passage("!", key="marker", role="user")
+    repeated = (original, empty, original)
+    instructions = repeated if group == "instructions" else (marker,)
+    messages = repeated if group == "messages" else (marker,)
+    optional = OptionalEvidence(passage("", scope="archive", key="quote"))
+    # The other required group contributes one ASCII byte. Empty occurrences
+    # retain their items; the repeated body must be charged twice.
+    total = 1 + 2 * body_bytes
+    plan = plan_context(
+        "chat", instructions=instructions, messages=messages, selected=(optional,),
+        max_items=5, max_bytes=total, tokenizer=None,
+    )
+    if group == "instructions":
+        expected_items = (
+            ContextItem("instruction", original), ContextItem("instruction", empty),
+            ContextItem("instruction", original), ContextItem("evidence", optional.passage),
+            ContextItem("message", marker),
+        )
+    else:
+        expected_items = (
+            ContextItem("instruction", marker), ContextItem("evidence", optional.passage),
+            ContextItem("message", original), ContextItem("message", empty),
+            ContextItem("message", original),
+        )
+    assert plan == ContextPlan(expected_items, (), total, None)
+    assert all(actual.passage is expected.passage for actual, expected in zip(plan.items, expected_items))
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("opened optional evidence after required byte overflow")
+
+    published = []
+    with pytest.raises(ValueError, match="^context exceeds max_bytes; select less text$"):
+        published.append(plan_context(
+            "chat", instructions=instructions, messages=messages, selected=Unopened(),
+            max_items=5, max_bytes=total - 1,
+        ))
+    assert published == []
+    assert original.text is text
+    assert plan == ContextPlan(expected_items, (), total, None)
+
+
+@pytest.mark.parametrize("group", ["instructions", "messages"])
+@pytest.mark.parametrize("tail,end", [
+    ("\ud800z", 12_288), ("\udfffz", 12_288), ("\ud83d\ude42z", 12_289),
+    ("\ud800" * 9000 + "z", 21_287),
+], ids=["high", "low", "adjacent-code-units", "cross-chunk-run"])
+def test_required_invalid_tail_preserves_whole_body_error_and_stops_iteration(group, tail, end):
+    body = "\U0001f642" * 12_287 + tail
+    bad = passage(body, start=8)
+    visited = []
+
+    def required():
+        visited.append("bad")
+        yield bad
+        pytest.fail("requested another required passage after invalid Unicode")
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("opened optional evidence after invalid required Unicode")
+
+    published = []
+    # The character precheck fits, but the valid prefix alone exceeds bytes.
+    # Full strict validation must still report the invalid tail before overflow.
+    with pytest.raises(UnicodeEncodeError) as caught:
+        published.append(plan_context(
+            "chat", **{group: required()}, selected=Unopened(), max_items=2, max_bytes=len(body),
+        ))
+    error = caught.value
+    assert (error.encoding, error.reason) == ("utf-8", "surrogates not allowed")
+    assert error.object is body
+    assert (error.start, error.end) == (12_287, end)
+    assert error.__suppress_context__ is True
+    assert published == []
+    assert visited == ["bad"]
+    assert bad.text is body
+
+
+@pytest.mark.parametrize("group", ["instructions", "messages"])
+def test_required_iterator_exception_propagates_before_optional_iteration(group):
+    failure = RuntimeError("required source failed")
+    visited = []
+
+    def required():
+        visited.append("prefix")
+        yield passage("\u00e9")
+        raise failure
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("opened optional evidence after required iterator failure")
+
+    published = []
+    with pytest.raises(RuntimeError) as caught:
+        published.append(plan_context(
+            "chat", **{group: required()}, selected=Unopened(), max_items=2, max_bytes=2,
+        ))
+    assert caught.value is failure
+    assert published == []
+    assert visited == ["prefix"]
+
+
+@pytest.mark.parametrize("group", ["instructions", "messages"])
+@pytest.mark.parametrize("failure,diagnostic", [
+    ("items", "context exceeds max_items; select fewer passages"),
+    ("type", "context inputs must contain Passage values"),
+    ("source", "source key must contain only Unicode scalar values"),
+    ("scope", "scope must match the context scope"),
+    ("characters", "context exceeds max_bytes; select less text"),
+])
+def test_required_validation_precedence_is_unchanged(group, failure, diagnostic):
+    bad = passage("\ud800", scope="foreign", key="bad\udfff")
+    if failure == "type":
+        bad = Record(bad.source, bad.text)
+    elif failure == "scope":
+        bad = passage("\ud800", scope="foreign")
+    elif failure == "characters":
+        bad = passage("\ud800")
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("opened optional evidence after required validation failure")
+
+    published = []
+    error_type = TypeError if failure == "type" else ValueError
+    with pytest.raises(error_type) as caught:
+        published.append(plan_context(
+            "chat", **{group: (bad,)}, selected=Unopened(),
+            max_items=0 if failure == "items" else 1, max_bytes=0,
+        ))
+    assert type(caught.value) is error_type
+    if failure == "scope":
+        assert str(caught.value) == ("instruction" if group == "instructions" else "message") + " " + diagnostic
+    else:
+        assert str(caught.value) == diagnostic
+    assert published == []
+
+
+def test_required_unicode_reservation_preserves_ranked_omissions_and_prepared_request():
+    rule = passage("\u00e9", key="policy", revision="r2", start=2, role="user")
+    question = passage("\U0001f642", key="question", revision="r3", start=7, role="assistant")
+    earlier = OptionalEvidence(passage("b", scope="archive", key="earlier", start=5), 2)
+    wide = OptionalEvidence(passage("\u20ac\u20ac", key="wide"), 10)
+    costly = OptionalEvidence(passage("A", key="costly"), 9)
+    later = OptionalEvidence(passage("\u00e9", scope="archive", key="later", start=8), 8)
+    tied = OptionalEvidence(passage("x", key="tied"), 2)
+    empty = OptionalEvidence(passage("", key="empty"), 0)
+    selected = (earlier, wide, costly, later, tied, empty)
+    originals = [asdict(value) for value in (rule, question, *selected)]
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        # Actual concatenations have independent counts; inserting A changes
+        # both required boundaries, while the later e-acute joins the question.
+        return {"\u00e9\U0001f642": 2, "\u00e9A\U0001f642": 4,
+                "\u00e9\u00e9\U0001f642": 2, "\u00e9b\u00e9\U0001f642": 3}[text]
+
+    plan = plan_context(
+        "chat", instructions=(rule,), messages=(question,), selected=iter(selected),
+        max_items=4, max_candidates=6, max_bytes=9, max_tokens=3, tokenizer=tokenizer,
+    )
+    expected_items = (
+        ContextItem("instruction", rule), ContextItem("evidence", earlier.passage),
+        ContextItem("evidence", later.passage), ContextItem("message", question),
+    )
+    assert plan == ContextPlan(expected_items, (
+        OmittedEvidence(wide, "byte_limit"), OmittedEvidence(costly, "token_limit"),
+        OmittedEvidence(tied, "item_limit"), OmittedEvidence(empty, "item_limit"),
+    ), 9, 3)
+    assert all(actual.passage is expected.passage for actual, expected in zip(plan.items, expected_items))
+    assert measured == ["\u00e9\U0001f642", "\u00e9A\U0001f642", "\u00e9\u00e9\U0001f642",
+                        "\u00e9b\u00e9\U0001f642", "\u00e9b\u00e9\U0001f642"]
+    rebuilt = assemble(
+        "chat", instructions=(plan.items[0].passage,),
+        selected=(plan.items[1].passage, plan.items[2].passage),
+        messages=(plan.items[3].passage,), max_items=4, max_bytes=9,
+    )
+    assert rebuilt == expected_items
+    prepared = prepare_context_request("chat", rebuilt, model="example-model", max_items=4, max_bytes=2000)
+    earlier_envelope = (
+        '{"kind":"evidence","source":{"scope":"archive","key":"earlier",'
+        '"revision":"r1","role":"document"},"start":5,"end":6,"text":"b"}'
+    )
+    later_envelope = (
+        '{"kind":"evidence","source":{"scope":"archive","key":"later",'
+        '"revision":"r1","role":"document"},"start":8,"end":9,"text":"\u00e9"}'
+    )
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "\u00e9", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": earlier_envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": later_envelope}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": "\U0001f642"}]},
+        ],
+    }
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", Source("chat", "policy", "r2", "user"),
+                          2, 3, ("instructions",), 0, 1),
+        RequestProvenance(1, "evidence", Source("archive", "earlier", "r1", "document"),
+                          5, 6, ("input", 0, "content", 0, "text"), 0, len(earlier_envelope)),
+        RequestProvenance(2, "evidence", Source("archive", "later", "r1", "document"),
+                          8, 9, ("input", 1, "content", 0, "text"), 0, len(later_envelope)),
+        RequestProvenance(3, "message", Source("chat", "question", "r3", "assistant"),
+                          7, 8, ("input", 2, "content", 0, "text"), 0, 1),
+    )
+    assert [asdict(value) for value in (rule, question, *selected)] == originals
 
 
 @pytest.mark.parametrize("text,byte_count", [
