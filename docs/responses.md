@@ -101,10 +101,28 @@ Direct JSON decoding rejects duplicate object members at every nesting level,
 including names equal after JSON escape decoding. It also rejects `NaN`,
 `Infinity`, `-Infinity` and numeric literals such as `1e400` that overflow to a
 non-finite float. Finite numbers and additional provider fields are preserved.
-Ambiguous JSON raises `ResponsesProtocolError` before response validation, even
-if one interpretation would report completion or a provider error. The HTTP
-response and connection are released on overflow or decoding failure; diagnostics
-omit body contents and credentials. No retry, polling or tool execution follows.
+Strict wire UTF-8 decoding alone does not reject ASCII JSON escapes such as
+`\ud800`. After JSON decoding, `create` validates every decoded string and object
+key as Unicode scalar text, including nested arrays, unknown extension fields
+and provider-error bodies. Lone high or low surrogates raise
+`ResponsesProtocolError("Expected a UTF-8 JSON response")` before envelope or
+provider-status interpretation; unusable decoded evidence is never returned in
+a response or `ResponsesProviderError`.
+
+Valid escaped surrogate pairs become their supplementary characters. Literal
+UTF-8, combining sequences, empty strings, control escapes and literal
+backslash-u text retain their exact meanings. String validation uses a traversal
+stack proportional to the parsed JSON depth within the existing body budget;
+excessive parser nesting also fails through `ResponsesProtocolError`. This
+admission applies only to direct incoming JSON: embedded function-call arguments
+remain strings and are not parsed as another JSON document. SSE validation
+belongs to the separate streaming parser.
+
+Ambiguous JSON and invalid decoded strings fail before response validation, even
+if the envelope would report completion or a provider error. The HTTP response
+and connection are released on overflow or decoding/validation failure;
+diagnostics omit body contents, member names and credentials. No retry, polling
+or tool execution follows.
 Truncated HTTP messages remain transport errors; the separate 64 KiB HTTP-error
 evidence limit and valid provider-error evidence are unchanged.
 
@@ -165,7 +183,9 @@ sockets. They verify headers, payloads, status/error handling, no redirects or
 retries, direct-body byte limits (with declared length, EOF framing and chunked
 transfer), rejection of negative chunk sizes before chunk data arrives, strict
 direct JSON decoding, recursive request-key rejection before any connection,
-exact string-key preservation, incremental delivery, interruption and socket release.
+decoded scalar validation before envelope interpretation, exact Unicode and
+provider-error evidence preservation, excessive nesting, incremental delivery,
+interruption and socket release.
 The client-only streaming tests inject a small parser boundary
 for their LF-delimited fixtures; those cases do not establish real parser
 behavior. `tests/test_streaming_turn.py` also exercises the real client/parser
