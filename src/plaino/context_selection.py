@@ -56,6 +56,7 @@ def select_records(
 
     Limits count source entries, selection entries (including empty ranges),
     and aggregate strict UTF-8 passage bytes (including repeated ranges).
+    Encoding scratch stays within 64 KiB, excluding selected substring storage.
     Invalid limits fail before opening either input. Count overflow consumes
     only the first excess entry; any failure raises without a partial result.
     """
@@ -103,7 +104,12 @@ def select_records(
             raise ValueError("selection exceeds max_selected_bytes; select less text")
         passage = select(record, start=selection.start, end=selection.end)
         try:
-            selected_bytes += len(passage.text.encode("utf-8", errors="strict"))
+            # Each 4096-character slice and its strict encoding need at most
+            # 16 KiB of payload apiece, keeping counting scratch below 64 KiB.
+            # Finish admission even after byte overflow: an invalid tail must
+            # retain precedence over the byte-limit diagnostic.
+            for offset in range(0, len(passage.text), 4096):
+                selected_bytes += len(passage.text[offset:offset + 4096].encode("utf-8", errors="strict"))
         except UnicodeEncodeError:
             # The encoding exception retains selected text in its repr.
             raise ValueError("selected text must be valid UTF-8") from None
