@@ -18,6 +18,26 @@ result = turn.run()
 print(result.status, result.telemetry["total_latency_seconds"])
 ```
 
+Construction admits the complete caller request before calling `client.stream`.
+Dictionary keys must be strings at every depth, including unknown extension
+fields, tool schemas and dictionaries inside lists or tuples. Nonstring keys
+are rejected before the JSON snapshot round trip can coerce names or collapse
+members such as `1` and `"1"`. Lone surrogates in strings or keys, cycles,
+nonfinite numbers and unsupported values are also rejected. These failures raise
+`ValueError("payload must contain finite, UTF-8 JSON values with string object keys")`
+without constructing a stream, pulling an event, submitting a request or
+claiming a turn result. The diagnostic omits request contents; no input is
+filtered, repaired or changed. This is JSON admission, not provider schema
+validation, and applies equally to custom injected clients.
+
+Valid string names and values survive unchanged, including numeric-looking and
+empty names, Unicode supplementary characters and literal backslash-u text.
+Separate objects can reuse names, and shared acyclic containers are accepted.
+Tuples retain their JSON-array conversion. The client receives a detached
+payload captured during construction, so later edits to the caller's containers
+or `turn.payload` cannot change that request. Each admitted turn constructs one
+stream; provider iteration remains lazy.
+
 `result.status` is `completed` only for an accepted `response.completed` event,
 and `incomplete` only for an accepted `response.incomplete` event. Both require
 a response ID, matching status, an output list, valid reported usage, and no
@@ -99,12 +119,17 @@ ambiguous provider outcome before submitting it.
 Run the focused checks with:
 
 ```text
+python -m pytest tests/test_streaming_turn.py tests/test_responses.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_streaming.py tests/test_event_output.py tests/test_telemetry.py -q -o pythonpath=src
 python -m pytest tests/test_package.py -q -o pythonpath=src
 ```
 
 Composition fixtures exercise the real client, SSE parser, event adapter and
 telemetry with byte splits through UTF-8 characters and frame delimiters.
+Eager client fixtures count stream constructions separately from event pulls;
+request-rejection fixtures inspect formatted exception chains and captured
+output/logs for private markers. Loopback composition fixtures verify invalid
+keys never reach the real client's stream method or produce a POST.
 SSE identity-conflict fixtures verify earlier-evidence retention, absent terminal
 completion and usage, one stream release, and one request after repeated access
 to the failed result. Real loopback HTTP tests observe request cardinality and

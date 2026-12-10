@@ -21,14 +21,39 @@ from .responses import ResponsesProtocolError, ResponsesProviderError, Responses
 from .telemetry import TurnTelemetry
 
 
-def _json_snapshot(value: object, *, label: str) -> object:
-    """Validate strict JSON and return a detached value without echoing it."""
+def _validate_request_keys(value: object, ancestors: set[int]) -> None:
+    """Reject key coercion before serialization, allowing acyclic sharing."""
+    if not isinstance(value, (dict, list, tuple)):
+        return
+    identity = id(value)
+    if identity in ancestors:
+        raise ValueError("Circular JSON container")
+    ancestors.add(identity)
     try:
+        if isinstance(value, dict):
+            for key, member in value.items():
+                if not isinstance(key, str):
+                    raise ValueError("JSON object keys must be strings")
+                _validate_request_keys(member, ancestors)
+        else:
+            for member in value:
+                _validate_request_keys(member, ancestors)
+    finally:
+        ancestors.remove(identity)
+
+
+def _json_snapshot(value: object, *, label: str) -> object:
+    """Validate lossless UTF-8 JSON admission and detach without echoing it."""
+    try:
+        _validate_request_keys(value, set())
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
                              separators=(",", ":"))
-        return json.loads(encoded)
+        # A text-only round trip accepts lone surrogates that UTF-8 cannot carry.
+        return json.loads(encoded.encode("utf-8"))
     except (TypeError, ValueError, UnicodeError, RecursionError):
-        raise ValueError(f"{label} must contain finite JSON values") from None
+        raise ValueError(
+            f"{label} must contain finite, UTF-8 JSON values with string object keys"
+        ) from None
 
 
 class _BudgetExceeded(ValueError):
@@ -162,8 +187,9 @@ def _error_category(error: BaseException) -> str:
 class StreamingTurn:
     """Own one explicit closeable stream and compose its accepted events.
 
-    ``client.stream(payload)`` is called once during construction, while the
-    provider's iterator remains lazy.  ``run`` closes that iterator on every
+    The request is validated and detached before ``client.stream(payload)`` is
+    called once during construction, while the provider's iterator remains lazy.
+    ``run`` closes that iterator on every
     exit, including adapter failure and local cancellation. ``run`` returns a
     detached result by default; ``raise_errors=True`` also re-raises the original
     exception after cleanup. Process-control exceptions always propagate.
