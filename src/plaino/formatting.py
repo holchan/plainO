@@ -18,9 +18,15 @@ _LABELS = {
 _BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
+def _has_surrogates(value: str) -> bool:
+    return any("\ud800" <= char <= "\udfff" for char in value)
+
+
 def _bounded_name(value: str, field: str) -> None:
     if not isinstance(value, str) or not value or len(value) > 512:
         raise ValueError(f"{field} must be a nonempty string of at most 512 characters")
+    if _has_surrogates(value):
+        raise ValueError(f"{field} must contain only Unicode scalar values")
 
 
 @dataclass(frozen=True)
@@ -178,7 +184,10 @@ def format_events(
     if kinds is not None and (
         not isinstance(kinds, frozenset)
         or len(kinds) > 32
-        or any(not isinstance(kind, str) or not kind or len(kind) > 512 for kind in kinds)
+        or any(
+            not isinstance(kind, str) or not kind or len(kind) > 512 or _has_surrogates(kind)
+            for kind in kinds
+        )
     ):
         raise ValueError("kinds must be a frozenset of at most 32 nonempty kind names")
 

@@ -1,8 +1,10 @@
 """Behavior tests for the standalone leaf; no package installation is required."""
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, asdict
+import json
 from pathlib import Path
 import sys
+import traceback
 
 import pytest
 
@@ -11,11 +13,165 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from plaino.formatting import (  # noqa: E402
+    EventMapping,
     FormatEvent,
     FormatLimits,
     SourceRef,
     format_events,
 )
+
+
+@pytest.mark.parametrize("surrogates", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
+@pytest.mark.parametrize("field", ["origin", "source", "turn", "kind"])
+def test_surrogate_labels_fail_at_construction_without_payload_diagnostics(field, surrogates):
+    payload = "private-label-" + surrogates
+    with pytest.raises(ValueError) as error:
+        if field == "kind":
+            FormatEvent(SourceRef("origin", "source"), payload)
+        else:
+            kwargs = {"origin": "origin", "source": "source", "turn": "turn", field: payload}
+            SourceRef(**kwargs)
+
+    assert str(error.value) == f"{field} must contain only Unicode scalar values"
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    displayed = "".join(traceback.format_exception(error.value))
+    assert payload not in displayed
+    assert "private-label-" not in displayed
+    assert "UnicodeEncodeError" not in displayed
+
+
+@pytest.mark.parametrize("surrogates", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
+@pytest.mark.parametrize("view", ["messages", "raw", "asciidoc"])
+def test_surrogate_kind_filter_fails_before_opening_events(view, surrogates):
+    class UnreadableEvents:
+        def __iter__(self):
+            pytest.fail("invalid selection must not open the events iterator")
+
+    selection = frozenset({"private-filter-" + surrogates})
+    with pytest.raises(ValueError) as error:
+        format_events(UnreadableEvents(), view=view, kinds=selection)
+
+    assert str(error.value) == "kinds must be a frozenset of at most 32 nonempty kind names"
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    assert "private-filter-" not in "".join(traceback.format_exception(error.value))
+
+
+@pytest.mark.parametrize("label", ["\U0001f680", "e\u0301", r"\ud800", "\x00\t\n\u0085\u202e\U0010ffff"])
+@pytest.mark.parametrize("view", ["messages", "raw", "asciidoc"])
+def test_scalar_labels_and_surrogate_bodies_keep_exact_occurrence_mappings(label, view):
+    ref = SourceRef("origin-" + label, "../source/" + label, "turn-" + label, 7)
+    unknown = "kind-" + label
+    body = "A\ud800\udc00\udfffZ"
+    duplicate = FormatEvent(ref, "assistant", body, True, raw=body, raw_format="json")
+    events = [
+        duplicate,
+        duplicate,
+        FormatEvent(ref, unknown, "U", True, raw="U"),
+        FormatEvent(ref, "tool", "I", raw="I"),
+        FormatEvent(ref, "user", complete=True),
+        FormatEvent(ref, "instruction", "F", True, raw="F"),
+    ]
+    result = format_events(events, view=view, kinds=frozenset({"assistant", unknown, "tool", "user"}))
+
+    if view == "messages":
+        assert result.text == (
+            "Assistant:\nA\\ud800\\udc00\\udfffZ\n\n"
+            "Assistant:\nA\\ud800\\udc00\\udfffZ"
+        )
+        assert result.mappings == (
+            EventMapping(0, ref, "assistant", True, 0, 31, changes=("controls_escaped",)),
+            EventMapping(1, ref, "assistant", True, 33, 64, changes=("controls_escaped",)),
+            EventMapping(2, ref, unknown, True, 64, 64, "unsupported_kind"),
+            EventMapping(3, ref, "tool", False, 64, 64, "incomplete"),
+            EventMapping(4, ref, "user", True, 64, 64, "missing_text"),
+            EventMapping(5, ref, "instruction", True, 64, 64, "filtered"),
+        )
+    elif view == "asciidoc":
+        assert result.text == (
+            "== Assistant\n\nA&#92;ud800&#92;udc00&#92;udfffZ\n\n"
+            "== Assistant\n\nA&#92;ud800&#92;udc00&#92;udfffZ"
+        )
+        assert result.mappings == (
+            EventMapping(0, ref, "assistant", True, 0, 46,
+                         changes=("asciidoc_escaped", "controls_escaped")),
+            EventMapping(1, ref, "assistant", True, 48, 94,
+                         changes=("asciidoc_escaped", "controls_escaped")),
+            EventMapping(2, ref, unknown, True, 94, 94, "unsupported_kind"),
+            EventMapping(3, ref, "tool", False, 94, 94, "incomplete"),
+            EventMapping(4, ref, "user", True, 94, 94, "missing_text"),
+            EventMapping(5, ref, "instruction", True, 94, 94, "filtered"),
+        )
+    else:
+        assert result.text == (
+            "Raw JSON (unvalidated) / Assistant:\nA\\ud800\\udc00\\udfffZ\n\n"
+            "Raw JSON (unvalidated) / Assistant:\nA\\ud800\\udc00\\udfffZ\n\n"
+            "Raw text / Unsupported event:\nU\n\n"
+            "Raw text / Tool observation [incomplete]:\nI"
+        )
+        assert result.mappings == (
+            EventMapping(0, ref, "assistant", True, 0, 56,
+                         changes=("json_unvalidated", "controls_escaped")),
+            EventMapping(1, ref, "assistant", True, 58, 114,
+                         changes=("json_unvalidated", "controls_escaped")),
+            EventMapping(2, ref, unknown, True, 116, 147, changes=("unsupported_kind",)),
+            EventMapping(3, ref, "tool", False, 149, 192, changes=("incomplete",)),
+            EventMapping(4, ref, "user", True, 192, 192, "missing_raw"),
+            EventMapping(5, ref, "instruction", True, 192, 192, "filtered"),
+        )
+    assert result.input_exhausted is True
+    assert all(mapping.reference is ref for mapping in result.mappings)
+    assert (ref.origin, ref.source, ref.turn, ref.sequence) == (
+        "origin-" + label, "../source/" + label, "turn-" + label, 7,
+    )
+    assert ref.origin not in result.text and ref.source not in result.text and ref.turn not in result.text
+    assert unknown not in result.text
+    assert duplicate.text == duplicate.raw == body
+    json.dumps(asdict(result), ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+    filtered = format_events([events[2]], view=view, kinds=frozenset({"assistant"}))
+    assert filtered.text == ""
+    assert filtered.mappings == (EventMapping(0, ref, unknown, True, 0, 0, "filtered"),)
+    assert filtered.input_exhausted is True
+    json.dumps(asdict(filtered), ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+
+@pytest.mark.parametrize("field", ["origin", "source", "turn", "kind"])
+def test_scalar_label_length_still_counts_python_code_points(field):
+    kwargs = {"origin": "origin", "source": "source", "turn": None, "sequence": None}
+    if field == "kind":
+        assert FormatEvent(SourceRef(**kwargs), "\U0001f680" * 512).kind == "\U0001f680" * 512
+    else:
+        kwargs[field] = "\U0001f680" * 512
+        assert getattr(SourceRef(**kwargs), field) == "\U0001f680" * 512
+    with pytest.raises(ValueError) as error:
+        if field == "kind":
+            FormatEvent(SourceRef(**kwargs), "\U0001f680" * 513)
+        else:
+            kwargs[field] = "\U0001f680" * 513
+            SourceRef(**kwargs)
+    assert str(error.value) == f"{field} must be a nonempty string of at most 512 characters"
+
+
+@pytest.mark.parametrize("view, budget, expected, end, changes", [
+    ("messages", 16, "Assistant:\n", 11, ("truncated",)),
+    ("messages", 17, "Assistant:\n\\ud800", 17, ("controls_escaped", "truncated")),
+    ("raw", 27, "Raw text / Assistant:\n", 22, ("truncated",)),
+    ("raw", 28, "Raw text / Assistant:\n\\ud800", 28, ("controls_escaped", "truncated")),
+    ("asciidoc", 23, "== Assistant\n\n", 14, ("asciidoc_escaped", "truncated")),
+    ("asciidoc", 24, "== Assistant\n\n&#92;ud800", 24,
+     ("asciidoc_escaped", "controls_escaped", "truncated")),
+])
+def test_surrogate_body_escapes_remain_atomic_under_both_character_limits(view, budget, expected, end, changes):
+    ref = SourceRef("origin", "source")
+    event = FormatEvent(ref, "assistant", "\ud800X", True, raw="\ud800X")
+    result = format_events([event], view=view, limits=FormatLimits(max_chars=budget, max_event_chars=1))
+    assert result.text == expected
+    assert result.mappings == (EventMapping(0, ref, "assistant", True, 0, end, changes=changes),)
+    assert result.input_exhausted is True
+    assert event.text == event.raw == "\ud800X"
+    json.dumps(asdict(result), ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
 
 
 def test_interleaved_turns_keep_roles_order_and_original_references():
