@@ -1,6 +1,7 @@
 """Behavioral checks use the real registry and explicit deterministic providers."""
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -52,9 +53,9 @@ def registry(handler=lambda order: {"order": order, "status": "shipped"}):
     return tools
 
 
-def runner(client, tools=None, store=None):
+def runner(client, tools=None, store=None, **kwargs):
     return TurnRunner(client, tools, store,
-                      tool_observations=getattr(tools, "observations", None))
+                      tool_observations=getattr(tools, "observations", None), **kwargs)
 
 
 def events(store):
@@ -68,17 +69,22 @@ def attempts(store, name):
 def test_direct_chat_is_one_payload_request_and_preserves_original_response():
     raw = response("r1", message("Hello"))
     client, store = Client(raw), MemoryTurnStore()
-    result = runner(client, store=store).run("support", "Hi", model="requested-model")
+    result = runner(client, store=store, clock=iter([10, 10.25, 11, 12]).__next__).run(
+        "support", "Hi", model="requested-model")
     assert client.requests == [{"model": "requested-model", "input": [{"role": "user", "content": "Hi"}]}]
     assert result.response_ids == ("r1",)
     assert result.responses == (raw,)
     assert result.output == (message("Hello"),)
     assert result.messages == ({"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"})
     assert result.telemetry == {"model": "requested-model", "tool_calls": 0,
-                                "response_count": 1, "status": "completed", "response_ids": ["r1"]}
+                                "response_count": 1, "status": "completed", "response_ids": ["r1"],
+                                "time_to_first_response_seconds": 0.25,
+                                "total_latency_seconds": 2.0, "timing_error": None,
+                                "usage": {"input_tokens": 17, "output_tokens": 5, "cached_tokens": None}}
     assert [event["type"] for event in events(store)] == ["proposal", "attempt", "observation", "published"]
     publication = json.loads(store.messages("support")[0]["content"])
     assert publication["responses"] == [raw]
+    assert publication["telemetry"]["total_latency_seconds"] == 1.0
     assert publication["telemetry"]["model"] != publication["responses"][0]["model"]
 
 
@@ -119,6 +125,7 @@ def test_history_uses_published_text_and_detaches_result_evidence():
     result.output[-1]["content"][0]["text"] = "forged evidence"
     result.responses[0]["output"][0]["content"][0]["text"] = "forged response"
     result.telemetry["response_ids"].clear()
+    result.telemetry["usage"]["input_tokens"] = 999
     exposed = store.messages("support")
     exposed[0]["content"] = "forged history"
     exposed_events = store.events("support")
@@ -132,6 +139,123 @@ def test_history_uses_published_text_and_detaches_result_evidence():
     ]
     original = events(store)[-5]["data"]
     assert original["responses"][0]["output"][0]["content"][0]["text"] == "Shipped"
+    assert original["telemetry"]["usage"]["input_tokens"] == 17
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_direct_telemetry_sums_only_reported_usage_across_tool_continuations(missing):
+    first = response("r1", call())
+    first["usage"] = {"input_tokens": 10, "output_tokens": 0,
+                      "input_tokens_details": {"cached_tokens": 8},
+                      "private_metadata": "private-usage"}
+    second = response("r2", message("private-response-text"))
+    second["usage"] = {"output_tokens": 3, "input_tokens_details": {"cached_tokens": 0}}
+    if not missing:
+        second["usage"]["input_tokens"] = 20
+    result = runner(Client(first, second), registry(),
+                    clock=iter([20, 20, 24, 25, 26]).__next__).run("support", "private-prompt")
+    assert result.telemetry["usage"] == {
+        "input_tokens": None if missing else 30, "output_tokens": 3, "cached_tokens": 8}
+    assert result.telemetry["time_to_first_response_seconds"] == 0
+    assert result.telemetry["total_latency_seconds"] == 6
+    assert result.telemetry["response_count"] == 2
+    assert result.telemetry["tool_calls"] == 1
+    assert result.telemetry["model"] == "gpt-4.1"
+    encoded = json.dumps(result.telemetry, allow_nan=False)
+    assert "private-" not in encoded
+    assert "observed-model" not in encoded
+    second["usage"]["output_tokens"] = 999
+    assert result.telemetry["usage"]["output_tokens"] == 3
+
+
+@pytest.mark.parametrize("usage", [None, {}, {"input_tokens": None, "input_tokens_details": None}])
+def test_missing_provider_usage_remains_unknown(usage):
+    raw = response("r1", message("Hello"))
+    raw["usage"] = usage
+    result = runner(Client(raw)).run("support", "Hi")
+    assert result.telemetry["usage"] == {
+        "input_tokens": None, "output_tokens": None, "cached_tokens": None}
+
+
+@pytest.mark.parametrize("usage", [
+    [], "private-malformed-usage", {"input_tokens_details": []},
+    {"input_tokens": True}, {"input_tokens": -1}, {"output_tokens": 1.5},
+    {"output_tokens": "3"}, {"input_tokens_details": {"cached_tokens": False}},
+    {"input_tokens_details": {"cached_tokens": -2}},
+])
+def test_malformed_usage_stops_before_tools_and_preserves_original_observation(usage):
+    raw = response("r1", call())
+    raw["usage"] = usage
+    effects, store = [], MemoryTurnStore()
+    client = Client(raw)
+    with pytest.raises(TurnError) as caught:
+        runner(client, registry(lambda order: effects.append(order)), store,
+               clock=iter([10, 11, 12]).__next__).run("support", "lookup")
+    failure = caught.value
+    assert failure.code == failure.result.telemetry["status"] == "invalid_usage"
+    assert failure.result.responses == (raw,)
+    assert failure.result.telemetry["response_count"] == 1
+    assert failure.result.telemetry["time_to_first_response_seconds"] == 1
+    assert failure.result.telemetry["total_latency_seconds"] == 2
+    assert failure.pending_observation is None
+    assert events(store)[-1]["data"]["response"] == raw
+    assert effects == store.messages("support") == []
+    assert len(client.requests) == 1
+    assert "private-malformed-usage" not in str(failure)
+    assert "private-malformed-usage" not in json.dumps(failure.result.telemetry)
+
+
+@pytest.mark.parametrize("times,observed,published", [
+    ([float("nan")], False, False),
+    ([10, True], True, False),
+    ([10, 9], True, False),
+    ([10, float("inf")], True, False),
+    ([10, "private-clock-value"], True, False),
+    ([10, 10, 10**400], True, False),
+    ([-1e308, 1e308], True, False),
+    ([10, 11, 12, float("nan")], True, True),
+])
+def test_invalid_clock_is_visible_without_erasing_observations_or_publication(times, observed, published):
+    raw, store = response("r1", message("Hello")), MemoryTurnStore()
+    client = Client(raw)
+    turn = runner(client, store=store, clock=iter(times).__next__)
+    if published:
+        result = turn.run("support", "Hi")
+        assert result.telemetry["status"] == "completed"
+        assert events(store)[-1]["type"] == "published"
+    else:
+        with pytest.raises(TurnError) as caught:
+            turn.run("support", "Hi")
+        result = caught.value.result
+        assert caught.value.code == result.telemetry["status"] == "invalid_clock"
+        assert store.messages("support") == []
+    assert result.telemetry["timing_error"] == "invalid_clock"
+    assert result.telemetry["total_latency_seconds"] is None
+    assert len(client.requests) == int(observed)
+    assert result.responses == ((raw,) if observed else ())
+    if observed:
+        assert events(store)[2]["data"]["response"] == raw
+    json.dumps(result.telemetry, allow_nan=False)
+
+
+def test_clock_exception_does_not_mask_ambiguous_request_or_enable_retry():
+    def broken_clock():
+        yield 10
+        raise RuntimeError("private-clock-error")
+
+    store, client = MemoryTurnStore(), Client(TimeoutError("private-provider-error"))
+    with pytest.raises(TurnError) as caught:
+        runner(client, store=store, clock=broken_clock().__next__).run("support", "Hi")
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    assert caught.value.result.telemetry["status"] == "unknown"
+    assert caught.value.result.telemetry["timing_error"] == "invalid_clock"
+    assert caught.value.result.telemetry["time_to_first_response_seconds"] is None
+    assert "private-" not in json.dumps(caught.value.result.telemetry)
+    retry = Client(response("r2", message("Hi")))
+    with pytest.raises(TurnError) as retried:
+        runner(retry, store=store).run("support", "Hi")
+    assert retried.value.result.telemetry["status"] == "needs_reconciliation"
+    assert retry.requests == store.messages("support") == []
 
 
 @pytest.mark.parametrize("kind", ["unknown", "invalid_arguments"])
@@ -315,6 +439,14 @@ def test_unfinished_responses_neither_publish_nor_dispatch(status):
     with pytest.raises(TurnError) as caught:
         runner(Client(raw), registry(lambda order: effects.append(order)), store).run("support", "lookup")
     assert caught.value.code == "unfinished_response"
+    assert caught.value.result.telemetry["status"] == (
+        "provider_error" if status == "failed" else "cancelled" if status == "cancelled" else
+        "invalid_response" if status is None else "incomplete")
+    assert caught.value.result.telemetry["usage"] == {
+        "input_tokens": 17, "output_tokens": 5, "cached_tokens": None}
+    assert math.isfinite(caught.value.result.telemetry["total_latency_seconds"])
+    assert (0 <= caught.value.result.telemetry["time_to_first_response_seconds"]
+            <= caught.value.result.telemetry["total_latency_seconds"])
     assert caught.value.result.responses == (raw,)
     assert events(store)[-1]["data"]["response"] == raw
     assert effects == store.messages("support") == []
@@ -330,6 +462,7 @@ def test_invalid_provider_envelope_is_retained_without_publication(malformed):
     with pytest.raises(TurnError) as caught:
         runner(Client(malformed), store=store).run("support", "Hi")
     assert caught.value.code == "invalid_response"
+    assert caught.value.result.telemetry["status"] == "invalid_response"
     assert events(store)[-1]["data"]["response"] == malformed
     assert store.messages("support") == []
 
@@ -362,6 +495,8 @@ def test_model_timeout_retains_unknown_attempt_and_does_not_retry():
         runner(client, store=store).run("support", "Hi")
     assert isinstance(caught.value.__cause__, TimeoutError)
     assert caught.value.result.telemetry["status"] == "unknown"
+    assert caught.value.result.telemetry["time_to_first_response_seconds"] is None
+    assert caught.value.result.telemetry["total_latency_seconds"] >= 0
     assert len(client.requests) == 1
     assert [event["type"] for event in events(store)] == ["proposal", "attempt"]
     assert store.messages("support") == []
@@ -377,23 +512,83 @@ def test_response_identity_and_output_survive_continuation_timeout():
     assert caught.value.result.response_ids == ("response-before-loss",)
     assert caught.value.result.output == (call(),)
     assert caught.value.result.responses == (raw,)
+    assert caught.value.result.telemetry["status"] == "unknown"
+    assert caught.value.result.telemetry["usage"] == {
+        "input_tokens": 17, "output_tokens": 5, "cached_tokens": None}
     assert events(store)[2]["data"]["response"] == raw
     assert events(store)[-1]["data"]["arguments"]["previous_response_id"] == "response-before-loss"
     assert store.messages("support") == []
 
 
-def test_client_provider_error_preserves_original_failed_response():
+@pytest.mark.parametrize("status,terminal", [("failed", "provider_error"), ("cancelled", "cancelled")])
+def test_client_provider_error_preserves_original_failed_response(status, terminal):
     class ProviderFailure(Exception):
         response = {"id": "failed-response", "status": "failed", "output": [],
                     "error": {"code": "provider_failure"}}
 
     failure, store = ProviderFailure(), MemoryTurnStore()
+    failure.response = {**failure.response, "status": status}
     with pytest.raises(TurnError) as caught:
         runner(Client(failure), store=store).run("support", "Hi")
     assert caught.value.__cause__ is failure
+    assert caught.value.result.telemetry["status"] == terminal
+    assert caught.value.result.telemetry["usage"] == {
+        "input_tokens": None, "output_tokens": None, "cached_tokens": None}
     assert caught.value.result.responses == (failure.response,)
     assert events(store)[-1]["data"]["response"] == failure.response
     assert store.messages("support") == []
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_provider_error_observation_write_failure_retains_unknown_and_recovery(tmp_path, status):
+    from plaino.responses import ResponsesProviderError
+    from plaino.store import TurnStore
+
+    write_failure = OSError("cannot retain provider observation")
+
+    class BrokenObservationStore(TurnStore):
+        def record_observation(self, turn_id, effect_id, result):
+            raise write_failure
+
+    raw = response("unwritten-response", call(), status=status)
+    provider_failure = ResponsesProviderError(response=raw)
+    client, effects = Client(provider_failure), []
+    path = tmp_path / "chat.sqlite"
+    with BrokenObservationStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError) as caught:
+            runner(client, registry(lambda order: effects.append(order)), store,
+                   clock=iter([10, 12, 15]).__next__).run("support", "lookup")
+
+    failure = caught.value
+    assert failure.code == "boundary_error"
+    assert failure.__cause__ is write_failure
+    assert write_failure.__context__ is provider_failure
+    assert failure.result.telemetry["status"] == "unknown"
+    assert failure.result.telemetry["time_to_first_response_seconds"] == 2
+    assert failure.result.telemetry["total_latency_seconds"] == 5
+    assert failure.result.telemetry["response_count"] == 1
+    assert failure.result.telemetry["tool_calls"] == 0
+    assert failure.result.responses == (raw,)
+    assert failure.result.messages == ()
+    assert failure.pending_observation["result"] == {
+        "type": "model_response", "response": raw}
+    assert len(client.requests) == 1
+    assert effects == []
+
+    with TurnStore(path) as reopened:
+        assert [event["type"] for event in events(reopened)] == ["proposal", "attempt"]
+        recovered, = reopened.recover("support")
+        assert recovered["status"] == "needs_reconciliation"
+        effect, = recovered["effects"]
+        assert effect["status"] == "unknown"
+        assert effect["result"] is None
+        assert effect["effect_id"] == failure.pending_observation["effect_id"]
+        retry = Client(response("retry", message("Hello")))
+        with pytest.raises(TurnError) as retried:
+            runner(retry, store=reopened).run("support", "lookup")
+        assert retried.value.result.telemetry["status"] == "needs_reconciliation"
+        assert retry.requests == reopened.messages("support") == []
 
 
 @pytest.mark.parametrize("boundary", ["attempt", "observation"])
@@ -440,6 +635,7 @@ def test_failed_store_boundary_stops_later_work_and_retains_unwritten_receipt(bo
     if boundary == "record_observation":
         assert caught.value.pending_observation["result"]["response"]["id"] == "r1"
     if boundary == "publish_turn":
+        assert caught.value.result.telemetry["status"] == "unknown"
         assert caught.value.pending_observation["publication"]["messages"][-1]["content"] == "Hello"
 
 
@@ -536,7 +732,12 @@ def test_real_prerequisite_http_registry_and_sqlite_roundtrip(tmp_path):
             result = runner(client, registry(lambda order: effects.append(order) or {"status": "shipped"}), store).run("support", "Where is order 42?")
         with Store(path) as reopened:
             assert reopened.recover("support")[0]["status"] == "published"
-            assert json.loads(reopened.messages("support")[0]["content"])["responses"][0]["id"] == "r1"
+            publication = json.loads(reopened.messages("support")[0]["content"])
+            assert publication["responses"][0]["id"] == "r1"
+            assert publication["telemetry"]["usage"] == {
+                "input_tokens": 34, "output_tokens": 10, "cached_tokens": None}
+            assert (0 <= publication["telemetry"]["time_to_first_response_seconds"]
+                    <= publication["telemetry"]["total_latency_seconds"])
             followup = Client(response("r3", message("Tomorrow")))
             runner(followup, store=reopened).run("support", "When will it arrive?")
             assert followup.requests[0]["input"] == [
