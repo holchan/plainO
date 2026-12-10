@@ -40,6 +40,13 @@ def database_records(path):
     """Read exact persisted rows independently of GrantStore decoding."""
     with sqlite3.connect(path) as db:
         db.text_factory = bytes
+        storage_types = []
+        for table, order in (("plaino_grants", "grant_id"),
+                             ("plaino_grant_receipts", "attempt_id, call_id")):
+            columns = [row[1].decode() for row in db.execute(f"PRAGMA table_info({table})")]
+            expressions = ", ".join(f"typeof({column})" for column in columns)
+            storage_types.append(db.execute(f"SELECT {expressions} FROM {table} ORDER BY {order}")
+                                 .fetchall())
         return (
             db.execute("SELECT * FROM plaino_grants ORDER BY grant_id").fetchall(),
             db.execute("SELECT * FROM plaino_grant_receipts ORDER BY attempt_id, call_id").fetchall(),
@@ -47,6 +54,7 @@ def database_records(path):
             db.execute("SELECT * FROM plaino_grant_schema").fetchall(),
             db.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
                        ).fetchall(),
+            storage_types,
         )
 
 
@@ -831,6 +839,163 @@ def test_out_of_window_receipt_consumption_preserves_evidence_and_denial_order(
     deliberate = claim(reopened, expected_revision=2, call_id="deliberate-call", now=120)
     assert (deliberate.allowed, deliberate.reason, deliberate.revision) == (True, "granted", 3)
     assert GrantStore(store.db_path).get_receipt("attempt-1", "deliberate-call") == deliberate.receipt
+
+
+@pytest.mark.parametrize(("granted_at", "expires_at", "claimed_at"), [
+    pytest.param(100, 200, 99.0, id="before-start"),
+    pytest.param(100, 200, 201.0, id="after-expiry"),
+    pytest.param(100.125, 200.625, 100.0, id="before-positive-fractional-start"),
+    pytest.param(100.125, 200.625, 200.75, id="after-positive-fractional-expiry"),
+    pytest.param(-200.625, -100.125, -200.75, id="before-negative-fractional-start"),
+    pytest.param(-200.625, -100.125, -100.0, id="after-negative-fractional-expiry"),
+])
+@pytest.mark.parametrize("operation", ["get_receipt", "duplicate-claim"])
+def test_outlying_reusable_receipt_time_preserves_evidence_and_denial_order(
+    store, capsys, caplog, granted_at, expires_at, claimed_at, operation,
+):
+    parent = grant(one_use=False, now=granted_at, expires_at=expires_at,
+                   grant_id="private_indexed_marker", user_event_id="private_payload_marker")
+    store.create(parent)
+    historical = store.claim(parent.grant_id, CALL, expected_revision=1,
+                             attempt_id="historical-attempt", call_id="historical-call",
+                             now=granted_at)
+    assert (historical.allowed, historical.receipt.grant) == (True, parent)
+    store.revoke(parent.grant_id, expected_revision=2, source="user",
+                 user_event_id="revocation-1", now=expires_at + 10)
+    store.create(grant(one_use=False))
+    unrelated_history = claim(store, call_id="unrelated-history")
+    assert unrelated_history.allowed
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        # Copy a real public admission, changing only its pair and claimed_at.
+        snapshot = db.execute("SELECT grant_id, revision, payload FROM plaino_grant_receipts "
+                              "WHERE attempt_id = 'historical-attempt'").fetchone()
+        payload = json.loads(snapshot[2])
+        assert (payload["one_use"], payload["consumed_at"], payload["revoked_at"]) == (False, None, None)
+        db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                   ("attempt-1", "call-1", snapshot[0], snapshot[1], claimed_at, snapshot[2]))
+        assert db.execute("SELECT revision, typeof(claimed_at), claimed_at, payload "
+                          "FROM plaino_grant_receipts WHERE call_id = 'call-1'"
+                          ).fetchone() == (2, "real", claimed_at, snapshot[2])
+        assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
+                          "DELETE FROM plaino_grant_receipts"):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(statement)
+    before = database_records(store.db_path)
+    for _ in range(2):
+        reopened = GrantStore(store.db_path)
+        assert reopened.get(parent.grant_id).grant == replace(parent, revoked_at=expires_at + 10)
+        assert reopened.get_receipt("historical-attempt", "historical-call") == historical.receipt
+        assert reopened.get_receipt("attempt-1", "unrelated-history") == unrelated_history.receipt
+        with pytest.raises(GrantConflict, match="stale"):
+            claim(reopened)
+        for now, reason in ((99, "not_yet_valid"), (200, "expired")):
+            denied = claim(reopened, expected_revision=2, now=now)
+            assert (denied.allowed, denied.reason, denied.receipt) == (False, reason, None)
+        for call, reason in ((replace(CALL, tool_name="other_tool"), "scope_mismatch"),
+                             (replace(CALL, effect=None), "unknown_effect")):
+            denied = reopened.claim("grant-1", call, expected_revision=2,
+                                    attempt_id="attempt-1", call_id="call-1", now=110)
+            assert (denied.allowed, denied.reason, denied.receipt) == (False, reason, None)
+        denied = reopened.claim(parent.grant_id, CALL, expected_revision=3,
+                                attempt_id="attempt-1", call_id="call-1", now=granted_at)
+        assert (denied.allowed, denied.reason, denied.receipt) == (False, "revoked", None)
+        assert database_records(store.db_path) == before
+        with pytest.raises(ValueError) as error:
+            if operation == "get_receipt":
+                reopened.get_receipt("attempt-1", "call-1")
+            else:
+                claim(reopened, expected_revision=2)
+        assert_private_identity_error(error, capsys, caplog)
+        assert database_records(store.db_path) == before
+        assert reopened.get_receipt("new-attempt", "new-call") is None
+    deliberate = claim(reopened, expected_revision=2, call_id="deliberate-call", now=120)
+    assert (deliberate.allowed, deliberate.reason, deliberate.revision) == (True, "granted", 3)
+    assert GrantStore(store.db_path).get_receipt("attempt-1", "deliberate-call") == deliberate.receipt
+
+
+@pytest.mark.parametrize(("granted_at", "timestamp", "expires_at", "claimed_at"), [
+    pytest.param(100, 100, 200, 100.0, id="inclusive-start"),
+    pytest.param(100.125, 110.125, 200.625, 110.125, id="positive-fractional"),
+    pytest.param(-200.625, -110.125, -100.125, -110.125, id="negative-fractional"),
+    pytest.param(9007199254740993, 9007199254740993, 9007199254741000,
+                 9007199254740992.0, id="positive-start-rounds-down"),
+    pytest.param(9007199254740995, 9007199254740995, 9007199254740996,
+                 9007199254740996.0, id="positive-rounds-up-to-expiry"),
+    pytest.param(-9007199254740995, -9007199254740995, -9007199254740990,
+                 -9007199254740996.0, id="negative-start-rounds-down"),
+    pytest.param(-9007199254741010, -9007199254740993, -9007199254740992,
+                 -9007199254740992.0, id="negative-rounds-up-to-expiry"),
+])
+def test_valid_reusable_receipt_survives_complete_lifecycle(
+    store, granted_at, timestamp, expires_at, claimed_at,
+):
+    original = grant(one_use=False, now=granted_at, expires_at=expires_at)
+    store.create(original)
+    admitted = claim(store, now=timestamp)
+    assert (admitted.allowed, admitted.reason, admitted.revision) == (True, "granted", 2)
+    assert admitted.receipt.grant == original
+    assert admitted.receipt.claimed_at == timestamp
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("SELECT typeof(claimed_at), claimed_at FROM plaino_grant_receipts"
+                          ).fetchone() == ("real", claimed_at)
+        payload = json.loads(db.execute("SELECT payload FROM plaino_grant_receipts").fetchone()[0])
+        assert (payload["granted_at"], payload["expires_at"], payload["consumed_at"]) == (
+            granted_at, expires_at, None,
+        )
+        assert type(payload["granted_at"]) is type(granted_at)
+    reopened = GrantStore(store.db_path)
+    historical = replace(admitted.receipt, claimed_at=claimed_at)
+    assert reopened.get_receipt("attempt-1", "call-1") == historical
+    later = claim(reopened, expected_revision=2, call_id="later-call", now=timestamp)
+    assert (later.allowed, later.revision, later.receipt.grant) == (True, 3, original)
+    before = database_records(store.db_path)
+    reopened = GrantStore(store.db_path)
+    duplicate = claim(reopened, expected_revision=3, now=timestamp)
+    assert (duplicate.allowed, duplicate.reason, duplicate.receipt) == (False, "already_claimed", historical)
+    expired = claim(reopened, expected_revision=3, call_id="expired-call", now=expires_at)
+    assert (expired.allowed, expired.reason, expired.receipt) == (False, "expired", None)
+    assert reopened.get_receipt("attempt-1", "call-1") == historical
+    assert database_records(store.db_path) == before
+    reopened.revoke("grant-1", expected_revision=3, source="user",
+                    user_event_id="revocation-1", now=expires_at)
+    before = database_records(store.db_path)
+    reopened = GrantStore(store.db_path)
+    assert reopened.get_receipt("attempt-1", "call-1") == historical
+    assert reopened.get("grant-1").grant == replace(original, revoked_at=expires_at)
+    assert database_records(store.db_path) == before
+
+
+@pytest.mark.parametrize(("granted_at", "expires_at", "claimed_at"), [
+    pytest.param(100, 200, 100.0, id="equal-start"),
+    pytest.param(100, 200, 200.0, id="equal-expiry"),
+    pytest.param(9007199254740993, 9007199254741000, 9007199254740992.0, id="below-exact-start"),
+    pytest.param(9007199254740990, 9007199254740995, 9007199254740996.0, id="above-exact-expiry"),
+    pytest.param(-9007199254740995, -9007199254740990, -9007199254740996.0, id="negative-below-start"),
+    pytest.param(-9007199254741000, -9007199254740993, -9007199254740992.0, id="negative-above-expiry"),
+])
+def test_reusable_receipt_rounded_endpoints_retain_precision_ambiguity(
+    store, granted_at, expires_at, claimed_at,
+):
+    original = grant(one_use=False, now=granted_at, expires_at=expires_at)
+    store.create(original)
+    admitted = claim(store, now=granted_at)
+    assert admitted.allowed
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("""INSERT INTO plaino_grant_receipts
+                      SELECT attempt_id, 'ambiguous-call', grant_id, revision, ?, payload
+                      FROM plaino_grant_receipts WHERE call_id = 'call-1'""", (claimed_at,))
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    before = database_records(store.db_path)
+    reopened = GrantStore(store.db_path)
+    expected = replace(admitted.receipt, call_id="ambiguous-call", claimed_at=claimed_at)
+    assert reopened.get_receipt("attempt-1", "ambiguous-call") == expected
+    duplicate = claim(reopened, expected_revision=2, call_id="ambiguous-call", now=granted_at)
+    assert (duplicate.allowed, duplicate.reason, duplicate.receipt) == (False, "already_claimed", expected)
+    assert database_records(store.db_path) == before
 
 
 @pytest.mark.parametrize(("granted_at", "consumed_at", "expires_at", "claimed_at"), [
