@@ -155,6 +155,62 @@ Extra provider metadata such as `id`, `type` and `status` is ignored;
 only the three protocol fields enter observations or execution. The caller must
 assemble complete streamed calls before dispatching them.
 
+## Optional argument text admission
+
+`ToolRegistry(max_argument_bytes=None, observe=callback)` accepts a keyword-only
+UTF-8 byte allowance for the original `arguments` string. The default `None`
+preserves existing dispatch behavior, including large inputs at the structural
+depth/node boundaries. An explicit allowance must be a nonnegative Python integer
+(not `bool`); invalid configuration raises the fixed, payload-free
+`ValueError("max_argument_bytes must be a nonnegative integer or None")` at
+construction, before registration or dispatch. Zero is valid configuration, but
+no valid JSON object fits it.
+
+For example, an opt-in registry can admit exactly the two bytes of `{}`:
+
+```python
+import json
+from plaino.tools import ToolRegistry
+
+registry = ToolRegistry(max_argument_bytes=2)
+registry.register("inspect", "Inspect arguments", {"type": "object"}, lambda: "ready")
+assert registry.dispatch({
+    "call_id": "exact", "name": "inspect", "arguments": "{}",
+})["output"] == '"ready"'
+oversized = registry.dispatch({
+    "call_id": "spaced", "name": "inspect", "arguments": " {}",
+})
+assert json.loads(oversized["output"])["error"]["code"] == "invalid_arguments"
+```
+
+Admission checks strict UTF-8 byte widths before JSON decoding. It charges all
+supplied whitespace, keys, punctuation and escape spelling without normalization.
+An actual supplementary character takes four bytes, while its JSON spelling
+`\ud83d\ude42` takes twelve ASCII bytes; both decode to the same scalar. Combining
+characters retain their separate byte costs. Exact fit proceeds to the existing
+strict JSON, schema, signature and structural checks. One byte over, or invalid
+raw surrogate text reaching admission, returns the existing correlated
+`invalid_arguments` output without entering the handler.
+
+Validation precedence is unchanged: uncorrelatable calls raise before observation;
+consumed IDs return `duplicate_call` without another observation; a new ID is
+consumed before its attempted observation. Observer failure still stops dispatch.
+Invalid and unknown tool names take precedence over arguments, and arguments must
+be a string before byte admission runs. A rejected string produces attempted then
+failed observations with `handler_started: false`. Detached observations retain
+the exact original argument text. The ID stays consumed, and a deliberate new
+call requires a fresh ID. A pre-handler rejection alone creates no unknown-effect
+reconciliation requirement for a composing `TurnRunner`.
+
+Counting uses constant scratch space, below 64 KiB, without an encoded copy or
+string slices. An obvious character-count overflow can reject immediately;
+otherwise counting stops at the first byte overrun or invalid scalar. This is a
+decoder-admission option, not a bound on caller-owned strings, captured original
+evidence, observer work, schema/result sizes, handler execution, total process
+memory or registry lifetime. It does not change post-handler result validation or
+the structural allowance below. Callers still own observation retention and
+durable effect recovery.
+
 ## Structural JSON admission
 
 Parameter schemas, decoded dispatch arguments and handler results each have the
@@ -197,10 +253,11 @@ remain factual evidence in the caller-owned observations.
 
 This is a structural traversal allowance, not a general execution, memory or
 request-size bound. It does not bound caller-owned strings or allocations,
-argument text or JSON decoder costs (decoding precedes admission), schema
+argument text or JSON decoder costs (decoding precedes structural admission), schema
 comparison work, batch iterator execution, handler execution or registry
 lifetime. Callers own those limits, including string sizes and the accumulation
-of registered definitions, observations and consumed call IDs.
+of registered definitions, observations and consumed call IDs. The separate
+opt-in `max_argument_bytes` allowance above bounds text admitted to the decoder.
 
 ## Results and observations
 
