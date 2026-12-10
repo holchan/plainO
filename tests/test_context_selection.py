@@ -1,8 +1,10 @@
 from dataclasses import FrozenInstanceError, asdict
+import traceback
 
 import pytest
 
-from plaino.context import Record, Source, assemble
+from plaino.context import Record, Source, assemble, select
+from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.context_selection import (
     MissingSourceError,
     RecordSelection,
@@ -65,12 +67,74 @@ def test_repeated_allowlist_entries_are_explicit_duplicates():
     assert original.text == "café🙂"
 
 
-def test_missing_source_and_stale_revision_are_distinct_errors():
-    present = record("archive", "note", "r2", "new")
-    with pytest.raises(MissingSourceError, match="scope and key"):
-        select_records((present,), (RecordSelection("chat", "note", "r2", 0, 1),))
-    with pytest.raises(StaleSourceError, match="r2"):
-        select_records((present,), (RecordSelection("archive", "note", "r1", 0, 1),))
+def assert_payload_free_diagnostics(error, diagnostic, markers, capsys, caplog):
+    displayed = "".join(traceback.format_exception(error))
+    captured = capsys.readouterr()
+    for output in (str(error), repr(error), displayed, captured.out, captured.err, caplog.text):
+        for marker in markers:
+            assert marker not in output
+    assert str(error) == diagnostic
+    assert repr(error) == f"{type(error).__name__}({diagnostic!r})"
+    assert displayed.endswith(f"{type(error).__name__}: {diagnostic}\n")
+    assert captured.out == captured.err == caplog.text == ""
+
+
+@pytest.mark.parametrize("revisions", [
+    ("PRIVATE_REVISION_ONE",),
+    ("PRIVATE_REVISION_SUPPLEMENTARY\U0001f642",),
+    ("PRIVATE_REVISION_SURROGATE\ud800",),
+    ("PRIVATE_REVISION_ONE", "PRIVATE_REVISION_SUPPLEMENTARY\U0001f642",
+     "PRIVATE_REVISION_SURROGATE\ud800"),
+])
+@pytest.mark.parametrize("failure_kind", ["missing_scope", "missing_key", "stale"])
+def test_missing_source_and_stale_revision_are_distinct_errors(
+    revisions, failure_kind, capsys, caplog,
+):
+    scope, key, role = "PRIVATE_SCOPE", "PRIVATE_KEY", "PRIVATE_ROLE"
+    text = "PRIVATE_SOURCE_TEXT\U0001f642"
+    records = [record(scope, key, revision, text, role) for revision in revisions]
+    rejected = RecordSelection(
+        "PRIVATE_ABSENT_SCOPE" if failure_kind == "missing_scope" else scope,
+        "PRIVATE_ABSENT_KEY" if failure_kind == "missing_key" else key,
+        "PRIVATE_REQUESTED_REVISION", 0, 1,
+    )
+    criteria = [pin(records[0].source, 0, 1), rejected]
+    before = ([asdict(r) for r in records], [asdict(s) for s in criteria])
+    yielded = []
+
+    def selections():
+        for criterion in criteria:
+            yielded.append(criterion)
+            yield criterion
+        raise IteratorOverconsumed("selection after rejection requested")
+
+    error_type = StaleSourceError if failure_kind == "stale" else MissingSourceError
+    published = []
+    with pytest.raises(error_type) as caught:
+        published.append(select_records(iter(records), selections()))
+    assert type(caught.value) is error_type
+    assert isinstance(caught.value, LookupError)
+    diagnostic = (
+        "requested pinned revision is unavailable" if failure_kind == "stale"
+        else "no caller-supplied record matches the requested scope and key"
+    )
+    markers = (
+        scope, key, role, "PRIVATE_SOURCE_TEXT", "PRIVATE_ABSENT_SCOPE",
+        "PRIVATE_ABSENT_KEY", "PRIVATE_REQUESTED_REVISION",
+        "PRIVATE_REVISION_ONE", "PRIVATE_REVISION_SUPPLEMENTARY", "PRIVATE_REVISION_SURROGATE",
+    )
+    assert_payload_free_diagnostics(caught.value, diagnostic, markers, capsys, caplog)
+    assert yielded == criteria
+    assert published == []
+    assert ([asdict(r) for r in records], [asdict(s) for s in criteria]) == before
+
+    # Fresh iterators deliberately select an available pin, even when its label
+    # contains a surrogate. Metadata admission belongs to the caller.
+    passages = select_records(iter(records), iter((pin(records[0].source, 0, len(text)),)))
+    assert [asdict(p) for p in passages] == [{
+        "source": {"scope": scope, "key": key, "revision": revisions[0], "role": role},
+        "start": 0, "end": len(text), "text": "PRIVATE_SOURCE_TEXT\U0001f642",
+    }]
 
 
 def test_duplicate_source_identity_is_rejected_instead_of_chosen_by_order():
@@ -210,33 +274,58 @@ def test_bounded_generators_retain_missing_and_stale_source_errors(selection, er
         select_records(iter((present,)), iter((selection,)), max_records=1, max_selections=1)
 
 
-def test_repeated_supplementary_unicode_ranges_charge_actual_bytes_and_keep_provenance():
-    original = record("archive", "quote", "7", "prefix|\u00e9\U0001f642|tail", "assistant")
-    criterion = pin(original.source, 7, 9)
-    empty = pin(original.source, 9, 9)
+def test_repeated_unicode_ranges_charge_actual_bytes_and_compose_as_evidence():
+    original = record("archive", "quote", "7", "prefix|\u00e9\U0001f642e\u0301|tail", "assistant")
+    criterion = pin(original.source, 7, 11)
+    empty = pin(original.source, 11, 11)
     records = [original]
     selections = [criterion, empty, criterion]
     before = ([asdict(r) for r in records], [asdict(s) for s in selections])
 
     passages = select_records(
-        records, selections, max_records=1, max_selections=3, max_selected_bytes=12,
+        records, selections, max_records=1, max_selections=3, max_selected_bytes=18,
     )
     assert [(p.source, p.start, p.end, p.text) for p in passages] == [
-        (original.source, 7, 9, "\u00e9\U0001f642"),
-        (original.source, 9, 9, ""),
-        (original.source, 7, 9, "\u00e9\U0001f642"),
+        (Source("archive", "quote", "7", "assistant"), 7, 11, "\u00e9\U0001f642e\u0301"),
+        (Source("archive", "quote", "7", "assistant"), 11, 11, ""),
+        (Source("archive", "quote", "7", "assistant"), 7, 11, "\u00e9\U0001f642e\u0301"),
     ]
-    items = assemble("chat", selected=passages, max_items=3, max_bytes=12)
+    items = assemble("chat", selected=passages, max_items=3, max_bytes=18)
     assert [item.kind for item in items] == ["evidence"] * 3
     assert tuple(item.passage for item in items) == passages
+
+    prepared = prepare_context_request(
+        "chat", items, model="example-model", max_items=3, max_bytes=2000,
+    )
+    quote = ('{"kind":"evidence","source":{"scope":"archive","key":"quote",'
+             '"revision":"7","role":"assistant"},"start":7,"end":11,'
+             '"text":"\u00e9\U0001f642e\u0301"}')
+    empty_quote = ('{"kind":"evidence","source":{"scope":"archive","key":"quote",'
+                   '"revision":"7","role":"assistant"},"start":11,"end":11,"text":""}')
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": quote}]},
+            {"role": "user", "content": [{"type": "input_text", "text": empty_quote}]},
+            {"role": "user", "content": [{"type": "input_text", "text": quote}]},
+        ],
+    }
+    source = Source("archive", "quote", "7", "assistant")
+    assert prepared.provenance == (
+        RequestProvenance(0, "evidence", source, 7, 11,
+                          ("input", 0, "content", 0, "text"), 0, len(quote)),
+        RequestProvenance(1, "evidence", source, 11, 11,
+                          ("input", 1, "content", 0, "text"), 0, len(empty_quote)),
+        RequestProvenance(2, "evidence", source, 7, 11,
+                          ("input", 2, "content", 0, "text"), 0, len(quote)),
+    )
     with pytest.raises(ValueError, match="max_bytes"):
-        assemble("chat", selected=passages, max_items=3, max_bytes=11)
+        assemble("chat", selected=passages, max_items=3, max_bytes=17)
     with pytest.raises(ValueError, match="instruction scope"):
-        assemble("chat", instructions=passages, max_items=3, max_bytes=12)
+        assemble("chat", instructions=passages, max_items=3, max_bytes=18)
 
     result = None
     with pytest.raises(ValueError, match="max_selected_bytes"):
-        result = select_records(records, selections, max_selected_bytes=11)
+        result = select_records(records, selections, max_selected_bytes=17)
     assert result is None
     assert ([asdict(r) for r in records], [asdict(s) for s in selections]) == before
 
@@ -296,16 +385,74 @@ def test_default_selected_byte_limit_is_finite_and_can_be_raised():
     assert select_records((original,), (criterion,), max_selected_bytes=1_000_001)[0].text == original.text
 
 
-@pytest.mark.parametrize("invalid", ["\ud800", "\udfff"])
-def test_invalid_selected_unicode_fails_without_returning_partial_passages(invalid):
-    original = record("chat", "note", "1", "a" + invalid)
-    selections = [pin(original.source, 0, 1), pin(original.source, 1, 2)]
-    result = None
-    with pytest.raises(ValueError):
-        result = select_records((original,), selections, max_selected_bytes=10)
-    assert result is None
-    assert original.text == "a" + invalid
-    assert selections == [pin(original.source, 0, 1), pin(original.source, 1, 2)]
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud800\udc00"])
+@pytest.mark.parametrize("valid_prefix", [False, True])
+@pytest.mark.parametrize("revision", ["PRIVATE_REVISION\U0001f642", "PRIVATE_REVISION\udfff"])
+def test_invalid_selected_unicode_has_payload_free_diagnostics_and_no_partial_passages(
+    invalid, valid_prefix, revision, capsys, caplog,
+):
+    text = "A\U0001f642e\u0301|PRIVATE_SELECTED_TEXT" + invalid + "|tail"
+    original = record("PRIVATE_SCOPE", "PRIVATE_KEY", revision, text, "PRIVATE_ROLE")
+    records = [original]
+    criteria = [pin(original.source, 0, 4)] if valid_prefix else []
+    criteria.append(pin(original.source, 5, len(text) - 5))
+    before = ([asdict(r) for r in records], [asdict(s) for s in criteria])
+    yielded = []
+
+    def selections():
+        for criterion in criteria:
+            yielded.append(criterion)
+            yield criterion
+        raise IteratorOverconsumed("selection after invalid text requested")
+
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(select_records(iter(records), selections(), max_selected_bytes=100))
+    assert_payload_free_diagnostics(
+        caught.value, "selected text must be valid UTF-8",
+        ("PRIVATE_SCOPE", "PRIVATE_KEY", "PRIVATE_REVISION", "PRIVATE_ROLE", "PRIVATE_SELECTED_TEXT"),
+        capsys, caplog,
+    )
+    assert type(caught.value) is ValueError
+    assert caught.value.__suppress_context__ is True
+    assert "UnicodeEncodeError" not in "".join(traceback.format_exception(caught.value))
+    assert yielded == criteria
+    assert published == []
+    assert ([asdict(r) for r in records], [asdict(s) for s in criteria]) == before
+
+    passages = select_records(iter(records), iter((pin(original.source, 1, 4),)))
+    assert [asdict(p) for p in passages] == [{
+        "source": {"scope": "PRIVATE_SCOPE", "key": "PRIVATE_KEY",
+                   "revision": revision, "role": "PRIVATE_ROLE"},
+        "start": 1, "end": 4, "text": "\U0001f642e\u0301",
+    }]
+
+
+@pytest.mark.parametrize("end,max_selections,max_bytes,diagnostic", [
+    (1, 0, 100, "selection exceeds max_selections; select fewer passages"),
+    (1, 1, 0, "selection exceeds max_selected_bytes; select less text"),
+    (2, 1, 100, "selection must satisfy 0 <= start <= end <= text length"),
+    (2, 1, 1, "selection exceeds max_selected_bytes; select less text"),
+])
+def test_invalid_text_does_not_preempt_existing_admission_boundaries(
+    end, max_selections, max_bytes, diagnostic,
+):
+    original = record("chat", "note", "1", "\ud800")
+    with pytest.raises(ValueError) as caught:
+        select_records(
+            (original,), (pin(original.source, 0, end),),
+            max_selections=max_selections, max_selected_bytes=max_bytes,
+        )
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == diagnostic
+
+
+def test_assemble_retains_its_own_selected_text_encoding_failure():
+    original = record("chat", "note", "1", "PRIVATE_ASSEMBLY_TEXT\ud800")
+    passage = select(original, start=0, end=len(original.text))
+    with pytest.raises(UnicodeEncodeError) as caught:
+        assemble("chat", selected=(passage,), max_items=1, max_bytes=100)
+    assert caught.value.object == original.text
 
 
 def test_large_unselected_text_and_unselected_invalid_unicode_are_not_copied_or_charged():
@@ -318,7 +465,10 @@ def test_large_unselected_text_and_unselected_invalid_unicode_are_not_copied_or_
 
 
 @pytest.mark.parametrize("failing_input", ["records", "selections"])
-def test_iterator_failure_propagates_without_partial_results_or_input_changes(failing_input):
+@pytest.mark.parametrize("encoding_failure", [False, True])
+def test_iterator_failure_propagates_without_partial_results_or_input_changes(
+    failing_input, encoding_failure,
+):
     class InputFailure(RuntimeError):
         pass
 
@@ -328,6 +478,8 @@ def test_iterator_failure_propagates_without_partial_results_or_input_changes(fa
     selections = [criterion]
     before = (asdict(original), asdict(criterion))
     failure = InputFailure("input failed after first item")
+    if encoding_failure:
+        failure = UnicodeEncodeError("utf-8", "PRIVATE_ITERATOR_TEXT\ud800", 21, 22, "caller sentinel")
     yielded = []
 
     def failing_entries(entry):
@@ -340,7 +492,7 @@ def test_iterator_failure_propagates_without_partial_results_or_input_changes(fa
     if failing_input == "records":
         inputs["selections"] = Unreadable()
     result = None
-    with pytest.raises(InputFailure) as caught:
+    with pytest.raises(type(failure)) as caught:
         result = select_records(**inputs, max_records=1, max_selections=1)
     assert caught.value is failure
     assert yielded == [original if failing_input == "records" else criterion]
