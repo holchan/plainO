@@ -98,6 +98,21 @@ search, subprocess, file mutation or network API. Reject absolute/drive/UNC path
 device names, alternate streams, trailing spaces/dots and Windows punctuation.
 This portable subset deliberately rejects some valid POSIX names.
 
+Caller-supplied relative paths must contain only Unicode scalar values. Both
+direct `ScopedFiles` methods reject any surrogate code point (`U+D800` through
+`U+DFFF`), including adjacent high/low code units, before opening the root,
+statting a descendant or reading contents. They return
+`{"error":{"code":"invalid_path","message":"Use a root-relative path with forward slashes."}}`
+without echoing the supplied path. Code units are never combined, replaced or
+normalized. Path validation precedes read selection validation; the registry's
+argument admission is an additional independent boundary.
+
+Valid supplementary characters and combining sequences in directory and leaf
+names keep their exact spelling in source metadata. No Unicode normalization
+occurs. A literal ASCII name such as `notes-uD800.txt` remains ordinary text.
+Revisions still hash all original file bytes, and selections retain Python
+character offsets.
+
 The caller's root is resolved once at configuration, making any root alias an
 explicit caller choice. Its filesystem identity is checked on each operation;
 replacing the root requires a new `ScopedFiles`. Descendant symlinks (even those

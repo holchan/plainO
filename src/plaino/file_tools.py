@@ -26,7 +26,8 @@ def _integer(value: int, name: str, minimum: int = 0) -> None:
 def _parts(path: str) -> tuple[str, ...]:
     # One portable spelling avoids drive paths, ADS, devices and namespace aliases.
     if (type(path) is not str or not path or len(path) > 4096
-            or any(ord(char) < 32 or char in '\\:<>"|?*' for char in path)):
+            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF
+                   or char in '\\:<>"|?*' for char in path)):
         raise _FileError("invalid_path", "Use a root-relative path with forward slashes.")
     parts = tuple(path.split("/"))
     for part in parts:
