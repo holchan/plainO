@@ -69,14 +69,15 @@ def _count_tokens(tokenizer: Callable[[str], int], passages: Iterable[Passage]) 
     return count
 
 
-def _optional_text_bytes(text: str) -> int:
+def _text_bytes(text: str) -> int:
     """Count strict UTF-8 bytes with fixed-size encoding scratch storage."""
     count = 0
-    # Each Python character needs at most four UTF-8 bytes, so only one
-    # encoding of at most 32 KiB is live. Do not stop at byte overflow: an
-    # invalid Unicode tail must still fail, even for an omitted passage.
-    for start in range(0, len(text), 8192):
-        count += len(text[start:start + 8192].encode("utf-8", errors="strict"))
+    # A slice and its encoding each need at most 16 KiB of payload, keeping
+    # live counting scratch below 64 KiB including overhead. Do not stop at
+    # byte overflow: an invalid Unicode tail must still fail, even for an
+    # omitted passage.
+    for start in range(0, len(text), 4096):
+        count += len(text[start:start + 4096].encode("utf-8", errors="strict"))
     return count
 
 
@@ -129,7 +130,7 @@ def plan_context(
     instruction_passages = tuple(item.passage for item in required if item.kind == "instruction")
     message_passages = tuple(item.passage for item in required if item.kind == "message")
     required_passages = tuple(item.passage for item in required)
-    used_bytes = sum(len(passage.text.encode("utf-8")) for passage in required_passages)
+    used_bytes = sum(_text_bytes(passage.text) for passage in required_passages)
     if tokenizer is None:
         required_tokens = None
     else:
@@ -161,7 +162,7 @@ def plan_context(
             value = getattr(candidate.passage.source, name)
             if any("\ud800" <= char <= "\udfff" for char in value):
                 raise ValueError(f"source {name} must contain only Unicode scalar values") from None
-        passage_bytes = _optional_text_bytes(candidate.passage.text)
+        passage_bytes = _text_bytes(candidate.passage.text)
         if used_bytes + passage_bytes > max_bytes:
             omitted[index] = OmittedEvidence(candidate, "byte_limit")
             continue

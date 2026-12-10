@@ -161,15 +161,20 @@ in the plan, encoded as strict UTF-8. It is a payload-byte measurement, never an
 inferred token count. Encoding errors propagate as `UnicodeEncodeError`; text is
 never normalized or encoded with replacement. Offsets remain half-open Python
 character indices, including combining characters and supplementary code points.
-Optional byte accounting encodes fixed-size chunks, keeping live encoded scratch
-below 64 KiB independently of passage length. Every optional candidate that
+Required and optional byte accounting use fixed-size slices and strict encodings,
+keeping live encoding/counting scratch below 64 KiB independently of passage
+length. This includes the required-byte recount after `assemble` validates
+instructions and messages. Every optional candidate that
 reaches the byte check is fully validated as strict Unicode, even after its byte
 count exceeds the remaining budget. A lone surrogate near the end still raises
 `UnicodeEncodeError`; adjacent Python high/low surrogate code units are also
 invalid, rather than treated as a supplementary scalar. No partial plan is
 returned after an encoding failure. Candidates already omitted by `item_limit`
-do not have their source labels or body text inspected. Required-input validation
-is unchanged.
+do not have their source labels or body text inspected. Required inputs retain
+`assemble`'s validation order and whole-body `UnicodeEncodeError` contract,
+including the original body and absolute character offsets. Invalid required
+text or required overflow fails before optional iteration; required data is never
+omitted.
 
 For token accounting, supply a deterministic, side-effect-free
 `tokenizer(text) -> nonnegative int` callback. It receives the concatenated exact
@@ -200,9 +205,11 @@ are read-only aliases for `items`, `text_bytes`, and `token_count`.
 The planner has no persistent state or I/O of its own. Candidate storage and
 sorting are bounded by the active scan capacity. Limits do not bound the
 caller's existing passage allocations, metadata, iterator execution time, or
-tokenizer execution time and memory. Strict encoding temporarily allocates the
-encoded passage for required-input validation; optional byte accounting uses
-bounded slices and encodings, and admitted evidence is not re-encoded in full
+tokenizer execution time and memory. The byte-accounting scratch bound excludes
+caller inputs, required/result bookkeeping, iterator execution, and combined
+strings or callback allocations created for tokenization. Required validation,
+required recounting and optional byte accounting use bounded slices and
+encodings; neither required nor admitted optional passages are encoded in full
 when constructing the final plan. Omission retains the caller's original passage,
 so its input storage is not released by the planner. Token admission can
 construct and tokenize the growing context once per candidate; without a token
@@ -223,7 +230,8 @@ Use the configured Python environment with pytest installed. A successful check
 exits zero. The tests cover independent expected passages, stable priorities and
 caller ordering, independent candidate/output limits, bounded input scans,
 duplicates, exact-fit and one-byte-overflow Unicode fixtures, invalid tails,
-isolated-process `tracemalloc` measurement of optional omission allocation,
+isolated-process `tracemalloc` measurements of optional omission and required
+instruction/message recount allocation (including mixed required groups),
 provenance offsets, combined required instruction/message failures, message
 generator consumption, and exact token ordering across all groups
 with injected deterministic callbacks. A larger-pool plan also passes through
