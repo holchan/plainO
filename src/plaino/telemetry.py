@@ -22,7 +22,7 @@ _EVENT_TYPES = frozenset({
 })
 
 
-def _usage(response: object) -> dict[str, int | None]:
+def _usage(response: object, *, include_usage_details: bool) -> dict[str, int | None]:
     """Read only reported counters; neither estimate nor coerce missing usage."""
     if response is None:
         response = {}
@@ -43,6 +43,14 @@ def _usage(response: object) -> dict[str, int | None]:
         "output_tokens": usage.get("output_tokens"),
         "cached_tokens": details.get("cached_tokens"),
     }
+    if include_usage_details:
+        output_details = usage.get("output_tokens_details")
+        if output_details is None:
+            output_details = {}
+        if not isinstance(output_details, Mapping):
+            raise ValueError("output_tokens_details must be a mapping or None")
+        result["total_tokens"] = usage.get("total_tokens")
+        result["reasoning_tokens"] = output_details.get("reasoning_tokens")
     for value in result.values():
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError("token counts must be nonnegative integers or None")
@@ -58,9 +66,13 @@ class TurnTelemetry:
     callers serialize access and route only this turn's events here.
     """
 
-    def __init__(self, *, clock: Callable[[], float]) -> None:
+    def __init__(self, *, clock: Callable[[], float],
+                 include_usage_details: bool = False) -> None:
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if type(include_usage_details) is not bool:
+            raise TypeError("include_usage_details must be a bool")
+        self._include_usage_details = include_usage_details
         self._clock = clock
         self._last_time: float | None = None
         self._started = self._sample_time()
@@ -69,7 +81,9 @@ class TurnTelemetry:
         self._first_text: float | None = None
         self._total: float | None = None
         self._status = "in_progress"
-        self._usage: dict[str, int | None] = _usage(None)
+        self._usage: dict[str, int | None] = _usage(
+            None, include_usage_details=self._include_usage_details,
+        )
         self._event_count = 0
         self._event_counts: dict[str, int] = {}
 
@@ -111,7 +125,9 @@ class TurnTelemetry:
         usage = self._usage
         active = self._status == "in_progress"
         if active and status is not None:
-            usage = _usage(event.get("response"))
+            usage = _usage(
+                event.get("response"), include_usage_details=self._include_usage_details,
+            )
         now = self._sample_time()
         elapsed = now - self._started
         bucket = event_type if event_type in _EVENT_TYPES else "other"

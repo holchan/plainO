@@ -28,8 +28,10 @@ json.dumps(metrics, allow_nan=False)
 
 ## API and measurements
 
-- `TurnTelemetry(*, clock)` samples the required clock at construction. There is
-  no global collector, default clock, reset, or shared turn state.
+- `TurnTelemetry(*, clock, include_usage_details=False)` samples the required
+  clock at construction. `include_usage_details` accepts only `bool` values;
+  other values raise `TypeError` before clock sampling. There is no global
+  collector, default clock, reset, or shared turn state.
 - `record(event)` samples receipt time and increments `event_count` and
   `event_counts`. Counts represent deliveries, including duplicates and events
   arriving after termination; they do not deduplicate by sequence number or ID.
@@ -49,13 +51,42 @@ timestamps. They remain `None` (JSON `null`) until observed. Zero is a valid
 duration. `total_latency_seconds` remains `None` while `status` is `in_progress`
 and freezes at the first terminal observation or explicit `finish`.
 
-The `usage` dictionary contains `input_tokens`, `output_tokens` and
+By default, the `usage` dictionary contains only `input_tokens`, `output_tokens` and
 `cached_tokens`; the last comes from `response.usage.input_tokens_details.cached_tokens`.
 Only the first terminal event's `response.usage` is read. Missing or null usage,
 details, and individual counters remain independently unknown (`None`), including
 after local finalization. Reported zero stays zero. Counters are nonnegative
 integers, never estimates or sums of repeated cumulative events. Cached tokens
 are an input subset reported by the provider, not additional input tokens.
+
+Set `include_usage_details=True` to add `total_tokens` and `reasoning_tokens`
+to every snapshot's `usage` dictionary:
+
+```python
+from plaino.telemetry import TurnTelemetry
+
+turn = TurnTelemetry(clock=iter([0.0, 1.0]).__next__, include_usage_details=True)
+turn.record({"type": "response.completed", "response": {"usage": {
+    "input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+    "output_tokens_details": {"reasoning_tokens": 2},
+}}})
+metrics = turn.snapshot()
+assert metrics["usage"] == {
+    "input_tokens": 5, "output_tokens": 3, "cached_tokens": None,
+    "total_tokens": 8, "reasoning_tokens": 2,
+}
+```
+
+These values come only from the first accepted terminal response's
+`usage.total_tokens` and `usage.output_tokens_details.reasoning_tokens`.
+Missing or null counters, usage or output details leave the corresponding
+values `None`; reported zero remains zero. They remain unknown before a
+provider terminal or after local finalization. Totals are never derived from
+input/output counts, and reasoning tokens are never subtracted from output
+tokens. These are provider reports, not estimates or live billing evidence.
+No additional provider fields are retained. With the default option, these
+two counters and `output_tokens_details` are neither read nor validated, and
+the existing snapshot schema is preserved.
 
 ## Finalization and invalid inputs
 
@@ -81,6 +112,13 @@ unchanged. Non-mapping events and non-callable clocks raise `TypeError`.
 Clock exceptions propagate. Error messages do not interpolate event values.
 After finalization, terminal usage is ignored, including malformed late usage.
 
+In the opt-in mode, `total_tokens` and `reasoning_tokens` must also be
+nonnegative integers excluding booleans, or `None`. `output_tokens_details`
+must be a mapping or `None`. Invalid counters or containers raise `ValueError`
+before sampling the clock or changing counters, status, latency or usage.
+The caller can then deliver a valid terminal event or explicitly finish the
+turn locally.
+
 ## Content and ownership boundaries
 
 The collector never stores event dictionaries, text, tool arguments/results,
@@ -90,6 +128,9 @@ text, annotation, refusal, function argument and reasoning summary event names.
 All other event names share the `other` bucket: unknown names cannot leak content
 through metric keys or create unbounded distinct counters. Unknown events still
 contribute to first-event timing and total delivery count.
+Opting into usage details preserves this content-free contract: snapshots
+contain only the allowlisted counters, and diagnostics never echo payload
+values or arbitrary usage field names.
 
 The caller owns event-to-turn routing, serialized access, transport exception
 handling and snapshot persistence. A collector represents one turn/request;
@@ -102,5 +143,6 @@ transport integration and remote cancellation require separate evidence.
 From the repository root with the source directory on `PYTHONPATH`, run:
 
 ```text
-python -m pytest tests/test_telemetry.py -q
+python -m pytest tests/test_telemetry.py -q -o pythonpath=src
+python -m pytest tests/test_streaming_turn.py -q -o pythonpath=src
 ```

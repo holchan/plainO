@@ -279,3 +279,207 @@ def test_documented_example_runs_with_exact_metrics():
     assert namespace["metrics"]["usage"] == {
         "input_tokens": 120, "output_tokens": 17, "cached_tokens": 80,
     }
+
+
+def detailed_collector(*times):
+    return TurnTelemetry(clock=iter(times).__next__, include_usage_details=True)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "private", [], {}])
+def test_usage_details_option_requires_bool_before_sampling_clock(value):
+    samples = []
+    with pytest.raises(TypeError, match="include_usage_details must be a bool"):
+        TurnTelemetry(clock=lambda: samples.append(0), include_usage_details=value)
+    assert samples == []
+
+
+@pytest.mark.parametrize("options", [{}, {"include_usage_details": False}])
+@pytest.mark.parametrize("extra_usage", [
+    {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 2}},
+    {"total_tokens": True, "output_tokens_details": []},
+    {"total_tokens": "private", "output_tokens_details": {"reasoning_tokens": -1}},
+])
+def test_default_mode_does_not_read_or_validate_detailed_usage(options, extra_usage):
+    turn = TurnTelemetry(clock=iter([0, 1]).__next__, **options)
+    turn.record({"type": "response.completed", "response": {"usage": {
+        "input_tokens": 5, "output_tokens": 3, **extra_usage,
+    }}})
+    assert turn.snapshot() == {
+        "status": "completed", "time_to_first_event_seconds": 1,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 1,
+        "usage": {"input_tokens": 5, "output_tokens": 3, "cached_tokens": None},
+        "event_count": 1, "event_counts": {"response.completed": 1},
+    }
+
+
+@pytest.mark.parametrize("event_type, status", [
+    ("response.completed", "completed"), ("response.failed", "failed"),
+    ("response.incomplete", "incomplete"), ("response.cancelled", "cancelled"),
+    ("error", "failed"),
+])
+def test_detailed_usage_copies_first_terminal_reports_without_content(event_type, status):
+    marker = "FAKE-PRIVATE-CONTENT"
+    turn = detailed_collector(10, 11, 12)
+    turn.record({"type": "response.created", "response": {"usage": {
+        "total_tokens": marker, "output_tokens_details": marker,
+    }}})
+    turn.record({"type": event_type, "error": {"message": marker}, "response": {
+        "id": marker, "output": marker, "usage": {
+            "input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+            "output_tokens_details": {"reasoning_tokens": 2, marker: marker},
+            marker: marker,
+        },
+    }})
+    result = turn.snapshot()
+    assert result == {
+        "status": status, "time_to_first_event_seconds": 1,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 2,
+        "usage": {"input_tokens": 5, "output_tokens": 3, "cached_tokens": None,
+                  "total_tokens": 8, "reasoning_tokens": 2},
+        "event_count": 2, "event_counts": {"response.created": 1, event_type: 1},
+    }
+    assert marker not in json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("response, total, reasoning", [
+    (None, None, None),
+    ({}, None, None),
+    ({"usage": None}, None, None),
+    ({"usage": {"input_tokens": 5, "output_tokens": 3}}, None, None),
+    ({"usage": {"total_tokens": None, "output_tokens_details": None}}, None, None),
+    ({"usage": {"output_tokens_details": {"reasoning_tokens": None}}}, None, None),
+    ({"usage": {"output_tokens_details": {}}}, None, None),
+    ({"usage": {"total_tokens": 8}}, 8, None),
+    ({"usage": {"output_tokens_details": {"reasoning_tokens": 2}}}, None, 2),
+    ({"usage": {"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}}}, 0, 0),
+    ({"usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 99,
+                "output_tokens_details": {"reasoning_tokens": 7}}}, 99, 7),
+])
+def test_detailed_usage_preserves_unknown_zero_and_independent_reports(response, total, reasoning):
+    turn = detailed_collector(0, 1)
+    turn.record({"type": "response.completed", "response": response})
+    usage = turn.snapshot()["usage"]
+    assert usage["total_tokens"] == total
+    assert usage["reasoning_tokens"] == reasoning
+
+
+@pytest.mark.parametrize("counter", ["total_tokens", "reasoning_tokens"])
+@pytest.mark.parametrize("invalid", [-1, True, False, 1.5, float("nan"), float("inf"),
+                                      "FAKE-PRIVATE-CONTENT", [], {}])
+@pytest.mark.parametrize("recovery", ["terminal", "local"])
+def test_invalid_detailed_counters_are_atomic_and_recoverable(counter, invalid, recovery):
+    usage = {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+             "output_tokens_details": {"reasoning_tokens": 2}}
+    if counter == "total_tokens":
+        usage[counter] = invalid
+    else:
+        usage["output_tokens_details"][counter] = invalid
+    turn = detailed_collector(0, 1, 3)
+    turn.record({"type": "response.output_text.delta", "delta": "partial"})
+    before = turn.snapshot()
+    with pytest.raises(ValueError, match="token counts") as error:
+        turn.record({"type": "response.completed", "response": {"usage": usage}})
+    assert "FAKE-PRIVATE-CONTENT" not in str(error.value)
+    assert turn.snapshot() == before
+    if recovery == "terminal":
+        turn.record({"type": "response.incomplete", "response": {"usage": {
+            "total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 2},
+        }}})
+        assert turn.snapshot()["status"] == "incomplete"
+        assert turn.snapshot()["usage"] == {
+            "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+            "total_tokens": 8, "reasoning_tokens": 2,
+        }
+    else:
+        turn.finish("failed")
+        assert turn.snapshot()["status"] == "failed"
+        assert turn.snapshot()["usage"] == {
+            "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+            "total_tokens": None, "reasoning_tokens": None,
+        }
+    assert turn.snapshot()["total_latency_seconds"] == 3
+    assert turn.snapshot()["time_to_first_text_seconds"] == 1
+    assert turn.snapshot()["event_count"] == (2 if recovery == "terminal" else 1)
+
+
+@pytest.mark.parametrize("details", [[], "FAKE-PRIVATE-CONTENT", 1, True])
+def test_invalid_output_details_container_does_not_sample_time_or_change_state(details):
+    turn = detailed_collector(0, 2)
+    before = turn.snapshot()
+    with pytest.raises(ValueError, match="output_tokens_details must be a mapping or None") as error:
+        turn.record({"type": "response.failed", "response": {"usage": {
+            "total_tokens": 8, "output_tokens_details": details,
+        }}})
+    assert "FAKE-PRIVATE-CONTENT" not in str(error.value)
+    assert turn.snapshot() == before
+    turn.finish("failed")
+    assert turn.snapshot()["total_latency_seconds"] == 2
+    assert turn.snapshot()["event_count"] == 0
+
+
+def test_detailed_usage_is_detached_and_first_terminal_wins_over_late_malformed_usage():
+    turn = detailed_collector(0, 1, 2, 3, 4)
+    event = {"type": "response.completed", "response": {"usage": {
+        "input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+        "output_tokens_details": {"reasoning_tokens": 2},
+    }}}
+    turn.record(event)
+    original = turn.snapshot()
+    event["response"]["usage"]["total_tokens"] = 99
+    event["response"]["usage"]["output_tokens_details"]["reasoning_tokens"] = 99
+    edited = turn.snapshot()
+    edited["usage"]["total_tokens"] = 100
+    edited["usage"]["reasoning_tokens"] = 100
+    assert turn.snapshot() == original
+    turn.record(event)
+    turn.record({"type": "response.failed", "response": {"usage": {
+        "total_tokens": True, "output_tokens_details": [],
+    }}})
+    turn.record({"type": "response.incomplete", "response": {"usage": {
+        "output_tokens_details": {"reasoning_tokens": "FAKE-PRIVATE-CONTENT"},
+    }}})
+    turn.finish("failed")
+    assert turn.snapshot() == {
+        "status": "completed", "time_to_first_event_seconds": 1,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 1,
+        "usage": {"input_tokens": 5, "output_tokens": 3, "cached_tokens": None,
+                  "total_tokens": 8, "reasoning_tokens": 2},
+        "event_count": 4,
+        "event_counts": {"response.completed": 2, "response.failed": 1,
+                         "response.incomplete": 1},
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled", "incomplete"])
+def test_detailed_usage_stays_unknown_after_local_finish_and_late_provider_reports(status):
+    turn = detailed_collector(0, 1, 2, 3)
+    assert turn.snapshot()["usage"] == {
+        "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+        "total_tokens": None, "reasoning_tokens": None,
+    }
+    turn.finish(status)
+    turn.finish("failed")
+    turn.record({"type": "response.completed", "response": {"usage": {
+        "total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 2},
+    }}})
+    turn.record({"type": "response.failed", "response": {"usage": {
+        "total_tokens": True, "output_tokens_details": [],
+    }}})
+    assert turn.snapshot() == {
+        "status": status, "time_to_first_event_seconds": None,
+        "time_to_first_text_seconds": None, "total_latency_seconds": 1,
+        "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None,
+                  "total_tokens": None, "reasoning_tokens": None},
+        "event_count": 2, "event_counts": {"response.completed": 1, "response.failed": 1},
+    }
+
+
+def test_documented_usage_details_example_reports_exact_counters():
+    guide = Path(__file__).resolve().parents[1] / "docs" / "telemetry.md"
+    example = guide.read_text(encoding="utf-8").split("```python\n")[2].split("```", 1)[0]
+    namespace = {}
+    exec(compile(example, str(guide), "exec"), namespace)
+    assert namespace["metrics"]["usage"] == {
+        "input_tokens": 5, "output_tokens": 3, "cached_tokens": None,
+        "total_tokens": 8, "reasoning_tokens": 2,
+    }
