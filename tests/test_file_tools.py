@@ -1,10 +1,13 @@
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -54,6 +57,79 @@ def test_registration_and_proposal_do_not_read_scan_or_mutate(tmp_path, registry
     assert events == []
     assert (tmp_path / "notes.txt").read_bytes() == b"unchanged"
     assert (tmp_path / "notes.txt").stat().st_mtime_ns == before.st_mtime_ns
+
+
+@pytest.mark.parametrize("name", ["inspect_file", "read_file"])
+def test_name_collision_preserves_original_handler_and_publishes_no_file_tools(tmp_path, registry, name):
+    tools, events = registry
+    tools.register(name, "Preexisting handler", {"type": "object"}, lambda: "original")
+    before = tools.specifications()
+    with pytest.raises(ValueError, match="already registered"):
+        register_file_tools(tools, allowed_root=tmp_path)
+    assert tools.specifications() == before
+    assert events == []
+    assert dispatch(tools, name, "original") == "original"
+    absent = "read_file" if name == "inspect_file" else "inspect_file"
+    assert dispatch(tools, absent, "absent")["error"]["code"] == "unknown_tool"
+
+
+def test_invalid_configuration_leaves_existing_definitions_intact(tmp_path, registry):
+    tools, events = registry
+    tools.register("existing", "Existing", {"type": "object"}, lambda: "original")
+    before = tools.specifications()
+    with pytest.raises(ValueError):
+        register_file_tools(tools, allowed_root=tmp_path, max_read_bytes=0)
+    assert tools.specifications() == before
+    assert events == []
+
+
+def test_concurrent_file_registration_publishes_one_complete_scope(tmp_path, registry, monkeypatch):
+    tools, events = registry
+    roots = [tmp_path / "first", tmp_path / "second"]
+    contents = [b"first scope", b"second scope"]
+    for root, raw in zip(roots, contents):
+        root.mkdir()
+        (root / "notes.txt").write_bytes(raw)
+    preparing = [Event(), Event()]
+    release = Event()
+    real_signature = inspect.signature
+
+    def pause_second_definition(handler, *args, **kwargs):
+        # Keep real validation; pause both installers before validating read_file.
+        if getattr(handler, "__func__", None) is ScopedFiles.read_file:
+            index = roots.index(handler.__self__._root)
+            preparing[index].set()
+            assert release.wait(5), "test did not release file-tool preparation"
+        return real_signature(handler, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", pause_second_definition)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        registrations = [executor.submit(register_file_tools, tools, allowed_root=root) for root in roots]
+        try:
+            assert all(event.wait(5) for event in preparing), "both installers must reach read_file"
+            assert tools.specifications() == []
+            assert events == []
+        finally:
+            release.set()
+        winners, failures = [], []
+        for index, registration in enumerate(registrations):
+            try:
+                files = registration.result(timeout=5)
+            except ValueError as error:
+                failures.append(error)
+            else:
+                assert isinstance(files, ScopedFiles)
+                winners.append(index)
+    assert len(winners) == len(failures) == 1
+    assert "already registered" in str(failures[0])
+    assert [spec["name"] for spec in tools.specifications()] == ["inspect_file", "read_file"]
+    assert events == []
+    expected = contents[winners[0]]
+    source = dispatch(tools, "inspect_file", "inspect", path="notes.txt")["source"]
+    assert source["revision"] == revision(expected)
+    evidence = dispatch(tools, "read_file", "read", path="notes.txt", revision=source["revision"],
+                        start=0, end=len(expected), max_bytes=len(expected))
+    assert evidence["text"] == expected.decode("utf-8")
 
 
 def test_real_dispatch_unicode_selection_revision_and_retained_observations(tmp_path, registry):

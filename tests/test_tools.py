@@ -102,6 +102,88 @@ def test_duplicate_registration_cannot_replace_the_original_handler():
     assert json.loads(registry.dispatch(call())["output"]) == "original"
 
 
+def test_batch_registration_preserves_order_and_detaches_schemas_without_execution():
+    effects = []
+    registry = ToolRegistry()
+    registry.register("existing", "Existing", parameters(), lambda amount: amount)
+    schema = parameters()
+    assert registry.register_many([
+        ("first", "First", schema, lambda amount: effects.append(amount)),
+        ("second", "Second", parameters(), lambda amount: amount * 2),
+    ]) is None
+    schema["properties"]["amount"]["type"] = "string"
+    specs = registry.specifications()
+    assert [spec["name"] for spec in specs] == ["existing", "first", "second"]
+    specs[1]["parameters"]["required"].clear()
+    assert effects == []
+    assert error_code(registry.dispatch(call("missing", "first", "{}"))) == "invalid_arguments"
+    assert json.loads(registry.dispatch(call("execute", "first"))["output"]) is None
+    assert effects == [2]
+    assert json.loads(registry.dispatch(call("second", "second"))["output"]) == 4
+
+
+@pytest.mark.parametrize("invalid", [
+    ("bad name", "Invalid", parameters(), lambda amount: amount),
+    ("second", " ", parameters(), lambda amount: amount),
+    ("second", "Invalid schema", {"type": "object", "$ref": "unsupported"}, lambda: None),
+    ("second", "Invalid handler", parameters(), None),
+    ("second", "Uninspectable handler", parameters(), int),
+    ("first", "Duplicate in batch", parameters(), lambda amount: amount),
+    ("existing", "Existing name", parameters(), lambda amount: "replacement"),
+])
+def test_failed_batch_preserves_all_existing_definitions_and_handlers(invalid):
+    registry = ToolRegistry()
+    registry.register("existing", "Existing", parameters(), lambda amount: "original")
+    before = registry.specifications()
+    with pytest.raises((ValueError, TypeError)):
+        registry.register_many([
+            ("first", "First", parameters(), lambda amount: amount), invalid,
+        ])
+    assert registry.specifications() == before
+    assert json.loads(registry.dispatch(call(name="existing"))["output"]) == "original"
+    assert error_code(registry.dispatch(call("absent", "first"))) == "unknown_tool"
+
+
+def test_batch_iteration_failure_does_not_publish_earlier_definitions():
+    registry = ToolRegistry()
+
+    def definitions():
+        yield "first", "First", parameters(), lambda amount: amount
+        raise RuntimeError("definition source failed")
+
+    with pytest.raises(RuntimeError, match="definition source failed"):
+        registry.register_many(definitions())
+    assert registry.specifications() == []
+    registry.register_many([])
+    assert registry.specifications() == []
+
+
+def test_competing_single_registration_wins_without_partial_batch_publication():
+    registry = ToolRegistry()
+    preparing, release = Event(), Event()
+
+    def definitions():
+        yield "first", "First", parameters(), lambda amount: amount
+        preparing.set()
+        assert release.wait(5), "test did not release batch preparation"
+        yield "second", "Second", parameters(), lambda amount: "batch"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        batch = executor.submit(registry.register_many, definitions())
+        try:
+            assert preparing.wait(5), "batch preparation did not start"
+            assert registry.specifications() == []
+            registry.register("second", "Competing", parameters(), lambda amount: "single")
+            before = registry.specifications()
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="already registered"):
+            batch.result(timeout=5)
+    assert registry.specifications() == before
+    assert json.loads(registry.dispatch(call(name="second"))["output"]) == "single"
+    assert error_code(registry.dispatch(call("absent", "first"))) == "unknown_tool"
+
+
 @pytest.mark.parametrize("arguments", [
     None, {}, "", "{", "null", "[]", "2", '"text"',
     '{"amount":true}', '{"amount":2.0}', '{"amount":"2"}', '{}',
@@ -395,5 +477,6 @@ def test_documented_example_runs():
     from pathlib import Path
 
     guide = Path(__file__).resolve().parents[1] / "docs" / "tools.md"
-    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
-    exec(compile(example, str(guide), "exec"), {})
+    for block in guide.read_text(encoding="utf-8").split("```python\n")[1:]:
+        example = block.split("```", 1)[0]
+        exec(compile(example, str(guide), "exec"), {})
