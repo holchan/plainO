@@ -1,8 +1,11 @@
 from dataclasses import FrozenInstanceError, asdict
+import json
+import traceback
 
 import pytest
 
 from plaino import Passage, Record, Source, assemble, select
+from plaino.context_request import prepare_context_request
 
 
 def record(text, *, scope="chat", key="input", revision="1", role="user"):
@@ -188,3 +191,188 @@ def test_small_selection_from_large_record_does_not_embed_original_text():
     )
     assert asdict(context[0])["passage"]["text"] == "chosen"
     assert set(asdict(context[0])["passage"]) == {"source", "start", "end", "text"}
+
+
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud83d\ude42"])
+def test_invalid_assembly_scope_fails_even_when_empty_before_opening_groups(invalid, capsys):
+    private_marker = "FAKE_PRIVATE_CONTEXT_LABEL"
+    scope = private_marker + invalid
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid scope opened a group iterator")
+
+    for groups in ({}, dict.fromkeys(("instructions", "selected", "messages"), Unopened())):
+        published = []
+        with pytest.raises(ValueError) as caught:
+            published.append(assemble(scope, **groups, max_items=0, max_bytes=0))
+        assert type(caught.value) is ValueError
+        assert str(caught.value) == "scope must contain only Unicode scalar values"
+        assert private_marker not in "".join(traceback.format_exception(caught.value))
+        assert published == []
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    assert assemble("chat", max_items=0, max_bytes=0) == ()
+
+
+@pytest.mark.parametrize("group", ["instructions", "selected", "messages"])
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud83d\ude42"])
+@pytest.mark.parametrize("text", ["selected text", ""])
+def test_source_scalar_admission_stops_at_invalid_occurrence_without_publication(
+    group, field, invalid, text, capsys,
+):
+    private_marker = "FAKE_PRIVATE_SOURCE_LABEL"
+    metadata = {name: private_marker + name for name in ("scope", "key", "revision", "role")}
+    metadata["scope"] = "archive" if group == "selected" else "chat"
+    metadata[field] = private_marker + invalid
+    original = record("prefix|" + text + "|tail", **metadata)
+    bad = select(original, start=7, end=7 + len(text))
+    assert bad == Passage(original.source, 7, 7 + len(text), text)
+    assert getattr(bad.source, field) == private_marker + invalid
+    valid_original = record("valid", key="prefix")
+    valid = whole(valid_original)
+    originals_before = [asdict(original), asdict(valid_original)]
+    previous = assemble("chat", selected=[valid], max_items=1, max_bytes=5)
+    previous_before = [asdict(item) for item in previous]
+    visited = []
+
+    def failing_group():
+        visited.append("prefix")
+        yield valid
+        visited.append("invalid")
+        yield bad
+        pytest.fail("consumed iterator tail after invalid metadata")
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("opened a later group after invalid metadata")
+
+    groups = {}
+    reached_target = False
+    for name in ("instructions", "selected", "messages"):
+        if name == group:
+            groups[name] = failing_group()
+            reached_target = True
+        else:
+            groups[name] = Unopened() if reached_target else [valid]
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(assemble("chat", **groups, max_items=10, max_bytes=100))
+
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == f"source {field} must contain only Unicode scalar values"
+    formatted = "".join(traceback.format_exception(caught.value))
+    assert private_marker not in formatted
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    assert visited == ["prefix", "invalid"]
+    assert published == []
+    assert [asdict(original), asdict(valid_original)] == originals_before
+    assert [asdict(item) for item in previous] == previous_before
+    subsequent = assemble("chat", messages=[valid], max_items=1, max_bytes=5)
+    assert [(item.kind, item.passage) for item in subsequent] == [("message", valid)]
+
+
+@pytest.mark.parametrize("group,kind", [
+    ("instructions", "instruction"), ("selected", "evidence"), ("messages", "message"),
+])
+def test_valid_unicode_source_fields_remain_exact_in_every_group_with_no_body_budget(group, kind):
+    label = "\U0001f642e\u0301\\ud800"
+    scope = "chat/" + label
+    source_scope = "archive/" + label if group == "selected" else scope
+    original = record("", scope=source_scope, key=label, revision=label, role=label)
+    items = assemble(scope, **{group: [whole(original)]}, max_items=1, max_bytes=0)
+    assert [asdict(item) for item in items] == [{
+        "kind": kind,
+        "passage": {"source": {"scope": source_scope, "key": label, "revision": label, "role": label},
+                    "start": 0, "end": 0, "text": ""},
+    }]
+
+
+@pytest.mark.parametrize("group", ["instructions", "selected", "messages"])
+@pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud83d\ude42"])
+def test_invalid_selected_body_keeps_its_unicode_encoding_error_boundary(group, invalid):
+    original = record(invalid)
+    passage = whole(original)
+    with pytest.raises(UnicodeEncodeError):
+        assemble("chat", **{group: [passage]}, max_items=1, max_bytes=10)
+    assert original.text == passage.text == invalid
+
+
+def test_valid_unicode_metadata_survives_assembly_and_real_request_preparation():
+    # Each source field exercises supplementary text, decomposed text and literal escapes.
+    label = "\U0001f642e\u0301\\ud800"
+    scope = "chat/" + label
+    instruction_source = Source(scope, "rule/" + label, "revision/" + label, "author/" + label)
+    evidence_source = Source("archive/" + label, "note/" + label, "saved/" + label, "system/" + label)
+    message_source = Source(scope, "question/" + label, "draft/" + label, "user")
+    instruction = select(Record(instruction_source, "[Rule]"), start=1, end=5)
+    original = Record(evidence_source, "\ud800|\U0001f642e\u0301|\udfff")
+    evidence = select(original, start=2, end=5)
+    empty = select(original, start=5, end=5)
+    message = select(Record(message_source, "[Ask]"), start=1, end=4)
+    items = assemble(
+        scope, instructions=[instruction], selected=[evidence, evidence, empty], messages=[message],
+        max_items=5, max_bytes=21,
+    )
+    expected_passages = [instruction, evidence, evidence, empty, message]
+    assert [item.kind for item in items] == ["instruction", "evidence", "evidence", "evidence", "message"]
+    assert [item.passage for item in items] == expected_passages
+    assert [(item.passage.start, item.passage.end) for item in items] == [
+        (1, 5), (2, 5), (2, 5), (5, 5), (1, 4),
+    ]
+    # Only 21 body bytes are charged, regardless of metadata and repeated identities.
+    with pytest.raises(ValueError, match="max_bytes"):
+        assemble(
+            scope, instructions=[instruction], selected=[evidence, evidence, empty], messages=[message],
+            max_items=5, max_bytes=20,
+        )
+    prepared = prepare_context_request(scope, items, model="example-model", max_items=5, max_bytes=10_000)
+    envelope_prefix = (
+        '{"kind":"evidence","source":{"scope":"archive/\U0001f642e\u0301\\\\ud800",'
+        '"key":"note/\U0001f642e\u0301\\\\ud800","revision":"saved/\U0001f642e\u0301\\\\ud800",'
+        '"role":"system/\U0001f642e\u0301\\\\ud800"},'
+    )
+    quote_envelope = envelope_prefix + '"start":2,"end":5,"text":"\U0001f642e\u0301"}'
+    empty_envelope = envelope_prefix + '"start":5,"end":5,"text":""}'
+    expected_envelopes = [quote_envelope, quote_envelope, empty_envelope]
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "Rule",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]}
+            for envelope in expected_envelopes
+        ] + [{"role": "user", "content": [{"type": "input_text", "text": "Ask"}]}],
+    }
+    wire_messages = prepared.payload["input"]
+    for index, (text, start, end) in enumerate([
+        ("\U0001f642e\u0301", 2, 5), ("\U0001f642e\u0301", 2, 5), ("", 5, 5),
+    ]):
+        assert wire_messages[index]["role"] == "user"
+        envelope = wire_messages[index]["content"][0]["text"]
+        assert json.loads(envelope) == {
+            "kind": "evidence",
+            "source": {"scope": "archive/" + label, "key": "note/" + label,
+                       "revision": "saved/" + label, "role": "system/" + label},
+            "start": start, "end": end, "text": text,
+        }
+    assert wire_messages[3] == {"role": "user", "content": [{"type": "input_text", "text": "Ask"}]}
+    assert len(wire_messages) == 4
+    assert [asdict(entry) for entry in prepared.provenance] == [
+        {"item_index": 0, "kind": "instruction", "source": asdict(instruction_source),
+         "start": 1, "end": 5, "request_path": ("instructions",), "request_start": 0, "request_end": 4},
+        *[
+            {"item_index": index + 1, "kind": "evidence", "source": asdict(evidence_source),
+             "start": start, "end": end, "request_path": ("input", index, "content", 0, "text"),
+             "request_start": 0, "request_end": len(expected_envelopes[index])}
+            for index, (start, end) in enumerate([(2, 5), (2, 5), (5, 5)])
+        ],
+        {"item_index": 4, "kind": "message", "source": asdict(message_source),
+         "start": 1, "end": 4, "request_path": ("input", 3, "content", 0, "text"),
+         "request_start": 0, "request_end": 3},
+    ]
+    assert original.text == "\ud800|\U0001f642e\u0301|\udfff"
+    assert [item.passage for item in items] == expected_passages
+    # Selecting the invalid body itself retains the existing encoding-error boundary.
+    with pytest.raises(UnicodeEncodeError):
+        assemble(scope, selected=[select(original, start=0, end=1)], max_items=1, max_bytes=1)
