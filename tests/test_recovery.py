@@ -17,6 +17,7 @@ from plaino.recovery import (
     ReadbackEvidence,
     RecoveryAction,
     RecoveryDecision,
+    RecoveryPlan,
     TurnRecord,
     classify_effect,
     plan_recovery,
@@ -651,13 +652,15 @@ def test_effect_constructor_rechecks_mutated_typed_children(kind, field):
 
 
 @pytest.mark.parametrize("boundary", ["effect", "readback", "reconciled_observation"])
-def test_plan_constructor_rechecks_mutated_nested_evidence(boundary):
+@pytest.mark.parametrize("contradictory", [False, True])
+def test_plan_constructor_rechecks_mutated_nested_evidence(boundary, contradictory):
     inputs, _ = recovery_snapshot("readback")
     plan = plan_recovery(**inputs)
     record = getattr(plan, boundary)
     payload = record.proposal if boundary == "effect" else record.evidence
     payload["private-key"] = "private-value\udfff"
-    assert_private_rejection(lambda: replace(plan), plan)
+    changes = {"classification": EffectClassification.PROPOSED_ONLY} if contradictory else {}
+    assert_private_rejection(lambda: replace(plan, **changes), plan)
 
 
 VALID_PAYLOAD = {
@@ -677,6 +680,7 @@ def test_scalar_identity_text_is_preserved_exactly(constructor, kind, field):
 
 @pytest.mark.parametrize("alias_only", [False, True], ids=["canonical", "alias"])
 @pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
+@pytest.mark.parametrize("admission", ["planner", "constructor", "replace"])
 @pytest.mark.parametrize("kind,outcome,classification,decision,actions", [
     ("effect", None, "proposed_only", "dispatch_proposal", ["dispatch"]),
     ("attempt", None, "attempted_outcome_unknown", "await_readback", ["await_readback"]),
@@ -687,7 +691,7 @@ def test_scalar_identity_text_is_preserved_exactly(constructor, kind, field):
     ("publication", "success", "published", "already_published", ["already_published"]),
 ])
 def test_admitted_plans_are_strict_utf8_json_and_detached(
-    alias_only, typed, kind, outcome, classification, decision, actions,
+    alias_only, typed, admission, kind, outcome, classification, decision, actions,
 ):
     inputs, _ = recovery_snapshot(kind)
     effect = inputs["effect"]
@@ -717,7 +721,22 @@ def test_admitted_plans_are_strict_utf8_json_and_detached(
         }
     before = deepcopy(inputs)
 
-    plan = plan_recovery(**inputs)
+    if admission == "planner":
+        plan = plan_recovery(**inputs)
+    else:
+        records = inputs if typed else {
+            name: {"turn": TurnRecord, "effect": EffectRecord, "readback": ReadbackEvidence}[name].from_mapping(record)
+            for name, record in inputs.items()
+        }
+        readback = records.get("readback")
+        reconciled = (EffectObservation(readback.attempt_id, readback.outcome, readback.evidence, readback.readback_id)
+                      if readback is not None else None)
+        plan = RecoveryPlan(
+            **records, classification=EffectClassification(classification), decision=RecoveryDecision(decision),
+            actions=tuple(RecoveryAction(action) for action in actions), reconciled_observation=reconciled,
+        )
+        if admission == "replace":
+            plan = replace(plan)
     encoded = plan.to_mapping()
     assert encoded["classification"] == classification
     assert encoded["decision"] == decision
@@ -1045,3 +1064,246 @@ def test_rejected_readback_preserves_unknown_fence_and_allows_deliberate_reconci
     assert plan_recovery(inputs["turn"], inputs["effect"]).to_mapping()["actions"] == ["await_readback"]
     assert plan_recovery(inputs["turn"], inputs["effect"], readback=valid).to_mapping()["actions"] == actions
     assert inputs["effect"] == original
+
+
+DIRECT_DISPOSITIONS = [
+    ("proposal", "proposed_only", "dispatch_proposal", ["dispatch"]),
+    ("unknown", "attempted_outcome_unknown", "await_readback", ["await_readback"]),
+    ("success", "observed_success", "publish_observed", ["publish_success"]),
+    ("failure", "observed_failure", "publish_observed", ["publish_failure"]),
+    ("published", "published", "already_published", ["already_published"]),
+    ("reconcile_success", "observed_success", "reconcile_readback", ["record_readback", "publish_success"]),
+    ("reconcile_failure", "observed_failure", "reconcile_readback", ["record_readback", "publish_failure"]),
+]
+
+
+def direct_plan_fixture(scenario):
+    _, classification, decision, actions = next(row for row in DIRECT_DISPOSITIONS if row[0] == scenario)
+    original = proposal(attempt=deepcopy(ATTEMPT) if scenario != "proposal" else None)
+    original["proposal"] = deepcopy(VALID_PAYLOAD)
+    readback = None
+    reconciled = None
+    if scenario in ("success", "failure", "published"):
+        original["observations"] = [observation("failure" if scenario == "failure" else "success")]
+    if scenario == "published":
+        original["published"] = {"attempt_id": "attempt-1", "outcome": "success", "observation_id": "obs-1"}
+    if scenario.startswith("reconcile_"):
+        # Preserve a previous failed attempt as well as the latest unknown one.
+        original["observations"] = [observation("failure")]
+        original["attempts"].append({**deepcopy(ATTEMPT), "attempt_id": "attempt-2", "sequence": 2})
+        outcome = "success" if scenario == "reconcile_success" else "failure"
+        readback = {
+            "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-2",
+            "outcome": outcome, "evidence": deepcopy(VALID_PAYLOAD),
+            "readback_id": "check-2", "turn_revision": "turn-r4", "attempt_sequence": 2,
+        }
+        reconciled = {
+            "attempt_id": "attempt-2", "outcome": outcome,
+            "evidence": deepcopy(VALID_PAYLOAD), "observation_id": "check-2",
+        }
+    expected = {
+        "turn": turn(), "effect": original, "classification": classification,
+        "decision": decision, "actions": actions, "readback": readback,
+        "reconciled_observation": reconciled,
+    }
+    values = {
+        "turn": TurnRecord(**turn()), "effect": EffectRecord.from_mapping(original),
+        "classification": EffectClassification(classification), "decision": RecoveryDecision(decision),
+        "actions": tuple(RecoveryAction(action) for action in actions),
+        "readback": ReadbackEvidence(**readback) if readback else None,
+        "reconciled_observation": EffectObservation(**reconciled) if reconciled else None,
+    }
+    return values, expected
+
+
+@pytest.mark.parametrize("scenario,classification,decision,actions", DIRECT_DISPOSITIONS)
+def test_direct_plan_has_complete_independent_mapping(scenario, classification, decision, actions):
+    values, expected = direct_plan_fixture(scenario)
+    before = deepcopy(values)
+    plan = RecoveryPlan(**values)
+    copied = replace(plan)
+    assert plan.to_mapping() == copied.to_mapping() == expected
+    assert json.loads(json.dumps(plan.to_mapping(), ensure_ascii=False, allow_nan=False).encode("utf-8")) == expected
+    for candidate in (plan, copied):
+        exported = candidate.to_mapping()
+        exported["effect"]["proposal"]["nested"]["items"].append("changed")
+        if exported["reconciled_observation"]:
+            exported["readback"]["evidence"]["nested"]["items"].append("changed")
+            exported["reconciled_observation"]["evidence"]["nested"]["items"].append("changed")
+        assert candidate.to_mapping() == expected
+    assert values == before
+    values["effect"].proposal["nested"]["items"].append("caller edit")
+    if values["readback"]:
+        values["readback"].evidence["nested"]["items"].append("caller edit")
+        values["reconciled_observation"].evidence["nested"]["items"].append("caller edit")
+    assert plan.to_mapping() == copied.to_mapping() == expected
+
+
+def assert_disposition_rejected(values, changes, via_replace, message, capsys):
+    before = deepcopy(values)
+    changed_before = deepcopy(changes)
+    with pytest.raises((TypeError, ValueError)) as error:
+        if via_replace:
+            replace(RecoveryPlan(**values), **changes)
+        else:
+            RecoveryPlan(**{**values, **changes})
+    assert str(error.value) == message
+    diagnostic = "".join(traceback.format_exception(error.value))
+    output = capsys.readouterr()
+    for marker in ("private-identity", "private-key", "private-value"):
+        assert marker not in diagnostic + output.out + output.err
+    assert values == before
+    assert changes == changed_before
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("scenario,changes", [
+    # This fixture exported ['dispatch'] successfully before constructor validation.
+    ("unknown", {"classification": EffectClassification.PROPOSED_ONLY,
+                 "decision": RecoveryDecision.DISPATCH_PROPOSAL, "actions": (RecoveryAction.DISPATCH,)}),
+    ("failure", {"actions": (RecoveryAction.PUBLISH_SUCCESS,)}),
+    ("success", {"actions": (RecoveryAction.PUBLISH_FAILURE,)}),
+    ("unknown", {"classification": EffectClassification.PUBLISHED,
+                 "decision": RecoveryDecision.ALREADY_PUBLISHED, "actions": (RecoveryAction.ALREADY_PUBLISHED,)}),
+    ("published", {"decision": RecoveryDecision.PUBLISH_OBSERVED, "actions": (RecoveryAction.PUBLISH_SUCCESS,)}),
+    ("proposal", {"classification": EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN}),
+    ("unknown", {"actions": ()}),
+    ("unknown", {"actions": (RecoveryAction.AWAIT_READBACK, RecoveryAction.DISPATCH)}),
+    ("reconcile_success", {"actions": (RecoveryAction.PUBLISH_SUCCESS, RecoveryAction.RECORD_READBACK)}),
+    ("reconcile_failure", {"actions": (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_SUCCESS)}),
+    ("reconcile_success", {"classification": EffectClassification.OBSERVED_FAILURE}),
+    ("reconcile_success", {"actions": (RecoveryAction.RECORD_READBACK,)}),
+    ("reconcile_success", {"actions": (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_SUCCESS, RecoveryAction.DISPATCH)}),
+])
+def test_plan_rejects_contradictory_disposition(via_replace, scenario, changes, capsys):
+    values, expected = direct_plan_fixture(scenario)
+    assert_disposition_rejected(values, changes, via_replace, "recovery plan disposition contradicts its evidence", capsys)
+    # Rejection cannot repair the inputs or remove the unknown-attempt fence.
+    safe_actions = ["await_readback"] if scenario.startswith("reconcile_") else expected["actions"]
+    assert plan_recovery(values["turn"], values["effect"]).to_mapping()["actions"] == safe_actions
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("field,value,message", [
+    ("classification", "private-identity", "classification must be an EffectClassification"),
+    ("decision", {"private-key": "private-value"}, "decision must be a RecoveryDecision"),
+    ("actions", [RecoveryAction.AWAIT_READBACK], "actions must be a tuple of RecoveryAction values"),
+    ("actions", [], "actions must be a tuple of RecoveryAction values"),
+    ("actions", "private-value", "actions must be a tuple of RecoveryAction values"),
+    ("actions", None, "actions must be a tuple of RecoveryAction values"),
+    ("actions", ("private-identity",), "actions must be a tuple of RecoveryAction values"),
+    ("actions", ({"private-key": "private-value"},), "actions must be a tuple of RecoveryAction values"),
+])
+def test_plan_rejects_unsupported_disposition_values(via_replace, field, value, message, capsys):
+    values, _ = direct_plan_fixture("unknown")
+    assert_disposition_rejected(values, {field: value}, via_replace, message, capsys)
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("child", ["turn", "effect", "attempt"])
+def test_plan_checks_turn_ownership_and_all_attempt_revisions(via_replace, child, capsys):
+    values, _ = direct_plan_fixture("reconcile_success")
+    if child == "turn":
+        changes = {"turn": replace(values["turn"], turn_id="private-identity")}
+    elif child == "effect":
+        changes = {"effect": replace(values["effect"], turn_id="private-identity")}
+    else:
+        attempts = values["effect"].attempts
+        changes = {"effect": replace(values["effect"], attempts=(replace(attempts[0], revision="private-identity"), attempts[1]))}
+    message = "effect attempt revision is stale for this turn" if child == "attempt" else "effect belongs to a different turn"
+    assert_disposition_rejected(values, changes, via_replace, message, capsys)
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("field,value,message", [
+    ("effect_id", "private-identity", "readback belongs to a different effect"),
+    ("turn_id", "private-identity", "readback belongs to a different turn"),
+    ("attempt_id", "attempt-1", "readback is stale; it must identify the latest attempt"),
+    ("turn_revision", "private-identity", "readback revision is stale"),
+    ("attempt_sequence", 1, "readback attempt sequence is stale"),
+])
+def test_direct_reconciliation_checks_readback_ownership(via_replace, field, value, message, capsys):
+    values, _ = direct_plan_fixture("reconcile_success")
+    changes = {"readback": replace(values["readback"], **{field: value})}
+    assert_disposition_rejected(values, changes, via_replace, message, capsys)
+    assert plan_recovery(values["turn"], values["effect"]).to_mapping()["actions"] == ["await_readback"]
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("field,value", [
+    ("attempt_id", "private-identity"), ("outcome", "failure"), ("observation_id", "private-identity"),
+    ("evidence", {"private-key": "private-value"}),
+])
+def test_reconciliation_requires_exact_observation(via_replace, field, value, capsys):
+    values, _ = direct_plan_fixture("reconcile_success")
+    changes = {"reconciled_observation": replace(values["reconciled_observation"], **{field: value})}
+    assert_disposition_rejected(values, changes, via_replace, "reconciled observation must match readback", capsys)
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("scenario,change_kind", [
+    ("unknown", "observation_only"), ("unknown", "readback_only"),
+    ("unknown", "facts_without_decision"),
+    ("reconcile_success", "missing_readback"), ("reconcile_success", "missing_observation"),
+    ("success", "reconciliation"), ("failure", "reconciliation"),
+    ("published", "reconciliation"), ("proposal", "reconciliation"),
+])
+def test_plan_rejects_missing_or_extraneous_reconciliation(via_replace, scenario, change_kind, capsys):
+    values, _ = direct_plan_fixture(scenario)
+    reconciliation, _ = direct_plan_fixture("reconcile_success")
+    if change_kind == "observation_only":
+        changes = {"reconciled_observation": reconciliation["reconciled_observation"]}
+    elif change_kind == "readback_only":
+        changes = {"readback": reconciliation["readback"]}
+    elif change_kind == "missing_readback":
+        changes = {"readback": None}
+    elif change_kind == "missing_observation":
+        changes = {"reconciled_observation": None}
+    elif change_kind == "facts_without_decision":
+        changes = {key: reconciliation[key] for key in ("readback", "reconciled_observation")}
+    else:
+        changes = {key: reconciliation[key] for key in (
+            "readback", "reconciled_observation", "classification", "decision", "actions",
+        )}
+    message = ("readback is stale because the effect is not ambiguous" if change_kind == "reconciliation"
+               else "recovery plan reconciliation facts contradict its decision")
+    assert_disposition_rejected(values, changes, via_replace, message, capsys)
+
+
+@pytest.mark.parametrize("scenario", ["reconcile_success", "reconcile_failure"])
+def test_direct_reconciliation_allows_omitted_optional_readback_constraints(scenario):
+    values, expected = direct_plan_fixture(scenario)
+    values["readback"] = replace(values["readback"], turn_revision=None, attempt_sequence=None, readback_id="")
+    values["reconciled_observation"] = replace(values["reconciled_observation"], observation_id="")
+    for field in ("turn_revision", "attempt_sequence", "readback_id"):
+        expected["readback"].pop(field)
+    expected["reconciled_observation"].pop("observation_id")
+    assert RecoveryPlan(**values).to_mapping() == expected
+    assert replace(RecoveryPlan(**values)).to_mapping() == expected
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("read_value,observation_value", [(True, 1), (False, 0), (1, 1.0)])
+def test_reconciliation_evidence_preserves_json_scalar_types(via_replace, read_value, observation_value, capsys):
+    values, _ = direct_plan_fixture("reconcile_success")
+    evidence = {"private-key": [{"private-value": read_value}]}
+    values["readback"] = replace(values["readback"], evidence=evidence)
+    values["reconciled_observation"] = replace(values["reconciled_observation"], evidence=evidence)
+    changes = {"reconciled_observation": replace(
+        values["reconciled_observation"], evidence={"private-key": [{"private-value": observation_value}]},
+    )}
+    assert_disposition_rejected(values, changes, via_replace, "reconciled observation must match readback", capsys)
+    assert plan_recovery(values["turn"], values["effect"], readback=values["readback"]).to_mapping()["actions"] == [
+        "record_readback", "publish_success",
+    ]
+
+
+@pytest.mark.parametrize("via_replace", [False, True], ids=["constructor", "replace"])
+@pytest.mark.parametrize("field,message", [
+    ("turn", "turn must be a TurnRecord"), ("effect", "effect must be an EffectRecord"),
+    ("readback", "readback must be a ReadbackEvidence or None"),
+    ("reconciled_observation", "reconciled_observation must be an EffectObservation or None"),
+])
+def test_plan_requires_typed_record_children(via_replace, field, message, capsys):
+    values, _ = direct_plan_fixture("reconcile_success")
+    assert_disposition_rejected(values, {field: {"private-key": "private-value"}}, via_replace, message, capsys)

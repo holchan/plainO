@@ -481,12 +481,55 @@ class RecoveryPlan:
     reconciled_observation: EffectObservation | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.turn, TurnRecord):
+            raise TypeError("turn must be a TurnRecord")
+        if not isinstance(self.effect, EffectRecord):
+            raise TypeError("effect must be an EffectRecord")
+        if self.readback is not None and not isinstance(self.readback, ReadbackEvidence):
+            raise TypeError("readback must be a ReadbackEvidence or None")
+        if self.reconciled_observation is not None and not isinstance(self.reconciled_observation, EffectObservation):
+            raise TypeError("reconciled_observation must be an EffectObservation or None")
         object.__setattr__(self, "turn", replace(self.turn))
         object.__setattr__(self, "effect", replace(self.effect))
         if self.readback is not None:
             object.__setattr__(self, "readback", replace(self.readback))
         if self.reconciled_observation is not None:
             object.__setattr__(self, "reconciled_observation", replace(self.reconciled_observation))
+        # Admit mutable child evidence before assigning operational meaning to
+        # the supplied disposition. Contradictions are rejected, never repaired.
+        if not isinstance(self.classification, EffectClassification):
+            raise TypeError("classification must be an EffectClassification")
+        if not isinstance(self.decision, RecoveryDecision):
+            raise TypeError("decision must be a RecoveryDecision")
+        if not isinstance(self.actions, tuple) or not all(isinstance(action, RecoveryAction) for action in self.actions):
+            raise TypeError("actions must be a tuple of RecoveryAction values")
+        original_classification = classify_effect(self.turn, self.effect)
+        if self.decision is RecoveryDecision.RECONCILE_READBACK:
+            if self.readback is None or self.reconciled_observation is None:
+                raise ValueError("recovery plan reconciliation facts contradict its decision")
+            _assert_readback(self.readback, self.turn, self.effect, original_classification)
+            observation = self.reconciled_observation
+            if (
+                observation.attempt_id != self.readback.attempt_id
+                or observation.outcome != self.readback.outcome
+                or observation.observation_id != self.readback.readback_id
+                or not _same_json(observation.evidence, self.readback.evidence)
+            ):
+                raise ValueError("reconciled observation must match readback")
+            classification = (
+                EffectClassification.OBSERVED_SUCCESS if self.readback.outcome == "success"
+                else EffectClassification.OBSERVED_FAILURE
+            )
+            action = RecoveryAction.PUBLISH_SUCCESS if self.readback.outcome == "success" else RecoveryAction.PUBLISH_FAILURE
+            actions = (RecoveryAction.RECORD_READBACK, action)
+            decision = RecoveryDecision.RECONCILE_READBACK
+        else:
+            if self.readback is not None or self.reconciled_observation is not None:
+                raise ValueError("recovery plan reconciliation facts contradict its decision")
+            classification = original_classification
+            decision, actions = _unreconciled_disposition(classification)
+        if self.classification is not classification or self.decision is not decision or self.actions != actions:
+            raise ValueError("recovery plan disposition contradicts its evidence")
 
     @property
     def state(self) -> EffectClassification:
@@ -531,6 +574,48 @@ def _assert_turn(effect: EffectRecord, turn: TurnRecord) -> None:
     for attempt in effect.attempts:
         if attempt.revision != turn.revision:
             raise ValueError("effect attempt revision is stale for this turn")
+
+
+def _assert_readback(
+    readback: ReadbackEvidence, turn: TurnRecord, effect: EffectRecord,
+    classification: EffectClassification,
+) -> None:
+    if classification is not EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN:
+        raise ValueError("readback is stale because the effect is not ambiguous")
+    latest = effect.attempts[-1]
+    if readback.effect_id != effect.effect_id:
+        raise ValueError("readback belongs to a different effect")
+    if readback.turn_id != turn.turn_id:
+        raise ValueError("readback belongs to a different turn")
+    if readback.attempt_id != latest.attempt_id:
+        raise ValueError("readback is stale; it must identify the latest attempt")
+    if readback.turn_revision is not None and readback.turn_revision != turn.revision:
+        raise ValueError("readback revision is stale")
+    if readback.attempt_sequence is not None and readback.attempt_sequence != latest.sequence:
+        raise ValueError("readback attempt sequence is stale")
+
+
+def _same_json(left: JSONValue, right: JSONValue) -> bool:
+    """Compare admitted evidence without conflating JSON booleans and numbers."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _unreconciled_disposition(
+    classification: EffectClassification,
+) -> tuple[RecoveryDecision, tuple[RecoveryAction, ...]]:
+    return {
+        EffectClassification.PROPOSED_ONLY: (RecoveryDecision.DISPATCH_PROPOSAL, (RecoveryAction.DISPATCH,)),
+        EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN: (RecoveryDecision.AWAIT_READBACK, (RecoveryAction.AWAIT_READBACK,)),
+        EffectClassification.OBSERVED_SUCCESS: (RecoveryDecision.PUBLISH_OBSERVED, (RecoveryAction.PUBLISH_SUCCESS,)),
+        EffectClassification.OBSERVED_FAILURE: (RecoveryDecision.PUBLISH_OBSERVED, (RecoveryAction.PUBLISH_FAILURE,)),
+        EffectClassification.PUBLISHED: (RecoveryDecision.ALREADY_PUBLISHED, (RecoveryAction.ALREADY_PUBLISHED,)),
+    }[classification]
 
 
 def classify_effect(
@@ -579,19 +664,8 @@ def plan_recovery(
     original_classification = classify_effect(turn_record, effect_record)
 
     if readback_record is not None:
-        if original_classification is not EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN:
-            raise ValueError("readback is stale because the effect is not ambiguous")
+        _assert_readback(readback_record, turn_record, effect_record, original_classification)
         latest = effect_record.attempts[-1]
-        if readback_record.effect_id != effect_record.effect_id:
-            raise ValueError("readback belongs to a different effect")
-        if readback_record.turn_id != turn_record.turn_id:
-            raise ValueError("readback belongs to a different turn")
-        if readback_record.attempt_id != latest.attempt_id:
-            raise ValueError("readback is stale; it must identify the latest attempt")
-        if readback_record.turn_revision is not None and readback_record.turn_revision != turn_record.revision:
-            raise ValueError("readback revision is stale")
-        if readback_record.attempt_sequence is not None and readback_record.attempt_sequence != latest.sequence:
-            raise ValueError("readback attempt sequence is stale")
         observation = EffectObservation(
             attempt_id=latest.attempt_id,
             outcome=readback_record.outcome,
@@ -614,26 +688,9 @@ def plan_recovery(
             observation,
         )
 
-    if original_classification is EffectClassification.PROPOSED_ONLY:
-        return RecoveryPlan(
-            turn_record, effect_record, original_classification,
-            RecoveryDecision.DISPATCH_PROPOSAL, (RecoveryAction.DISPATCH,)
-        )
-    if original_classification is EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN:
-        return RecoveryPlan(
-            turn_record, effect_record, original_classification,
-            RecoveryDecision.AWAIT_READBACK, (RecoveryAction.AWAIT_READBACK,)
-        )
-    if original_classification is EffectClassification.PUBLISHED:
-        return RecoveryPlan(
-            turn_record, effect_record, original_classification,
-            RecoveryDecision.ALREADY_PUBLISHED, (RecoveryAction.ALREADY_PUBLISHED,)
-        )
-    outcome = "success" if original_classification is EffectClassification.OBSERVED_SUCCESS else "failure"
-    action = RecoveryAction.PUBLISH_SUCCESS if outcome == "success" else RecoveryAction.PUBLISH_FAILURE
+    decision, actions = _unreconciled_disposition(original_classification)
     return RecoveryPlan(
-        turn_record, effect_record, original_classification,
-        RecoveryDecision.PUBLISH_OBSERVED, (action,)
+        turn_record, effect_record, original_classification, decision, actions,
     )
 
 
