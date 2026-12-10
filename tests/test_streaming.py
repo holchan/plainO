@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import threading
+import traceback
 
 import pytest
 
@@ -278,11 +279,188 @@ def test_member_names_can_recur_in_separate_objects_and_json_strings():
     }]
 
 
-def test_client_rejects_duplicate_terminal_evidence_and_releases_http(capsys, caplog):
+def _assert_payload_free_error(error, diagnostic):
+    assert str(error) == diagnostic
+    assert repr(error) == f"ValueError({diagnostic!r})"
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        rendered = str(current) + repr(current) + "".join(traceback.format_exception(current))
+        for marker in ("private-key", "private-value", "private-response"):
+            assert marker not in rendered
+        # Inspect suppressed contexts too, rather than only the displayed cause.
+        pending.extend(child for child in (current.__cause__, current.__context__)
+                       if child is not None)
+
+
+@pytest.mark.parametrize("payload", [
+    br'{"private-key-high":"private-value-high-\ud800"}',
+    br'{"private-key-low":"private-value-low-\udfff"}',
+    br'{"private-key-high-\udbff":"private-value-high-key"}',
+    br'{"private-key-low-\udc00":"private-value-low-key"}',
+    br'{"private-key-array":[null,["private-value-array-\ud800"]]}',
+    br'{"private-key-object":{"nested":[{"private-key-nested":"private-value-nested-\udfff"}]}}',
+    br'{"private-key-object":[{"private-key-nested-\ud800":"private-value-nested-key"}]}',
+    br'{"private-key-adjacent":"private-value-high-high-\ud800\udbff"}',
+    br'{"private-key-adjacent":"private-value-low-low-\udc00\udfff"}',
+    br'{"private-key-adjacent":"private-value-low-high-\udfff\ud800"}',
+    br'{"private-key-adjacent":"private-value-pair-high-\ud83d\ude00\ud800"}',
+    br'{"private-key-adjacent":"private-value-low-pair-\udfff\ud83d\ude00"}',
+    br'{"private-key-separated":"private-value-separated-\ud800x\udc00"}',
+])
+@pytest.mark.parametrize("ending", [b"\n\n", b"\r\n\r\n", b"\r\r"])
+def test_lone_surrogates_fail_without_leaking_or_reading_on_at_every_byte_split(payload, ending):
+    before_failure = (
+        b'data: {"type":"response.output_text.delta","delta":"caf\xc3\xa9"}' + ending
+        + b'data: ' + payload + ending
+    )
+    wire = (before_failure
+            + b'data: {"type":"response.completed","response":{"status":"completed"}}' + ending
+            + b'data: [DONE]' + ending)
+    # A lone CR needs the next byte to distinguish it from a split CRLF.
+    failure_boundary = len(before_failure) + (ending == b"\r\r")
+
+    def check(parts, expected_reads):
+        requested = []
+
+        def chunks():
+            for index, part in enumerate(parts):
+                requested.append(index)
+                yield part
+            pytest.fail("requested more input after the invalid Unicode event")
+
+        events = iter_sse(chunks())
+        assert next(events) == {"type": "response.output_text.delta", "delta": "caf\u00e9"}
+        with pytest.raises(ValueError) as caught:
+            next(events)
+        _assert_payload_free_error(caught.value, "SSE data event contains a lone surrogate")
+        assert requested == expected_reads
+        assert list(events) == []  # Neither the faulty event nor a terminal event escaped.
+
+    for split in range(len(wire) + 1):
+        check((wire[:split], b"", wire[split:]),
+              [0] if split >= failure_boundary else [0, 1, 2])
+    check([bytes([byte]) for byte in wire], list(range(failure_boundary)))
+
+
+@pytest.mark.parametrize("container", ["array", "object"])
+@pytest.mark.parametrize("leaf, invalid", [
+    (b'"ok"', False),
+    (br'{"private-key":"private-value-\ud800"}', True),
+    (br'{"private-key-\udfff":"private-value"}', True),
+])
+def test_deep_decoded_events_preserve_scalars_or_raise_the_surrogate_error(container, leaf, invalid):
+    # Isolate the default recursion limit from pytest's own call stack. These
+    # inputs fit json.loads but expose a second recursive validation walk.
+    probe = r'''
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from plaino.streaming import MAX_FRAME_BYTES, iter_sse
+
+depth = sys.getrecursionlimit() - 5
+opening, closing = (b"[", b"]") if sys.argv[2] == "array" else (b'{"child":', b"}")
+leaf = sys.argv[3].encode("ascii")
+invalid = sys.argv[4] == "True"
+payload = b'{"type":"response.custom.telemetry","opaque":' + opening * depth + leaf + closing * depth + b'}'
+# An independent decoder establishes that this nesting is valid JSON at the
+# unchanged recursion limit; no recursive equality/serialization is needed.
+decoded = json.loads(payload)
+value = decoded["opaque"]
+for _ in range(depth):
+    value = value[0] if sys.argv[2] == "array" else value["child"]
+assert value == (json.loads(leaf) if invalid else "ok")
+frame = b"data: " + payload + b"\n\n"
+assert len(frame) < MAX_FRAME_BYTES
+requested = []
+
+def chunks():
+    requested.append("earlier")
+    yield b'data: {"type":"response.output_text.delta","delta":"Earlier text"}\n\n'
+    requested.append("nested")
+    yield frame
+    requested.append("terminal")
+    yield b'data: {"type":"response.completed"}\n\n'
+
+events = iter_sse(chunks())
+assert next(events) == {"type": "response.output_text.delta", "delta": "Earlier text"}
+assert requested == ["earlier"]
+if invalid:
+    try:
+        next(events)
+    except ValueError as error:
+        assert str(error) == "SSE data event contains a lone surrogate"
+        assert error.__cause__ is None and error.__context__ is None
+    else:
+        raise AssertionError("invalid nested event was yielded")
+    assert requested == ["earlier", "nested"]
+    assert list(events) == []
+else:
+    event = next(events)
+    assert event["type"] == "response.custom.telemetry"
+    value = event["opaque"]
+    for _ in range(depth):
+        value = value[0] if sys.argv[2] == "array" else value["child"]
+    assert value == "ok"
+    assert requested == ["earlier", "nested"]
+    assert list(events) == [{"type": "response.completed"}]
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe,
+         str(Path(__file__).resolve().parents[1] / "src"), container,
+         leaf.decode("ascii"), str(invalid)],
+        capture_output=True, text=True, timeout=15,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_scalar_strings_and_escaped_supplementary_pairs_remain_unchanged():
+    wire = (
+        br'data: {"\ud83c\udf0d":"\ud83d\ude00",'
+        br'"bounds":["\ud800\udc00","\udbff\udfff"],'
+        b'"ordinary":"caf\xc3\xa9 \xe2\x98\x95","combining":"e\xcc\x81",'
+        br'"controls":"\b\f\n\r\t\u0000\u001f","":"",'
+        br'"literal":"\\ud800 and \\udfff",'
+        br'"arguments":"{\"private-key-args\":\"private-value-args-\\ud800\"}"}'
+        + b"\n\n"
+    )
+    expected = {
+        "\U0001f30d": "\U0001f600",
+        "bounds": ["\U00010000", "\U0010ffff"],
+        "ordinary": "caf\u00e9 \u2615", "combining": "e\u0301",
+        "controls": "\b\f\n\r\t\x00\x1f", "": "",
+        "literal": r"\ud800 and \udfff",
+        "arguments": r'{"private-key-args":"private-value-args-\ud800"}',
+    }
+
+    for split in range(len(wire) + 1):
+        events = list(iter_sse((wire[:split], wire[split:])))
+        assert events == [expected], split
+        assert json.loads(json.dumps(events[0], ensure_ascii=False).encode("utf-8")) == expected
+    assert list(iter_sse(bytes([byte]) for byte in wire)) == [expected]
+
+
+@pytest.mark.parametrize("terminal, diagnostic", [
+    (b'{"type":"response.completed","response":{"id":"private-response",'
+     b'"status":"failed","status":"completed","output":[]}}',
+     "SSE data event is not valid JSON"),
+    (br'{"type":"response.completed","response":{"id":"private-response",'
+     br'"status":"completed","output":[],"private-key-value":"private-value-\ud800"}}',
+     "SSE data event contains a lone surrogate"),
+    (br'{"type":"response.completed","response":{"id":"private-response",'
+     br'"status":"completed","output":[],"private-key-\udfff":"private-value-key"}}',
+     "SSE data event contains a lone surrogate"),
+])
+def test_client_rejects_invalid_terminal_evidence_and_releases_http(terminal, diagnostic, capsys, caplog):
     wire = (
         b'data: {"type":"response.output_text.delta","delta":"Partial text"}\n\n'
-        b'data: {"type":"response.completed","response":{"id":"private-response",'
-        b'"status":"failed","status":"completed","output":[]}}\n\n'
+        b'data: ' + terminal + b'\n\n'
     )
     requests, errors = [], []
     peer_closed = threading.Event()
@@ -324,8 +502,7 @@ def test_client_rejects_duplicate_terminal_evidence_and_releases_http(capsys, ca
             assert next(events) == {"type": "response.output_text.delta", "delta": "Partial text"}
             with pytest.raises(ValueError) as caught:
                 next(events)
-            assert str(caught.value) == "SSE data event is not valid JSON"
-            assert repr(caught.value) == "ValueError('SSE data event is not valid JSON')"
+            _assert_payload_free_error(caught.value, diagnostic)
             assert peer_closed.wait(3), "The failed stream must release its HTTP socket"
             assert list(events) == []
             assert requests == [("/responses", {

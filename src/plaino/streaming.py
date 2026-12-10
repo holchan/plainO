@@ -13,6 +13,7 @@ MAX_FRAME_BYTES = 1_048_576
 
 _DECODE_CHUNK_BYTES = 4096
 _LINE_ENDINGS = re.compile(b"[\r\n]")
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
 
 
 class SSEFrameTooLargeError(ValueError):
@@ -43,6 +44,22 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _validate_unicode_scalars(value: Any) -> None:
+    # Decoded JSON can approach the parser's recursion limit. Walk it without
+    # consuming another Python call frame for each nested container.
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            if _SURROGATES.search(current):
+                raise ValueError("SSE data event contains a lone surrogate")
+        elif isinstance(current, dict):
+            pending.extend(current.keys())
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+
+
 def _decode_segments(chunk: bytes) -> Iterator[bytes]:
     """Bound decoding work without decoding past a possible event boundary."""
     for offset in range(0, len(chunk), _DECODE_CHUNK_BYTES):
@@ -70,8 +87,9 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     validating trailing bytes and is not yielded. It is a transport terminator,
     not evidence that a response completed successfully. An unterminated frame,
     invalid UTF-8 or JSON, duplicate object member (at any depth), non-finite
-    number, non-object event, or frame larger than :data:`MAX_FRAME_BYTES`
-    raises ``ValueError`` (or its specific subclass).
+    number, lone surrogate in any decoded string or key, non-object event, or
+    frame larger than :data:`MAX_FRAME_BYTES` raises ``ValueError`` (or its
+    specific subclass).
     A complete final event must therefore include its SSE blank-line delimiter.
     This parser performs no network access and owns no response lifecycle.
     """
@@ -115,6 +133,7 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
                 raise ValueError("SSE data event is not valid JSON") from None
             if not isinstance(event, dict):
                 raise ValueError("SSE data event must be a JSON object")
+            _validate_unicode_scalars(event)
             return event
 
         if text.startswith(":"):
