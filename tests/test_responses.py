@@ -41,7 +41,7 @@ RESULT = {
 
 
 @contextmanager
-def provider(respond):
+def provider(respond, *, traffic=None):
     """A deliberately simulated provider over a real, ephemeral loopback socket."""
     requests = []
     errors = []
@@ -49,14 +49,24 @@ def provider(respond):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self):
+            if traffic is not None:
+                traffic["connections"] += 1
+            super().setup()
+
         def log_message(self, *args):
             pass
 
         def do_POST(self):
+            if traffic is not None:
+                traffic["posts"] += 1
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if traffic is not None:
+                traffic["bodies"].append(body)
             requests.append({
                 "path": self.path,
                 "headers": self.headers,
-                "body": self.rfile.read(int(self.headers["Content-Length"])),
+                "body": body,
             })
             try:
                 respond(self)
@@ -395,6 +405,135 @@ def test_invalid_payload_does_not_submit_a_turn(payload):
         with pytest.raises(ValueError):
             ResponsesClient(base).create(payload)
         assert requests == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["create", "stream"])
+@pytest.mark.parametrize("key,collision", [
+    (7349281, False), (True, False), (7349281.625, False), (None, False),
+    (1, True),
+], ids=["integer", "bool", "finite-float", "null", "coercion-collision"])
+@pytest.mark.parametrize("location", ["root", "extension", "input", "schema", "arguments", "tuple"])
+def test_nonstring_request_keys_reject_before_http_without_disclosure(
+    stream, key, collision, location, capsys, caplog,
+):
+    payload = copy.deepcopy(PAYLOAD)
+    payload["input"][0]["content"] = "private-input-content"
+    rejected = {key: {"private-nested-marker": "private-object-content"}}
+    if collision:
+        rejected["1"] = "distinct-string-member"
+    if location == "root":
+        payload.update(rejected)
+    elif location == "extension":
+        payload["future_extension"] = {"nested": [rejected]}
+    elif location == "input":
+        payload["input"][0]["content"] = [{"extension": rejected}]
+    elif location == "schema":
+        payload["tools"][0]["parameters"]["properties"] = rejected
+    elif location == "arguments":
+        payload["input"].append({"type": "function_call", "arguments": rejected})
+    else:
+        payload["future_extension"] = ("accepted-sequence", {"nested": rejected})
+    original = copy.deepcopy(payload)
+    traffic = {"connections": 0, "posts": 0, "bodies": []}
+    published = []
+    terminal = {"type": "response.completed", "response": RESULT}
+    respond = (lambda handler: reply(handler, frame(terminal), media_type="text/event-stream")) if stream else json_reply(RESULT)
+    with provider(respond, traffic=traffic) as (base, requests):
+        client = ResponsesClient(base, api_key="fake-private-credential")
+        if stream:
+            unstarted = client.stream(payload)
+            unstarted.close()
+            assert traffic == {"connections": 0, "posts": 0, "bodies": []}
+            events = client.stream(payload)
+        with pytest.raises(ValueError) as caught:
+            if stream:
+                published.append(next(events))
+            else:
+                published.append(client.create(payload))
+        if stream:
+            assert list(events) == []
+        assert payload == original
+    assert requests == []
+    assert traffic == {"connections": 0, "posts": 0, "bodies": []}
+    assert published == []
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    # Format all chained messages without source lines that themselves contain
+    # literals such as True, False or None unrelated to the rejected key.
+    messages = "".join(traceback.format_exception(caught.value, limit=0))
+    assert str(key) not in messages
+    for private in ("private-nested-marker", "private-object-content",
+                    "private-input-content", "fake-private-credential"):
+        assert private not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["create", "stream"])
+def test_string_request_keys_and_shared_objects_remain_exact(stream):
+    members = {"1": "integer-name", "true": "bool-name", "null": "null-name",
+               "": "empty-name", "caf\u00e9": "unicode-name", "\u96ea": "snow-name"}
+    payload = copy.deepcopy(PAYLOAD)
+    payload["stream"] = not stream
+    # Sharing is valid; only ancestor cycles are invalid. Tuples remain accepted.
+    payload["future_extension"] = [members, {"reused": members}, tuple([members])]
+    payload["input"].append({"arguments": dict(members)})
+    payload["tools"][0]["parameters"]["properties"] = dict(members)
+    original = copy.deepcopy(payload)
+    expected = copy.deepcopy(original)
+    expected["stream"] = stream
+    expected["future_extension"][2] = [dict(members)]
+    terminal = {"type": "response.completed", "response": RESULT}
+    respond = (lambda handler: reply(handler, frame(terminal), media_type="text/event-stream")) if stream else json_reply(RESULT)
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base)
+        if stream:
+            assert list(client.stream(payload)) == [terminal]
+        else:
+            assert client.create(payload) == RESULT
+        assert len(requests) == 1
+        # Pair lists retain duplicate names if a serializer introduces any.
+        assert json.loads(requests[0]["body"], object_pairs_hook=list) == json.loads(
+            json.dumps(expected), object_pairs_hook=list,
+        )
+    assert payload == original
+    assert payload["future_extension"][0] is members
+    assert payload["future_extension"][1]["reused"] is members
+    assert payload["future_extension"][2][0] is members
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["create", "stream"])
+@pytest.mark.parametrize("invalid", ["nan", "infinity", "unicode", "unsupported", "dict-cycle", "list-cycle"])
+def test_request_value_failure_boundaries_remain_presubmission(stream, invalid, capsys, caplog):
+    payload = copy.deepcopy(PAYLOAD)
+    values = ["private-value-marker"]
+    if invalid == "dict-cycle":
+        values.append(payload)
+    elif invalid == "list-cycle":
+        values.append(values)
+    else:
+        values.append({"nan": float("nan"), "infinity": float("inf"),
+                       "unicode": "\ud800", "unsupported": object()}[invalid])
+    payload["extension"] = values
+    with provider(json_reply(RESULT)) as (base, requests):
+        client = ResponsesClient(base, api_key="fake-private-credential")
+        with pytest.raises(ValueError) as caught:
+            if stream:
+                next(client.stream(payload))
+            else:
+                client.create(payload)
+        assert requests == []
+    assert payload["extension"] is values
+    assert values[0] == "private-value-marker"
+    if invalid == "dict-cycle":
+        assert values[1] is payload
+    elif invalid == "list-cycle":
+        assert values[1] is values
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    assert "RecursionError" not in diagnostic
+    assert "private-value-marker" not in diagnostic
+    assert "fake-private-credential" not in diagnostic
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize("kwargs", [

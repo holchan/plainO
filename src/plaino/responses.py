@@ -74,6 +74,27 @@ def _unique_members(pairs):
     return value
 
 
+def _validate_object_keys(value, ancestors):
+    """Reject lossy JSON key coercion without changing accepted containers."""
+    if not isinstance(value, (dict, list, tuple)):
+        return
+    identity = id(value)
+    if identity in ancestors:
+        raise ValueError("Circular JSON container")
+    ancestors.add(identity)
+    try:
+        if isinstance(value, dict):
+            for key, member in value.items():
+                if not isinstance(key, str):
+                    raise ValueError("JSON object keys must be strings")
+                _validate_object_keys(member, ancestors)
+        else:
+            for member in value:
+                _validate_object_keys(member, ancestors)
+    finally:
+        ancestors.remove(identity)
+
+
 def _response(value):
     if not isinstance(value, dict):
         raise ResponsesProtocolError("Expected a JSON response object")
@@ -138,10 +159,11 @@ class ResponsesClient:
         ):
             raise ValueError("tools must be an array of objects")
         try:
+            _validate_object_keys(payload, set())
             return json.dumps({**payload, "stream": stream}, ensure_ascii=False,
                               allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, UnicodeError, RecursionError):
-            raise ValueError("payload must contain finite, UTF-8 JSON values") from None
+            raise ValueError("payload must contain finite, UTF-8 JSON values with string object keys") from None
 
     @contextmanager
     def _post(self, body, stream):
