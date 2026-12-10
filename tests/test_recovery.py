@@ -1,7 +1,9 @@
 from collections import UserDict
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 import json
+import pickle
 import traceback
 
 import pytest
@@ -764,3 +766,282 @@ def test_admitted_plans_are_strict_utf8_json_and_detached(
     for payload in source_payloads:
         payload["nested"]["items"].append("source changed")
     assert plan.to_mapping() == expected
+
+
+def nested_evidence(depth, leaf="private-value"):
+    value = leaf
+    for _ in range(depth):
+        value = {"private-key": value}
+    return value
+
+
+STRUCTURAL_ERRORS = {
+    "dict-cycle": "recovery JSON container cycle",
+    "list-cycle": "recovery JSON container cycle",
+    "mixed-cycle": "recovery JSON container cycle",
+    "depth": "recovery JSON depth limit exceeded",
+    "nodes": "recovery JSON node limit exceeded",
+}
+
+
+def structural_evidence(case):
+    if case == "dict-cycle":
+        value = {}
+        value["private-key"] = value
+        return value
+    if case == "list-cycle":
+        value = []
+        value.append(value)
+        return {"private-key": value}
+    if case == "mixed-cycle":
+        value = {}
+        value["private-key"] = [value]
+        return value
+    if case == "depth":
+        return nested_evidence(65)
+    # Only 30 distinct lists, but over a billion serialized occurrences.
+    value = "private-value"
+    for _ in range(30):
+        value = [value, value]
+    return {"private-key": value}
+
+
+def assert_structural_rejection(operation, source, case):
+    # Pickle's memo records cycles and sharing without expanding the graph or
+    # relying on recursive equality of cyclic/compact exponential fixtures.
+    before = pickle.dumps(source)
+    with pytest.raises(ValueError) as error:
+        operation()
+    assert str(error.value) == STRUCTURAL_ERRORS[case]
+    diagnostic = "".join(traceback.format_exception(error.value))
+    assert "private-key" not in diagnostic
+    assert "private-value" not in diagnostic
+    assert pickle.dumps(source) == before
+
+
+@pytest.mark.parametrize("constructor", [False, True], ids=["from-mapping", "constructor"])
+@pytest.mark.parametrize("kind,field", PAYLOAD_FIELDS)
+@pytest.mark.parametrize("case", STRUCTURAL_ERRORS)
+def test_record_admission_bounds_recursive_evidence(constructor, kind, field, case):
+    _, record = recovery_snapshot(kind)
+    record[field] = structural_evidence(case)
+    assert_structural_rejection(
+        lambda: admit_record(kind, record, constructor=constructor), record, case,
+    )
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "mutated-typed"])
+@pytest.mark.parametrize("kind,field", PAYLOAD_FIELDS)
+@pytest.mark.parametrize("case", STRUCTURAL_ERRORS)
+def test_planning_bounds_recursive_evidence_at_every_boundary(typed, kind, field, case):
+    inputs, record = recovery_snapshot(kind)
+    if typed:
+        inputs = {
+            name: {"turn": TurnRecord, "effect": EffectRecord, "readback": ReadbackEvidence}[name].from_mapping(value)
+            for name, value in inputs.items()
+        }
+        effect = inputs["effect"]
+        record = {
+            "effect": effect,
+            "attempt": effect.attempts[0] if effect.attempts else None,
+            "observation": effect.observations[0] if effect.observations else None,
+            "readback": inputs.get("readback"),
+        }[kind]
+        getattr(record, field).update(structural_evidence(case))
+    else:
+        record[field] = structural_evidence(case)
+    assert_structural_rejection(lambda: plan_recovery(**inputs), inputs, case)
+    if kind != "readback":
+        assert_structural_rejection(lambda: classify_effect(**inputs), inputs, case)
+
+
+@pytest.mark.parametrize("kind", RECORD_TYPES)
+@pytest.mark.parametrize("case", STRUCTURAL_ERRORS)
+def test_recursive_extensions_cannot_bypass_admission(kind, case):
+    inputs, record = recovery_snapshot(kind)
+    record["private-key-extension"] = structural_evidence(case)
+    assert_structural_rejection(lambda: admit_record(kind, record, constructor=False), inputs, case)
+    assert_structural_rejection(lambda: plan_recovery(**inputs), inputs, case)
+    if kind != "readback":
+        assert_structural_rejection(lambda: classify_effect(**inputs), inputs, case)
+
+
+@pytest.mark.parametrize("kind,field", [("attempt", "request"), ("observation", "evidence")])
+@pytest.mark.parametrize("case", STRUCTURAL_ERRORS)
+def test_effect_constructor_bounds_mutated_children(kind, field, case):
+    inputs, _ = recovery_snapshot(kind)
+    effect = EffectRecord.from_mapping(inputs["effect"])
+    child = effect.attempts[0] if kind == "attempt" else effect.observations[0]
+    getattr(child, field).update(structural_evidence(case))
+    assert_structural_rejection(lambda: replace(effect), effect, case)
+
+
+@pytest.mark.parametrize("boundary", ["effect", "readback", "reconciled_observation"])
+@pytest.mark.parametrize("case", STRUCTURAL_ERRORS)
+def test_plan_constructor_bounds_mutated_evidence(boundary, case):
+    inputs, _ = recovery_snapshot("readback")
+    plan = plan_recovery(**inputs)
+    record = getattr(plan, boundary)
+    payload = record.proposal if boundary == "effect" else record.evidence
+    payload.update(structural_evidence(case))
+    assert_structural_rejection(lambda: replace(plan), plan, case)
+
+
+@pytest.mark.parametrize("leaf", [None, {}, []], ids=["scalar", "mapping", "list"])
+def test_depth_64_is_admitted_and_depth_65_is_rejected(leaf):
+    evidence = nested_evidence(64, leaf)
+    record = EffectObservation("attempt-1", "success", evidence)
+    assert record.evidence == evidence
+    assert record.evidence is not evidence
+    assert_structural_rejection(
+        lambda: EffectObservation("attempt-1", "success", nested_evidence(65, leaf)), evidence, "depth",
+    )
+
+
+class GuardedList(list):
+    def __init__(self, values, *, sentinel=False):
+        super().__init__(values)
+        self.visited = 0
+        self.sentinel = sentinel
+
+    def __iter__(self):
+        for item in super().__iter__():
+            self.visited += 1
+            yield item
+        if self.sentinel:
+            raise AssertionError("traversal requested a later list sentinel")
+
+
+@pytest.mark.parametrize("excess", [False, True], ids=["exact-limit", "first-excess"])
+def test_node_budget_counts_root_key_list_and_each_element(excess):
+    # Root mapping + key + list = 3; 199997 elements reach exactly 200000.
+    items = GuardedList([None] * (199997 + excess), sentinel=excess)
+    evidence = {"items": items}
+    if excess:
+        with pytest.raises(ValueError, match="^recovery JSON node limit exceeded$"):
+            EffectObservation("attempt-1", "success", evidence)
+    else:
+        record = EffectObservation("attempt-1", "success", evidence)
+        assert record.evidence == {"items": [None] * 199997}
+        assert record.evidence["items"] is not items
+    assert items.visited == 199997 + excess
+    assert len(items) == 199997 + excess
+
+
+class GuardedMapping(Mapping):
+    def __init__(self, *, excess_at_key):
+        self.excess_at_key = excess_at_key
+        self.keys_visited = 0
+        self.values_visited = 0
+
+    def __len__(self):
+        return 100000
+
+    def __iter__(self):
+        for key in ["head", *map(str, range(99998)), "excess"]:
+            self.keys_visited += 1
+            yield key
+        raise AssertionError("traversal requested a later mapping sentinel")
+
+    def __getitem__(self, key):
+        if key == "excess" and self.excess_at_key:
+            raise AssertionError("traversal requested the value after an excess key")
+        self.values_visited += 1
+        if key == "head":
+            return [None] if self.excess_at_key else []
+        return None
+
+
+@pytest.mark.parametrize("excess_at_key", [False, True], ids=["excess-value", "excess-key"])
+def test_mapping_keys_and_values_share_the_node_budget(excess_at_key):
+    # Head consumes 3 nodes (or 4 with its element); 99998 key/value pairs
+    # consume 199996 more. The last pair exceeds at its value (or its key).
+    evidence = GuardedMapping(excess_at_key=excess_at_key)
+    with pytest.raises(ValueError, match="^recovery JSON node limit exceeded$"):
+        EffectObservation("attempt-1", "success", evidence)
+    assert evidence.keys_visited == 100000
+    assert evidence.values_visited == 100000 - excess_at_key
+
+
+def test_depth_excess_key_does_not_request_its_value_or_a_later_key():
+    evidence = nested_evidence(64, GuardedMapping(excess_at_key=True))
+    with pytest.raises(ValueError, match="^recovery JSON depth limit exceeded$"):
+        EffectObservation("attempt-1", "success", evidence)
+    deepest = evidence
+    for _ in range(64):
+        deepest = deepest["private-key"]
+    assert deepest.keys_visited == 1
+    assert deepest.values_visited == 0
+
+
+def test_depth_excess_list_element_does_not_request_a_later_sentinel():
+    items = GuardedList([None], sentinel=True)
+    evidence = nested_evidence(64, items)
+    with pytest.raises(ValueError, match="^recovery JSON depth limit exceeded$"):
+        EffectObservation("attempt-1", "success", evidence)
+    assert items.visited == 1
+    assert len(items) == 1
+
+
+@pytest.mark.parametrize("excess", [False, True], ids=["exact-limit", "first-excess"])
+def test_from_mapping_counts_the_record_root_and_uninterpreted_extension_nodes(excess):
+    # Root, two keys, turn ID and extension list consume five nodes.
+    items = GuardedList([None] * (199995 + excess), sentinel=excess)
+    source = {"turn_id": "turn-17", "extension": items}
+    if excess:
+        with pytest.raises(ValueError, match="^recovery JSON node limit exceeded$"):
+            TurnRecord.from_mapping(source)
+    else:
+        assert TurnRecord.from_mapping(source).to_mapping() == {"turn_id": "turn-17", "revision": "0"}
+    assert items.visited == 199995 + excess
+    assert source["extension"] is items
+    assert len(items) == 199995 + excess
+
+
+def test_from_mapping_depth_includes_the_record_wrapper():
+    source = {"turn_id": "turn-17", "extension": nested_evidence(63)}
+    assert TurnRecord.from_mapping(source).to_mapping() == {"turn_id": "turn-17", "revision": "0"}
+    source["extension"] = nested_evidence(64)
+    assert_structural_rejection(lambda: TurnRecord.from_mapping(source), source, "depth")
+
+
+def test_node_budget_is_shared_across_sibling_subtrees_and_counts_repeated_occurrences():
+    # 1 root + 4 keys + 4 lists + 4*49998 scalars = 200001 nodes.
+    # The compact source has only one list. The fourth occurrence must fail
+    # at its last scalar, rather than reset its budget or reuse a cached copy.
+    child = GuardedList([None] * 49998)
+    evidence = dict.fromkeys(("a", "b", "c", "d"), child)
+    with pytest.raises(ValueError, match="^recovery JSON node limit exceeded$"):
+        EffectObservation("attempt-1", "success", evidence)
+    assert child.visited == 4 * 49998
+    assert all(value is child for value in evidence.values())
+
+
+def test_small_shared_subtrees_are_copied_as_independent_values():
+    child = {"items": ["original"]}
+    evidence = {"left": child, "right": child}
+    record = EffectObservation("attempt-1", "success", evidence)
+    assert record.evidence == {"left": {"items": ["original"]}, "right": {"items": ["original"]}}
+    record.evidence["left"]["items"].append("copy edit")
+    assert record.evidence["right"] == {"items": ["original"]}
+    assert child == {"items": ["original"]}
+    child["items"].append("source edit")
+    assert record.evidence["right"] == {"items": ["original"]}
+
+
+@pytest.mark.parametrize("case", STRUCTURAL_ERRORS)
+@pytest.mark.parametrize("outcome,actions", [
+    ("success", ["record_readback", "publish_success"]),
+    ("failure", ["record_readback", "publish_failure"]),
+])
+def test_rejected_readback_preserves_unknown_fence_and_allows_deliberate_reconciliation(case, outcome, actions):
+    inputs, readback = recovery_snapshot("readback")
+    original = deepcopy(inputs["effect"])
+    valid = deepcopy(readback)
+    valid["outcome"] = outcome
+    readback["evidence"] = structural_evidence(case)
+    assert_structural_rejection(lambda: plan_recovery(**inputs), inputs, case)
+    assert inputs["effect"] == original
+    assert plan_recovery(inputs["turn"], inputs["effect"]).to_mapping()["actions"] == ["await_readback"]
+    assert plan_recovery(inputs["turn"], inputs["effect"], readback=valid).to_mapping()["actions"] == actions
+    assert inputs["effect"] == original
