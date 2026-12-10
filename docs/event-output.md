@@ -150,7 +150,9 @@ from top-level identities or nested added/done items. A call ID first observed
 after termination therefore stays owned by that item, and later omission carries
 it forward without changing raw evidence. Rejected late occurrences commit no
 correlations or budgets. Output arrays in late or duplicate terminals are not
-revalidated or used to establish correlations; they remain raw evidence only.
+revalidated for item/content semantics or used to establish correlations; they
+remain raw evidence only. Recursive JSON, Unicode and budget validation still
+applies to the entire event, including those arrays.
 
 ## Evidence and limits
 
@@ -169,6 +171,32 @@ It preserves JSON values and key order. Derived item/content occurrences have
 `missing_raw` for these in raw view. The readable `text` retains exact Unicode
 code points, including combining marks and emoji. Formatting can escape unsafe
 controls without changing this evidence.
+
+All retained Python strings must contain only Unicode scalar values, including
+object keys, unknown fields, deltas, terminal content and late evidence. The same
+rule applies to the constructor's `response_id`, `origin` and `turn` labels.
+Surrogate code points U+D800 through U+DFFF raise the fixed, payload-free
+`ValueError("text must contain only Unicode scalar values")` without a
+payload-bearing exception chain. Validation precedes serialization: even adjacent
+Python surrogate code units such as `"\ud83d\ude80"` are rejected rather than
+silently combined by a JSON round-trip. Rejection emits no occurrences and changes
+no terminal status, correlations or admission budgets.
+
+An actual supplementary character such as `"\U0001f680"` is one valid Python
+scalar and remains exact when raw evidence is JSON-decoded. Its ASCII JSON
+serialization may spell that scalar as `"\ud83d\ude80"`; those JSON escape
+characters are distinct from surrogate code points in an input Python string.
+Literal backslash-u text such as Python `r"\ud800"` is also valid and remains
+literal text, as do combining text and empty payload strings. No normalization,
+repair or mutation of caller dictionaries occurs.
+
+When composed through `StreamingTurn`, rejected Unicode produces a failed
+`malformed_event` result containing only earlier admitted evidence and output.
+The stream closes without a terminal completion. `DurableStreamingTurnRunner`
+can retain that safe partial evidence in SQLite; this is an adapter failure,
+not an evidence write failure. The model and publication attempts remain
+unresolved, no assistant message is published, and recovery requires explicit
+reconciliation before another request.
 
 Raw view intentionally includes tool arguments, hidden reasoning, provider error
 messages and unknown fields. It is a diagnostic evidence view. The caller owns
@@ -200,7 +228,7 @@ bounds. The adapter implements no timeout, cancellation or reconnection policy.
 From the repository root, with the documented development environment:
 
 ```powershell
-python -m pytest tests/test_event_output.py tests/test_formatting.py -q -o pythonpath=src
+python -m pytest tests/test_event_output.py tests/test_streaming_turn.py tests/test_formatting.py -q -o pythonpath=src
 ```
 
 Hand-authored protocol-shaped dictionaries test exact Unicode/deltas, source
@@ -213,17 +241,28 @@ conflicts, and rejection after staging a new correlation, followed by valid
 evidence using the same remaining budgets. Late-evidence regressions cover call
 ownership first learned after termination, conflicting claims, omitted call IDs,
 unchanged terminal publication and atomic rejection with exact remaining budgets.
-A closeable fixture stream through
-the real `StreamingTurn` verifies
-that a call ownership conflict fails local composition, retains only earlier
-admitted evidence, publishes no completion and closes the one constructed
+Unicode regressions reject lone and adjacent surrogate code units in nested
+values/keys and the last item of a terminal array, before and after termination,
+then reuse rejected identities, calls and indices with exact remaining budgets.
+Valid scalar text and literal escape spellings retain exact raw-decoded evidence,
+derived text and source paths without mutating caller dictionaries.
+A closeable fixture stream through the real `StreamingTurn` verifies that a call
+ownership conflict or invalid Unicode fails local composition, retains only
+earlier admitted evidence, publishes no completion and closes the one constructed
 stream exactly once. Diagnostics omit provider content and call/argument values;
 no retry, handler dispatch or effect settlement occurs.
-Run the adapter and SSE composition regressions together with:
+
+Verify the durable consumer separately:
 
 ```powershell
-python -m pytest tests/test_event_output.py tests/test_streaming_turn.py -q -o pythonpath=src
+python -m pytest tests/test_streaming_store.py -q -o pythonpath=src
 ```
+
+These regressions read safe partial evidence through an independent SQLite
+connection, reopen the store read-only, and verify unresolved model/publication
+attempts, no assistant publication, one stream close and both continuation fences.
+Direct storage rejection and actual SQLite write-failure coverage remain separate
+from early adapter rejection.
 
 An offline wheel build and temporary target installation exercise adapter
 imports and formatting with

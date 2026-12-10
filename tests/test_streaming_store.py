@@ -218,36 +218,124 @@ def test_invalid_request_text_fails_before_any_proposal(tmp_path, invalid, field
     assert durable_rows(path) == before
 
 
-@pytest.mark.parametrize("invalid", INVALID_TEXT[:2], ids=["high", "low"])
+@pytest.mark.parametrize("invalid", INVALID_TEXT, ids=["high", "low", "surrogate-pair"])
 @pytest.mark.parametrize("location", ["value", "key", "assistant-text"])
 def test_invalid_custom_client_evidence_cannot_settle_or_publish(tmp_path, invalid, location):
     path = tmp_path / "invalid-returned-evidence.sqlite"
     create_database(path)
-    values = events(text=invalid if location == "assistant-text" else "Answer")
+    values = events(text="Answer")
     if location == "value":
         values[2]["value"] = {"nested": [invalid]}
     elif location == "key":
         values[2]["value"] = {"nested": [{invalid: "value"}]}
+    else:
+        # Reject the whole terminal, including its valid first output item.
+        values[-1]["response"]["output"].append({
+            "id": "bad-last-item", "type": "message", "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": invalid}],
+        })
+    expected_raw = events()[:3 if location == "assistant-text" else 2]
     requests = []
+
+    class DictionaryStream:
+        def __init__(self):
+            self.events = iter(values)
+            self.reads = self.closes = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.reads += 1
+            return next(self.events)
+
+        def close(self):
+            self.closes += 1
+
+    stream = DictionaryStream()
 
     class Client:
         def stream(self, payload):
             requests.append(payload)
-            return iter_stream(values)
+            return stream
+
+        def create(self, payload):
+            pytest.fail("recovery must fence ordinary model requests")
 
     with TurnStore(path) as store:
         with pytest.raises(DurableStreamingTurnError) as caught:
             DurableStreamingTurnRunner(Client(), store).run("chat", "Compare")
-        assert_scalar_error(caught.value.__cause__)
-        assert caught.value.evidence_write_failed
-    with TurnStore(path) as store:
+        error = caught.value
+        assert error.code == "stream_unknown"
+        assert not error.evidence_write_failed
+        result = error.stream_result
+        assert result.status == result.telemetry["status"] == "failed"
+        assert result.error == "malformed_event"
+        assert result.terminal_status is result.cleanup_error is None
+        assert result.raw_evidence == tuple(expected_raw)
+        assert result.telemetry["event_count"] == len(expected_raw)
+        assert not any(o.event.complete for o in result.output_events)
+        assert [o.event.text for o in result.output_events] == (
+            [None, "Preview is not the answer", None]
+            if location == "assistant-text" else [None, "Preview is not the answer"]
+        )
+    # Independent readback crosses a real SQLite connection boundary. Close it
+    # explicitly: the sqlite connection context manager only ends transactions.
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("SELECT response_json FROM turns").fetchall() == [(None,)]
+        assert connection.execute("SELECT * FROM messages").fetchall() == []
+        effects = connection.execute(
+            "SELECT tool_call_json, result_json FROM effects ORDER BY rowid"
+        ).fetchall()
+        assert len(effects) == 3
+        assert [(json.loads(call)["type"], json.loads(receipt) if receipt else None)
+                for call, receipt in effects] == [
+            ("model_request", None), ("stream_publication", None),
+            ("stream_evidence", {"type": "stream_evidence_recorded"}),
+        ]
+        observation = json.loads(effects[2][0])["arguments"]["observation"]
+        assert observation["raw_evidence"] == expected_raw
+        assert observation["status"] == "failed"
+        assert observation["error"] == "malformed_event"
+        assert observation["terminal_status"] is observation["cleanup_error"] is None
+        assert observation["telemetry"]["status"] == "failed"
+        assert observation["telemetry"]["event_count"] == len(expected_raw)
+        assert observation == error.pending_observation
+        outputs = observation["output_events"]
+        assert len(outputs) == len(expected_raw)
+        assert [json.loads(o["event"]["raw"]) for o in outputs] == expected_raw
+        assert [o["event"]["reference"] for o in outputs] == [
+            {"origin": error.effect_id, "turn": error.turn_id,
+             "source": source, "sequence": None}
+            for source in (["events/0", "events/1", "events/2"]
+                           if location == "assistant-text" else ["events/0", "events/1"])
+        ]
+        assert all(not o["event"]["complete"] and o["response_status"] == "in_progress"
+                   for o in outputs)
+        ledger = connection.execute("SELECT kind, payload_json FROM events ORDER BY event_id").fetchall()
+        assert [kind for kind, _ in ledger] == ["proposal", "attempt", "attempt", "attempt", "observation"]
+        assert all("private-" not in payload for _, payload in ledger)
+    finally:
+        connection.close()
+    with TurnStore(path, read_only=True) as store:
         turn = DurableStreamingTurnRunner(Client(), store).recover("chat")[0]
         assert turn["status"] == "needs_reconciliation"
         assert turn["response"] is None
-        assert all(e["status"] == "unknown" for e in turn["effects"])
+        assert [e["status"] for e in turn["effects"]] == ["unknown", "unknown", "observed"]
+        assert stream_diagnostics(turn) == observation
         assert store.messages("chat") == []
-        assert [e["type"] for e in store.events("chat")] == ["proposal", "attempt", "attempt"]
-    assert len(requests) == 1
+        before = store.events("chat")
+        with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+            DurableStreamingTurnRunner(Client(), store).run("chat", "Blocked")
+        with pytest.raises(TurnError) as blocked:
+            TurnRunner(Client(), store=store).run("chat", "Blocked")
+        assert blocked.value.code == "needs_reconciliation"
+        assert store.events("chat") == before
+    assert requests == [{"model": "gpt-4.1", "stream": True,
+                         "input": [{"role": "user", "content": "Compare"}]}]
+    assert stream.reads == len(expected_raw) + 1
+    assert stream.closes == 1
 
 
 @pytest.mark.parametrize("text", ["\U0001f680", "e\u0301", "", r"\ud800"])

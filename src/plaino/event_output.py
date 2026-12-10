@@ -67,9 +67,15 @@ _ARGUMENTS = {
 }
 
 
+def _validate_scalar_text(text: str) -> None:
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in text):
+        raise ValueError("text must contain only Unicode scalar values")
+
+
 def _name(value: object, field: str) -> str:
     if not isinstance(value, str) or not value or len(value) > 512:
         raise ValueError(f"{field} must be a nonempty string of at most 512 characters")
+    _validate_scalar_text(value)
     return value
 
 
@@ -92,6 +98,9 @@ def _serialize(event: dict, limits: EventOutputLimits) -> str:
             raise ValueError("event exceeds JSON structure budget")
         if type(value) is str:
             chars += len(value)
+            # Check Python code points before a JSON round-trip can combine
+            # adjacent surrogate code units into a different scalar value.
+            _validate_scalar_text(value)
         elif value is None or type(value) is bool:
             pass
         elif type(value) is int:
