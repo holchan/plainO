@@ -1,10 +1,13 @@
 import json
+import math
 import os
 import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -56,7 +59,10 @@ store.record_attempt('turn-crash', 'effect-crash', {
 })
 os._exit(23)
 """
-    completed = subprocess.run([sys.executable, "-c", script, str(path)], check=False, env=os.environ.copy())
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(path)], check=False,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
     assert completed.returncode == 23
     with TurnStore(path) as recovered:
         turn = recovered.recover("chat")[0]
@@ -505,15 +511,20 @@ def test_recovery_releases_owned_snapshot_after_decode_or_query_failure(tmp_path
                 return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == denied_table else sqlite3.SQLITE_OK
 
             reader._connection.set_authorizer(deny_read)
-        before = database_snapshot(path)
-        error = sqlite3.DatabaseError if failure.endswith("query") else json.JSONDecodeError
+        before = exact_database_snapshot(path)
+        error = sqlite3.DatabaseError if failure.endswith("query") else ValueError
         try:
-            with pytest.raises(error):
+            with pytest.raises(error) as caught:
                 reader.recover()
+            if failure.endswith("_json"):
+                assert type(caught.value) is ValueError
+                assert str(caught.value) == "invalid stored turn JSON"
         finally:
             reader._connection.set_authorizer(None)
         assert not reader._connection.in_transaction
-        assert database_snapshot(path) == before
+        assert exact_database_snapshot(path) == before
+        with TurnStore(path, read_only=True):
+            assert exact_database_snapshot(path) == before
         assert len(reader.messages("chat")) == 1
         # In rollback-journal mode a leaked cursor/read lock blocks this real
         # independent commit. Repair JSON too so recovery can run again.
@@ -540,7 +551,7 @@ def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, 
         setup.begin_turn("chat", "turn", {})
         if outcome == "decode-failure":
             setup._connection.execute("UPDATE turns SET request_json = '{'")
-    before = database_snapshot(path)
+    before = exact_database_snapshot(path)
     with TurnStore(path, read_only=read_only) as reader:
         connection = reader._connection
         # Even a caller savepoint with the same name remains caller-owned.
@@ -560,9 +571,12 @@ def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, 
                     "request": {}, "response": None, "effects": [],
                 }]
             else:
-                error = json.JSONDecodeError if outcome == "decode-failure" else sqlite3.DatabaseError
-                with pytest.raises(error):
+                error = ValueError if outcome == "decode-failure" else sqlite3.DatabaseError
+                with pytest.raises(error) as caught:
                     reader.recover()
+                if outcome == "decode-failure":
+                    assert type(caught.value) is ValueError
+                    assert str(caught.value) == "invalid stored turn JSON"
         finally:
             connection.set_authorizer(None)
             connection.set_trace_callback(None)
@@ -573,9 +587,11 @@ def test_recovery_preserves_caller_transaction_on_success_and_failure(tmp_path, 
             assert connection.execute("SELECT session_id FROM sessions WHERE session_id = 'caller-owned'").fetchone()
         # This is the caller's decision; recovery must neither publish nor
         # discard the pending marker. Independent readers see no marker.
-        assert database_snapshot(path) == before
+        assert exact_database_snapshot(path) == before
         connection.rollback()
-        assert database_snapshot(path) == before
+        assert exact_database_snapshot(path) == before
+    with TurnStore(path, read_only=True):
+        assert exact_database_snapshot(path) == before
 
 
 @pytest.fixture
@@ -691,3 +707,367 @@ def test_read_only_incompatible_schema_is_rejected_without_changes(tmp_path, kin
     with pytest.raises(sqlite3.DatabaseError):
         TurnStore(path, read_only=True)
     assert path.read_bytes() == before
+
+
+STORED_JSON_COLUMNS = {
+    "payload_json": ("events", "event_id", 7),
+    "request_json": ("turns", "turn_id", "fake-private-identity"),
+    "response_json": ("turns", "turn_id", "fake-private-identity"),
+    "tool_call_json": ("effects", "effect_id", "later-effect"),
+    "result_json": ("effects", "effect_id", "later-effect"),
+}
+PRIVATE_MARKERS = ("fake-private-member", "fake-private-body", "fake-private-identity")
+
+
+def seed_stored_json_history(path):
+    """Create public, durable history with accepted rows preceding every target."""
+    with TurnStore(path) as store:
+        store.create_session("clean")
+        store.begin_turn("clean", "safe-turn", {})
+        store.create_session("chat")
+        store.append_user_message("chat", "original message")
+        store.begin_turn("chat", "earlier-turn", {"input": "earlier"})
+        store.begin_turn("chat", "fake-private-identity", {"input": "later"})
+        for position in ("earlier", "later"):
+            store.record_attempt("fake-private-identity", f"{position}-effect", tool_call(f"{position}-call"))
+            store.record_observation("fake-private-identity", f"{position}-effect", {"output": position})
+        store.publish_turn("fake-private-identity", {"output": "answer"})
+
+
+def replace_stored_json(path, column, raw):
+    table, key, identity = STORED_JSON_COLUMNS[column]
+    with closing(sqlite3.connect(path)) as connection:
+        cursor = connection.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ?", (raw, identity))
+        assert cursor.rowcount == 1
+        connection.commit()
+        assert connection.execute(f"SELECT {column} FROM {table} WHERE {key} = ?", (identity,)).fetchone() == (raw,)
+
+
+def exact_database_snapshot(path):
+    """Observe both physical bytes and independently queried schema/rows."""
+    return path.read_bytes(), database_snapshot(path)
+
+
+def assert_private_decode_failure(operation):
+    with pytest.raises(ValueError) as caught:
+        operation()
+    error = caught.value
+    assert type(error) is ValueError
+    assert str(error) == "invalid stored turn JSON"
+    assert repr(error) == "ValueError('invalid stored turn JSON')"
+    assert error.__suppress_context__
+    displayed = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    assert displayed.rstrip().endswith("ValueError: invalid stored turn JSON")
+    for marker in PRIVATE_MARKERS:
+        assert marker not in str(error) + repr(error) + displayed
+    return error
+
+
+INVALID_STORED_JSON = [
+    pytest.param(fixture, id=f"{kind}-{location}")
+    for kind, raw in (
+        ("conflicting-duplicate", '{"fake-private-member":"fake-private-body","fake-private-member":"changed"}'),
+        ("equal-duplicate", '{"fake-private-member":"fake-private-body","fake-private-member":"fake-private-body"}'),
+        ("escaped-duplicate", r'{"fake-private-member":"fake-private-body","\u0066ake-private-member":"changed"}'),
+    )
+    for location, fixture in (("root", raw), ("inside-array", '{"extension":[' + raw + "]}"))
+] + [
+    pytest.param('{"fake-private-member":["fake-private-body",' + constant + "]}", id=constant)
+    for constant in ("NaN", "Infinity", "-Infinity", "1e999")
+] + [
+    pytest.param(raw, id=kind)
+    for kind, raw in (
+        ("null-root", "null"),
+        ("empty-array-root", "[]"),
+        ("array-root", '["fake-private-body"]'),
+        ("string-root", '"fake-private-body"'),
+        ("integer-root", "7"),
+        ("float-root", "1.25"),
+        ("bool-root", "true"),
+        ("malformed", '{"fake-private-member":"fake-private-body",'),
+    )
+] + [
+    pytest.param(raw, id=f"{kind}-{location}")
+    for kind, escape in (("high-surrogate", r"\ud800"), ("low-surrogate", r"\udfff"))
+    for location, raw in (
+        ("key", '{"extension":[{"' + escape + '":"fake-private-body"}]}'),
+        ("value", '{"extension":[{"fake-private-member":"fake-private-body' + escape + '"}]}'),
+    )
+]
+
+
+@pytest.mark.parametrize("column", STORED_JSON_COLUMNS)
+@pytest.mark.parametrize("raw", INVALID_STORED_JSON)
+@pytest.mark.parametrize("read_only", [False, True])
+def test_invalid_stored_json_rejects_whole_read_without_durable_changes(
+    tmp_path, capsys, caplog, column, raw, read_only
+):
+    path = tmp_path / "changed.sqlite"
+    seed_stored_json_history(path)
+    replace_stored_json(path, column, raw)
+    before = exact_database_snapshot(path)
+    for _ in range(2):
+        with TurnStore(path, read_only=read_only) as reader:
+            assert reader.recover("clean") == [{
+                "turn_id": "safe-turn", "session_id": "clean", "status": "proposed",
+                "request": {}, "response": None, "effects": [],
+            }]
+            assert reader.events("clean") == [{
+                "id": 1, "turn_id": "safe-turn", "effect_id": None, "type": "proposal", "data": {},
+            }]
+            operations = [lambda: reader.events("chat")] if column == "payload_json" else [
+                lambda: reader.recover("chat"), reader.recover,
+            ]
+            for operation in operations:
+                assert_private_decode_failure(operation)
+                assert not reader._connection.in_transaction
+                assert reader._connection.total_changes == 0
+                assert exact_database_snapshot(path) == before
+            assert reader.recover("missing") == reader.events("missing") == []
+            assert reader.messages("chat") == [
+                {"id": 1, "role": "user", "content": "original message"},
+                {"id": 2, "role": "assistant", "content": '{"output":"answer"}'},
+            ]
+        assert exact_database_snapshot(path) == before
+
+    # A rejected file cannot contaminate independent store instances.
+    separate = tmp_path / "separate.sqlite"
+    with TurnStore(separate) as store:
+        store.create_session("new")
+        store.begin_turn("new", "new-turn", {})
+        store.publish_turn("new-turn", {})
+    with TurnStore(separate, read_only=True) as reader:
+        assert reader.recover() == [{
+            "turn_id": "new-turn", "session_id": "new", "status": "published",
+            "request": {}, "response": {}, "effects": [],
+        }]
+    captured = capsys.readouterr()
+    for marker in PRIVATE_MARKERS:
+        assert marker not in captured.out + captured.err + caplog.text
+
+
+def test_duplicate_and_null_results_expose_the_original_lossy_recovery_oracle(tmp_path):
+    """The fixtures must distinguish last-member-wins and observed/null readback."""
+    path = tmp_path / "result-oracles.sqlite"
+    seed_stored_json_history(path)
+    duplicate = '{"output":"original","output":"fabricated"}'
+    assert json.loads(duplicate) == {"output": "fabricated"}
+    for raw, legacy_result in ((duplicate, {"output": "fabricated"}), ("null", None)):
+        replace_stored_json(path, "result_json", raw)
+        before = exact_database_snapshot(path)
+        # Independent SQL establishes the pinned status predicate and lossy value.
+        with closing(sqlite3.connect(path)) as connection:
+            stored, observed = connection.execute(
+                "SELECT result_json, result_json IS NOT NULL FROM effects WHERE effect_id = 'later-effect'"
+            ).fetchone()
+        assert observed == 1
+        assert json.loads(stored) == legacy_result
+        with TurnStore(path, read_only=True) as reader:
+            assert_private_decode_failure(reader.recover)
+        assert exact_database_snapshot(path) == before
+
+
+VALID_STORED_JSON = [
+    pytest.param(" \n { } \t ", {}, id="empty-object"),
+    pytest.param(
+        r' { "te\u0078t": "caf\u00e9", "\ud83e\uddea": "\ud83e\uddea", '
+        r'"e\u0301": "e\u0301", "literal": "\\ud800", '
+        r'"numbers": [0, -2, 1.25, 1e2, 1e-999, -0.0, 1.7976931348623157e308], '
+        r'"extension": [{"": [null, true, false, [], {}]}], '
+        r'"arguments": "{\"duplicate\":1,\"duplicate\":2,\"bad\":NaN}" }',
+        {
+            "text": "caf\u00e9", "\U0001f9ea": "\U0001f9ea", "e\u0301": "e\u0301",
+            "literal": r"\ud800",
+            "numbers": [0, -2, 1.25, 100.0, 0.0, -0.0, 1.7976931348623157e308],
+            "extension": [{"": [None, True, False, [], {}]}],
+            "arguments": '{"duplicate":1,"duplicate":2,"bad":NaN}',
+        },
+        id="escapes-finite-numbers-and-extensions",
+    ),
+]
+
+
+@pytest.mark.parametrize("raw, expected", VALID_STORED_JSON)
+@pytest.mark.parametrize("read_only", [False, True])
+def test_valid_stored_json_has_complete_detached_projections(tmp_path, raw, expected, read_only):
+    path = tmp_path / "valid-readback.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.append_user_message("chat", '{"duplicate":1,"duplicate":2}')
+        store.begin_turn("chat", "turn", {})
+        store.record_attempt("turn", "effect", tool_call())
+        store.record_observation("turn", "effect", {})
+        store.publish_turn("turn", {"canonical": "original"})
+        store.begin_turn("chat", "pending", {})
+        store.record_attempt("pending", "unknown", tool_call("unknown-call"))
+        store.begin_turn("chat", "no-effects", {})
+    # Hand-authored whitespace and escapes need not match the write spelling.
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("UPDATE events SET payload_json = ?", (raw,))
+        connection.execute("UPDATE turns SET request_json = ?", (raw,))
+        connection.execute("UPDATE turns SET response_json = ? WHERE response_json IS NOT NULL", (raw,))
+        connection.execute("UPDATE effects SET tool_call_json = ?", (raw,))
+        connection.execute("UPDATE effects SET result_json = ? WHERE result_json IS NOT NULL", (raw,))
+        connection.commit()
+    before = exact_database_snapshot(path)
+    recovery = [
+        {
+            "turn_id": "turn", "session_id": "chat", "status": "published",
+            "request": expected, "response": expected,
+            "effects": [{
+                "effect_id": "effect", "call_id": "call-1", "status": "observed",
+                "tool_call": expected, "result": expected,
+            }],
+        },
+        {
+            "turn_id": "pending", "session_id": "chat", "status": "needs_reconciliation",
+            "request": expected, "response": None,
+            "effects": [{
+                "effect_id": "unknown", "call_id": "unknown-call", "status": "unknown",
+                "tool_call": expected, "result": None,
+            }],
+        },
+        {
+            "turn_id": "no-effects", "session_id": "chat", "status": "proposed",
+            "request": expected, "response": None, "effects": [],
+        },
+    ]
+    events = [
+        {"id": 1, "turn_id": "turn", "effect_id": None, "type": "proposal", "data": expected},
+        {"id": 2, "turn_id": "turn", "effect_id": "effect", "type": "attempt", "data": expected},
+        {"id": 3, "turn_id": "turn", "effect_id": "effect", "type": "observation", "data": expected},
+        {"id": 4, "turn_id": "turn", "effect_id": None, "type": "published", "data": expected},
+        {"id": 5, "turn_id": "pending", "effect_id": None, "type": "proposal", "data": expected},
+        {"id": 6, "turn_id": "pending", "effect_id": "unknown", "type": "attempt", "data": expected},
+        {"id": 7, "turn_id": "no-effects", "effect_id": None, "type": "proposal", "data": expected},
+    ]
+    for _ in range(2):
+        with TurnStore(path, read_only=read_only) as reader:
+            detached = reader.recover()
+            assert detached == recovery
+            if "numbers" in expected:
+                numbers = detached[0]["request"]["numbers"]
+                assert [type(number) for number in numbers] == [int, int, float, float, float, float, float]
+                assert math.copysign(1, numbers[5]) == -1
+            detached[0]["request"]["changed"] = True
+            assert detached[0]["response"] == expected
+            detached[0]["effects"][0]["result"]["changed"] = True
+            assert detached[0]["effects"][0]["tool_call"] == expected
+            assert reader.recover("chat") == recovery
+            detached_events = reader.events("chat")
+            assert detached_events == events
+            detached_events[0]["data"]["changed"] = True
+            assert detached_events[1]["data"] == expected
+            assert reader.events("chat") == events
+            assert reader.messages("chat") == [
+                {"id": 1, "role": "user", "content": '{"duplicate":1,"duplicate":2}'},
+                {"id": 2, "role": "assistant", "content": '{"canonical":"original"}'},
+            ]
+        assert exact_database_snapshot(path) == before
+
+
+def exercise_stored_decoder_exhaustion(path, kind, column, read_only):
+    """Run only in an isolated child, leaving runtime recursion settings intact."""
+    limit = sys.getrecursionlimit()
+    # These are hand-authored documents, not encoder-generated structures.
+    # CPython 3.13 has a separate C decoder recursion budget; 2 * the Python
+    # limit does not exhaust it on Windows. Reproduction below is mandatory.
+    depth = max(4000, limit * 4)
+    prefix, suffix = ("[", "]") if kind == "array" else ('{"child":', "}")
+    raw = ('{"fake-private-member":' + prefix * depth
+           + '"fake-private-body"' + suffix * depth + "}")
+    with pytest.raises(RecursionError):
+        json.loads(raw)
+    assert sys.getrecursionlimit() == limit
+    seed_stored_json_history(path)
+    replace_stored_json(path, column, raw)
+    before = exact_database_snapshot(path)
+    for _ in range(2):
+        with TurnStore(path, read_only=read_only) as reader:
+            if column == "payload_json":
+                error = assert_private_decode_failure(lambda: reader.events("chat"))
+            else:
+                error = assert_private_decode_failure(lambda: reader.recover("chat"))
+                assert exact_database_snapshot(path) == before
+                assert_private_decode_failure(reader.recover)
+            assert isinstance(error.__context__, RecursionError)
+            assert not reader._connection.in_transaction
+            assert exact_database_snapshot(path) == before
+        assert exact_database_snapshot(path) == before
+    assert sys.getrecursionlimit() == limit
+    # A document below the unchanged decoder limit must remain admissible;
+    # structural checks cannot introduce an unrelated lower depth ceiling.
+    admitted = ('{"fake-private-member":' + prefix * (limit // 2)
+                + '"fake-private-body"' + suffix * (limit // 2) + "}")
+    expected = json.loads(admitted)
+    replace_stored_json(path, column, admitted)
+    before = exact_database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        if column == "payload_json":
+            actual = reader.events("chat")[-2]["data"]
+        else:
+            turn = reader.recover("chat")[-1]
+            actual = {
+                "request_json": turn["request"], "response_json": turn["response"],
+                "tool_call_json": turn["effects"][-1]["tool_call"], "result_json": turn["effects"][-1]["result"],
+            }[column]
+        assert actual == expected
+    assert exact_database_snapshot(path) == before
+    assert sys.getrecursionlimit() == limit
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_event_decode_failure_closes_cursor_and_preserves_sqlite_errors(tmp_path, read_only):
+    path = tmp_path / "event-failure.sqlite"
+    seed_stored_json_history(path)
+    replace_stored_json(path, "payload_json", '{"fake-private-member":NaN}')
+    before = exact_database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        assert_private_decode_failure(lambda: reader.events("chat"))
+        assert exact_database_snapshot(path) == before
+        with TurnStore(path, read_only=True):
+            assert exact_database_snapshot(path) == before
+        # An unclosed event cursor in rollback-journal mode blocks this commit.
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("INSERT INTO sessions VALUES ('independent-writer')")
+            writer.commit()
+        before_query_failure = exact_database_snapshot(path)
+        reader._connection.set_authorizer(lambda action, table, *_: (
+            sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "events" else sqlite3.SQLITE_OK
+        ))
+        try:
+            with pytest.raises(sqlite3.DatabaseError):
+                reader.events("chat")
+        finally:
+            reader._connection.set_authorizer(None)
+        assert exact_database_snapshot(path) == before_query_failure
+    with TurnStore(path, read_only=True):
+        assert exact_database_snapshot(path) == before_query_failure
+
+
+@pytest.mark.parametrize("kind", ["array", "object"])
+@pytest.mark.parametrize("column", STORED_JSON_COLUMNS)
+@pytest.mark.parametrize("read_only", [False, True])
+def test_stored_decoder_exhaustion_is_private_and_preserves_database(
+    tmp_path, capsys, caplog, kind, column, read_only
+):
+    script = """
+import logging, pathlib, runpy, sys
+logging.basicConfig(level=logging.DEBUG)
+namespace = runpy.run_path(sys.argv[1])
+namespace["exercise_stored_decoder_exhaustion"](
+    pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] == "True",
+)
+print("decoder exhaustion reproduced; stored read rejected; database unchanged")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, __file__, str(tmp_path / "deep.sqlite"), kind, column, str(read_only)],
+        capture_output=True, text=True, check=False, timeout=30,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout == "decoder exhaustion reproduced; stored read rejected; database unchanged\n"
+    assert completed.stderr == ""
+    captured = capsys.readouterr()
+    for marker in PRIVATE_MARKERS:
+        assert marker not in completed.stdout + completed.stderr + captured.out + captured.err + caplog.text

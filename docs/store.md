@@ -30,6 +30,34 @@ All object keys must be strings, including objects nested inside arrays or tool 
 
 `events(session_id)` reads the append-only event stream in commit order. Each event includes its ID, type, turn/effect identity, and JSON data. User messages are available from `messages(session_id)`; turn events cover the proposal and effect/publication lifecycle.
 
+Both `events` and `recover` admit stored JSON before returning evidence. Every
+event payload, turn request, non-NULL response, tool call and non-NULL result must
+decode to a JSON object, matching the structural write boundary. Duplicate
+members are rejected recursively, even when their values are equal or their
+names match only after escape decoding. Malformed JSON, other root shapes,
+`NaN`, `Infinity`, `-Infinity`, numbers overflowing to nonfinite floats and
+decoded lone surrogates in keys or values are rejected too. Standard decoder
+recursion exhaustion receives the same category, without changing runtime
+recursion settings or adding a lower nesting limit.
+
+A rejected read raises exactly `ValueError('invalid stored turn JSON')`, with
+payload-bearing decoder exception context suppressed from displayed tracebacks.
+It returns no accepted prefix, observed result or published turn projection.
+SQLite query, schema and I/O errors retain their SQLite exception boundaries.
+SQL NULL remains absence for optional responses/results; encoded JSON `null`
+is invalid evidence. Valid finite JSON values, extension fields, whitespace and
+escape variations preserve their decoded meaning. Tool argument strings remain
+opaque, and `messages` returns its original text, including canonical assistant
+response strings, without interpreting it as JSON.
+
+Readback admission is structural validation, not evidence authentication. It
+does not compare duplicate copies of evidence or detect coordinated rewriting
+into valid JSON, database replacement or a false external observation. Failed
+inspection changes no stored bytes, records or schema and performs no repair,
+reconciliation, dispatch or publication. A selected valid session can still be
+inspected when another session contains invalid evidence; all-session recovery
+rejects an applicable invalid turn/effect row.
+
 ## Recovery and crash behavior
 
 `recover(session_id=None)` returns every proposed turn with its request, effects and response. An unobserved attempt has status `unknown`, and its turn has status `needs_reconciliation`. This is the ambiguous window after a process can have crossed an external boundary but lost its acknowledgement. Recovery does not replay it, infer success, or permit publication until a caller reconciles the effect and records an observation. A turn with no effects remains `proposed` and can be published once its response is ready.
@@ -46,6 +74,8 @@ its read snapshot. The first query establishes that snapshot; recovery closes
 its cursors and releases the savepoint before returning or propagating a query
 or decoding failure. This inspection does not issue `BEGIN`, reserve the writer
 or change journal mode, including when called during request admission.
+Event reads also close their cursor on decoding failure. Rejection releases
+only recovery's owned snapshot, so another writer can continue normally.
 If the caller already owns a transaction, recovery uses that transaction's
 snapshot (including its local changes) and leaves its lifetime to the caller,
 without committing, rolling back or releasing a caller savepoint. Separate

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -40,6 +41,48 @@ def _json_object(name: str, value: Any) -> tuple[str, dict[str, Any]]:
     except (TypeError, ValueError, RecursionError) as error:
         raise ValueError(f"{name} must contain only JSON values") from error
     return encoded, decoded
+
+
+def _stored_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("invalid stored turn JSON")
+        value[key] = item
+    return value
+
+
+def _reject_stored_constant(value: str) -> Any:
+    raise ValueError("invalid stored turn JSON")
+
+
+def _stored_json(encoded: str) -> dict[str, Any]:
+    """Admit stored evidence without losing members or returning unusable text."""
+    try:
+        value = json.loads(
+            encoded, object_pairs_hook=_stored_object_pairs, parse_constant=_reject_stored_constant,
+        )
+        if not isinstance(value, dict):
+            raise ValueError("invalid stored turn JSON")
+        # Iteration adds no recursion limit below the standard decoder's limit.
+        # Validate decoded keys as well as values, including escaped surrogates.
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, str):
+                item.encode("utf-8", errors="strict")
+            elif isinstance(item, float) and not math.isfinite(item):
+                raise ValueError("invalid stored turn JSON")
+        return value
+    except (TypeError, ValueError, RecursionError):
+        # Decoder diagnostics may contain original payloads. Keep their displayed
+        # context out of inspection errors without catching SQLite failures.
+        raise ValueError("invalid stored turn JSON") from None
 
 
 class TurnStore:
@@ -178,18 +221,18 @@ class TurnStore:
     def events(self, session_id: str) -> list[dict[str, Any]]:
         """Return the append-only proposal, effect, and publication event log."""
         session_id = _identifier("session_id", session_id)
-        rows = self._connection.execute(
+        with closing(self._connection.execute(
             "SELECT event_id, turn_id, effect_id, kind, payload_json FROM events "
             "WHERE session_id = ? ORDER BY event_id",
             (session_id,),
-        )
-        return [
-            {
-                "id": row["event_id"], "turn_id": row["turn_id"], "effect_id": row["effect_id"],
-                "type": row["kind"], "data": json.loads(row["payload_json"]),
-            }
-            for row in rows
-        ]
+        )) as rows:
+            return [
+                {
+                    "id": row["event_id"], "turn_id": row["turn_id"], "effect_id": row["effect_id"],
+                    "type": row["kind"], "data": _stored_json(row["payload_json"]),
+                }
+                for row in rows
+            ]
 
     def begin_turn(self, session_id: str, turn_id: str, request: dict[str, Any]) -> dict[str, Any]:
         session_id = _identifier("session_id", session_id)
@@ -338,16 +381,16 @@ class TurnStore:
                         effect_values.append({
                             "effect_id": effect["effect_id"], "call_id": effect["call_id"],
                             "status": "observed" if effect["result_json"] is not None else "unknown",
-                            "tool_call": json.loads(effect["tool_call_json"]),
-                            "result": json.loads(effect["result_json"]) if effect["result_json"] is not None else None,
+                            "tool_call": _stored_json(effect["tool_call_json"]),
+                            "result": _stored_json(effect["result_json"]) if effect["result_json"] is not None else None,
                         })
                     status = "published" if turn["response_json"] is not None else "proposed"
                     if any(effect["status"] == "unknown" for effect in effect_values):
                         status = "needs_reconciliation"
                     recovered.append({
                         "turn_id": turn["turn_id"], "session_id": turn["session_id"], "status": status,
-                        "request": json.loads(turn["request_json"]),
-                        "response": json.loads(turn["response_json"]) if turn["response_json"] is not None else None,
+                        "request": _stored_json(turn["request_json"]),
+                        "response": _stored_json(turn["response_json"]) if turn["response_json"] is not None else None,
                         "effects": effect_values,
                     })
                 return recovered
