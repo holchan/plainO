@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from plaino.cli import _ReplyClient, main
+from plaino.cli import _ReplyClient, _prompts, main
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,7 +198,7 @@ def command(tmp_path, provider):
     workdir = tmp_path / "working"
     workdir.mkdir()
 
-    def run(*arguments, input="", inject=True, credential=KEY):
+    def run(*arguments, input="", stdin=None, inject=True, credential=KEY):
         environment = {
             name: value for name, value in os.environ.items()
             if name not in ("PYTHONPATH", "OPENAI_API_KEY", "CHAT_KEY", "PLAINO_TEST_INJECT_BOUNDARIES",
@@ -214,7 +214,8 @@ def command(tmp_path, provider):
         result = subprocess.run(
             [sys.executable, "-m", "plaino.cli", "--model", "fixture-model",
              "--base-url", provider[0], "--api-key-env", "CHAT_KEY", *map(str, arguments)],
-            input=input.encode("utf-8") if isinstance(input, str) else input,
+            input=(input.encode("utf-8") if isinstance(input, str) else input) if stdin is None else None,
+            stdin=stdin,
             capture_output=True, env=environment,
             cwd=workdir, timeout=10, check=False,
         )
@@ -656,7 +657,8 @@ def test_tty_prompts_use_stderr_and_eof_closes_the_owned_store(monkeypatch, caps
 
 def test_ctrl_c_at_input_does_not_load_components_or_claim_remote_work(monkeypatch, capsys):
     class InterruptedInput(io.StringIO):
-        def readline(self):
+        def readline(self, size=-1):
+            assert size > 0
             raise KeyboardInterrupt
 
     monkeypatch.setattr(sys, "stdin", InterruptedInput())
@@ -1399,3 +1401,331 @@ def test_chat_still_requires_explicit_model_and_base_url(status_process, argumen
     assert code == 2
     assert output == ""
     assert "error:" in errors
+
+
+PROMPT_OVERFLOW = "plaino: prompt exceeds --max-prompt-bytes; chat stopped. No automatic retry.\n"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("payload,frontier", [
+    (b"x" * 100000, 9),
+    (b"x" * 9 + b"\nNever submit this following prompt.\n", 9),
+    (b"x" * 9 + b"\xff\nNever submit.\n", 9),
+    (("\U0001f642" * 3).encode("utf-8") + b"\xff\nNever submit.\n", 12),
+    (b"x" * 8 + b"\rZ\xff\nNever submit.\n", 10),
+], ids=["long-unterminated", "following-line", "invalid-after-overflow",
+        "supplementary-overflow", "cr-lookahead"])
+def test_product_redirected_file_stops_at_overflow_before_prefetch_or_decode(
+    command, provider, tmp_path, stream, payload, frontier,
+):
+    source = tmp_path / "input.bin"
+    source.write_bytes(payload)
+    state = tmp_path / "not-created.sqlite3"
+    with source.open("rb", buffering=0) as stdin:
+        result = command(*(["--stream"] if stream else []), "--max-prompt-bytes", "8",
+                         "--state", state, stdin=stdin, inject=False)
+        consumed = stdin.tell()  # The child inherits this actual file position.
+    assert result.returncode == 1
+    assert result.stdout == "" and result.stderr == PROMPT_OVERFLOW
+    assert consumed == frontier
+    assert provider[1] == []
+    assert not state.exists()
+
+
+class AdmissionBytes(io.RawIOBase):
+    """Observe acquisition below the real buffering and UTF-8 decoding layers."""
+
+    def __init__(self, payload, frontier):
+        self.source = io.BytesIO(payload)
+        self.frontier = frontier
+        self.violation = None
+
+    def readable(self):
+        return True
+
+    def readinto(self, target):
+        if not 0 < len(target) <= self.frontier - self.source.tell():
+            self.violation = "raw acquisition exceeded the remaining finite frontier"
+            raise AssertionError(self.violation)
+        return self.source.readinto(target)
+
+
+@pytest.mark.parametrize("prefix,frontier", [
+    ("x" * 9, 9), (" " * 9, 9), ("\u00e9" * 5, 10), ("\U0001f642" * 3, 12),
+    ("x" * 8 + "\r\r\U0001f642", 14),
+])
+def test_byte_reader_stops_below_buffering_and_decoding(monkeypatch, capsys, prefix, frontier):
+    raw = AdmissionBytes(prefix.encode("utf-8") + b"\xff" + b"unread" * 10000, frontier)
+    with io.TextIOWrapper(io.BufferedReader(raw), encoding="utf-8", errors="strict") as source:
+        monkeypatch.setattr(sys, "stdin", source)
+        result = main([
+            "--model", "unused", "--base-url", "http://127.0.0.1:1/v1",
+            "--max-prompt-bytes", "8",
+        ], components=lambda state: pytest.fail("overflow constructed runtime components"))
+    output = capsys.readouterr()
+    assert raw.violation is None
+    assert raw.source.tell() == frontier
+    assert result == 1
+    assert output.out == "" and output.err == PROMPT_OVERFLOW
+
+
+class AdmissionInput(io.StringIO):
+    """Reject unbounded reads and any consumption past an independent frontier."""
+
+    def __init__(self, text, max_consumed, *, tty=False):
+        super().__init__(text)
+        self.max_consumed = max_consumed
+        self.consumed = 0
+        self.tty = tty
+        self.violation = None
+
+    def isatty(self):
+        return self.tty
+
+    def _acquire(self, operation, size):
+        if not 0 < size <= 4096:
+            self.violation = "read size must be positive and finite"
+            raise AssertionError(self.violation)
+        value = operation(size)
+        self.consumed += len(value.encode("utf-8"))
+        if self.consumed > self.max_consumed:
+            self.violation = "read beyond the admission/lookahead frontier"
+            raise AssertionError(self.violation)
+        return value
+
+    def readline(self, size=-1):
+        return self._acquire(super().readline, size)
+
+    def read(self, size=-1):
+        return self._acquire(super().read, size)
+
+
+@pytest.mark.parametrize("tty", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prefix,frontier", [
+    ("x" * 9, 9), (" " * 9, 9), ("\t" * 9, 9),
+    ("\u00e9" * 5, 10), ("\U0001f642" * 3, 12),
+    ("x" * 8 + "\rZ", 10), ("x" * 8 + "\r\r\r", 11),
+    ("x" * 8 + "\r\r\U0001f642", 14),
+])
+def test_prompt_overflow_stops_at_first_established_overflow_without_runtime(
+    monkeypatch, capsys, tmp_path, tty, stream, prefix, frontier,
+):
+    source = AdmissionInput(prefix + "unread" * 10000 + "\nNever send this.\n", frontier, tty=tty)
+    monkeypatch.setattr(sys, "stdin", source)
+    state = tmp_path / "not-created.sqlite3"
+    result = main([
+        "--model", "unused", "--base-url", "http://127.0.0.1:1/v1",
+        "--max-prompt-bytes", "8", "--state", str(state),
+        *(["--stream"] if stream else []),
+    ], components=lambda state: pytest.fail("overflow constructed runtime components"))
+    output = capsys.readouterr()
+    assert source.violation is None
+    assert source.consumed == frontier
+    assert result == 1
+    assert output.out == ""
+    assert output.err == ("You> " if tty else "") + PROMPT_OVERFLOW
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("text,budget,expected", [
+    ("a\n", 1, ["a"]), ("a\r\n", 1, ["a"]), ("a", 1, ["a"]),
+    ("\n \n\t\r\n a \r\nlast", 4, [" a ", "last"]),
+    ("\u00e9\n\U0001f642\r\nx\U0001f642", 5, ["\u00e9", "\U0001f642", "x\U0001f642"]),
+    (" e\u0301 \r\n", 5, [" e\u0301 "]),
+    ("end\r\r\n", 4, ["end"]), ("tail\r", 4, ["tail"]),
+])
+def test_finite_prompt_reads_preserve_framing_text_unicode_and_blank_skipping(
+    monkeypatch, text, budget, expected,
+):
+    source = AdmissionInput(text, len(text.encode("utf-8")))
+    monkeypatch.setattr(sys, "stdin", source)
+    assert list(_prompts(None, budget)) == expected
+    assert source.violation is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_oversized_positional_prompt_is_checked_before_runtime_and_stdin(
+    monkeypatch, capsys, stream,
+):
+    source = AdmissionInput("must not read", 0)
+    monkeypatch.setattr(sys, "stdin", source)
+    result = main([
+        "--model", "unused", "--base-url", "http://127.0.0.1:1/v1",
+        "--max-prompt-bytes", "4", *(["--stream"] if stream else []), "\U0001f642x",
+    ], components=lambda state: pytest.fail("positional overflow constructed runtime"))
+    output = capsys.readouterr()
+    assert result == 1
+    assert output.out == ""
+    assert output.err == PROMPT_OVERFLOW
+    assert source.violation is None and source.consumed == 0
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "nan", "FAKE-PRIVATE-INVALID-LIMIT", ""])
+def test_max_prompt_bytes_requires_positive_integer_before_io(command, provider, tmp_path, value):
+    state = tmp_path / "not-created.sqlite3"
+    result = command("--state", state, "--max-prompt-bytes", value,
+                     input="Never submit", inject=False)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--max-prompt-bytes: invalid value" in result.stderr
+    assert "FAKE-PRIVATE" not in result.stderr
+    assert provider[1] == []
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("framing", ["positional", "\n", "\r\n", ""])
+@pytest.mark.parametrize("prompt", ["abcde", "\u00e9\u6771", "x\U0001f642", " e\u0301 "])
+def test_product_exact_utf8_prompt_limit_and_one_byte_overflow(
+    command, provider, tmp_path, stream, framing, prompt,
+):
+    from plaino.store import TurnStore
+
+    assert len(prompt.encode("utf-8")) == 5
+    options = ["--stream"] if stream else []
+    arguments = [prompt] if framing == "positional" else []
+    piped = "" if framing == "positional" else prompt + framing
+    state = tmp_path / "exact.sqlite3"
+    provider[2].append(sse_reply(sse_wire(stream_events("Accepted"))) if stream else completed("Accepted"))
+    accepted = command(*options, "--max-prompt-bytes", "5", "--state", state,
+                       *arguments, input=piped, inject=False)
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout == "Accepted\n" and accepted.stderr == ""
+    assert len(provider[1]) == 1
+    assert provider[1][0]["body"]["input"] == [{"role": "user", "content": prompt}]
+    with TurnStore(state) as store:
+        assert len(store.messages("chat")) == 1
+        assert [turn["status"] for turn in store.recover("chat")] == ["published"]
+
+    rejected_state = tmp_path / "rejected.sqlite3"
+    oversized = prompt + "x"
+    rejected = command(*options, "--max-prompt-bytes", "5", "--state", rejected_state,
+                       *([oversized] if framing == "positional" else []),
+                       input="" if framing == "positional" else oversized + framing + "Never send\n",
+                       inject=False)
+    assert rejected.returncode == 1
+    assert rejected.stdout == "" and rejected.stderr == PROMPT_OVERFLOW
+    assert len(provider[1]) == 1  # Only the earlier exact-limit invocation sent.
+    assert not rejected_state.exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_product_default_prompt_limit_accepts_exactly_one_mib(command, provider, stream):
+    prompt = "\U0001f642" * 262144
+    provider[2].append(sse_reply(sse_wire(stream_events("Accepted"))) if stream else completed("Accepted"))
+    result = command(*(["--stream"] if stream else []), input=prompt + "\r\n", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Accepted\n" and result.stderr == ""
+    assert len(provider[1]) == 1
+    assert provider[1][0]["body"]["input"] == [{"role": "user", "content": prompt}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("text", ["x" * 1048577, " " * 1048577], ids=["text", "whitespace"])
+def test_product_default_prompt_limit_rejects_long_unterminated_pipe(
+    command, provider, tmp_path, stream, text,
+):
+    state = tmp_path / "not-created.sqlite3"
+    result = command(*(["--stream"] if stream else []), "--state", state,
+                     input=text, inject=False)
+    assert result.returncode == 1
+    assert result.stdout == "" and result.stderr == PROMPT_OVERFLOW
+    assert provider[1] == []
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("help_mode", [False, True])
+def test_prompt_limit_keeps_help_and_state_inspection_free_of_stdin_and_provider_work(
+    status_process, saved_recovery_state, provider, tmp_path, help_mode,
+):
+    source = tmp_path / "unsent.bin"
+    source.write_bytes(b"Never consume this oversized prompt\n\xff")
+    arguments = (["--help"] if help_mode else ["--state-status", "--state", saved_recovery_state])
+    with source.open("rb") as stdin:
+        code, output, errors = collect_status(status_process(
+            "--max-prompt-bytes", "1", *arguments, stdin=stdin,
+        ))
+        assert stdin.tell() == 0
+    assert code == 0 and errors == ""
+    if help_mode:
+        assert "--max-prompt-bytes" in output and "1048576" in output
+    else:
+        assert json.loads(output) == expected_recovery_status("chat")
+    assert provider[1] == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_overflow_exits_without_waiting_for_newline_or_pipe_eof(status_process, provider, tmp_path, stream):
+    state = tmp_path / "not-created.sqlite3"
+    process = status_process(
+        "--model", "unused", "--base-url", provider[0], "--state", state,
+        "--max-prompt-bytes", "8", *(["--stream"] if stream else []),
+    )
+    try:
+        process.stdin.write(b"x" * 9)
+        process.stdin.flush()  # Keep stdin open: an unbounded readline would block.
+        code, output, errors = collect_status(process)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert code == 1
+    assert output == "" and errors == PROMPT_OVERFLOW
+    assert provider[1] == []
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("oversized", ["x\U0001f642x", " " * 6])
+@pytest.mark.parametrize("redirected_file", [False, True], ids=["pipe", "file"])
+def test_product_later_prompt_overflow_preserves_only_the_published_turn_after_reopen(
+    command, provider, tmp_path, stream, oversized, redirected_file,
+):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "published.sqlite3"
+    reply = "A reply larger than the new-prompt limit."
+    provider[2].append(sse_reply(sse_wire(stream_events(reply))) if stream else completed(reply))
+    arguments = [*(["--stream"] if stream else []), "--max-prompt-bytes", "5", "--state", state]
+    text = "First\r\n" + oversized + "\nNever submit this following prompt.\n"
+    if redirected_file:
+        source = tmp_path / "input.bin"
+        source.write_bytes(text.encode("utf-8"))
+        with source.open("rb", buffering=0) as stdin:
+            result = command(*arguments, stdin=stdin, inject=False)
+            assert stdin.tell() == len(("First\r\n" + oversized).encode("utf-8"))
+    else:
+        result = command(*arguments, input=text, inject=False)
+    assert result.returncode == 1
+    assert result.stdout == reply + "\n"
+    assert result.stderr == PROMPT_OVERFLOW
+    assert len(provider[1]) == 1
+    with TurnStore(state) as store:
+        assert len(store.messages("chat")) == 1
+        assert [event["type"] for event in store.events("chat")] == [
+            "proposal", "attempt", "observation", "published",
+        ]
+        turns = store.recover("chat")
+        assert len(turns) == 1 and turns[0]["status"] == "published"
+        assert turns[0]["request"]["input"] == [{"role": "user", "content": "First"}]
+    with sqlite3.connect(state) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM turns").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_product_prompt_limit_does_not_bound_history_or_reply(command, provider, stream):
+    reply = "This assistant reply exceeds five bytes."
+    for _ in range(2):
+        provider[2].append(sse_reply(sse_wire(stream_events(reply))) if stream else completed(reply))
+    result = command(*(["--stream"] if stream else []), "--max-prompt-bytes", "5",
+                     input="First\nAgain\n", inject=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (reply + "\n") * 2
+    assert len(provider[1]) == 2
+    assert provider[1][1]["body"]["input"] == [
+        {"role": "user", "content": "First"}, {"role": "assistant", "content": reply},
+        {"role": "user", "content": "Again"},
+    ]

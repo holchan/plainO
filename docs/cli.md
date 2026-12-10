@@ -53,6 +53,33 @@ used for pipes. Prompts and replies therefore preserve non-ASCII text. Input
 that is not valid UTF-8 is rejected before a turn is sent and exits with code 1.
 Use a UTF-8 capable pipe or file for redirected input.
 
+`--max-prompt-bytes BYTES` bounds each new prompt to a positive number of
+strict UTF-8 bytes (default `1048576`, or 1 MiB), in both chat modes. For example,
+add `--max-prompt-bytes 4096` to admit at most 4 KiB per prompt. The CLI counts
+the exact text without truncation or Unicode normalization: `é` uses two bytes
+and `🙂` uses four. Positional prompts retain all their text, including embedded
+newlines, and are checked before runtime construction or state creation.
+
+For interactive and piped lines, trailing CR/LF removal happens before prompt
+byte accounting. LF, CRLF and EOF without a newline are supported. Acquisition
+uses finite reads with at most two extra CR/LF framing bytes and one Unicode
+character of lookahead (up to four bytes); excessive CR/LF padding also fails
+this finite acquisition bound. Stdin bytes are acquired without buffer prefetch
+and decoded incrementally, so malformed bytes beyond an established overflow
+are not read or decoded. The CLI checks size before skipping whitespace,
+so an oversized whitespace-only line fails too. It stops on established overflow
+without draining the rejected line, reading a later line, sending a turn or
+retrying. Stderr reports
+`plaino: prompt exceeds --max-prompt-bytes; chat stopped. No automatic retry.`
+and the process exits 1. First-prompt overflow creates no state file or session;
+later overflow preserves earlier published turns. Invalid limit values exit 2.
+Help and saved-state inspection do not acquire prompts or contact a provider.
+
+This limit covers new CLI input only. It does not limit accumulated conversation
+history, the complete provider request, assistant replies or streaming output;
+those retain their existing independent limits. It does not change the request,
+session or store APIs.
+
 Add `--stream` to receive assistant text as it arrives:
 
 ```console
@@ -156,6 +183,7 @@ and does not dispatch, settle, resume or retry work. See [store recovery](store.
 | `--model NAME` | Required for chat: explicit provider model. No fallback model. |
 | `--base-url URL` | Required for chat: HTTP(S) API prefix. Credentials, query strings and fragments in URLs are rejected. |
 | `--timeout SECONDS` | Positive finite transport timeout; default `60`. Passed to `ResponsesClient`, not a whole-session deadline. |
+| `--max-prompt-bytes BYTES` | Positive integer UTF-8 byte limit per new prompt; default `1048576`. |
 | `--stream` | Opt in to bounded assistant text previews; default is non-streaming. |
 | `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
 | `--state FILE` | Optional local `TurnStore` file. |
@@ -175,7 +203,7 @@ Applications needing tools should explicitly register handlers and use
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Successful state inspection (including empty or ambiguous recovery); all submitted prompts completed; a validated incomplete stream stopped chat; or EOF without input. |
-| `1` | Input/output, component, state or turn failure. Interactive processing stops. |
+| `1` | Input/output (including oversized prompts), component, state or turn failure. Interactive processing stops. |
 | `2` | Invalid command arguments or missing/invalid credential configuration. |
 | `130` | Interrupted by Ctrl-C. Remote completion can remain unknown. |
 
@@ -259,7 +287,7 @@ to the streamed-evidence prerequisite, not to a second CLI journal.
 Run the CLI checks from the checkout with `PYTHONPATH=src`:
 
 ```console
-python -m pytest tests/test_cli.py -q
+python -m pytest tests/test_cli.py -q -o pythonpath=src
 python -m pytest tests/test_cli.py -q -k product
 ```
 
@@ -270,6 +298,10 @@ it does not prove product store transactions, recovery, or runner integration.
 The `product` cases use the real component modules without injected
 substitutes and verify direct chat, piped conversation, database reopen/history,
 HTTP failure, and provider-declared failures that echo a fake credential.
+Prompt admission cases check exact UTF-8 limits, first and later overflows,
+long unterminated pipes, and inherited stdin file positions. A controlled raw
+reader beneath real buffering and decoding also rejects acquisition past the
+admission frontier; malformed bytes after overflow must remain unread.
 They also check fragmented credential redaction before successful publication,
 including reopened messages, events and raw SQLite bytes.
 The provider-failure cases continue an explicitly initialized session and reopen
