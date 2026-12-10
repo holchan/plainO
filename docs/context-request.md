@@ -124,11 +124,33 @@ cannot replace a limit error. No partial prepared result is returned and no
 provider is called on any failure.
 
 Both limits must be nonnegative integers, excluding booleans. Scope and model
-must be nonempty strings. Text and all source fields, including local-only
-provenance, must support strict UTF-8 encoding; unpaired surrogates fail.
-Malformed values raise `TypeError` or `ValueError` (`UnicodeEncodeError` is a
-`ValueError`). Repair invalid input or deliberately select less context instead
-of expecting truncation, automatic role changes, or a fallback request.
+must be nonempty strings. At this standalone boundary, scope, model, retained
+source fields and selected passage text must contain only Unicode scalar values.
+Lone high or low surrogates and adjacent Python high/low surrogate code units
+are rejected without combining, replacing, normalizing or dropping text. A real
+supplementary character remains valid. Only retained values are checked; invalid
+unselected text in a caller-owned original does not invalidate a valid passage.
+
+Invalid Unicode raises a fixed, payload-free `ValueError` with one of these
+messages, without a displayed encoding-exception chain:
+
+- `scope must contain only Unicode scalar values`
+- `model must contain only Unicode scalar values`
+- `source scope must contain only Unicode scalar values`
+- `source key must contain only Unicode scalar values`
+- `source revision must contain only Unicode scalar values`
+- `source role must contain only Unicode scalar values`
+- `passage text must contain only Unicode scalar values`
+
+These checks apply even to local-only provenance and metadata accompanying empty
+selected text. Invalid scope/model fails before opening the items iterator.
+Existing type/nonblank checks, structural checks and capacity precedence remain
+in place. This sanitization covers locally detected unusable text; exceptions
+raised by caller iterator code propagate unchanged. Other malformed values raise
+`TypeError` or `ValueError`. Repair invalid input or deliberately select less
+context instead of expecting truncation, automatic role changes, or a fallback
+request. Originals remain caller-owned, successful values and provenance retain
+their exact text and offsets, and preparation never submits work.
 
 `max_bytes` bounds the entire request as:
 

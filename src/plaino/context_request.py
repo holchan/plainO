@@ -45,7 +45,13 @@ def _bound(name: str, value: int) -> None:
 def _name(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
-    value.encode("utf-8", errors="strict")
+    _scalar_text(name, value)
+
+
+def _scalar_text(name: str, value: str) -> None:
+    # Reject code units directly: an encoding exception would retain caller text.
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values") from None
 
 
 def _encoded_size(encoder: json.JSONEncoder, value: object) -> int:
@@ -111,7 +117,7 @@ def prepare_context_request(
             raise ValueError(f"{item.kind} scope must match the request scope")
         if len(passage.text) > max_bytes:
             raise ValueError("request exceeds max_bytes")
-        passage.text.encode("utf-8", errors="strict")
+        _scalar_text("passage text", passage.text)
 
         if item.kind == "instruction":
             separator = 2 if instructions else 0

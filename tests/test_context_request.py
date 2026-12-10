@@ -1,12 +1,13 @@
 from copy import deepcopy
 from dataclasses import asdict
 import json
+import traceback
 
 import pytest
 
 from plaino.authority import Authority, adopt, propose
-from plaino.context import ContextItem, Record, Source, assemble, select
-from plaino.context_request import prepare_context_request
+from plaino.context import ContextItem, Passage, Record, Source, assemble, select
+from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.context_selection import RecordSelection, select_records
 from plaino.messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
 
@@ -161,6 +162,91 @@ def test_duplicate_and_empty_ranges_remain_distinct_occurrences():
     assert targets[:4] == ["\U0001f642", "\U0001f642", "", ""]
     assert [json.loads(text)["text"] for text in targets[4:8]] == targets[:4]
     assert targets[8:] == targets[:4]
+
+
+def test_standalone_unicode_payload_and_provenance_are_lossless_at_exact_capacity():
+    # Six Python characters: supplementary scalar, combining sequence, control,
+    # and literal backslash-u. No assembly/selection admission is involved.
+    text = "\U0001f642e\u0301\x00\\u"
+    scope = "chat-\U0001f642e\u0301\x00\\u"
+    model = "model-\U0001f642e\u0301\x00\\u"
+    source = Source(scope, "key-\U0001f642e\u0301\x00\\u", "rev-\U0001f642e\u0301\x00\\u", "user")
+    archive = Source("archive-\U0001f642e\u0301\x00\\u", source.key, source.revision, "role-\U0001f642e\u0301\x00\\u")
+    assistant = Source(scope, source.key, source.revision, "assistant")
+    original = Record(source, "\ud800" + text + "\udfff")
+    assert len(text) == 6
+    passage = Passage(source, 1, 7, original.text[1:7])
+    empty = Passage(source, 7, 7, "")
+    occurrences = (
+        ContextItem("instruction", passage), ContextItem("instruction", passage),
+        ContextItem("instruction", empty), ContextItem("instruction", empty),
+        ContextItem("evidence", Passage(archive, 1, 7, text)),
+        ContextItem("evidence", Passage(archive, 1, 7, text)),
+        ContextItem("evidence", Passage(archive, 7, 7, "")),
+        ContextItem("evidence", Passage(archive, 7, 7, "")),
+        ContextItem("message", passage), ContextItem("message", passage),
+        ContextItem("message", Passage(assistant, 7, 7, "")),
+        ContextItem("message", Passage(assistant, 7, 7, "")),
+    )
+    before = deepcopy((original, occurrences))
+    envelope = (
+        '{"kind":"evidence","source":{"scope":"archive-\U0001f642e\u0301\\u0000\\\\u",'
+        '"key":"key-\U0001f642e\u0301\\u0000\\\\u","revision":"rev-\U0001f642e\u0301\\u0000\\\\u",'
+        '"role":"role-\U0001f642e\u0301\\u0000\\\\u"},"start":1,"end":7,"text":"\U0001f642e\u0301\\u0000\\\\u"}'
+    )
+    empty_envelope = (
+        '{"kind":"evidence","source":{"scope":"archive-\U0001f642e\u0301\\u0000\\\\u",'
+        '"key":"key-\U0001f642e\u0301\\u0000\\\\u","revision":"rev-\U0001f642e\u0301\\u0000\\\\u",'
+        '"role":"role-\U0001f642e\u0301\\u0000\\\\u"},"start":7,"end":7,"text":""}'
+    )
+    expected_payload = {
+        "model": "model-\U0001f642e\u0301\x00\\u",
+        "instructions": "\U0001f642e\u0301\x00\\u\n\n\U0001f642e\u0301\x00\\u\n\n\n\n",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": empty_envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": empty_envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "\U0001f642e\u0301\x00\\u"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "\U0001f642e\u0301\x00\\u"}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+        ],
+    }
+    expected_provenance = (
+        RequestProvenance(0, "instruction", source, 1, 7, ("instructions",), 0, 6),
+        RequestProvenance(1, "instruction", source, 1, 7, ("instructions",), 8, 14),
+        RequestProvenance(2, "instruction", source, 7, 7, ("instructions",), 16, 16),
+        RequestProvenance(3, "instruction", source, 7, 7, ("instructions",), 18, 18),
+        RequestProvenance(4, "evidence", archive, 1, 7, ("input", 0, "content", 0, "text"), 0, len(envelope)),
+        RequestProvenance(5, "evidence", archive, 1, 7, ("input", 1, "content", 0, "text"), 0, len(envelope)),
+        RequestProvenance(6, "evidence", archive, 7, 7, ("input", 2, "content", 0, "text"), 0, len(empty_envelope)),
+        RequestProvenance(7, "evidence", archive, 7, 7, ("input", 3, "content", 0, "text"), 0, len(empty_envelope)),
+        RequestProvenance(8, "message", source, 1, 7, ("input", 4, "content", 0, "text"), 0, 6),
+        RequestProvenance(9, "message", source, 1, 7, ("input", 5, "content", 0, "text"), 0, 6),
+        RequestProvenance(10, "message", assistant, 7, 7, ("input", 6, "content", 0, "text"), 0, 0),
+        RequestProvenance(11, "message", assistant, 7, 7, ("input", 7, "content", 0, "text"), 0, 0),
+    )
+    wire = json.dumps(expected_payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    result = prepare_context_request(scope, occurrences, model=model, max_items=12, max_bytes=len(wire))
+    assert result.payload == expected_payload
+    assert result.provenance == expected_provenance
+    assert json.dumps(result.payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") == wire
+    provenance_mapping = [asdict(entry) for entry in result.provenance]
+    assert json.loads(json.dumps(provenance_mapping, ensure_ascii=False, allow_nan=False).encode("utf-8"))[4]["source"] == {
+        "scope": "archive-\U0001f642e\u0301\x00\\u", "key": "key-\U0001f642e\u0301\x00\\u",
+        "revision": "rev-\U0001f642e\u0301\x00\\u", "role": "role-\U0001f642e\u0301\x00\\u",
+    }
+    visited, published = [], []
+    with pytest.raises(ValueError, match="^request exceeds max_bytes$"):
+        published.append(prepare_context_request(
+            scope, guarded_items(occurrences, visited), model=model, max_items=12, max_bytes=len(wire) - 1,
+        ))
+    assert visited == list(range(12))
+    assert published == []
+    assert (original, occurrences) == before
+    assert result.payload == expected_payload
+    assert result.provenance == expected_provenance
 
 
 def test_entire_compact_wire_bytes_include_model_escaping_and_envelope():
@@ -338,19 +424,91 @@ def test_limits_require_nonnegative_integers_before_consumption(name, value):
 
 
 @pytest.mark.parametrize("name", ["model", "scope"])
-@pytest.mark.parametrize("value", ["", " \n", 1, None, "\ud800"])
+@pytest.mark.parametrize("value", ["", " \n", 1, None])
 def test_model_and_scope_are_nonempty_strict_unicode(name, value):
     with pytest.raises(ValueError):
         prepare(**{name: value})
 
 
-@pytest.mark.parametrize("field", ["scope", "key", "revision", "role", "text"])
+PRIVATE_MARKERS = ("fake-private-label", "fake-private-body", "fake-private-tail")
+INVALID_SCALARS = pytest.mark.parametrize("invalid", [
+    pytest.param("\ud800", id="high"),
+    pytest.param("\udfff", id="low"),
+    pytest.param("\ud800\udfff", id="adjacent-pair"),
+])
+
+
+def assert_private_diagnostic(error, category, capsys, caplog):
+    captured = capsys.readouterr()
+    diagnostics = (
+        repr(error), str(error), "".join(traceback.format_exception(error)),
+        captured.out, captured.err, caplog.text,
+    )
+    for diagnostic in diagnostics:
+        for marker in PRIVATE_MARKERS:
+            assert marker not in diagnostic
+        assert "UnicodeEncodeError" not in diagnostic
+    assert type(error) is ValueError
+    assert str(error) == f"{category} must contain only Unicode scalar values"
+    assert repr(error) == f"ValueError('{category} must contain only Unicode scalar values')"
+    assert error.__cause__ is None
+    assert error.__context__ is None or error.__suppress_context__
+    assert captured.out == captured.err == caplog.text == ""
+
+
+@INVALID_SCALARS
+@pytest.mark.parametrize("name", ["scope", "model"])
+def test_invalid_configuration_unicode_is_private_before_opening_items(
+    name, invalid, capsys, caplog,
+):
+    caplog.set_level("DEBUG")
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid configuration opened the items iterator")
+
+    value = PRIVATE_MARKERS[0] + invalid + PRIVATE_MARKERS[1]
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(prepare(Unopened(), **{name: value}))
+    assert_private_diagnostic(caught.value, name, capsys, caplog)
+    assert published == []
+    assert prepare().payload == {"model": "example-model", "instructions": "", "input": []}
+
+
+@INVALID_SCALARS
+@pytest.mark.parametrize("field, empty", [
+    (field, empty) for field in ("scope", "key", "revision", "role") for empty in (False, True)
+] + [("text", False)])
 @pytest.mark.parametrize("kind", ["instruction", "evidence", "message"])
-def test_invalid_unicode_in_text_or_even_local_provenance_fails(field, kind):
-    source = {field: "\ud800"} if field != "text" else {}
-    bad = item(kind, "\ud800" if field == "text" else "valid", **source)
-    with pytest.raises(UnicodeEncodeError):
-        prepare((bad,))
+def test_invalid_unicode_in_text_or_even_local_provenance_fails(
+    field, empty, kind, invalid, capsys, caplog,
+):
+    caplog.set_level("DEBUG")
+    labels = {"scope": "chat", "key": PRIVATE_MARKERS[0], "revision": "1", "role": "user"}
+    text = "" if empty else PRIVATE_MARKERS[1]
+    bad_value = PRIVATE_MARKERS[0] + invalid + PRIVATE_MARKERS[2]
+    if field == "text":
+        text = bad_value
+    else:
+        labels[field] = bad_value
+    bad = ContextItem(kind, Passage(Source(**labels), 3, 3 + len(text), text))
+    valid = ContextItem(kind, Passage(Source("chat", "valid", "1", "user"), 2, 4, "ok"))
+    inputs = (valid, bad)
+    originals = (Record(bad.passage.source, PRIVATE_MARKERS[1] + text), inputs)
+    before = deepcopy(originals)
+    previous = prepare((valid,))
+    previous_snapshot = deepcopy(previous)
+    visited, published = [], []
+    with pytest.raises(ValueError) as caught:
+        published.append(prepare(guarded_items(inputs, visited)))
+    category = "passage text" if field == "text" else f"source {field}"
+    assert_private_diagnostic(caught.value, category, capsys, caplog)
+    assert published == []
+    assert visited == [0, 1]
+    assert originals == before
+    assert previous == previous_snapshot
+    assert prepare((valid,)) == previous
 
 
 @pytest.mark.parametrize("tail", [
@@ -380,6 +538,68 @@ def test_failing_iterator_preserves_failure_and_publishes_no_preparation():
     with pytest.raises(RuntimeError) as caught:
         published.append(prepare(failing()))
     assert caught.value is failure
+    assert published == []
+
+
+@pytest.mark.parametrize("at_open", [False, True])
+@pytest.mark.parametrize("failure", [
+    RuntimeError("caller sentinel"),
+    UnicodeEncodeError("utf-8", "caller-owned\ud800", 12, 13, "caller sentinel"),
+])
+def test_caller_iterator_exceptions_are_not_sanitized(at_open, failure):
+    class Failing:
+        def __iter__(self):
+            if at_open:
+                raise failure
+            return self.occurrences()
+
+        def occurrences(self):
+            yield ContextItem("instruction", Passage(Source("chat", "k", "1", "user"), 0, 2, "ok"))
+            raise failure
+
+    published = []
+    with pytest.raises(type(failure)) as caught:
+        published.append(prepare(Failing()))
+    assert caught.value is failure
+    assert published == []
+
+
+def test_invalid_unicode_does_not_display_an_active_private_exception(capsys, caplog):
+    caplog.set_level("DEBUG")
+    private = PRIVATE_MARKERS[0] + "\ud800" + PRIVATE_MARKERS[1]
+    try:
+        raise UnicodeEncodeError("utf-8", private, 18, 19, PRIVATE_MARKERS[2])
+    except UnicodeEncodeError:
+        with pytest.raises(ValueError) as caught:
+            prepare(model=private)
+    assert_private_diagnostic(caught.value, "model", capsys, caplog)
+
+
+@pytest.mark.parametrize("name", ["max_items", "max_bytes"])
+def test_limit_configuration_precedes_invalid_unicode(name):
+    with pytest.raises(ValueError) as caught:
+        prepare(scope="\ud800", model="\udfff", **{name: -1})
+    assert str(caught.value) == f"{name} must be a nonnegative integer"
+
+
+@pytest.mark.parametrize("occurrences, limits, expected", [
+    ((ContextItem("message", Passage(Source("chat", "\ud800", "1", "user"), 0, 0, "")),),
+     {"max_items": 0}, "request exceeds max_items"),
+    ((ContextItem("unknown", Passage(Source("chat", "\ud800", "1", "user"), 0, 0, "")),),
+     {}, "unknown context kind"),
+    ((item("message"), ContextItem("instruction", Passage(Source("chat", "\ud800", "1", "user"), 0, 0, ""))),
+     {}, "context kind groups must be instruction, evidence, message in order"),
+    ((ContextItem("instruction", Passage(Source("foreign", "k", "1", "user"), 0, 1, "\ud800")),),
+     {}, "instruction scope must match the request scope"),
+    ((ContextItem("message", Passage(Source("chat", "k", "1", "user"), 0, 101, "x" * 100 + "\ud800")),),
+     {"max_bytes": 100}, "request exceeds max_bytes"),
+])
+def test_existing_admission_precedence_stops_before_guarded_tail(occurrences, limits, expected):
+    visited, published = [], []
+    with pytest.raises(ValueError) as caught:
+        published.append(prepare(guarded_items(occurrences, visited), **limits))
+    assert str(caught.value) == expected
+    assert visited == list(range(len(occurrences)))
     assert published == []
 
 
