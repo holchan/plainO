@@ -78,6 +78,33 @@ included. Repeated passages retain their separate positions and are counted each
 time; empty text still uses one item. No role, revision or evidence contents can
 promote an optional passage into an instruction.
 
+After scanning and ranking the bounded pool, each optional candidate with an
+available output slot must have Unicode scalar text in all four source fields:
+`scope`, `key`, `revision` and `role`. This local admission check precedes body
+byte validation and candidate tokenization, even if the body would subsequently
+be omitted for bytes or tokens. It also applies to empty selected text at zero
+body-byte capacity. Lone high or low surrogates and adjacent Python high/low
+surrogate code units raise `ValueError` with one fixed diagnostic per field:
+
+- `source scope must contain only Unicode scalar values`
+- `source key must contain only Unicode scalar values`
+- `source revision must contain only Unicode scalar values`
+- `source role must contain only Unicode scalar values`
+
+These diagnostics include no label or body contents and suppress displayed
+exception context, including a caller exception already being handled. No
+partial plan is returned. Supplementary characters, combining sequences,
+controls and literal backslash-u text remain exact; nothing is normalized,
+combined, replaced or discarded. Original value construction is unchanged.
+
+Candidates already omitted by `item_limit` keep that omission without inspection
+of source labels or body text. `plan.items` has passed admission; `plan.omitted`
+retains original caller values and is not a validated context collection. Its
+item-limit omissions can still contain invalid labels or body text. Validation
+outside the selected text remains the caller's responsibility. Source labels
+describe provenance without authenticating it or adopting its role as authority;
+cross-scope quotes of system or developer instructions remain evidence.
+
 Both `max_items` and `max_bytes` are mandatory nonnegative integers, excluding
 booleans. `max_items` bounds the final shared instruction/evidence/message count.
 The optional keyword `max_candidates` independently bounds the optional evidence
@@ -141,7 +168,8 @@ count exceeds the remaining budget. A lone surrogate near the end still raises
 `UnicodeEncodeError`; adjacent Python high/low surrogate code units are also
 invalid, rather than treated as a supplementary scalar. No partial plan is
 returned after an encoding failure. Candidates already omitted by `item_limit`
-do not have their body text inspected. Required-input validation is unchanged.
+do not have their source labels or body text inspected. Required-input validation
+is unchanged.
 
 For token accounting, supply a deterministic, side-effect-free
 `tokenizer(text) -> nonnegative int` callback. It receives the concatenated exact
@@ -200,6 +228,11 @@ provenance offsets, combined required instruction/message failures, message
 generator consumption, and exact token ordering across all groups
 with injected deterministic callbacks. A larger-pool plan also passes through
 the real `prepare_context_request` boundary with an independently specified
-payload and original provenance. Text-byte limits here exclude request framing;
-the request preparer separately enforces wire-byte limits. These checks do not
+payload and original provenance. Optional source tests cover all four fields,
+surrogate shapes, empty bodies at zero capacity, admission before body/token
+checks, item-limit noninspection, unchanged originals and prior plans, and
+payload-free diagnostics including active caller exception context. Successful
+Unicode plans reassemble under the same body/item limits and pass real request
+preparation with exact wire payloads and provenance. Text-byte limits here exclude
+request framing; the request preparer separately enforces wire-byte limits. These checks do not
 establish conformance to a provider tokenizer or provider request limits.
