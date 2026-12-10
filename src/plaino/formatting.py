@@ -120,8 +120,11 @@ class FormattedOutput:
     input_exhausted: bool
 
 
-def _characters(text: str) -> Iterator[tuple[str, bool]]:
-    for char in text:
+def _characters(text: str, limit: int) -> Iterator[tuple[str, bool]]:
+    # Index the original lazily: a tiny output budget must not copy a large
+    # source prefix. Clamp to the string length before using arbitrary limits.
+    for index in range(min(len(text), limit)):
+        char = text[index]
         unsafe = (
             char != "\n" and unicodedata.category(char) in ("Cc", "Cs")
         ) or char in _BIDI_CONTROLS
@@ -146,7 +149,7 @@ def _body(text: str, budget: int, limit: int, asciidoc: bool) -> tuple[str, tupl
     if asciidoc:
         changes.append("asciidoc_escaped")
     truncated = len(text) > limit
-    for token, escaped in _characters(text[:limit]):
+    for token, escaped in _characters(text, limit):
         rendered = _asciidoc_text(token) if asciidoc else token
         if len(rendered) > budget:
             truncated = True

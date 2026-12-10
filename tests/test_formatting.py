@@ -3,7 +3,9 @@
 from dataclasses import FrozenInstanceError, asdict
 import json
 from pathlib import Path
+import subprocess
 import sys
+import textwrap
 import traceback
 
 import pytest
@@ -347,6 +349,159 @@ def test_input_character_cap_is_explicit_even_when_output_has_room():
     assert result.text == "Assistant:\nabc"
     assert result.mappings[0].changes == ("truncated",)
     assert event.text == "abcdef"
+
+
+def _measure_large_preview(view, body_kind, budget):
+    script = textwrap.dedent(r"""
+        from dataclasses import asdict
+        import json
+        import sys
+        import tracemalloc
+
+        sys.path.insert(0, sys.argv[1])
+        from plaino.formatting import FormatEvent, FormatLimits, SourceRef, format_events
+
+        view = sys.argv[2]
+        character = "\U0001f680" if sys.argv[3] == "supplementary" else "A"
+        body = character * 2_000_001
+        reference = SourceRef("provider", "event/large", "turn-7", 7)
+        event = FormatEvent(reference, "assistant", body, True, raw=body)
+        events = [event]
+        limits = FormatLimits(max_chars=int(sys.argv[4]), max_event_chars=2_000_000)
+
+        tracemalloc.start()
+        result = format_events(events, view=view, limits=limits)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        assert event.text is body and event.raw is body
+        assert body == character * 2_000_001
+        assert result.mappings[0].reference is reference
+        print(json.dumps({"result": asdict(result), "peak_bytes": peak}))
+    """)
+    process = subprocess.run(
+        [sys.executable, "-I", "-c", script,
+         str(Path(__file__).resolve().parents[1] / "src"), view, body_kind, str(budget)],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(process.stdout)
+
+
+@pytest.mark.parametrize("view, expected, end, changes", [
+    ("messages", "Assistant:\n", 11, ["truncated"]),
+    ("raw", "Raw text / Assistant:\n", 22, ["truncated"]),
+    ("asciidoc", "== Assistant\n\n", 14, ["asciidoc_escaped", "truncated"]),
+])
+def test_header_only_preview_does_not_copy_large_supplementary_prefix(view, expected, end, changes):
+    observed = _measure_large_preview(view, "supplementary", len(expected))
+    assert observed["result"] == {
+        "text": expected,
+        "mappings": [{
+            "input_index": 0,
+            "reference": {"origin": "provider", "source": "event/large", "turn": "turn-7", "sequence": 7},
+            "kind": "assistant", "complete": True, "start": 0, "end": end,
+            "omission": None, "changes": changes,
+        }],
+        "input_exhausted": True,
+    }
+    assert observed["peak_bytes"] < 512 * 1024, f"{view}: peak {observed['peak_bytes']} bytes"
+
+
+@pytest.mark.parametrize("view, expected, end, changes", [
+    ("messages", "Assistant:\nAAA", 14, ["truncated"]),
+    ("raw", "Raw text / Assistant:\nAAA", 25, ["truncated"]),
+    ("asciidoc", "== Assistant\n\nAAA", 17, ["asciidoc_escaped", "truncated"]),
+])
+def test_nonempty_preview_does_not_copy_large_ascii_prefix(view, expected, end, changes):
+    observed = _measure_large_preview(view, "ascii", len(expected))
+    assert observed["result"] == {
+        "text": expected,
+        "mappings": [{
+            "input_index": 0,
+            "reference": {"origin": "provider", "source": "event/large", "turn": "turn-7", "sequence": 7},
+            "kind": "assistant", "complete": True, "start": 0, "end": end,
+            "omission": None, "changes": changes,
+        }],
+        "input_exhausted": True,
+    }
+    assert observed["peak_bytes"] < 512 * 1024, f"{view}: peak {observed['peak_bytes']} bytes"
+
+
+@pytest.mark.parametrize("view, expected, end, changes", [
+    ("messages", "Assistant:\né\U0001f680e\u0301\\ud800\\u001b<&\nZ", 31, ("controls_escaped",)),
+    ("raw", "Raw text / Assistant:\né\U0001f680e\u0301\\ud800\\u001b<&\nZ", 42, ("controls_escaped",)),
+    ("asciidoc", "== Assistant\n\né&#128640;e&#769;&#92;ud800&#92;u001b&#60;&#38; +\nZ", 65,
+     ("asciidoc_escaped", "controls_escaped")),
+])
+@pytest.mark.parametrize("short", [0, 1])
+def test_repeated_unicode_previews_at_exact_and_one_short_output_limits(view, expected, end, changes, short):
+    body = "é\U0001f680e\u0301\ud800\x1b<&\nZ"
+    ref = SourceRef("origin-\U0001f680", "source-e\u0301", "turn", 3)
+    event = FormatEvent(ref, "assistant", body, True, raw=body)
+    result = format_events([event, event], view=view, limits=FormatLimits(max_chars=2 * end + 2 - short))
+    assert result.text == expected + "\n\n" + (expected[:-1] if short else expected)
+    assert result.mappings == (
+        EventMapping(0, ref, "assistant", True, 0, end, changes=changes),
+        EventMapping(1, ref, "assistant", True, end + 2, 2 * end + 2 - short,
+                     changes=changes + (("truncated",) if short else ())),
+    )
+    assert all(mapping.reference is ref for mapping in result.mappings)
+    assert result.input_exhausted is True
+    assert event.text is body and event.raw is body
+
+
+@pytest.mark.parametrize("view, header, end, changes", [
+    ("messages", "Assistant:\n", 11, ()),
+    ("raw", "Raw text / Assistant:\n", 22, ()),
+    ("asciidoc", "== Assistant\n\n", 14, ("asciidoc_escaped",)),
+])
+@pytest.mark.parametrize("short", [0, 1])
+def test_header_budget_distinguishes_shown_truncation_from_output_omission(view, header, end, changes, short):
+    ref = SourceRef("origin", "source")
+    event = FormatEvent(ref, "assistant", "\ud800", True, raw="\ud800")
+    result = format_events([event, event], view=view, limits=FormatLimits(max_chars=end - short))
+    assert result.text == ("" if short else header)
+    assert result.mappings == (
+        EventMapping(0, ref, "assistant", True, 0, 0, "output_limit") if short else
+        EventMapping(0, ref, "assistant", True, 0, end, changes=changes + ("truncated",)),
+        EventMapping(1, ref, "assistant", True, 0 if short else end, 0 if short else end, "output_limit"),
+    )
+    assert result.input_exhausted is True
+
+
+@pytest.mark.parametrize("view, header, changes", [
+    ("messages", "Assistant:\n", ()),
+    ("raw", "Raw text / Assistant:\n", ()),
+    ("asciidoc", "== Assistant\n\n", ("asciidoc_escaped",)),
+])
+@pytest.mark.parametrize("cap, prefix", [(0, ""), (1, "e"), (2, "e\u0301")])
+def test_source_caps_preserve_zero_and_combining_prefixes_with_uninspected_surrogate_tails(view, header, changes, cap, prefix):
+    ref = SourceRef("origin", "source")
+    body = "e\u0301\ud800\x1b"
+    event = FormatEvent(ref, "assistant", body, True, raw=body)
+    result = format_events([event], view=view, limits=FormatLimits(max_event_chars=cap))
+    # AsciiDoc encodes combining marks as entities, without normalizing them.
+    expected = header + ("e&#769;" if view == "asciidoc" and cap == 2 else prefix)
+    assert result.text == expected
+    assert result.mappings == (
+        EventMapping(0, ref, "assistant", True, 0, len(expected), changes=changes + ("truncated",)),
+    )
+    assert result.input_exhausted is True
+    assert event.text is body and event.raw is body
+
+
+@pytest.mark.parametrize("view, expected, end, changes", [
+    ("messages", "Assistant:\nX", 12, ()),
+    ("raw", "Raw text / Assistant:\nX", 23, ()),
+    ("asciidoc", "== Assistant\n\nX", 15, ("asciidoc_escaped",)),
+])
+def test_limits_larger_than_platform_indices_remain_usable(view, expected, end, changes):
+    ref = SourceRef("origin", "source")
+    limits = FormatLimits(max_events=10**100, max_chars=10**100, max_event_chars=10**100)
+    result = format_events([FormatEvent(ref, "assistant", "X", True, raw="X")], view=view, limits=limits)
+    assert result.text == expected
+    assert result.mappings == (EventMapping(0, ref, "assistant", True, 0, end, changes=changes),)
+    assert result.input_exhausted is True
 
 
 @pytest.mark.parametrize("view, budget, expected, changes", [

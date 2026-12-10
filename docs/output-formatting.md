@@ -155,11 +155,21 @@ propagate without retries or a success-shaped partial result. The caller owns
 blocking iterators, source access and cancellation; these budgets cannot bound
 time spent inside an arbitrary iterator.
 
-Processing is linear in inspected events and their capped body prefixes, with
-bounded character-escape expansion. Output and mapping collections are bounded
-by the explicit budgets. Caller-owned input strings and source storage are
-outside these bounds. Reference/kind fields are limited to 512 code points;
-selection accepts at most 32 kind names. No throughput/latency claim is made.
+Body traversal reads the original string one code point at a time, stopping at
+`max_event_chars`, the end of the body, or the first escaped token that cannot
+fit the remaining output budget. It does not copy an unused capped source
+prefix, normalize bodies, encode whole bodies or validate uninspected tails.
+Traversal and per-character escaping use at most 64 KiB of live scratch,
+independent of body length and the configured source cap.
+
+That scratch bound excludes caller-owned input strings/source storage and the
+actual output buffers and mappings. Output storage grows with the produced view
+under `max_chars`; mapping storage grows with consumed events under `max_events`.
+Large configured budgets permit large outputs and mapping collections; they do
+not reserve those amounts in advance. Reference/kind fields are limited to 512
+code points; selection accepts at most 32 kind names. Caller iterator execution
+and its allocations remain the caller's responsibility. These are formatter
+bounds, not total-process memory or latency guarantees.
 
 Invalid types, malformed references, unsupported view/raw format names and invalid
 limits raise `TypeError` or `ValueError`. Fix the adaptation or configuration and
@@ -186,6 +196,14 @@ Unicode checks cover constructor/filter admission, exact retained mappings and
 duplicate spans across all views, and strict UTF-8 serialization of derived
 results with visibly escaped surrogate bodies. Event-output and streaming tests
 exercise compatibility consumers of the formatter.
+
+Isolated Python processes measure additional `tracemalloc` allocation through
+the public formatter after imports, original strings and inputs are allocated.
+They require peaks below 512 KiB for header-only previews of 2,000,001
+supplementary characters capped at 2,000,000, and for tiny nonempty previews of
+large ASCII bodies. Exact text and complete mappings are checked alongside the
+allocation boundary; this threshold includes output/mapping allocations and
+does not measure total process memory.
 
 Package checks build wheel and source archives, verify their contents and install
 the wheel into a fresh environment. Formatting checks exercise the standalone
