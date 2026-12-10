@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from threading import Barrier
+import traceback
 
 import pytest
 
@@ -38,11 +39,241 @@ def claim(store, **changes):
 def database_records(path):
     """Read exact persisted rows independently of GrantStore decoding."""
     with sqlite3.connect(path) as db:
+        db.text_factory = bytes
         return (
             db.execute("SELECT * FROM plaino_grants ORDER BY grant_id").fetchall(),
             db.execute("SELECT * FROM plaino_grant_receipts ORDER BY attempt_id, call_id").fetchall(),
             db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone()[0],
         )
+
+
+# Hand-authored storage fixtures: a default decoder selects valid final values,
+# so indexed identity checks cannot detect these ambiguous authority records.
+GRANT_JSON = (
+    '{"grant_id":"grant-1","proposal":{"conversation_id":"conversation-7",'
+    '"tool_name":"send_message","effect":"external"},"source":"user",'
+    '"user_event_id":"user-12","granted_at":100,"expires_at":200,'
+    '"one_use":false,"consumed_at":null,"revoked_at":null}'
+)
+AMBIGUOUS_GRANT_JSON = [
+    pytest.param(GRANT_JSON.replace(old, new), id=case)
+    for case, old, new in [
+        ("revoked-conflict", '"revoked_at":null', '"revoked_at":120,"revoked_at":null'),
+        ("revoked-equal", '"revoked_at":null', '"revoked_at":null,"revoked_at":null'),
+        ("revoked-escaped", '"revoked_at":null', r'"revoked_at":120,"\u0072evoked_at":null'),
+        ("revoked-escaped-equal", '"revoked_at":null',
+         r'"revoked_at":null,"\u0072evoked_at":null'),
+        ("one-use-conflict", '"one_use":false', '"one_use":true,"one_use":false'),
+        ("one-use-equal", '"one_use":false', '"one_use":false,"one_use":false'),
+        ("one-use-escaped", '"one_use":false', r'"one_use":true,"one_\u0075se":false'),
+        ("one-use-escaped-equal", '"one_use":false', r'"one_use":false,"one_\u0075se":false'),
+        ("tool-conflict", '"tool_name":"send_message"',
+         '"tool_name":"other_tool","tool_name":"send_message"'),
+        ("tool-equal", '"tool_name":"send_message"',
+         '"tool_name":"send_message","tool_name":"send_message"'),
+        ("tool-escaped", '"tool_name":"send_message"',
+         r'"tool_name":"other_tool","tool_\u006eame":"send_message"'),
+        ("tool-escaped-equal", '"tool_name":"send_message"',
+         r'"tool_name":"send_message","tool_\u006eame":"send_message"'),
+        ("proposal-escaped", '"proposal":{', r'"proposal":{},"\u0070roposal":{'),
+    ]
+]
+INVALID_GRANT_JSON = [
+    pytest.param(payload, id=case) for case, payload in [
+        ("syntax", '{"private_payload_marker":'),
+        ("array", '[]'),
+        ("null", 'null'),
+        ("scalar", '"private_payload_marker"'),
+        ("missing-proposal", '{}'),
+        ("proposal-array", GRANT_JSON.replace('"proposal":{', '"proposal":[],"unused":{')),
+        ("unknown-member", GRANT_JSON[:-1] + ',"private_member_marker":true}'),
+        ("unknown-proposal-member", GRANT_JSON.replace(
+            '"effect":"external"', '"effect":"external","private_member_marker":true')),
+        ("bad-one-use", GRANT_JSON.replace('"one_use":false', '"one_use":1')),
+        ("bad-lifecycle", GRANT_JSON.replace('"consumed_at":null', '"consumed_at":110')),
+        *[(value, GRANT_JSON.replace('"granted_at":100', '"granted_at":' + value))
+          for value in ('NaN', 'Infinity', '-Infinity', '1e999')],
+        ("high-surrogate", GRANT_JSON.replace('send_message', r'private_payload_marker\ud800')),
+        ("low-surrogate", GRANT_JSON.replace('send_message', r'private_payload_marker\udfff')),
+        ("surrogate-key", GRANT_JSON[:-1] + r',"private_member_marker\ud800":true}'),
+        ("nested-surrogate-key", GRANT_JSON.replace(
+            '"effect":"external"', r'"effect":"external","private_member_marker\udfff":true')),
+        # SQLite TEXT can retain invalid UTF-8 inserted through CAST, bypassing
+        # Python's encoder. Keep identities and all other authority fields valid.
+        ("raw-utf8-high-surrogate", GRANT_JSON.encode().replace(
+            b'send_message', b'private_payload_marker\xed\xa0\x80')),
+        ("raw-utf8-low-surrogate", GRANT_JSON.encode().replace(
+            b'send_message', b'private_payload_marker\xed\xbf\xbf')),
+        ("raw-utf8-invalid-key", GRANT_JSON.encode()[:-1]
+         + b',"private_member_marker\xff":true}'),
+        ("raw-utf8-incomplete-sequence", GRANT_JSON.encode().replace(
+            b'send_message', b'private_payload_marker\xf0\x9f')),
+    ]
+]
+
+
+def assert_stored_json_error(error):
+    assert type(error.value) is ValueError
+    assert str(error.value) == "inconsistent grant store record"
+    formatted = "".join(traceback.format_exception(error.value))
+    assert "private_payload_marker" not in formatted
+    assert "private_member_marker" not in formatted
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.parametrize("payload", AMBIGUOUS_GRANT_JSON + INVALID_GRANT_JSON)
+@pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
+def test_strict_stored_grant_json_rejects_without_mutation(store, payload, operation):
+    store.create(grant(one_use=False))
+    unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE plaino_grants SET payload = CAST(? AS TEXT) WHERE grant_id = 'grant-1'",
+                   (payload,))
+        if isinstance(payload, bytes):
+            assert db.execute("SELECT typeof(payload), CAST(payload AS BLOB) FROM plaino_grants "
+                              "WHERE grant_id = 'grant-1'").fetchone() == ("text", payload)
+    reopened = GrantStore(store.db_path)
+    before = database_records(store.db_path)
+    assert before[2] == 0
+    with pytest.raises(ValueError) as error:
+        if operation == "get":
+            reopened.get("grant-1")
+        elif operation == "claim":
+            claim(reopened)
+        else:
+            reopened.revoke("grant-1", expected_revision=1, source="user",
+                            user_event_id="revocation-1", now=110)
+    assert_stored_json_error(error)
+    assert database_records(store.db_path) == before
+    assert reopened.get("unrelated-grant") == unrelated
+    assert reopened.claim("unrelated-grant", CALL, expected_revision=1,
+                          attempt_id="unrelated-attempt", call_id="call-1", now=110).allowed
+
+
+@pytest.mark.parametrize("payload", AMBIGUOUS_GRANT_JSON + INVALID_GRANT_JSON)
+def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, payload):
+    store.create(grant(one_use=False))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, CAST(? AS TEXT))",
+                   ("attempt-1", "call-1", "grant-1", 2, 105, payload))
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        if isinstance(payload, bytes):
+            assert db.execute("SELECT typeof(payload), CAST(payload AS BLOB) "
+                              "FROM plaino_grant_receipts").fetchone() == ("text", payload)
+    for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
+                      "DELETE FROM plaino_grant_receipts"):
+        with sqlite3.connect(store.db_path) as db:
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(statement)
+    reopened = GrantStore(store.db_path)
+    before = database_records(store.db_path)
+    assert before[2] == 1
+    for operation in (lambda: reopened.get_receipt("attempt-1", "call-1"),
+                      lambda: claim(reopened)):
+        with pytest.raises(ValueError) as error:
+            operation()
+        assert_stored_json_error(error)
+        assert database_records(store.db_path) == before
+    # An unrelated identity still admits; the invalid receipt is never repaired.
+    assert claim(reopened, attempt_id="distinct-attempt").allowed
+
+
+def test_invalid_receipt_preserves_cas_and_permission_denial_precedence(store):
+    store.create(grant(one_use=False))
+    payload = GRANT_JSON.replace('"one_use":false', '"one_use":true,"one_use":false')
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                   ("attempt-1", "call-1", "grant-1", 2, 105, payload))
+    reopened = GrantStore(store.db_path)
+    before = database_records(store.db_path)
+    with pytest.raises(GrantConflict, match="stale"):
+        claim(reopened, expected_revision=2)
+    assert claim(reopened, now=200).reason == "expired"
+    assert claim(reopened, now=99).reason == "not_yet_valid"
+    denied = reopened.claim("grant-1", replace(CALL, tool_name="other_tool"),
+                            expected_revision=1, attempt_id="attempt-1", call_id="call-1", now=110)
+    assert not denied.allowed and denied.reason == "scope_mismatch"
+    assert database_records(store.db_path) == before
+    reopened.revoke("grant-1", expected_revision=1, source="user", now=110,
+                    user_event_id="revocation-1")
+    before = database_records(store.db_path)
+    denied = claim(reopened, expected_revision=2)
+    assert not denied.allowed and denied.reason == "revoked"
+    assert database_records(store.db_path) == before
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+@pytest.mark.parametrize("field", ["grant_id", "user_event_id", "conversation_id", "tool_name"])
+def test_create_rejects_surrogates_in_retained_strings_without_writes(store, surrogate, field):
+    store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
+    invalid = "private_payload_marker" + surrogate
+    original = grant()
+    if field in ("conversation_id", "tool_name"):
+        candidate = replace(original, proposal=replace(original.proposal, **{field: invalid}))
+    else:
+        candidate = replace(original, **{field: invalid})
+    before = database_records(store.db_path)
+    with pytest.raises(ValueError) as error:
+        store.create(candidate)
+    assert str(error.value) == "grant store values must use Unicode scalar strings and finite numbers"
+    assert "private_payload_marker" not in "".join(traceback.format_exception(error.value))
+    assert database_records(store.db_path) == before
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+@pytest.mark.parametrize(("operation", "field"), [
+    ("claim", "grant_id"), ("claim", "attempt_id"), ("claim", "call_id"),
+    ("revoke", "grant_id"), ("revoke", "user_event_id"),
+    ("get", "grant_id"), ("get_receipt", "attempt_id"), ("get_receipt", "call_id"),
+])
+def test_indexed_identifiers_reject_surrogates_without_writes(store, surrogate, operation, field):
+    store.create(grant())
+    invalid = "private_payload_marker" + surrogate
+    values = {"grant_id": "grant-1", "attempt_id": "attempt-1", "call_id": "call-1",
+              "user_event_id": "revocation-1"}
+    values[field] = invalid
+    before = database_records(store.db_path)
+    with pytest.raises(ValueError) as error:
+        if operation == "claim":
+            store.claim(values["grant_id"], CALL, expected_revision=1, now=110,
+                        attempt_id=values["attempt_id"], call_id=values["call_id"])
+        elif operation == "revoke":
+            store.revoke(values["grant_id"], expected_revision=1, source="user", now=110,
+                         user_event_id=values["user_event_id"])
+        elif operation == "get":
+            store.get(values["grant_id"])
+        else:
+            store.get_receipt(values["attempt_id"], values["call_id"])
+    assert str(error.value) == "grant store values must use Unicode scalar strings and finite numbers"
+    assert "private_payload_marker" not in "".join(traceback.format_exception(error.value))
+    assert database_records(store.db_path) == before
+
+
+def test_unicode_scalar_grants_and_indexed_identifiers_round_trip_after_reopen(store):
+    suffix = "\u00e9\u4e16\U0001f680"
+    call = PermissionProposal("conversation-" + suffix, "tool-" + suffix, "external")
+    original = grant_permission(call, source="user", user_event_id="event-" + suffix,
+                                grant_id="grant-" + suffix, now=100, expires_at=200)
+    store.create(original)
+    reopened = GrantStore(store.db_path)
+    assert reopened.get(original.grant_id).grant == original
+    result = reopened.claim(original.grant_id, call, expected_revision=1, now=110,
+                            attempt_id="attempt-" + suffix, call_id="call-" + suffix)
+    assert result.allowed
+    revoked = reopened.revoke(original.grant_id, expected_revision=2, source="user", now=120,
+                              user_event_id="revocation-" + suffix)
+    reopened = GrantStore(store.db_path)
+    assert reopened.get(original.grant_id) == revoked
+    assert reopened.get_receipt("attempt-" + suffix, "call-" + suffix) == result.receipt
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("SELECT version FROM plaino_grant_schema").fetchall() == [(1,)]
+        assert db.execute("SELECT grant_id, user_event_id, revocation_user_event_id FROM plaino_grants"
+                          ).fetchall() == [(original.grant_id, "event-" + suffix, "revocation-" + suffix)]
+        assert db.execute("SELECT attempt_id, call_id FROM plaino_grant_receipts").fetchall() == [
+            ("attempt-" + suffix, "call-" + suffix),
+        ]
 
 
 @pytest.mark.parametrize(("field", "location", "revoked"), [

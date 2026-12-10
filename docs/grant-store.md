@@ -121,6 +121,28 @@ Tables `plaino_grant_schema`, `plaino_grants` and `plaino_grant_receipts` belong
 this module. The namespaced schema version is 1; unknown versions fail explicitly
 without migration. Receipt update/delete triggers prevent accidental rewriting.
 
+Before reconstructing authority or admission evidence, both grant and receipt
+payloads undergo strict JSON decoding. Duplicate object members at any depth are
+rejected, even when their values agree or their names become equal after escape
+decoding (for example, `"one_use"` and `"one_\u0075se"`). Invalid JSON, nonfinite
+numbers (including exponent overflow), lone surrogates in strings or keys, and
+malformed grant/proposal shapes also fail. No members are discarded and no stored
+data is repaired. All these failures raise
+`ValueError("inconsistent grant store record")`; the formatted exception chain
+excludes payload text and unknown member names.
+Both queries fetch payload bytes and decode UTF-8 inside this error boundary,
+including malformed UTF-8 retained in SQLite TEXT by an external writer. SQLite
+I/O and transaction errors remain visible as SQLite errors.
+
+Writes enforce the same Unicode scalar and finite-number constraints on retained
+grant fields before insertion or mutation. Supplied indexed grant, event, attempt
+and call identifiers also reject lone surrogates before SQLite binding, using a
+payload-free `ValueError`. A tool name cannot be saved as escaped surrogate
+authority that fails strict readback. Valid Unicode scalar strings, including
+supplementary characters, remain supported and round-trip after reopening.
+The pure permission API and the caller's authentication responsibilities are
+unchanged.
+
 Within each existing read or write transaction, grant readback checks that decoded
 `grant_id`, `proposal.conversation_id` and `user_event_id` exactly match the indexed
 row fields. A revocation timestamp must be present if and only if
@@ -167,5 +189,11 @@ revocations against unchanged persisted rows. Inconsistent receipt fixtures use
 valid foreign-key grants with the production immutability triggers active; reads
 and repeated claims reject them. Valid one-use and reusable receipts round-trip
 after later consumption, expiry, revocation and reopen.
+Hand-authored ambiguous JSON fixtures retain otherwise valid final values and
+indexed identities; independent SQLite snapshots verify rejected reads and writes
+leave grants, revisions and receipts unchanged. Unicode tests cover rejected
+surrogates, raw malformed UTF-8 TEXT payloads and successful supplementary-character
+readback after reopening. Raw-byte snapshots also verify that malformed stored
+text remains unchanged after rejection.
 These tests do not establish live tool/provider behavior or a combined TurnStore
 integration.
