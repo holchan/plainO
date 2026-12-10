@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -18,6 +19,16 @@ ORIGINAL = (b'{"content":"caf\xc3\xa9","identity":"m1","kind":"message",'
 DIGEST = "a87b52c9a0ddeb885144391c6411c83a4d53d484469dbea5657e9a5a3e7540cd"
 HASHED = ORIGINAL[:-2] + b',"sha256":"' + DIGEST.encode() + b'"}\n'
 LIMITS = Limits(max_records=100, max_bytes=100_000, max_record_bytes=10_000)
+LARGE_ALLOWANCES = [sys.maxsize, sys.maxsize + 1, 10**100]
+LARGE_IDS = ["sys-maxsize", "above-sys-maxsize", "ten-to-100"]
+SECOND = ('{"content":{"text":"\u96ea\U0001f642e\u0301","values":[null,true,3]},'
+          '"identity":"t:\u63d0\u6848","kind":"tool","order":2,"role":"assistant",'
+          '"state":"proposal"}\n').encode("utf-8")
+# Independently hashed literal canonical UTF-8 JSON, excluding the framing LF.
+SECOND_DIGEST = "121335ac7835dcaee21b7927a3bd67c8e425f7f40ca7fdda3bede2a4b16a855d"
+SECOND_HASHED = SECOND.replace(b'"state":', b'"sha256":"' + SECOND_DIGEST.encode() + b'","state":')
+SECOND_EVIDENCE = Evidence("t:\u63d0\u6848", "tool", "assistant", 2, "proposal",
+                           {"text": "\u96ea\U0001f642e\u0301", "values": [None, True, 3]})
 
 
 def message(**changes):
@@ -28,6 +39,167 @@ def read_bytes(tmp_path, raw, *, limits=LIMITS):
     path = tmp_path / "evidence.jsonl"
     path.write_bytes(raw)
     return import_jsonl(path, limits=limits)
+
+
+@pytest.fixture
+def recording_reader(monkeypatch):
+    """Observe bounded acquisition while delegating every read to a real file."""
+    real_open = open
+
+    def install(limits):
+        requests = []
+
+        class RecordingFile:
+            def __init__(self, stream):
+                self.stream = stream
+                self.line_bytes = 0
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def readline(self, size):
+                offset = self.stream.tell()
+                requests.append((offset, self.line_bytes, size))
+                assert type(size) is int and 0 < size <= sys.maxsize
+                assert size <= limits.max_bytes - offset + 1
+                assert size <= limits.max_record_bytes - self.line_bytes + 1
+                data = self.stream.readline(size)
+                self.line_bytes = 0 if data.endswith(b"\n") else self.line_bytes + len(data)
+                return data
+
+        def open_recording(path, mode):
+            assert mode == "rb"
+            return RecordingFile(real_open(path, mode))
+
+        monkeypatch.setattr("plaino.transcript.open", open_recording, raising=False)
+        return requests
+
+    return install
+
+
+@pytest.mark.parametrize("large", LARGE_ALLOWANCES, ids=LARGE_IDS)
+@pytest.mark.parametrize("allowance", ["file", "line", "both"])
+@pytest.mark.parametrize("archive", ["empty", "unhashed", "hashed"])
+@pytest.mark.parametrize("record_reads", [False, True], ids=["real-file", "recorded-file"])
+def test_small_archives_honor_large_byte_allowances(
+    tmp_path, recording_reader, large, allowance, archive, record_reads,
+):
+    canonical_hashed = ORIGINAL.replace(b'"state":', b'"sha256":"' + DIGEST.encode() + b'","state":')
+    if archive == "empty":
+        raw, canonical, expected = HEADER, HEADER, ()
+    elif archive == "unhashed":
+        raw = canonical = HEADER + ORIGINAL + SECOND
+        expected = (message(), SECOND_EVIDENCE)
+    else:
+        raw = HEADER + HASHED + SECOND_HASHED
+        canonical = HEADER + canonical_hashed + SECOND_HASHED
+        expected = (message(sha256=DIGEST), replace(SECOND_EVIDENCE, sha256=SECOND_DIGEST))
+    limits = Limits(len(expected), large if allowance in ("file", "both") else len(raw),
+                    large if allowance in ("line", "both") else max(map(len, raw.splitlines(True))))
+    requests = recording_reader(limits) if record_reads else None
+    source = tmp_path / "evidence.jsonl"
+    source.write_bytes(raw)
+    assert import_jsonl(source, limits=limits) == expected
+    assert source.read_bytes() == raw
+    assert list(tmp_path.iterdir()) == [source]
+    destination = tmp_path / "export.jsonl"
+    destination.write_bytes(b"previous destination")
+    assert export_jsonl(expected, destination, limits=limits) == len(expected)
+    assert destination.read_bytes() == canonical
+    assert import_jsonl(destination, limits=limits) == expected
+    assert source.read_bytes() == raw
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["evidence.jsonl", "export.jsonl"]
+    if record_reads:
+        assert requests
+        assert all(type(size) is int and 0 < size <= sys.maxsize for _, _, size in requests)
+        assert all(size <= limits.max_bytes - offset + 1
+                   and size <= limits.max_record_bytes - line_bytes + 1
+                   for offset, line_bytes, size in requests)
+    assert limits.max_bytes == (large if allowance in ("file", "both") else len(raw))
+    assert limits.max_record_bytes == (
+        large if allowance in ("line", "both") else max(map(len, raw.splitlines(True))))
+
+
+@pytest.mark.parametrize("large", LARGE_ALLOWANCES, ids=LARGE_IDS)
+@pytest.mark.parametrize("small", ["max_bytes", "max_record_bytes"])
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_large_other_allowance_preserves_exact_fit_and_one_overflow_byte(
+    tmp_path, recording_reader, large, small, ending,
+):
+    raw = (HEADER + ORIGINAL + SECOND).replace(b"\n", ending)
+    # Byte counts come from the independent wire, including UTF-8 and framing.
+    assert len(raw) > len(raw.decode("utf-8"))
+    limits = Limits(2, len(raw) if small == "max_bytes" else large,
+                    max(map(len, raw.splitlines(True))) if small == "max_record_bytes" else large)
+    requests = recording_reader(limits)
+    source = tmp_path / "evidence.jsonl"
+    source.write_bytes(raw)
+    assert import_jsonl(source, limits=limits) == (message(), SECOND_EVIDENCE)
+    # One extra JSON whitespace byte on the longest line keeps the data valid.
+    overflow = raw[:-len(ending)] + b" " + ending
+    assert len(overflow) == len(raw) + 1
+    source.write_bytes(overflow)
+    result = None
+    with pytest.raises(TranscriptError, match=small):
+        result = import_jsonl(source, limits=limits)
+    assert result is None
+    assert source.read_bytes() == overflow
+    assert list(tmp_path.iterdir()) == [source]
+    # The caller deliberately supplies a valid archive; the same limits work.
+    source.write_bytes(raw)
+    assert import_jsonl(source, limits=limits) == (message(), SECOND_EVIDENCE)
+    assert source.read_bytes() == raw
+    assert list(tmp_path.iterdir()) == [source]
+    assert all(0 < size <= sys.maxsize for _, _, size in requests)
+    assert any(size == (limits.max_bytes - offset + 1 if small == "max_bytes"
+                        else limits.max_record_bytes + 1) for offset, _, size in requests)
+
+
+@pytest.mark.parametrize("large", LARGE_ALLOWANCES, ids=LARGE_IDS)
+@pytest.mark.parametrize("tail, category", [
+    (b"{bad}\n", "invalid UTF-8 JSON"),
+    (ORIGINAL, "duplicate evidence identity"),
+    (SECOND_HASHED.replace(SECOND_DIGEST.encode(), b"0" * 64), "integrity mismatch"),
+    (SECOND[:-1], "LF terminator required"),
+], ids=["late-json", "duplicate", "hash-mismatch", "missing-lf"])
+def test_large_allowances_validate_entire_archive_without_partial_results_or_repair(
+    tmp_path, recording_reader, large, tail, category,
+):
+    limits = Limits(2, large, large)
+    recording_reader(limits)
+    source = tmp_path / "evidence.jsonl"
+    raw = HEADER + ORIGINAL + tail
+    source.write_bytes(raw)
+    result = None
+    with pytest.raises(TranscriptError, match=category):
+        result = import_jsonl(source, limits=limits)
+    assert result is None
+    assert source.read_bytes() == raw
+    assert list(tmp_path.iterdir()) == [source]
+    valid = HEADER + HASHED + SECOND_HASHED
+    source.write_bytes(valid)
+    assert import_jsonl(source, limits=limits) == (
+        message(sha256=DIGEST), replace(SECOND_EVIDENCE, sha256=SECOND_DIGEST))
+    assert source.read_bytes() == valid
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("large", LARGE_ALLOWANCES, ids=LARGE_IDS)
+def test_large_allowances_keep_missing_paths_and_real_io_failures_visible(tmp_path, large):
+    limits = Limits(0, large, large)
+    with pytest.raises(FileNotFoundError):
+        import_jsonl(tmp_path / "missing.jsonl", limits=limits)
+    # Opening a real directory as a binary file fails on Windows and POSIX.
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    with pytest.raises(OSError):
+        import_jsonl(directory, limits=limits)
+    assert list(tmp_path.iterdir()) == [directory]
+    assert list(directory.iterdir()) == []
 
 
 def test_independent_utf8_fixture_imports_and_exports_identical_bytes(tmp_path):
