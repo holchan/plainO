@@ -43,7 +43,18 @@ class ResponsesProviderError(ResponsesError):
 
 
 class _ResponsesHTTPResponse(http.client.HTTPResponse):
-    """Reject negative transfer-chunk sizes before reading response body data."""
+    """Validate encountered transfer-chunk boundaries before reading more data."""
+
+    def _get_chunk_left(self):
+        if self.chunk_left == 0:
+            # The stdlib discards these bytes without validating them. Consume
+            # only this exhausted chunk's separator, then delegate size/trailer
+            # parsing as usual. _safe_read preserves truncation as a transport
+            # failure, and read1 can still deliver data before this boundary.
+            if self._safe_read(2) != b"\r\n":
+                raise ResponsesProtocolError("Invalid HTTP chunk-data separator")
+            self.chunk_left = None
+        return super()._get_chunk_left()
 
     def _read_next_chunk_size(self):
         size = super()._read_next_chunk_size()
