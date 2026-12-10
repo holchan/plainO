@@ -13,6 +13,18 @@ def _bound(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a nonnegative integer")
 
 
+def _scalar_text(name: str, value: str) -> None:
+    # Inspect code points without creating a payload-bearing encoding exception.
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values")
+
+
+def _label(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+    _scalar_text(name, value)
+
+
 @dataclass(frozen=True, slots=True)
 class PassageRevision:
     """Exact source identity and half-open character range, without source text."""
@@ -24,6 +36,8 @@ class PassageRevision:
     def __post_init__(self) -> None:
         if not isinstance(self.source, Source):
             raise TypeError("source must be a Source")
+        for name in ("scope", "key", "revision", "role"):
+            _label(f"source {name}", getattr(self.source, name))
         _bound("start", self.start)
         _bound("end", self.end)
         if self.end < self.start:
@@ -52,9 +66,7 @@ class ContextKey:
 
     def __post_init__(self) -> None:
         for name in ("scope", "instruction_revision"):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{name} must be a nonempty string")
+            _label(name, getattr(self, name))
         for name in ("instructions", "selected", "messages"):
             refs = tuple(getattr(self, name))
             for ref in refs:
@@ -75,6 +87,8 @@ class ContextKey:
         messages: Iterable[Passage] = (),
     ) -> "ContextKey":
         """Describe existing passages without retaining their text or containers."""
+        _label("scope", scope)
+        _label("instruction_revision", instruction_revision)
         return cls(
             scope, instruction_revision,
             tuple(map(PassageRevision.from_passage, instructions)),
@@ -164,6 +178,7 @@ class ContextCache:
             actual = (item.kind, PassageRevision.from_passage(item.passage))
             if actual != expected[index]:
                 raise ValueError("context does not match key: kind, source or range")
+            _scalar_text("context body", item.passage.text)
             items.append(item)
         if len(items) != len(expected):
             raise ValueError("context does not match key: missing items")
