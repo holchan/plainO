@@ -101,7 +101,7 @@ def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"tool arguments contain duplicate key {key!r}")
+            raise ValueError("tool arguments contain a duplicate key")
         result[key] = value
     return result
 
@@ -117,6 +117,22 @@ def _finite_json_float(value: str) -> float:
     return number
 
 
+def _validate_json_strings(value: object) -> None:
+    # Inspect decoded strings: ASCII JSON escapes can conceal lone surrogates
+    # from the original spelling's UTF-8 check. Do not reserialize the input.
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if any("\ud800" <= char <= "\udfff" for char in item):
+                raise ValueError("arguments must contain only Unicode scalar values")
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
 @dataclass(frozen=True, slots=True)
 class FunctionCallPart:
     """An explicit assistant function call using Responses API field semantics."""
@@ -129,7 +145,10 @@ class FunctionCallPart:
         _bounded_name(self.call_id, "call_id", max_chars=MAX_CALL_ID_CHARS)
         if not isinstance(self.name, str) or not _FUNCTION_NAME.fullmatch(self.name):
             raise ValueError("name must contain 1-64 letters, digits, '_' or '-'")
-        _bounded_text(self.arguments, "arguments", MAX_ARGUMENT_BYTES)
+        try:
+            _bounded_text(self.arguments, "arguments", MAX_ARGUMENT_BYTES)
+        except UnicodeEncodeError:
+            raise ValueError("arguments must contain only Unicode scalar values") from None
         try:
             arguments = json.loads(
                 self.arguments,
@@ -141,6 +160,7 @@ class FunctionCallPart:
             raise ValueError("arguments must be unambiguous valid JSON") from error
         if not isinstance(arguments, dict):
             raise ValueError("arguments must be a JSON object")
+        _validate_json_strings(arguments)
 
 
 ContentPart: TypeAlias = TextPart | FunctionCallPart

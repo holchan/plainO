@@ -25,8 +25,17 @@ and `tool`. `TextPart` is the supported content part. An assistant tool call
 uses `FunctionCallPart(call_id, name, arguments)` where `arguments` is bounded,
 valid JSON whose top level is an object. Numbers must remain finite when parsed
 as Python numbers, including nested values; exponent overflow such as `1e999`
-is rejected. Validation preserves the original argument string, including
-whitespace and numeric spelling. A tool result has one `TextPart` and a
+is rejected. Every decoded string value and object key, at any nesting depth,
+must contain only Unicode scalar values (U+0000–U+D7FF and U+E000–U+10FFFF).
+For example, `{"text":"\uD83D\uDE00"}` is accepted: the paired escapes decode
+to U+1F600. Lone surrogates such as `{"text":"\uD800"}` or `{"\uDC00":0}`
+are rejected with `ValueError`, as are reversed or unmatched pairs. Ordinary
+Unicode, control escapes such as `\n`, and literal backslash-u text such as
+`{"text":"\\ud800"}` remain valid. Argument validation errors identify the
+`arguments` boundary without displaying keys or argument contents.
+Validation preserves the exact original argument string, including whitespace,
+escape case and numeric spelling, both on the call and in converted history.
+A tool result has one `TextPart` and a
 matching `tool_call_id`. Calls and results must occur in order, each call has
 exactly one result, and duplicate call IDs are rejected.
 
