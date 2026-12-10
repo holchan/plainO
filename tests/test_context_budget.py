@@ -4,6 +4,7 @@ import pytest
 
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
 from plaino.context_budget import OptionalEvidence, plan_context
+from plaino.context_request import RequestProvenance, prepare_context_request
 
 
 def passage(text, *, scope="chat", key="notes", revision="r1", start=0, role="document"):
@@ -111,7 +112,8 @@ def test_required_instructions_are_never_dropped_to_fit_limits():
         )
 
 
-def test_selected_scan_is_bounded_and_excess_is_visible():
+@pytest.mark.parametrize("scan_options", [{}, {"max_candidates": None}])
+def test_selected_scan_is_bounded_and_excess_is_visible(scan_options):
     visited = []
 
     def candidates():
@@ -119,8 +121,8 @@ def test_selected_scan_is_bounded_and_excess_is_visible():
             visited.append(index)
             yield OptionalEvidence(passage("", key=str(index)))
 
-    with pytest.raises(ValueError, match="scan bound"):
-        plan_context("chat", selected=candidates(), max_items=3, max_bytes=0)
+    with pytest.raises(ValueError, match="^selected evidence exceeds max_items scan bound$"):
+        plan_context("chat", selected=candidates(), max_items=3, max_bytes=0, **scan_options)
     assert visited == [0, 1, 2, 3]
 
 
@@ -219,7 +221,8 @@ def test_omissions_keep_caller_order_instead_of_priority_order():
 
 
 @pytest.mark.parametrize("failure", ["items", "bytes", "tokens", "scope"])
-def test_required_failure_does_not_consume_optional_evidence(failure):
+@pytest.mark.parametrize("max_candidates", [None, 5])
+def test_required_failure_does_not_consume_optional_evidence(failure, max_candidates):
     def unexpected_selection():
         raise AssertionError("optional evidence was consumed after invalid instructions")
         yield
@@ -238,7 +241,10 @@ def test_required_failure_does_not_consume_optional_evidence(failure):
     with pytest.raises(ValueError, match={
         "items": "max_items", "bytes": "max_bytes", "tokens": "max_tokens", "scope": "scope",
     }[failure]):
-        plan_context("chat", instructions=[rule], selected=unexpected_selection(), **limits)
+        plan_context(
+            "chat", instructions=[rule], selected=unexpected_selection(),
+            max_candidates=max_candidates, **limits,
+        )
 
 
 @pytest.mark.parametrize("max_items", [0, 2])
@@ -472,7 +478,8 @@ def test_measurement_without_token_limit_includes_all_groups(boundary_tokenizer)
     ("bytes", ValueError, "max_bytes"),
     ("tokens", ValueError, "max_tokens"),
 ])
-def test_required_message_failure_precedes_optional_iteration(failure, error, match):
+@pytest.mark.parametrize("max_candidates", [None, 5])
+def test_required_message_failure_precedes_optional_iteration(failure, error, match, max_candidates):
     def unexpected_selection():
         raise AssertionError("optional evidence was consumed after invalid required messages")
         yield
@@ -496,7 +503,7 @@ def test_required_message_failure_precedes_optional_iteration(failure, error, ma
     with pytest.raises(error, match=match):
         plan_context(
             "chat", instructions=[passage("R")], messages=[message],
-            selected=unexpected_selection(), **limits,
+            selected=unexpected_selection(), max_candidates=max_candidates, **limits,
         )
 
 
@@ -557,3 +564,219 @@ def test_valid_required_generators_are_snapshotted_once_before_optional_evidence
     assert visited == ["instruction", "message", "messages exhausted"]
     assert [item.passage.text for item in plan.items] == ["R", "old", "Ask"]
     assert plan.text_bytes == 7
+
+
+def test_larger_pool_ranks_all_candidates_without_expanding_shared_output_capacity():
+    plan = plan_context(
+        "chat", instructions=[passage("R", key="rule")],
+        messages=[passage("Q", key="question", role="user")],
+        selected=[
+            OptionalEvidence(passage(text, key=text), priority=priority)
+            for text, priority in zip("abcde", (1, 9, 3, 9, 2))
+        ], max_items=3, max_candidates=5, max_bytes=100,
+    )
+
+    assert [(item.kind, item.passage.text) for item in plan.items] == [
+        ("instruction", "R"), ("evidence", "b"), ("message", "Q"),
+    ]
+    assert [(item.passage.text, item.reason) for item in plan.omitted] == [
+        ("a", "item_limit"), ("c", "item_limit"), ("d", "item_limit"), ("e", "item_limit"),
+    ]
+    assert plan.text_bytes == 3
+
+
+def test_larger_pool_admitted_candidates_keep_caller_order_instead_of_priority_order():
+    plan = plan_context(
+        "chat", selected=[
+            OptionalEvidence(passage("a"), priority=3),
+            OptionalEvidence(passage("b"), priority=9),
+            OptionalEvidence(passage("c"), priority=1),
+        ], max_items=2, max_candidates=3, max_bytes=100,
+    )
+
+    assert [item.passage.text for item in plan.items] == ["a", "b"]
+    assert [(item.passage.text, item.reason) for item in plan.omitted] == [("c", "item_limit")]
+
+
+@pytest.mark.parametrize("value", [-1, True, False, 1.5, "5", []])
+def test_invalid_candidate_limit_fails_before_opening_any_iterator(value):
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid max_candidates opened an input iterator")
+
+    with pytest.raises(ValueError, match="^max_candidates must be a nonnegative integer$"):
+        plan_context(
+            "chat", instructions=Unopened(), selected=Unopened(), messages=Unopened(),
+            max_items=3, max_bytes=100, max_candidates=value,
+        )
+
+
+@pytest.mark.parametrize("max_candidates", [0, 2, 5])
+def test_explicit_candidate_scan_stops_after_one_excess_value_without_a_partial_plan(max_candidates):
+    visited = []
+
+    def candidates():
+        for index in range(max_candidates + 1):
+            visited.append(index)
+            yield OptionalEvidence(passage("", key=str(index)))
+        pytest.fail("scan requested a sentinel after the first excess candidate")
+
+    published = []
+    with pytest.raises(ValueError, match="^selected evidence exceeds max_candidates scan bound$"):
+        published.append(plan_context(
+            "chat", selected=candidates(), max_items=1, max_candidates=max_candidates, max_bytes=0,
+        ))
+    assert visited == list(range(max_candidates + 1))
+    assert published == []
+
+
+@pytest.mark.parametrize("max_candidates", [0, 2])
+def test_exact_candidate_pool_succeeds_even_with_a_smaller_scan_limit_than_output(max_candidates):
+    visited = []
+
+    def candidates():
+        for index in range(max_candidates):
+            visited.append(index)
+            yield OptionalEvidence(passage("x"))
+        visited.append("exhausted")
+
+    plan = plan_context(
+        "chat", instructions=[passage("R")], messages=[passage("Q", role="user")],
+        selected=candidates(), max_items=4, max_candidates=max_candidates, max_bytes=4,
+    )
+    assert visited == [*range(max_candidates), "exhausted"]
+    assert [item.passage.text for item in plan.items] == ["R", *(["x"] * max_candidates), "Q"]
+    assert plan.omitted == ()
+
+
+@pytest.mark.parametrize("max_items,max_candidates", [(0, 0), (0, 5), (2, 0)])
+def test_empty_pool_with_zero_limits_and_optional_capacity(max_items, max_candidates):
+    plan = plan_context(
+        "chat", selected=iter(()), max_items=max_items, max_candidates=max_candidates,
+        max_bytes=0, max_tokens=0, tokenizer=len,
+    )
+    assert plan.items == ()
+    assert plan.omitted == ()
+    assert plan.text_bytes == 0
+    assert plan.token_count == 0
+
+
+@pytest.mark.parametrize("required_groups", [False, True])
+def test_full_output_still_scans_and_reports_every_candidate(required_groups):
+    visited = []
+
+    def candidates():
+        for text in "abcde":
+            visited.append(text)
+            yield OptionalEvidence(passage(text))
+        visited.append("exhausted")
+
+    plan = plan_context(
+        "chat", instructions=[passage("R")] if required_groups else (),
+        messages=[passage("Q", role="user")] if required_groups else (),
+        selected=candidates(), max_items=2 if required_groups else 0,
+        max_candidates=5, max_bytes=2 if required_groups else 0,
+    )
+    assert visited == ["a", "b", "c", "d", "e", "exhausted"]
+    assert [item.passage.text for item in plan.items] == (["R", "Q"] if required_groups else [])
+    assert [(item.passage.text, item.reason) for item in plan.omitted] == [
+        ("a", "item_limit"), ("b", "item_limit"), ("c", "item_limit"),
+        ("d", "item_limit"), ("e", "item_limit"),
+    ]
+
+
+def test_larger_pool_counts_duplicate_and_empty_occurrences_separately():
+    quote = OptionalEvidence(passage("\u00e9", scope="archive", start=8))
+    empty = OptionalEvidence(passage("", start=5))
+    plan = plan_context(
+        "chat", selected=iter((quote, quote, empty, empty)),
+        max_items=3, max_candidates=4, max_bytes=4,
+    )
+
+    assert plan.items == (
+        ContextItem("evidence", Passage(Source("archive", "notes", "r1", "document"), 8, 9, "\u00e9")),
+        ContextItem("evidence", Passage(Source("archive", "notes", "r1", "document"), 8, 9, "\u00e9")),
+        ContextItem("evidence", Passage(Source("chat", "notes", "r1", "document"), 5, 5, "")),
+    )
+    assert [(item.evidence, item.reason) for item in plan.omitted] == [(empty, "item_limit")]
+    assert plan.text_bytes == 4
+
+
+def test_candidate_iterator_failure_is_preserved_without_a_partial_plan():
+    failure = RuntimeError("candidate source failed")
+
+    def candidates():
+        yield OptionalEvidence(passage("a"))
+        yield OptionalEvidence(passage("b"))
+        raise failure
+
+    published = []
+    with pytest.raises(RuntimeError) as caught:
+        published.append(plan_context(
+            "chat", selected=candidates(), max_items=1, max_candidates=5, max_bytes=100,
+        ))
+    assert caught.value is failure
+    assert published == []
+
+
+def test_larger_pool_byte_token_and_item_limits_compose_with_real_request_preparation():
+    rule = passage("R", key="policy", revision="r2", start=2, role="user")
+    question = passage("Z", key="question", revision="r3", start=7, role="user")
+    selected = [
+        OptionalEvidence(passage("\u00e9\u00e9", key="too-wide"), priority=10),
+        OptionalEvidence(passage("A", key="too-many-tokens"), priority=9),
+        OptionalEvidence(passage("b", scope="archive", key="earlier", start=5), priority=2),
+        OptionalEvidence(passage("\u00e9", scope="archive", key="later", start=8), priority=8),
+        OptionalEvidence(passage("oversized", key="no-slot"), priority=1),
+        OptionalEvidence(passage("", key="empty"), priority=0),
+    ]
+    before = [asdict(value) for value in (rule, question, *selected)]
+    measured = []
+
+    def tokenizer(text):
+        # Independent combined counts: A breaks adjacent boundaries, while
+        # the token for e-acute spans the boundary with the question Z.
+        measured.append(text)
+        return {"RZ": 2, "RAZ": 4, "R\u00e9Z": 2, "Rb\u00e9Z": 3}[text]
+
+    plan = plan_context(
+        "chat", instructions=[rule], selected=iter(selected), messages=[question],
+        max_items=4, max_candidates=6, max_bytes=5, max_tokens=3, tokenizer=tokenizer,
+    )
+
+    assert [(item.kind, item.passage.text) for item in plan.items] == [
+        ("instruction", "R"), ("evidence", "b"), ("evidence", "\u00e9"), ("message", "Z"),
+    ]
+    assert [(item.passage.source.key, item.reason) for item in plan.omitted] == [
+        ("too-wide", "byte_limit"), ("too-many-tokens", "token_limit"),
+        ("no-slot", "item_limit"), ("empty", "item_limit"),
+    ]
+    assert measured == ["RZ", "RAZ", "R\u00e9Z", "Rb\u00e9Z", "Rb\u00e9Z"]
+    assert plan.text_bytes == 5
+    assert plan.token_count == 3
+
+    prepared = prepare_context_request(
+        "chat", plan.items, model="example-model", max_items=4, max_bytes=2000,
+    )
+    earlier = ('{"kind":"evidence","source":{"scope":"archive","key":"earlier",'
+               '"revision":"r1","role":"document"},"start":5,"end":6,"text":"b"}')
+    later = ('{"kind":"evidence","source":{"scope":"archive","key":"later",'
+             '"revision":"r1","role":"document"},"start":8,"end":9,"text":"\u00e9"}')
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "R", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": earlier}]},
+            {"role": "user", "content": [{"type": "input_text", "text": later}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Z"}]},
+        ],
+    }
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", Source("chat", "policy", "r2", "user"),
+                          2, 3, ("instructions",), 0, 1),
+        RequestProvenance(1, "evidence", Source("archive", "earlier", "r1", "document"),
+                          5, 6, ("input", 0, "content", 0, "text"), 0, len(earlier)),
+        RequestProvenance(2, "evidence", Source("archive", "later", "r1", "document"),
+                          8, 9, ("input", 1, "content", 0, "text"), 0, len(later)),
+        RequestProvenance(3, "message", Source("chat", "question", "r3", "user"),
+                          7, 8, ("input", 2, "content", 0, "text"), 0, 1),
+    )
+    assert [asdict(value) for value in (rule, question, *selected)] == before
