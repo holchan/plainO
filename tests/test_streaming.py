@@ -290,11 +290,111 @@ def _assert_payload_free_error(error, diagnostic):
             continue
         seen.add(id(current))
         rendered = str(current) + repr(current) + "".join(traceback.format_exception(current))
-        for marker in ("private-key", "private-value", "private-response"):
+        for marker in ("private-key", "private-value", "private-response", "fake-sse-credential"):
             assert marker not in rendered
         # Inspect suppressed contexts too, rather than only the displayed cause.
         pending.extend(child for child in (current.__cause__, current.__context__)
                        if child is not None)
+
+
+def _overdeep_json(container):
+    # Hand-authored JSON avoids exhausting the encoder while making fixtures.
+    # The C decoder's depth allowance need not equal sys.getrecursionlimit().
+    depth = 10_000
+    opening, closing = (b"[", b"]") if container == "array" else (b'{"child":', b"}")
+    return (
+        b'{"type":"response.custom.telemetry","private-key":"private-value",'
+        b'"credential":"fake-sse-credential","opaque":'
+        + opening * depth + b'"private-response"' + closing * depth + b'}'
+    )
+
+
+@pytest.mark.parametrize("container", ["array", "object"])
+@pytest.mark.parametrize("ending", [b"\n\n", b"\r\n\r\n", b"\r\r"])
+def test_decoder_depth_failure_preserves_delivery_and_stops_input(container, ending, capsys, caplog):
+    # Run at the unchanged interpreter settings, outside pytest's call stack.
+    probe = r'''
+import json
+import sys
+import traceback
+
+sys.path.insert(0, sys.argv[1])
+from plaino.streaming import MAX_FRAME_BYTES, iter_sse
+
+recursion_limit = sys.getrecursionlimit()
+assert recursion_limit == int(sys.argv[3])
+payload = sys.stdin.buffer.read()
+ending = bytes.fromhex(sys.argv[2])
+frame = b"data: " + payload + ending
+assert len(frame) < MAX_FRAME_BYTES
+try:
+    json.loads(payload)
+except RecursionError:
+    pass
+else:
+    raise AssertionError("fixture did not exhaust the JSON decoder")
+
+earlier = b'data: {"type":"response.output_text.delta","delta":"caf\xc3\xa9"}' + ending
+before_failure = earlier + frame
+wire = (before_failure
+        + b'data: {"type":"response.completed","response":{"status":"completed"}}' + ending
+        + b'data: [DONE]' + ending)
+# A lone CR needs one more byte to distinguish it from a split CRLF.
+failure_boundary = len(before_failure) + (ending == b"\r\r")
+
+def check(parts, expected_reads):
+    requested = []
+
+    def chunks():
+        for index, part in enumerate(parts):
+            requested.append(index)
+            yield part
+        raise AssertionError("read beyond the depth-rejected event")
+
+    events = iter_sse(chunks())
+    assert next(events) == {"type": "response.output_text.delta", "delta": "caf\u00e9"}
+    try:
+        next(events)
+    except ValueError as error:
+        assert type(error) is ValueError
+        assert str(error) == "SSE data event is not valid JSON"
+        assert repr(error) == "ValueError('SSE data event is not valid JSON')"
+        assert error.__cause__ is None and error.__suppress_context__
+        rendered = "".join(traceback.format_exception(error))
+        assert "RecursionError" not in rendered
+        for marker in ("private-key", "private-value", "private-response", "fake-sse-credential"):
+            assert marker not in rendered
+    else:
+        raise AssertionError("depth-rejected event was yielded")
+    assert requested == expected_reads
+    assert list(events) == []  # No duplicate partial text, faulty event or terminal.
+
+# Sample the short earlier event and both sides of the failing delimiter, not
+# every split of the large payload. Include splits within its nested containers.
+splits = {0, len(wire), len(earlier) + 6, len(earlier) + len(frame) // 2}
+splits.update((1, len(earlier) // 2, earlier.index(b"\xc3") + 1))
+splits.update(range(len(earlier) - len(ending) - 1, len(earlier) + 3))
+splits.update(range(len(before_failure) - len(ending) - 1, len(before_failure) + 3))
+for split in sorted(splits):
+    check((wire[:split], b"", wire[split:]),
+          [0] if split >= failure_boundary else [0, 1, 2])
+# Separate transport chunks for prior text, failing evidence, and terminal.
+# Include only the required lookahead byte in the failing chunk for lone CR.
+check((wire[:len(earlier)], b"", wire[len(earlier):failure_boundary],
+       wire[failure_boundary:]), [0, 1, 2])
+assert sys.getrecursionlimit() == recursion_limit
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe,
+         str(Path(__file__).resolve().parents[1] / "src"), ending.hex(),
+         str(sys.getrecursionlimit())],
+        input=_overdeep_json(container), capture_output=True, timeout=15,
+    )
+
+    assert result.returncode == 0, result.stdout.decode() + result.stderr.decode()
+    assert result.stdout == result.stderr == b""
+    assert capsys.readouterr() == ("", "")
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize("payload", [
@@ -456,6 +556,8 @@ def test_scalar_strings_and_escaped_supplementary_pairs_remain_unchanged():
     (br'{"type":"response.completed","response":{"id":"private-response",'
      br'"status":"completed","output":[],"private-key-\udfff":"private-value-key"}}',
      "SSE data event contains a lone surrogate"),
+    pytest.param(_overdeep_json("array"), "SSE data event is not valid JSON", id="overdeep-array"),
+    pytest.param(_overdeep_json("object"), "SSE data event is not valid JSON", id="overdeep-object"),
 ])
 def test_client_rejects_invalid_terminal_evidence_and_releases_http(terminal, diagnostic, capsys, caplog):
     wire = (
@@ -495,7 +597,9 @@ def test_client_rejects_invalid_terminal_evidence_and_releases_http(terminal, di
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
-        events = ResponsesClient(f"http://127.0.0.1:{server.server_port}", timeout=3).stream(
+        events = ResponsesClient(
+            f"http://127.0.0.1:{server.server_port}", api_key="fake-sse-credential", timeout=3,
+        ).stream(
             {"model": "explicit-test-model", "input": "Compare labels."}
         )
         try:
