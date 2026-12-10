@@ -6,14 +6,11 @@ It uses one direct `TurnRunner` with a `ResponsesClient` and an empty
 is required. Importing `plaino.cli` does not load runtime components or make
 requests; `--help` works without credentials.
 
-The CLI implementation uses the prerequisite APIs described below. At this
-candidate's verification, `plaino.responses` and `plaino.session` were not
-present in its checkout. Subprocess tests with explicitly injected boundaries
-passed; seven product integration checks remain pending.
 The commands that send prompts require a
 complete build containing `plaino.responses`, `plaino.session`, `plaino.tools`
 and, for saved conversations, `plaino.store`. Missing components cause a visible
 failure, never a substitute implementation.
+Opt-in streaming additionally requires `plaino.streaming_turn.StreamingTurn`.
 
 ## Commands
 
@@ -56,6 +53,37 @@ used for pipes. Prompts and replies therefore preserve non-ASCII text. Input
 that is not valid UTF-8 is rejected before a turn is sent and exits with code 1.
 Use a UTF-8 capable pipe or file for redirected input.
 
+Add `--stream` to receive assistant text as it arrives:
+
+```console
+python -m plaino.cli --stream --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY "Compare these labels."
+```
+
+The option works with a positional prompt, interactive lines, or piped lines.
+Only accepted assistant text and refusal deltas go to stdout, in arrival order,
+with each safe portion flushed immediately. Reasoning, tool arguments, provider
+metadata and terminal snapshots are not printed. Text is a preview until a
+validated terminal response arrives. The CLI adds a newline after a successful
+turn; it does not print the terminal snapshot again or construct missing text.
+Streaming uses one Responses request per prompt and never dispatches tools.
+
+`response.completed` permits the runner to publish its normal completed turn.
+A validated `response.incomplete` stops chat with exit code 0 and an explicit
+incomplete diagnostic on stderr. Its response is retained as an observation
+when `--state` is used, without publishing a completed conversation message or
+sending the next input line. Review that partial result before starting another
+turn. EOF or `[DONE]` without a validated terminal is a failure.
+
+Streaming admission uses `StreamingTurnLimits` defaults: at most 1,000 input
+events, 1,000 derived output events, 1,000,000 raw JSON characters, 100,000
+selected output characters, and 100,000 characters per event. Raw counts include
+JSON punctuation and ASCII escaping; selected output includes both previews and
+terminal content. All admission budgets count original provider events before
+credential redaction, so an echoed credential cannot shrink the charged input.
+Structure is limited to depth 32 and 10,000 nodes per event.
+The SSE parser independently limits frames to 1 MiB. Exceeding a limit fails
+the turn and closes its stream; it does not truncate into a successful answer.
+
 Without `--state`, conversation state belongs to the runner in this process.
 To retain a conversation locally and select it again in another process:
 
@@ -83,6 +111,7 @@ an interruption does not prove the provider stopped.
 | `--model NAME` | Required explicit provider model. No fallback model. |
 | `--base-url URL` | Required HTTP(S) API prefix. Credentials, query strings and fragments in URLs are rejected. |
 | `--timeout SECONDS` | Positive finite transport timeout; default `60`. Passed to `ResponsesClient`, not a whole-session deadline. |
+| `--stream` | Opt in to bounded assistant text previews; default is non-streaming. |
 | `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
 | `--state FILE` | Optional local `TurnStore` file. |
 | `--session-id ID` | Conversation identity; default `chat`. |
@@ -90,21 +119,26 @@ an interruption does not prove the provider stopped.
 Stdout contains completed assistant text, with a final newline for each turn.
 Assistant refusal text is displayed too. Intermediate responses and tool
 proposals are not replies. Diagnostics and terminal input prompts (`You> `)
-go to stderr. Piped input has no prompts. This command uses atomic
-`create` calls; it does not stream tokens or print provider telemetry. It
+go to stderr. Piped input has no prompts. By default this command uses atomic
+`create` calls. With `--stream`, a composed streamed turn supplies the runner's
+response. Neither mode prints provider telemetry. The command
 registers no executable tools and provides no shell or filesystem execution.
 Applications needing tools should explicitly register handlers and use
 `TurnRunner` directly.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | All submitted prompts produced completed text; or EOF without input. |
+| `0` | All submitted prompts completed; a validated incomplete stream stopped chat; or EOF without input. |
 | `1` | Input/output, component, state or turn failure. Interactive processing stops. |
 | `2` | Invalid command arguments or missing/invalid credential configuration. |
 | `130` | Interrupted by Ctrl-C. Remote completion can remain unknown. |
 
-A failed turn produces no reply on stdout; replies from earlier successful
-turns remain. Output or state-close failures can occur after a turn was
+A failed non-streaming turn produces no reply on stdout. A failed stream may
+have displayed partial text; that preview remains on stdout without a success
+newline. Ctrl-C exits 130, and provider errors, disconnects, malformed events,
+oversized streams and missing terminal responses exit 1. The diagnostic never
+claims the preview is complete. Replies from earlier successful turns remain.
+Output or state-close failures can occur after a turn was
 published, and cannot undo it. The CLI does not automatically retry any failed
 or ambiguous operation. Check the base URL, model, credential environment,
 provider availability and local file permissions as appropriate. Provider
@@ -127,6 +161,9 @@ text offsets in provider annotations refer to the original provider text.
 No credential or configuration file is created by the CLI. Saved conversations
 do contain prompt and response content; select and protect their location
 accordingly. This redaction does not detect transformed or encoded secrets.
+In streaming mode, a suffix that could begin the credential is held until a
+later delta resolves it. This bounded delay prevents a credential split across
+deltas from reaching stdout. An unresolved suffix is discarded on failure.
 
 ## Component boundary and verification
 
@@ -149,9 +186,29 @@ runner.run(session_id, user_input, model=model)
 The runner owns all progression and persistence. The CLI decorates the client's
 `create(payload) -> dict` boundary to redact credentials and retain the last
 response for presentation. It does not require a runner-specific result type.
-Only after `run` returns successfully does it display a completed Responses
+Without `--stream`, only after `run` returns successfully does it display a completed Responses
 `output` message containing assistant `output_text` or `refusal` content. A
 remaining `function_call`, incomplete response or missing text is a failure.
+
+With `--stream`, a client decorator implements the same `create(payload)`
+boundary using `StreamingTurn(client, payload).run()`. It forwards original
+provider events to the composition, then redacts accepted text for display and
+the validated terminal response for the runner. Original events remain in the
+composition's bounded in-memory evidence; they are not printed or passed into
+runner-owned storage. The composition owns validation, telemetry, resource
+budgets and stream closure. A successful result must have matching `status` and
+`terminal_status` of `completed` or `incomplete`; a delta, parser sentinel or EOF
+cannot substitute. Interrupts propagate after stream cleanup.
+
+The runner retains ownership of history and terminal response persistence in
+both modes. For an incomplete stream, the decorator raises an exception carrying
+the validated response; the runner's documented failure-observation boundary
+stores it and chains the exception. Only that specific stop is recognized as
+an incomplete result. State failures still exit nonzero. Streamed previews and
+telemetry are not independently persisted by this CLI adapter: after a crash or
+failed stream the durable request attempt can remain unknown, and must be
+reconciled before another saved turn. Durable partial-event retention belongs
+to the streamed-evidence prerequisite, not to a second CLI journal.
 
 Run the CLI checks from the checkout with `PYTHONPATH=src`:
 
@@ -164,7 +221,7 @@ The first command includes subprocesses invoked as `python -m plaino.cli`
 against a loopback HTTP server. The boundary harness is enabled only by the
 tests, implements real HTTP and SQLite file I/O, and is labelled explicitly;
 it does not prove product store transactions, recovery, or runner integration.
-The seven `product` cases use the real component modules without injected
+The `product` cases use the real component modules without injected
 substitutes and verify direct chat, piped conversation, database reopen/history,
 HTTP failure, and provider-declared failures that echo a fake credential.
 They also check fragmented credential redaction before successful publication,
@@ -172,6 +229,18 @@ including reopened messages, events and raw SQLite bytes.
 The provider-failure cases continue an explicitly initialized session and reopen
 the real store to inspect observations, publications and database bytes after
 child exit.
-They explicitly report missing prerequisites as skipped. Those skips are
+Streaming cases additionally exercise a real fixture Responses SSE endpoint,
+ordered UTF-8 output, split credential echoes, interactive flushing before the
+terminal is released, piped history, SQLite reopen, incomplete observation,
+Ctrl-C with peer socket closure, malformed and oversized streams, disconnects,
+provider failures and missing terminal responses. Credential echoes exercise
+original per-event, cumulative raw and selected-output admission budgets, with
+reopened SQLite checks for absent publication and credential bytes.
+A wheel is installed into a
+temporary target and invoked outside the checkout with isolated Python and site
+packages disabled, in both modes. Nothing is installed into the shared dependency
+environment.
+
+The checks explicitly report missing prerequisites as skipped. Those skips are
 pending required integration checks, not passed acceptance. No live provider
 compatibility or provider-side cancellation is claimed by the loopback tests.

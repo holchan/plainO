@@ -71,6 +71,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True, help="explicit provider model name")
     parser.add_argument("--base-url", required=True, type=_base_url, help="API base URL (before /responses)")
     parser.add_argument("--timeout", type=_timeout, default=60.0, metavar="SECONDS")
+    parser.add_argument("--stream", action="store_true",
+                        help="opt in to bounded streaming assistant text previews")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
                         help="environment variable containing the credential (default: OPENAI_API_KEY)")
     parser.add_argument("--state", metavar="FILE", help="optional local TurnStore database")
@@ -212,6 +214,71 @@ class _ReplyClient:
         return self.response
 
 
+class _IncompleteStream(Exception):
+    """Validated provider stop, retained as observation rather than completion."""
+
+    def __init__(self, response):
+        self.response = response
+        super().__init__("streamed response is incomplete")
+
+
+class _StreamingReplyClient(_ReplyClient):
+    """Adapt one bounded streamed turn to the runner's create boundary.
+
+    The generator resumes after yield only when StreamingTurn accepted the
+    event. Closing on rejection skips presentation of that event. This keeps
+    validation and limits in the composition instead of duplicating them here.
+    """
+
+    def __init__(self, client, secret, compose):
+        super().__init__(client, secret)
+        self.compose = compose
+        self.pending = ""
+
+    def _text(self, text):
+        text = (self.pending + text).replace(self.secret, "[redacted]")
+        # Retain only a suffix which could become the credential on the next
+        # delta. Ordinary text is flushed immediately, even on a slow stream.
+        count = min(len(text), len(self.secret) - 1)
+        while count and not self.secret.startswith(text[-count:]):
+            count -= 1
+        self.pending = text[-count:] if count else ""
+        return text[:-count] if count else text
+
+    def stream(self, payload):
+        events = self.client.stream(payload)
+        try:
+            for event in events:
+                # Charge original evidence before copying or shortening it for
+                # presentation. Rejection closes this generator at the yield.
+                yield event
+                if event["type"] in ("response.output_text.delta", "response.refusal.delta"):
+                    print(self._text(event["delta"]), end="", flush=True)
+        finally:
+            events.close()
+
+    def create(self, payload):
+        self.response = None
+        self.pending = ""
+        if _redact(payload, self.secret) != payload:
+            raise ValueError("credential found in model input")
+        result = self.compose(self, payload).run()
+        if (result.status not in ("completed", "incomplete")
+                or result.terminal_status != result.status):
+            raise ValueError("stream failed before a validated terminal response")
+        # The accepted terminal is the last admitted event. Only its sanitized
+        # snapshot crosses into runner-owned observation and publication.
+        self.response = _safe_redact(result.raw_evidence[-1]["response"], self.secret)
+        if self.pending:
+            print(self.pending, end="", flush=True)
+            self.pending = ""
+        if result.status == "incomplete":
+            # TurnRunner records exceptions' response evidence, then propagates
+            # the failure. It must not publish an incomplete snapshot as complete.
+            raise _IncompleteStream(self.response)
+        return self.response
+
+
 def _reply_text(response) -> str:
     if not isinstance(response, dict) or response.get("status") != "completed":
         raise ValueError("turn did not produce a completed response")
@@ -252,6 +319,11 @@ def _components(state: bool):
     return ResponsesClient, ToolRegistry, TurnRunner, TurnStore
 
 
+def _streaming_component():
+    from plaino.streaming_turn import StreamingTurn
+    return StreamingTurn
+
+
 def main(argv=None, *, components=None) -> int:
     """Run the CLI; components optionally supplies explicit atomic test boundaries.
 
@@ -284,6 +356,7 @@ def main(argv=None, *, components=None) -> int:
                         return 2
                     stage = "components"
                     Client, Registry, Runner, Store = (components or _components)(args.state is not None)
+                    compose = _streaming_component() if args.stream else None
                     stage = "state"
                     store = Store(args.state) if args.state is not None else None
                     if store is not None:
@@ -296,19 +369,30 @@ def main(argv=None, *, components=None) -> int:
                             if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
                                 raise
                     stage = "configuration"
-                    client = _ReplyClient(Client(
-                        base_url=args.base_url, api_key=secret, timeout=args.timeout
-                    ), secret)
+                    transport = Client(base_url=args.base_url, api_key=secret, timeout=args.timeout)
+                    client = (_StreamingReplyClient(transport, secret, compose) if args.stream
+                              else _ReplyClient(transport, secret))
                     runner = Runner(client, tools=Registry(), store=store)
                 if secret in prompt:
                     print("plaino: credential material cannot be sent as a prompt.", file=sys.stderr)
                     return 2
                 stage = "turn"
                 client.response = None
-                runner.run(args.session_id, prompt, model=args.model)
-                reply = _reply_text(client.response)
+                try:
+                    runner.run(args.session_id, prompt, model=args.model)
+                except Exception as error:
+                    if args.stream and isinstance(error.__cause__, _IncompleteStream):
+                        print(flush=True)
+                        print("plaino: provider returned an incomplete response; chat stopped. No automatic retry.",
+                              file=sys.stderr)
+                        return 0
+                    raise
+                reply = None if args.stream else _reply_text(client.response)
                 stage = "output"
-                print(reply, flush=True)
+                if args.stream:
+                    print(flush=True)
+                else:
+                    print(reply, flush=True)
                 stage = "input"
             stage = "state"
         return 0
@@ -324,7 +408,9 @@ def main(argv=None, *, components=None) -> int:
             "configuration": "invalid provider configuration; check model, base URL and credential.",
             "components": "required runtime components are unavailable; install a complete plaino build.",
             "state": "local state operation failed; check the file and its permissions.",
-            "turn": "turn failed; check provider availability and local state. No automatic retry.",
+            "turn": ("stream failed; displayed text is partial. Check provider availability and local state. "
+                     "No automatic retry." if args.stream else
+                     "turn failed; check provider availability and local state. No automatic retry."),
             "output": "could not write the reply or close local state.",
         }
         print("plaino: " + messages[stage], file=sys.stderr)
