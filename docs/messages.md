@@ -39,11 +39,41 @@ A tool result has one `TextPart` and a
 matching `tool_call_id`. Calls and results must occur in order, each call has
 exactly one result, and duplicate call IDs are rejected.
 
+Identity and provenance text is validated at construction, before an immutable
+value is returned: `SourceReference.scope`, `key`, `revision` and `role`,
+`FunctionCallPart.call_id`, and a tool message's `tool_call_id` must contain only
+Unicode scalar values. High or low surrogate code points raise a fixed
+field-category `ValueError`, such as `call_id must contain only Unicode scalar
+values`, without a payload-bearing exception chain. Existing nonblank and
+512-character limits still apply; these earlier rejections also suppress
+incidental exception chaining, including when an overlong value contains a
+surrogate. Valid supplementary characters, combining
+text, literal backslash-u names (for example, `r"\ud800"`) and surrounding
+whitespace retain their exact spelling; no decoding, normalization or trimming
+is performed. Function names retain their existing 1–64 ASCII letter, digit,
+underscore or hyphen restriction.
+
 `SourceReference(scope, key, revision, role, start=None, end=None)` preserves
 where caller evidence came from, including optional half-open offsets. It is
 metadata on the immutable record. The Responses schema has no source-reference
 field, so conversion does not expose it to the model, turn it into text, or
 silently place it in an unsupported payload field.
+References retain their source fields, optional offsets, order and repeated
+occurrences locally, including separate occurrences with equal metadata.
+
+Correlation failures raise `ValueError` with one of these fixed diagnostics:
+
+* `duplicate function call id`;
+* `tool result has no preceding function call`;
+* `duplicate tool result for function call`;
+* `function calls are missing results` (for one or several missing results).
+
+These errors contain no supplied call IDs, function names, arguments, result
+text or provenance values, and suppress incidental exception chaining so
+ordinary traceback display and exception logging remain payload-free.
+Conversion rejects the history without returning a partial result, repairing or
+omitting records, or changing caller collections. The caller must correct the
+call/result ordering or pairing and submit a complete history again.
 
 `to_responses_input` returns detached ordinary dictionaries:
 

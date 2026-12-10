@@ -1,5 +1,6 @@
 from dataclasses import FrozenInstanceError
 import json
+import logging
 from pathlib import Path
 import sys
 import traceback
@@ -224,6 +225,203 @@ def test_calls_and_results_must_match_once_and_in_order():
         to_responses_input([call, output, output])
     with pytest.raises(ValueError, match="duplicate function call"):
         to_responses_input([call, call, output])
+
+
+def _construct_identity(field, value):
+    if field == "call_id":
+        return FunctionCallPart(value, "lookup", "{}")
+    if field == "tool_call_id":
+        return Message("tool", [TextPart("done")], tool_call_id=value)
+    fields = {"scope": "archive", "key": "note.txt", "revision": "rev-1", "role": "document"}
+    fields[field] = value
+    return SourceReference(**fields)
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role", "call_id", "tool_call_id"])
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00"])
+def test_identity_admission_rejects_surrogates_with_payload_free_errors(
+    field, surrogate, caplog, capsys,
+):
+    marker = "PRIVATE_IDENTITY_MARKER"
+    value = marker + surrogate
+    with pytest.raises(ValueError) as failure:
+        _construct_identity(field, value)
+
+    expected = f"{field} must contain only Unicode scalar values"
+    assert str(failure.value) == expected
+    assert failure.value.__cause__ is None
+    assert failure.value.__context__ is None
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    assert marker not in diagnostic
+    assert value not in diagnostic
+    assert caplog.text == ""
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role", "call_id", "tool_call_id"])
+@pytest.mark.parametrize("value,reason", [
+    ("", "must be a nonempty string"),
+    (" \t\n", "must be a nonempty string"),
+    ("PRIVATE_IDENTITY_MARKER".ljust(513, "x"), "exceeds 512 characters"),
+    ("PRIVATE_IDENTITY_MARKER".ljust(512, "x") + "\ud800", "exceeds 512 characters"),
+    ("PRIVATE_IDENTITY_MARKER".ljust(512, "x") + "\udfff", "exceeds 512 characters"),
+], ids=["empty", "blank", "overlong", "overlong-high-surrogate", "overlong-low-surrogate"])
+def test_identity_rejections_suppress_private_ambient_exception(
+    field, value, reason, caplog, capsys,
+):
+    with pytest.raises(ValueError) as failure:
+        try:
+            raise RuntimeError("PRIVATE_AMBIENT_MARKER", value)
+        except RuntimeError:
+            _construct_identity(field, value)
+
+    expected = f"{field} {reason}"
+    assert str(failure.value) == expected
+    assert failure.value.__cause__ is None
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    assert caplog.text == ""
+    logging.getLogger(__name__).error(expected, exc_info=(
+        type(failure.value), failure.value, failure.value.__traceback__,
+    ))
+    captured = capsys.readouterr()
+    displayed = diagnostic + caplog.text + captured.out + captured.err
+    assert "PRIVATE_AMBIENT_MARKER" not in displayed
+    assert "PRIVATE_IDENTITY_MARKER" not in displayed
+    assert failure.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role", "call_id", "tool_call_id"])
+def test_identity_admission_preserves_nonblank_and_character_limits(field):
+    for value in (None, 1, "", " \t\n"):
+        with pytest.raises(ValueError, match=field):
+            _construct_identity(field, value)
+    with pytest.raises(ValueError, match=f"{field} exceeds 512 characters"):
+        _construct_identity(field, "x" * 513)
+
+    # Limits count characters, not UTF-8 bytes; surrounding whitespace is retained.
+    value = " " + "\U0001f600" * 510 + " "
+    assert getattr(_construct_identity(field, value), field) == value
+
+
+@pytest.mark.parametrize("shape,expected", [
+    ("duplicate-call", "duplicate function call id"),
+    ("orphan-result", "tool result has no preceding function call"),
+    ("duplicate-result", "duplicate tool result for function call"),
+    ("one-missing-result", "function calls are missing results"),
+    ("several-missing-results", "function calls are missing results"),
+])
+@pytest.mark.parametrize("active_exception", [False, True])
+def test_correlation_failures_are_payload_free_and_leave_history_unchanged(
+    shape, expected, active_exception, caplog, capsys,
+):
+    markers = {key: f"PRIVATE_MESSAGE_{key.upper()}_MARKER" for key in (
+        "call_id", "other_call_id", "completed_call_id", "name", "arguments", "result", "scope", "key",
+        "revision", "role", "ambient",
+    )}
+    reference = SourceReference(
+        markers["scope"], markers["key"], markers["revision"], markers["role"], 2, 9,
+    )
+    references = [reference, reference]
+    arguments = '{ "private": "' + markers["arguments"] + '" }'
+    parts = [FunctionCallPart(markers["call_id"], markers["name"], arguments)]
+    call = Message("assistant", parts, references)
+    other_call = Message("assistant", [
+        FunctionCallPart(markers["other_call_id"], markers["name"], arguments),
+    ], references)
+    output = Message("tool", [TextPart(markers["result"])], references,
+                     tool_call_id=markers["call_id"])
+    completed_call = Message("assistant", [
+        FunctionCallPart(markers["completed_call_id"], markers["name"], arguments),
+    ], references)
+    completed_output = Message("tool", [TextPart(markers["result"])], references,
+                               tool_call_id=markers["completed_call_id"])
+    prefix = Message("user", [TextPart("Existing conversation")])
+    histories = {
+        "duplicate-call": [prefix, call, output, call],
+        "orphan-result": [prefix, output, call],
+        "duplicate-result": [prefix, call, output, output],
+        "one-missing-result": [prefix, completed_call, completed_output, call],
+        "several-missing-results": [prefix, completed_call, completed_output, call, other_call],
+    }
+    history = histories[shape]
+    original = history.copy()
+    records = [(message.content, message.source_references, message.tool_call_id)
+               for message in history]
+    converted = None
+
+    with pytest.raises(ValueError) as failure:
+        try:
+            if active_exception:
+                raise RuntimeError(markers["ambient"])
+        except RuntimeError:
+            converted = to_responses_input(history)
+        else:
+            converted = to_responses_input(history)
+
+    assert converted is None
+    assert str(failure.value) == expected
+    assert failure.value.__cause__ is None
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    assert caplog.text == ""
+    # Exercise an ordinary exception logger as well as direct traceback display.
+    logging.getLogger(__name__).error(expected, exc_info=(
+        type(failure.value), failure.value, failure.value.__traceback__,
+    ))
+    captured = capsys.readouterr()
+    for marker in markers.values():
+        assert marker not in diagnostic + caplog.text + captured.out + captured.err
+    assert history == original
+    assert all(current is before for current, before in zip(history, original))
+    assert [(message.content, message.source_references, message.tool_call_id)
+            for message in history] == records
+    assert parts == [FunctionCallPart(markers["call_id"], markers["name"], arguments)]
+    assert references == [reference, reference]
+
+
+@pytest.mark.parametrize("identity", [" \U0001f600 ", "e\u0301", r"\ud800\uDFFF"])
+def test_scalar_identities_preserve_payload_spelling_and_each_provenance_occurrence(identity):
+    first = SourceReference(identity, identity, identity, identity, 1, 4)
+    second = SourceReference(identity, identity, identity, identity, 1, 4)
+    references = [first, second, first]
+    arguments = ' \n{ "\\uD83d\\uDe00":"e\\u0301", "literal":"\\\\ud800", "n":1.2500e+02 }\t'
+    parts = [FunctionCallPart(identity, "lookup_exact", arguments)]
+    result_parts = [TextPart("\U0001f600 e\u0301 " + r"\ud800")]
+    history = [
+        Message("assistant", parts, references),
+        Message("tool", result_parts, references, tool_call_id=identity),
+    ]
+    original = history.copy()
+    expected = [
+        {"type": "function_call", "call_id": identity, "name": "lookup_exact",
+         "arguments": ' \n{ "\\uD83d\\uDe00":"e\\u0301", "literal":"\\\\ud800", "n":1.2500e+02 }\t'},
+        {"type": "function_call_output", "call_id": identity,
+         "output": "\U0001f600 e\u0301 " + r"\ud800"},
+    ]
+
+    assert json.loads(arguments) == {"\U0001f600": "e\u0301", "literal": r"\ud800", "n": 125.0}
+    assert to_responses_input(history) == expected
+    assert parts[0].arguments == expected[0]["arguments"]
+    assert history == original
+    assert parts == [FunctionCallPart(identity, "lookup_exact", arguments)]
+    assert result_parts == [TextPart("\U0001f600 e\u0301 " + r"\ud800")]
+    assert references == [first, second, first]
+    for message in history:
+        assert message.source_references == (first, second, first)
+        assert message.source_references[0] is first
+        assert message.source_references[1] is second
+        assert first is not second
+        for reference in message.source_references:
+            assert (reference.scope, reference.key, reference.revision, reference.role,
+                    reference.start, reference.end) == (identity, identity, identity, identity, 1, 4)
+
+    # Provider dictionaries are detached and contain only the explicitly expected fields.
+    payload = to_responses_input(history)
+    payload[0]["arguments"] = "{}"
+    payload[1]["output"] = "changed"
+    parts.clear()
+    result_parts.clear()
+    references.clear()
+    assert to_responses_input(history) == expected
 
 
 def test_unsupported_ambiguous_content_and_arguments_are_rejected():
