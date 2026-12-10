@@ -3,9 +3,11 @@
 import json
 import math
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -61,6 +63,22 @@ def runner(client, tools=None, store=None, **kwargs):
 
 def events(store):
     return store.events("support")
+
+
+def assert_private_diagnostics(error, caplog, capsys):
+    diagnostic = "".join(traceback.format_exception(error))
+    captured = capsys.readouterr()
+    assert "private-scalar" not in diagnostic + caplog.text + captured.out + captured.err
+
+
+@pytest.fixture(params=["high", "low", "pair"])
+def unusable_text(request):
+    return "private-scalar-" + {"high": "\ud800", "low": "\udfff",
+                                "pair": "\ud83d\ude80"}[request.param]
+
+
+def extension(text, as_key):
+    return {"extension": [{text: ""} if as_key else {"text": text}]}
 
 
 def attempts(store, name):
@@ -1284,3 +1302,371 @@ with TurnStore(sys.argv[1]) as store:
             runner(Client(response("new-response", call("stable-charge", "charge", "{}"))), tools, reopened).run("support", "retry")
         assert effects == []
     assert consequence.read_text() == "charged\n"
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_observer_rejects_every_surrogate_without_appending(as_key, caplog, capsys):
+    observations = ToolObservations()
+    original = {"phase": "completed", "extension": [""]}
+    observations(original)
+    for codepoint in range(0xD800, 0xE000):
+        rejected = extension("private-scalar-" + chr(codepoint), as_key)
+        before = deepcopy(rejected)
+        with pytest.raises(ValueError) as caught:
+            observations(rejected)
+        assert str(caught.value) == "strings must contain only Unicode scalar values"
+        assert_private_diagnostics(caught.value, caplog, capsys)
+        assert observations.events() == [original]
+        assert rejected == before
+    observations({"phase": "completed", "extension": ["\U0001f680"]})
+    assert observations.events() == [original, {"phase": "completed", "extension": ["\U0001f680"]}]
+
+
+@pytest.mark.parametrize("boundary", ["begin_turn", "record_attempt", "record_observation", "publish_turn"])
+@pytest.mark.parametrize("as_key", [False, True])
+def test_memory_snapshot_rejection_preserves_state_and_identities(
+        boundary, as_key, unusable_text, caplog, capsys):
+    store = MemoryTurnStore()
+    if boundary != "begin_turn":
+        store.begin_turn("support", "turn", {"input": []})
+    if boundary in ("record_observation", "publish_turn"):
+        store.record_attempt("turn", "effect", call())
+    if boundary == "publish_turn":
+        store.record_observation("turn", "effect", {"settled": True})
+    arguments = {"begin_turn": ("support", "turn"),
+                 "record_attempt": ("turn", "effect"),
+                 "record_observation": ("turn", "effect"),
+                 "publish_turn": ("turn",)}[boundary]
+    valid = call() if boundary == "record_attempt" else {"accepted": True}
+    rejected = {**valid, **extension(unusable_text, as_key)}
+    original = deepcopy(rejected)
+    before_events, before_messages = events(store), store.messages("support")
+    with pytest.raises(ValueError) as caught:
+        getattr(store, boundary)(*arguments, rejected)
+    assert str(caught.value) == "strings must contain only Unicode scalar values"
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert events(store) == before_events
+    assert store.messages("support") == before_messages
+    assert rejected == original
+    # The exact turn/effect/call identities remain available after rejection.
+    getattr(store, boundary)(*arguments, valid)
+    assert len(events(store)) == len(before_events) + 1
+    assert events(store)[-1]["data"] == valid
+
+
+@pytest.mark.parametrize("boundary,position", [
+    ("begin_turn", 0), ("begin_turn", 1), ("record_attempt", 0),
+    ("record_attempt", 1), ("record_observation", 0),
+    ("record_observation", 1), ("publish_turn", 0),
+])
+def test_memory_identity_rejection_precedes_mutation(
+        boundary, position, unusable_text, caplog, capsys):
+    store = MemoryTurnStore()
+    if boundary != "begin_turn":
+        store.begin_turn("support", "turn", {})
+    if boundary in ("record_observation", "publish_turn"):
+        store.record_attempt("turn", "effect", call())
+    if boundary == "publish_turn":
+        store.record_observation("turn", "effect", {})
+    valid = {"begin_turn": ["support", "turn", {}],
+             "record_attempt": ["turn", "effect", call()],
+             "record_observation": ["turn", "effect", {}],
+             "publish_turn": ["turn", {}]}[boundary]
+    rejected = deepcopy(valid)
+    rejected[position] = unusable_text
+    before = events(store), store.messages("support")
+    with pytest.raises(ValueError) as caught:
+        getattr(store, boundary)(*rejected)
+    assert str(caught.value) == "strings must contain only Unicode scalar values"
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert (events(store), store.messages("support")) == before
+    assert store.events(unusable_text) == store.messages(unusable_text) == []
+    getattr(store, boundary)(*valid)
+    assert len(events(store)) == len(before[0]) + 1
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf"),
+                                     ("tuple",), {1: "nonstring key"}, {"set"}, object()])
+def test_session_snapshots_keep_strict_json_admission(invalid):
+    store, observations = MemoryTurnStore(), ToolObservations()
+    with pytest.raises(ValueError):
+        store.begin_turn("support", "turn", {"extension": [invalid]})
+    with pytest.raises(ValueError):
+        observations({"extension": [invalid]})
+    assert events(store) == store.messages("support") == observations.events() == []
+    store.begin_turn("support", "turn", {"extension": [None, False, 0, 1.25, ""]})
+
+
+@pytest.mark.parametrize("field", ["session_id", "user_input", "model"])
+def test_request_text_rejected_before_any_injected_boundary(field, unusable_text, caplog, capsys):
+    touched = []
+
+    class RecordingStore(MemoryTurnStore):
+        def events(self, session_id):
+            touched.append("events")
+            return super().events(session_id)
+
+        def messages(self, session_id):
+            touched.append("messages")
+            return super().messages(session_id)
+
+    store, client = RecordingStore(), Client(response("accepted", message("Hello")))
+    tools = registry(lambda order: touched.append("handler"))
+    tools.specifications = lambda: touched.append("specifications") or []
+    arguments = {"session_id": "support", "user_input": "Hi", "model": "example"}
+    arguments[field] = unusable_text
+    with pytest.raises(ValueError) as caught:
+        runner(client, tools, store).run(**arguments)
+    assert str(caught.value) == "strings must contain only Unicode scalar values"
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert touched == client.requests == []
+    assert MemoryTurnStore.events(store, "support") == []
+    assert MemoryTurnStore.messages(store, "support") == []
+    arguments[field] = {"session_id": "support", "user_input": "Hi", "model": "example"}[field]
+    runner(client, tools, store).run(**arguments)
+    assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_supplied_tool_definitions_rejected_before_proposal_or_dispatch(
+        as_key, unusable_text, caplog, capsys):
+    effects, store = [], MemoryTurnStore()
+    tools = registry(lambda order: effects.append(order))
+    definitions = [{"type": "function", "name": "lookup", **extension(unusable_text, as_key)}]
+    original = deepcopy(definitions)
+    tools.specifications = lambda: definitions
+    client = Client(response("accepted", message("Hello")))
+    with pytest.raises(TurnError) as caught:
+        runner(client, tools, store).run("support", "Hi")
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert client.requests == effects == events(store) == store.messages("support") == []
+    assert definitions == original
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("earlier_round", [False, True])
+def test_unusable_response_leaves_unknown_attempt_and_retains_earlier_effects(
+        message_store, as_key, earlier_round, unusable_text, caplog, capsys):
+    first = response("first", call())
+    rejected = response("rejected", call("never-dispatch"), message("Hello"))
+    rejected.update(extension(unusable_text, as_key))
+    original = deepcopy(rejected)
+    client = Client(*([first] if earlier_round else []), rejected)
+    effects, store = [], message_store
+    tools = registry(lambda order: effects.append(order) or "shipped")
+    with pytest.raises(TurnError) as caught:
+        runner(client, tools, store).run("support", "lookup")
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert caught.value.result.responses == ((first,) if earlier_round else ())
+    assert caught.value.result.telemetry["status"] == "unknown"
+    assert caught.value.result.messages == ()
+    assert caught.value.pending_observation is None
+    assert effects == ([42] if earlier_round else [])
+    assert len(client.requests) == 1 + int(earlier_round)
+    assert [event["type"] for event in events(store)] == (
+        ["proposal", "attempt", "observation", "attempt", "observation", "attempt"]
+        if earlier_round else ["proposal", "attempt"])
+    assert [event["data"] for event in events(store) if event["type"] == "observation"] == (
+        [{"type": "model_response", "response": first},
+         {"type": "function_call_output", "call_id": "lookup-42", "output": '"shipped"'}]
+        if earlier_round else [])
+    assert rejected == original
+    assert store.messages("support") == []
+    before = events(store)
+    retry = Client(response("retry", message("Hello")))
+    with pytest.raises(TurnError) as retried:
+        runner(retry, tools, store).run("support", "Try again deliberately")
+    assert retried.value.code == "needs_reconciliation"
+    assert retry.requests == []
+    assert events(store) == before
+
+
+def test_unusable_response_on_client_exception_suppresses_private_chain(caplog, capsys):
+    error = RuntimeError("private-scalar-provider-diagnostic")
+    error.response = response("bad", call(), message("private-scalar-\ud83d\ude80"))
+    client, store = Client(error), MemoryTurnStore()
+    with pytest.raises(TurnError) as caught:
+        runner(client, registry(), store).run("support", "Hi")
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert [event["type"] for event in events(store)] == ["proposal", "attempt"]
+    assert store.messages("support") == []
+
+
+@pytest.mark.parametrize("field", ["session_id", "user_input", "model", "definitions"])
+def test_sqlite_reopen_after_request_rejection_has_no_turn_rows(
+        tmp_path, field, unusable_text, caplog, capsys):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "request-admission.sqlite"
+    effects, client = [], Client(response("accepted", message("Hello")))
+    tools = registry(lambda order: effects.append(order))
+    arguments = {"session_id": "support", "user_input": "Hi", "model": "example"}
+    if field == "definitions":
+        definitions = [{"type": "function", **extension(unusable_text, True)}]
+        tools.specifications = lambda: definitions
+    else:
+        arguments[field] = unusable_text
+    with TurnStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError if field == "definitions" else ValueError) as caught:
+            runner(client, tools, store).run(**arguments)
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert client.requests == effects == []
+    # Inspect the database independently of session/store-derived views.
+    with sqlite3.connect(path) as database:
+        assert database.execute("SELECT session_id FROM sessions").fetchall() == [("support",)]
+        assert database.execute("SELECT * FROM turns").fetchall() == []
+        assert database.execute("SELECT * FROM effects").fetchall() == []
+        assert database.execute("SELECT * FROM events").fetchall() == []
+        assert database.execute("SELECT * FROM messages").fetchall() == []
+    with TurnStore(path) as reopened:
+        assert reopened.recover("support") == []
+        runner(client, store=reopened).run("support", "Hi")
+        assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_sqlite_reopen_after_unusable_response_retains_only_unknown_model_attempt(
+        tmp_path, as_key, unusable_text, caplog, capsys):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "response-admission.sqlite"
+    rejected = response("rejected", call(), message("Hello"))
+    rejected.update(extension(unusable_text, as_key))
+    original = deepcopy(rejected)
+    effects, client = [], Client(rejected)
+    with TurnStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError) as caught:
+            runner(client, registry(lambda order: effects.append(order)), store).run("support", "Hi")
+    assert_private_diagnostics(caught.value, caplog, capsys)
+    assert rejected == original
+    assert len(client.requests) == 1
+    assert effects == []
+    turn_id = caught.value.result.turn_id
+    with sqlite3.connect(path) as database:
+        turn, = database.execute("SELECT turn_id, request_json, response_json FROM turns").fetchall()
+        assert turn[0] == turn_id
+        assert turn[2] is None
+        assert json.loads(turn[1]) == client.requests[0]
+        effect, = database.execute("SELECT turn_id, tool_call_json, result_json FROM effects").fetchall()
+        assert effect[0] == turn_id
+        assert effect[2] is None
+        assert json.loads(effect[1]) == {
+            "type": "model_request", "call_id": f"{turn_id}:model:0",
+            "name": "responses.create", "arguments": client.requests[0]}
+        rows = database.execute("SELECT kind, payload_json FROM events ORDER BY event_id").fetchall()
+        assert [row[0] for row in rows] == ["proposal", "attempt"]
+        assert [json.loads(row[1]) for row in rows] == [client.requests[0], json.loads(effect[1])]
+        assert database.execute("SELECT * FROM messages").fetchall() == []
+    with TurnStore(path) as reopened:
+        recovered, = reopened.recover("support")
+        assert recovered["status"] == "needs_reconciliation"
+        assert recovered["response"] is None
+        effect, = recovered["effects"]
+        assert effect["status"] == "unknown"
+        assert effect["result"] is None
+        retry = Client(response("retry", message("Hello")))
+        with pytest.raises(TurnError) as retried:
+            runner(retry, store=reopened).run("support", "Try again")
+        assert retried.value.code == "needs_reconciliation"
+        assert retry.requests == reopened.messages("support") == []
+        # Only explicit caller-owned reconciliation can reopen admission.
+        reopened.record_observation(turn_id, effect["effect_id"], {"reconciled": True})
+        runner(retry, store=reopened).run("support", "New deliberate turn")
+        assert retry.requests[0]["input"] == [{"role": "user", "content": "New deliberate turn"}]
+
+
+def test_default_session_rejects_response_surrogate_pair_before_detachment():
+    direct = TurnRunner(Client(response("bad", message("\ud83d\ude80"))))
+    with pytest.raises(TurnError) as caught:
+        direct.run("support", "Hi")
+    assert caught.value.result.responses == ()
+    assert [event["type"] for event in events(direct.store)] == ["proposal", "attempt"]
+    assert direct.store.messages("support") == []
+
+
+def test_memory_scalar_identities_and_observer_extensions_are_retained_exactly():
+    store, observations = MemoryTurnStore(), ToolObservations()
+    session_id, turn_id, effect_id = ("session-\U0001f680e\u0301\\uD800", "turn-\U0001f680e\u0301\\uD800",
+                                      "effect-\U0001f680e\u0301\\uD800")
+    observation = {"phase": "completed", "extension": {"\U0001f680e\u0301\\uD800": [""]}}
+    observations(observation)
+    assert observations.events() == [
+        {"phase": "completed", "extension": {"\U0001f680e\u0301\\uD800": [""]}}]
+    store.begin_turn(session_id, turn_id, {"input": ""})
+    store.record_attempt(turn_id, effect_id, call())
+    store.record_observation(turn_id, effect_id, observation)
+    store.publish_turn(turn_id, {"output": ""})
+    retained = store.events(session_id)
+    assert [event["type"] for event in retained] == ["proposal", "attempt", "observation", "published"]
+    assert all(event["session_id"] == session_id and event["turn_id"] == turn_id for event in retained)
+    assert [event["effect_id"] for event in retained] == [None, effect_id, effect_id, None]
+    assert retained[2]["data"] == observation
+    assert json.loads(json.dumps(retained, ensure_ascii=False, allow_nan=False).encode("utf-8")) == retained
+
+
+def test_valid_scalar_snapshots_keep_complete_evidence_and_history(message_store):
+    text = "\U0001f680e\u0301\\uD800"
+    observations, effects, store = ToolObservations(), [], message_store
+    tools = ToolRegistry(observe=observations)
+    tools.register("echo", "Copy \U0001f680e\u0301\\uD800", {
+        "type": "object", "properties": {"text": {"type": "string"}},
+        "required": ["text"], "additionalProperties": False,
+    }, lambda text: effects.append(text) or text)
+    definitions = [{"type": "function", "name": "echo", "description": "Copy \U0001f680e\u0301\\uD800",
+                    "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                                   "required": ["text"], "additionalProperties": False}, "strict": False}]
+    proposed = {"call_id": "call-\U0001f680e\u0301\\uD800", "name": "echo", "arguments": '{"text":""}'}
+    first = {"id": "r-\U0001f680", "status": "completed", "model": "observed-e\u0301", "output": [
+        {"type": "message", "role": "assistant", "content": [{
+            "type": "output_text", "text": "\U0001f680e\u0301\\uD800", "annotations": [
+                {"start_index": 0, "end_index": 1}, {"start_index": 1, "end_index": 3},
+                {"start_index": 3, "end_index": 9}]}]},
+        {"type": "function_call", "call_id": "call-\U0001f680e\u0301\\uD800", "name": "echo", "arguments": '{"text":""}'}],
+        "extension": {"\U0001f680e\u0301\\uD800": ["", False, None, 0, 1.25]}}
+    second = {"id": "r2", "status": "completed", "output": [
+        {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": ""}, {"type": "refusal", "refusal": ""}]}]}
+    originals = deepcopy([first, second])
+    client = Client(first, second)
+    result = TurnRunner(client, tools, store, tool_observations=observations).run(
+        "support", text, model="model-\U0001f680e\u0301\\uD800")
+    assert effects == [""]
+    assert client.requests == [
+        {"model": "model-\U0001f680e\u0301\\uD800", "input": [
+            {"role": "user", "content": "\U0001f680e\u0301\\uD800"}], "tools": definitions},
+        {"model": "model-\U0001f680e\u0301\\uD800", "previous_response_id": "r-\U0001f680", "input": [
+            {"type": "function_call_output", "call_id": "call-\U0001f680e\u0301\\uD800", "output": '""'}], "tools": definitions}]
+    assert list(result.responses) == originals == [first, second]
+    assert observations.events() == [
+        {"phase": "attempted", "call": proposed},
+        {"phase": "completed", "call": proposed, "handler_started": True,
+         "result": {"type": "function_call_output", "call_id": "call-\U0001f680e\u0301\\uD800", "output": '""'}}]
+    expected_messages = [{"role": "user", "content": "\U0001f680e\u0301\\uD800"},
+                         {"role": "assistant", "content": "\U0001f680e\u0301\\uD800"},
+                         {"role": "assistant", "content": ""}]
+    assert list(result.messages) == expected_messages
+    assert [ord(char) for char in result.messages[1]["content"]] == [
+        0x1F680, 0x65, 0x301, 0x5C, 0x75, 0x44, 0x38, 0x30, 0x30]
+    publication = json.loads(store.messages("support")[0]["content"])
+    assert publication["responses"] == originals
+    assert publication["messages"] == expected_messages
+    for retained in [client.requests, list(result.responses), observations.events(),
+                     events(store), publication, store.messages("support")]:
+        encoded = json.dumps(retained, ensure_ascii=False, allow_nan=False)
+        assert json.loads(encoded.encode("utf-8", errors="strict")) == retained
+    # Caller dictionaries and detached public results cannot rewrite retained evidence.
+    first["extension"].clear()
+    result.responses[0]["output"].clear()
+    observed = observations.events()
+    observed[-1]["call"].clear()
+    assert json.loads(store.messages("support")[0]["content"])["responses"] == originals
+    followup = Client(response("next", message("")))
+    runner(followup, store=store).run("support", "")
+    assert followup.requests == [{"model": "gpt-4.1", "input": [
+        {"role": "user", "content": "\U0001f680e\u0301\\uD800"},
+        {"role": "assistant", "content": "\U0001f680e\u0301\\uD800"},
+        {"role": "assistant", "content": ""}, {"role": "user", "content": ""}]}]
