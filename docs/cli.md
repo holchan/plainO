@@ -87,18 +87,31 @@ python -m plaino.cli --stream --model YOUR_MODEL --base-url https://api.openai.c
 ```
 
 The option works with a positional prompt, interactive lines, or piped lines.
-Only accepted assistant text and refusal deltas go to stdout, in arrival order,
-with each safe portion flushed immediately. Reasoning, tool arguments, provider
-metadata and terminal snapshots are not printed. Text is a preview until a
-validated terminal response arrives. The CLI adds a newline after a successful
-turn; it does not print the terminal snapshot again or construct missing text.
+Accepted assistant text and refusal deltas go to stdout in arrival order,
+with each safe portion flushed immediately. Text is a preview until a validated
+terminal response arrives. If no nonempty accepted `response.output_text.delta`
+or `response.refusal.delta` arrived for that prompt, the CLI displays the
+completed answer after the runner returns successfully, including its normal
+publication. It uses the already validated, credential-redacted response and
+joins recognized assistant `output_text` and `refusal` content in message/content
+order, then adds exactly one newline. A stream containing only
+`response.completed` therefore displays its answer. Created, unknown, text-done
+and item-done events, and empty eligible deltas do not suppress this fallback.
+
+Any nonempty accepted eligible delta suppresses the fallback, even if the
+completed snapshot differs or the last credential-prefix fragment was held
+back. The CLI keeps the existing preview and adds its success newline without
+repeating terminal text. This decision resets for each prompt in a piped or
+interactive conversation. Reasoning, tool arguments and provider metadata are
+not printed; empty completed output keeps its newline-only presentation.
 Streaming uses one Responses request per prompt and never dispatches tools.
 
 `response.completed` permits the runner to publish its normal completed turn.
 A validated `response.incomplete` stops chat with exit code 0 and an explicit
 incomplete diagnostic on stderr. Its response is retained as an observation
 when `--state` is used, without publishing a completed conversation message or
-sending the next input line. Review that partial result before starting another
+sending the next input line. It keeps preview-only output and does not display
+terminal snapshot text. Review that partial result before starting another
 turn. EOF or `[DONE]` without a validated terminal is a failure.
 
 Streaming admission uses `StreamingTurnLimits` defaults: at most 1,000 input
@@ -212,6 +225,9 @@ have displayed partial text; that preview remains on stdout without a success
 newline. Ctrl-C exits 130, and provider errors, disconnects, malformed events,
 oversized streams and missing terminal responses exit 1. The diagnostic never
 claims the preview is complete. Replies from earlier successful turns remain.
+Failed validation, credential redaction, observation writes or publication also
+prevent fallback text and the success newline. The renderer does not retry,
+dispatch, reconcile or publish responses.
 Output or state-close failures can occur after a turn was
 published, and cannot undo it. The CLI does not automatically retry any failed
 or ambiguous operation. Check the base URL, model, credential environment,
@@ -291,7 +307,10 @@ remaining `function_call`, incomplete response or missing text is a failure.
 With `--stream`, a client decorator implements the same `create(payload)`
 boundary using `StreamingTurn(client, payload).run()`. It forwards original
 provider events to the composition, then redacts accepted text for display and
-the validated terminal response for the runner. Original events remain in the
+the validated terminal response for the runner. The decorator tracks whether
+any nonempty accepted text/refusal delta arrived during that invocation. After
+successful `run`, presentation uses the retained sanitized completed response
+only when that invocation had no such preview. Original events remain in the
 composition's bounded in-memory evidence; they are not printed or passed into
 runner-owned storage. The composition owns validation, telemetry, resource
 budgets and stream closure. A successful result must have matching `status` and
@@ -344,6 +363,11 @@ Ctrl-C with peer socket closure, malformed and oversized streams, disconnects,
 provider failures and missing terminal responses. Credential echoes exercise
 original per-event, cumulative raw and selected-output admission budgets, with
 reopened SQLite checks for absent publication and credential bytes.
+Terminal-only cases check text/refusal ordering across messages, supplementary
+and combining Unicode, empty deltas and done events, per-prompt reset and
+reopened request history. Real SQLite triggers reject observation and
+publication independently; exact process output, SQL readback, recovery status
+and counted requests establish that unpublished terminal answers stay hidden.
 A wheel is installed into a
 temporary target and invoked outside the checkout with isolated Python and site
 packages disabled, in both modes. Nothing is installed into the shared dependency
