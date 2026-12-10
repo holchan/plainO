@@ -111,9 +111,31 @@ finite, nondecreasing seconds of exact type `int` or `float`, with finite elapse
 durations. Booleans, numeric subclasses and absolute samples that cannot convert
 to a finite float are rejected. Invalid measurement inputs leave collector state
 unchanged. Non-mapping events and non-callable clocks raise `TypeError`.
-Clock exceptions propagate. Error messages do not interpolate event values.
+Clock implementation exceptions propagate as the original exception objects.
+Error messages for rejected measurements do not interpolate event values.
 After finalization, usage and delta contents are ignored, including malformed
 late usage; only the event type is read for counting.
+
+Clock result admission is synchronous: coroutine, generator, async-generator
+and custom awaitable results are rejected with
+`ValueError('clock must return finite monotonic seconds')`, with displayed
+exception context suppressed. The clock is called once per requested sample;
+its result is never awaited, iterated or scheduled. Newly returned native
+coroutines and generators are synchronously closed before rejection, without
+entering their fresh bodies. This prevents unawaited-coroutine diagnostics from
+exposing caller-selected function names. Async generators receive no asynchronous
+finalization. Custom awaitables remain caller-owned: the collector does not call
+their `close` methods or run their code. No event loop or static callable
+inspection is required; synchronous wrappers returning deferred values follow
+the same admission rule.
+
+If a synchronous wrapper already advanced a returned native coroutine or
+generator, closing it can execute its finalizer. Exceptions from that disposal
+are suppressed so rejection still raises the fixed `ValueError` without
+displaying finalizer exception context. Wrapper effects and any finalizer effects
+remain factual; the collector cannot roll them back. This disposal rule does not
+sanitize exceptions raised directly by the clock callable, which still propagate
+unchanged.
 
 Clock order is checked against the original last admitted numeric sample,
 before absolute float conversion can hide a backward step. Elapsed differences
@@ -174,7 +196,11 @@ a mapping lookup or clock callback is unsupported; callers serialize access.
 Dictionary, `MappingProxyType`, `UserDict` and custom `Mapping` fixtures are
 verified here. A real `StreamingTurn` composed with an injected closeable
 dictionary stream also checks large-clock timings, raw evidence, assistant
-output and single construction/cleanup. Live provider behavior, billing,
+output and single construction/cleanup. Deferred initial clock results fail
+before stream construction. Later rejected samples retain only earlier admitted
+evidence, report `telemetry_failure`, and release the owned stream once; a valid
+subsequent clock sample permits local failure timing. Repeated result access
+does not sample time or construct another stream. Live provider behavior, billing,
 network transport and remote cancellation require separate evidence.
 
 From the repository root with the source directory on `PYTHONPATH`, run:

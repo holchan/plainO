@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping
 from fractions import Fraction
 import math
+from types import CoroutineType, GeneratorType
 from typing import Literal
 
 
@@ -91,7 +92,15 @@ class TurnTelemetry:
     def _sample_time(self) -> tuple[int | float, float]:
         value = self._clock()
         if type(value) not in (int, float):
-            raise ValueError("clock must return finite monotonic seconds")
+            # Close only native deferred results. A wrapper may have started one,
+            # so cleanup can run caller code; its failure must not replace the
+            # fixed admission error. Async finalization stays caller-owned.
+            if type(value) in (CoroutineType, GeneratorType):
+                try:
+                    value.close()
+                except BaseException:
+                    pass
+            raise ValueError("clock must return finite monotonic seconds") from None
         try:
             now = float(value)
         except OverflowError:
