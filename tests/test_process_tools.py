@@ -1,0 +1,638 @@
+"""Real Windows children establish local guarantees; fixtures test substitution."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from plaino.process_tools import (
+    AmbiguousLaunch, CapturedOutput, LocalProcessProvider, ProcessObservation,
+    ProcessRequest, ProcessWorld, register_process_tools,
+)
+from plaino.tools import ToolRegistry
+
+
+def arguments(tmp_path, code="print('verified')", **overrides):
+    values = dict(operation_id="verification", executable=sys.executable,
+                  argv=["-I", "-c", code], cwd=str(tmp_path), environment_policy="replace",
+                  environment={}, timeout_seconds=5, stdin="", max_input_bytes=0,
+                  max_stdout_bytes=4096, max_stderr_bytes=4096)
+    values.update(overrides)
+    return values
+
+
+def decoded(result, stream="stdout"):
+    return base64.b64decode(result[stream]["base64"])
+
+
+def dispatch(registry, name, call_id, **values):
+    return json.loads(registry.dispatch(dict(name=name, call_id=call_id,
+                                             arguments=json.dumps(values)))["output"])
+
+
+@pytest.fixture
+def provider():
+    with LocalProcessProvider() as owned:
+        yield owned
+
+
+def wait_until(predicate):
+    deadline = time.monotonic() + 5
+    while not predicate():
+        assert time.monotonic() < deadline, "child did not reach the expected boundary"
+        time.sleep(0.01)
+
+
+class NativeProcess:
+    """Independent kernel-handle witness, acquired while the process is alive."""
+
+    def __init__(self, pid):
+        import ctypes
+        from ctypes import wintypes as w
+
+        self.c = ctypes
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        self.kernel.OpenProcess.restype = w.HANDLE
+        self.kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+        self.kernel.WaitForSingleObject.restype = w.DWORD
+        self.kernel.CloseHandle.argtypes = [w.HANDLE]
+        self.kernel.CloseHandle.restype = w.BOOL
+        self.handle = self.kernel.OpenProcess(0x100000, False, pid)
+        assert self.handle, "process must still be alive when acquiring its witness"
+
+    def exited(self, timeout_ms=5000):
+        return self.kernel.WaitForSingleObject(self.handle, timeout_ms) == 0
+
+    def close(self):
+        self.kernel.CloseHandle(self.handle)
+
+
+def test_registered_dispatch_returns_real_exit_and_exact_binary_output(tmp_path, provider):
+    registry = ToolRegistry()
+    world = register_process_tools(registry, provider=provider, authorize=lambda request: True)
+    values = arguments(tmp_path, "import os; os.write(1,b'\\x00\\xffOK'); os.write(2,b'warning'); raise SystemExit(7)")
+    result = dispatch(registry, "run_process", "call-1", **values)
+    assert result["operation_id"] == "verification"
+    assert result["state"] == "exited" and result["exit_code"] == 7
+    assert result["direct_child_exited"] is True and result["descendants_quiescent"] is True
+    assert decoded(result) == b"\x00\xffOK" and decoded(result, "stderr") == b"warning"
+    assert result["stdout"] == dict(base64="AP9PSw==", retained_bytes=4, observed_bytes=4,
+                                    truncated=False, eof=True, complete=True)
+    assert result["input_bytes_written"] == 0 and result["input_complete"]
+    assert world.read_process("verification")["exit_code"] == 7
+    assert dispatch(registry, "run_process", "call-1", **values)["error"]["code"] == "duplicate_call"
+    assert dispatch(registry, "run_process", "call-2", **values)["error"]["code"] == "duplicate_operation"
+
+
+def test_direct_api_has_no_registry_dependency_and_real_success(tmp_path, provider):
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    result = world.run_process(**arguments(tmp_path))
+    assert result["exit_code"] == 0 and result["state"] == "exited"
+    assert decoded(result) == b"verified\r\n"
+    assert result["stderr"]["complete"] and not result["cancellation_requested"]
+
+
+def test_local_child_has_no_console_window(tmp_path, provider):
+    code = "import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())"
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(**arguments(tmp_path, code))
+    assert result["exit_code"] == 0 and decoded(result) == b"0\r\n"
+
+
+def test_failed_job_close_remains_visible_and_can_be_explicitly_reconciled(tmp_path, provider, monkeypatch):
+    from plaino.process_tools import _WindowsJob
+
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(**arguments(tmp_path))
+    assert result["exit_code"] == 0
+    native_close = _WindowsJob.close
+    calls = []
+
+    def fail_first_close(job):
+        calls.append(job)
+        if len(calls) == 1:
+            raise OSError("injected kernel close failure")
+        native_close(job)
+
+    monkeypatch.setattr(_WindowsJob, "close", fail_first_close)
+    with pytest.raises(ExceptionGroup, match="process cleanup remains incomplete"):
+        provider.close()
+    provider.close()
+    assert len(calls) == 2, "failed ownership cleanup must remain available for reconciliation"
+
+
+def test_environment_cwd_stdin_and_literal_argv(tmp_path, provider, monkeypatch):
+    monkeypatch.setenv("PLAINO_TEST_UNSELECTED", "unselected-environment-canary")
+    code = """import json, os, sys
+raw = sys.stdin.buffer.read()
+print(json.dumps([os.getcwd(), os.getenv('PLAINO_TEST_UNSELECTED'), os.getenv('SELECTED'), sys.argv[1:], raw.hex()]))
+"""
+    literal = ["", "a b", 'quote"value', "$(not-executed)", "& echo forbidden", "é🙂"]
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    result = world.run_process(**arguments(tmp_path, code, argv=["-I", "-c", code, *literal],
+                                           stdin="é🙂\n", max_input_bytes=7, environment={"SELECTED": "chosen"}))
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    assert json.loads(decoded(result)) == [str(tmp_path), None, "chosen", literal, "c3a9f09f99820a"]
+    assert result["input_bytes_written"] == 7 and result["input_complete"]
+    inherited = world.run_process(**arguments(tmp_path, "import os; print(os.getenv('PLAINO_TEST_UNSELECTED'))",
+                                               operation_id="inherit", environment_policy="inherit"))
+    assert decoded(inherited) == b"unselected-environment-canary\r\n"
+
+
+@pytest.mark.parametrize("stdout_budget,stderr_budget", [(0, 0), (3, 5), (65536, 65536)])
+def test_streams_are_drained_concurrently_and_retention_is_bounded(tmp_path, provider, stdout_budget, stderr_budget):
+    code = """import os
+for i in range(256):
+    os.write(1, b'A'*4096)
+    os.write(2, b'B'*4096)
+"""
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
+        **arguments(tmp_path, code, max_stdout_bytes=stdout_budget, max_stderr_bytes=stderr_budget))
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    for stream, byte, budget in (("stdout", b"A", stdout_budget), ("stderr", b"B", stderr_budget)):
+        assert decoded(result, stream) == byte * budget
+        assert result[stream]["observed_bytes"] == 1048576
+        assert result[stream]["retained_bytes"] == budget
+        assert result[stream]["truncated"] and result[stream]["eof"] and not result[stream]["complete"]
+
+
+def test_large_stdin_and_output_do_not_deadlock(tmp_path, provider):
+    code = "import sys; sys.stdout.buffer.write(b'x'*131072); sys.stdout.flush(); print(len(sys.stdin.buffer.read()))"
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
+        **arguments(tmp_path, code, stdin="z" * 1048576, max_input_bytes=1048576, max_stdout_bytes=131100))
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    assert decoded(result) == b"x" * 131072 + b"1048576\r\n"
+    assert result["input_complete"] and result["input_bytes_written"] == 1048576
+
+
+def test_unavailable_executable_observes_no_exit(tmp_path, provider):
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
+        **arguments(tmp_path, executable=str(tmp_path / "absent.exe")))
+    assert result["state"] == "launch_failed" and result["exit_code"] is None
+    assert not result["direct_child_exited"] and result["descendants_quiescent"] is None
+
+
+def test_timeout_drains_partial_output_and_observes_child_exit(tmp_path, provider):
+    code = "import os, time; os.write(1,b'partial'); time.sleep(60)"
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
+        **arguments(tmp_path, code, timeout_seconds=0.5))
+    assert result["deadline_exceeded"] and result["cancellation_requested"]
+    assert result["state"] == "exited" and result["exit_code"] != 0
+    assert result["direct_child_exited"] and result["descendants_quiescent"]
+    assert decoded(result) == b"partial" and result["stdout"]["eof"]
+
+
+def test_timeout_interrupts_blocked_stdin_without_claiming_full_write(tmp_path, provider):
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
+        **arguments(tmp_path, "import time; time.sleep(60)", timeout_seconds=0.3,
+                    stdin="z" * 1048576, max_input_bytes=1048576))
+    assert result["state"] == "exited" and result["deadline_exceeded"]
+    assert not result["input_complete"] and result["input_bytes_written"] < 1048576
+
+
+DESCENDANT_CODE = """import pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'])
+pathlib.Path('descendant.pid').write_text(str(child.pid))
+while not pathlib.Path('release-parent').exists():
+    time.sleep(.01)
+"""
+
+
+@pytest.mark.parametrize("finish", ["cancel", "parent_exit", "provider_close"])
+def test_descendants_are_really_quiescent(tmp_path, provider, finish):
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    witness = None
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(world.run_process, **arguments(tmp_path, DESCENDANT_CODE))
+        try:
+            pid_file = tmp_path / "descendant.pid"
+            wait_until(lambda: pid_file.exists() and bool(pid_file.read_text()))
+            witness = NativeProcess(int(pid_file.read_text()))
+            assert not witness.exited(0)
+            if finish == "cancel":
+                requested = world.cancel_process("verification")
+                assert requested["cancellation_requested"]
+            elif finish == "parent_exit":
+                (tmp_path / "release-parent").touch()
+            else:
+                provider.close()
+            result = pending.result(timeout=5)
+            assert witness.exited(), "descendant still executing after returned cleanup"
+            if finish != "provider_close":
+                assert result["state"] == "exited"
+                assert result["direct_child_exited"] and result["descendants_quiescent"]
+                assert result["exit_code"] == (0 if finish == "parent_exit" else 1)
+                assert result["cancellation_requested"] == (finish == "cancel")
+        finally:
+            (tmp_path / "release-parent").touch()
+            provider.close()
+            if witness:
+                witness.close()
+
+
+def test_owner_crash_closes_job_and_kills_child_and_descendant(tmp_path):
+    owner_code = """import pathlib, sys, time
+from plaino.process_tools import LocalProcessProvider, ProcessRequest
+provider = LocalProcessProvider()
+request = ProcessRequest(sys.executable, ['-I','-c', sys.argv[2]], sys.argv[1], 'replace', {}, 60, '', 0, 0, 0)
+provider.launch('owner-crash', request)
+pathlib.Path(sys.argv[1], 'owner-ready').touch()
+time.sleep(60)
+"""
+    descendant_code = DESCENDANT_CODE.replace(
+        "child = subprocess.Popen", "pathlib.Path('child.pid').write_text(str(__import__('os').getpid()))\nchild = subprocess.Popen")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    owner = subprocess.Popen([sys.executable, "-B", "-c", owner_code, str(tmp_path), descendant_code],
+                             cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+    witnesses = []
+    try:
+        wait_until(lambda: (tmp_path / "owner-ready").exists() and (tmp_path / "descendant.pid").exists()
+                   and bool((tmp_path / "descendant.pid").read_text()))
+        witnesses = [NativeProcess(int((tmp_path / name).read_text())) for name in ("child.pid", "descendant.pid")]
+        assert all(not witness.exited(0) for witness in witnesses)
+        owner.kill()
+        assert owner.wait(timeout=5) != 0
+        assert all(witness.exited() for witness in witnesses)
+    finally:
+        owner.kill()
+        owner.communicate(timeout=5)
+        for witness in witnesses:
+            witness.close()
+
+
+class FixtureProvider:
+    """Protocol evidence only, with opaque identity intentionally unlike a PID."""
+
+    def __init__(self):
+        self.handle = object()
+        self.launches = []
+        self.reads = []
+        self.cancels = []
+        self.observation = ProcessObservation(0, True, CapturedOutput(b"ok", 2, True),
+                                               CapturedOutput(b"", 0, True), 0, True)
+        self.error = None
+
+    def launch(self, operation_id, request):
+        self.launches.append((operation_id, request))
+        if self.error:
+            raise self.error
+        return self.handle
+
+    def readback(self, handle):
+        assert handle is self.handle
+        self.reads.append(handle)
+        return self.observation
+
+    def cancel(self, handle):
+        assert handle is self.handle
+        self.cancels.append(handle)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("change", [
+    {"executable": "python"}, {"executable": "C:/script.cmd"}, {"cwd": "."},
+    {"executable": "C:/script.CMD. "},
+    {"executable": "C:/bad\0.exe"}, {"argv": "text"}, {"argv": ["bad\0"]},
+    {"argv": ["bad\ud800"]}, {"argv": [1]}, {"argv": ["x"] * 1025},
+    {"argv": ["x" * 65536]}, {"environment": {"A=B": "x"}},
+    {"environment": {"A": "x", "a": "y"}}, {"environment": {"A": "bad\0"}},
+    {"environment": {"A": 1}}, {"environment": []}, {"environment_policy": "implicit"},
+    {"environment_policy": []}, {"timeout_seconds": 0}, {"timeout_seconds": float("nan")},
+    {"timeout_seconds": 10 ** 400},
+    {"timeout_seconds": float("inf")}, {"timeout_seconds": True}, {"timeout_seconds": 3601},
+    {"stdin": "é", "max_input_bytes": 1}, {"stdin": "\ud800"},
+    {"max_stdout_bytes": -1}, {"max_stderr_bytes": True}, {"max_input_bytes": 1048577},
+    {"operation_id": ""}, {"operation_id": "x" * 129},
+])
+def test_all_invalid_inputs_are_rejected_before_authority_or_launch(tmp_path, change):
+    provider = FixtureProvider()
+    authorization = []
+    world = ProcessWorld(provider, authorize=lambda request: authorization.append(request) or True)
+    result = world.run_process(**arguments(tmp_path, **change))
+    assert result["error"]["code"] == "invalid_arguments"
+    assert provider.launches == [] and authorization == []
+
+
+def test_import_registration_preview_invalid_dispatch_and_denial_launch_zero_children(tmp_path, monkeypatch):
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("no child may launch")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    importlib.import_module("plaino.process_tools")
+    with LocalProcessProvider() as provider:
+        registry = ToolRegistry()
+        register_process_tools(registry, provider=provider, authorize=lambda request: False)
+        specifications = registry.specifications()
+        values = arguments(tmp_path)
+        ProcessRequest(**{key: value for key, value in values.items() if key != "operation_id"})
+        assert len(specifications) == 3
+        assert dispatch(registry, "run_process", "invalid", **dict(values, timeout_seconds=-1))["error"]["code"] == "invalid_arguments"
+        assert dispatch(registry, "run_process", "extra", **dict(values, shell=True))["error"]["code"] == "invalid_arguments"
+        assert dispatch(registry, "run_process", "denied", **values)["state"] == "denied"
+    assert calls == []
+
+
+def test_native_preflight_rejects_missing_cwd_and_oversized_windows_command_before_launch(tmp_path, provider, monkeypatch):
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        pytest.fail("invalid native request reached Popen")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    assert world.run_process(**arguments(tmp_path, cwd=str(tmp_path / "missing")))["state"] == "launch_failed"
+    assert world.run_process(**arguments(tmp_path, argv=["x" * 33000], operation_id="long"))["state"] == "launch_failed"
+    assert calls == []
+
+
+def test_request_is_detached_before_authorization(tmp_path):
+    provider = FixtureProvider()
+    values = arguments(tmp_path)
+
+    def authorize(request):
+        values["argv"].append("mutated")
+        values["environment"]["UNSELECTED"] = "mutated"
+        with pytest.raises(TypeError):
+            request.environment["UNSELECTED"] = "mutated"
+        return True
+
+    result = ProcessWorld(provider, authorize=authorize).run_process(**values)
+    assert result["state"] == "exited"
+    captured = provider.launches[0][1]
+    assert captured.argv == ("-I", "-c", "print('verified')") and dict(captured.environment) == {}
+
+
+def test_ambiguous_acceptance_keeps_native_handle_and_never_retries(tmp_path):
+    provider = FixtureProvider()
+    provider.error = AmbiguousLaunch(provider.handle)
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    values = arguments(tmp_path)
+    result = world.run_process(**values)
+    assert result["state"] == "unknown" and result["error"] == "acceptance_unknown"
+    assert result["exit_code"] is None and provider.reads == []
+    assert world.run_process(**values)["error"]["code"] == "duplicate_operation"
+    assert len(provider.launches) == 1
+    result = world.read_process("verification")
+    assert provider.reads == [provider.handle] and len(provider.launches) == 1
+    assert result["state"] == "exited" and decoded(result) == b"ok"
+
+
+@pytest.mark.parametrize("failure", [AmbiguousLaunch(), ConnectionError("private-launch-canary")])
+def test_ambiguous_launch_without_handle_never_invents_completion_or_retries(tmp_path, failure):
+    provider = FixtureProvider()
+    provider.error = failure
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    values = arguments(tmp_path)
+    result = world.run_process(**values)
+    assert result["state"] == "unknown" and result["exit_code"] is None
+    assert "canary" not in json.dumps(result)
+    assert world.read_process("verification")["state"] == "unknown"
+    assert world.cancel_process("verification")["state"] == "unknown"
+    assert world.run_process(**values)["error"]["code"] == "duplicate_operation"
+    assert len(provider.launches) == 1 and provider.reads == [] and provider.cancels == []
+
+
+def test_unobserved_completion_and_descendants_remain_unknown_after_cancel(tmp_path):
+    provider = FixtureProvider()
+    provider.error = AmbiguousLaunch(provider.handle)
+    provider.observation = ProcessObservation(exit_code=0)
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    world.run_process(**arguments(tmp_path))
+    result = world.cancel_process("verification")
+    assert result["cancellation_requested"] and result["state"] == "unknown"
+    result = world.read_process("verification")
+    assert result["direct_child_exited"] and result["descendants_quiescent"] is None
+    assert result["state"] != "exited" and result["stdout"]["complete"] is False
+    assert len(provider.launches) == 1 and provider.cancels == [provider.handle]
+
+
+def test_lost_readback_retains_last_facts_and_can_be_reconciled_without_launch(tmp_path):
+    class LostReadback(FixtureProvider):
+        def readback(self, handle):
+            if not self.reads:
+                self.reads.append(handle)
+                raise ConnectionError("private-provider-diagnostic-canary")
+            return super().readback(handle)
+
+    provider = LostReadback()
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    result = world.run_process(**arguments(tmp_path))
+    assert result["state"] == "unknown" and result["error"] == "readback_unknown"
+    assert "canary" not in json.dumps(result)
+    assert len(provider.launches) == 1
+    assert world.read_process("verification")["state"] == "exited"
+    assert len(provider.launches) == 1
+
+
+def test_cancel_during_host_authorization_prevents_launch(tmp_path):
+    provider = FixtureProvider()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def authorize(request):
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    world = ProcessWorld(provider, authorize=authorize)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(world.run_process, **arguments(tmp_path))
+        try:
+            assert entered.wait(5)
+            assert world.cancel_process("verification")["cancellation_requested"]
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+    assert result["state"] == "cancelled_before_launch" and result["exit_code"] is None
+    assert provider.launches == []
+
+
+def test_concurrent_duplicate_operation_runs_one_real_effect(tmp_path, provider):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def authorize(request):
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    world = ProcessWorld(provider, authorize=authorize)
+    values = arguments(tmp_path, "from pathlib import Path; p=Path('effect.txt'); p.write_text(p.read_text()+'x' if p.exists() else 'x')")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(world.run_process, **values)
+        try:
+            assert entered.wait(5)
+            assert world.run_process(**values)["error"]["code"] == "duplicate_operation"
+        finally:
+            release.set()
+        assert pending.result(timeout=5)["exit_code"] == 0
+    assert (tmp_path / "effect.txt").read_text() == "x"
+
+
+@pytest.mark.parametrize("cancel_raises", [False, True])
+def test_unconfirmed_termination_does_not_report_stopped(tmp_path, cancel_raises):
+    class Unobserved(FixtureProvider):
+        def cancel(self, handle):
+            super().cancel(handle)
+            if cancel_raises:
+                raise ConnectionError("unpublished diagnostic")
+
+    provider = Unobserved()
+    provider.observation = ProcessObservation()
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
+        **arguments(tmp_path, timeout_seconds=.01))
+    assert result["cancellation_requested"] and result["deadline_exceeded"]
+    assert result["state"] == "unknown" and result["exit_code"] is None
+    assert result["descendants_quiescent"] is None and not result["direct_child_exited"]
+    assert result["error"] == ("cancellation_unknown" if cancel_raises else "completion_unknown")
+    assert len(provider.launches) == 1 and provider.cancels == [provider.handle]
+
+
+def test_regressed_provider_readback_retains_known_exit_facts(tmp_path):
+    provider = FixtureProvider()
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    assert world.run_process(**arguments(tmp_path))["exit_code"] == 0
+    provider.observation = ProcessObservation()
+    result = world.read_process("verification")
+    assert result["state"] == "unknown" and result["error"] == "readback_unknown"
+    assert result["exit_code"] == 0 and result["descendants_quiescent"] is True
+    assert decoded(result) == b"ok" and len(provider.launches) == 1
+
+
+def test_local_provider_enforces_deadline_without_world_readback(tmp_path, provider):
+    code = "import os, pathlib, time; pathlib.Path('direct.pid').write_text(str(os.getpid())); time.sleep(60)"
+    values = arguments(tmp_path, code, timeout_seconds=1)
+    request = ProcessRequest(**{key: value for key, value in values.items() if key != "operation_id"})
+    handle = provider.launch("direct", request)
+    witness = None
+    try:
+        pid_file = tmp_path / "direct.pid"
+        wait_until(lambda: pid_file.exists() and bool(pid_file.read_text()))
+        witness = NativeProcess(int(pid_file.read_text()))
+        assert witness.exited(), "provider failed to enforce its own execution deadline"
+        observation = provider.readback(handle)
+        assert observation.exit_code != 0 and observation.deadline_exceeded
+    finally:
+        if witness:
+            witness.close()
+
+
+def test_explicit_shell_interpreter_is_a_deliberate_provider_request(tmp_path, provider):
+    interpreter = str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
+    result = ProcessWorld(provider, authorize=lambda request: request.executable == interpreter).run_process(
+        **arguments(tmp_path, executable=interpreter, argv=["/d", "/c", "echo interpreter-selected"]))
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    assert decoded(result) == b"interpreter-selected\r\n"
+
+
+def test_fresh_process_import_does_not_launch_or_import_dispatcher(tmp_path):
+    probe = """import subprocess, sys
+def forbidden(*args, **kwargs):
+    raise AssertionError('import attempted child execution')
+subprocess.Popen = forbidden
+import plaino.process_tools
+assert 'plaino.tools' not in sys.modules
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    completed = subprocess.run([sys.executable, "-B", "-c", probe], cwd=tmp_path, env=env,
+                               capture_output=True, text=True, timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_authority_must_be_synchronous_and_exceptions_deny(tmp_path):
+    provider = FixtureProvider()
+
+    async def asynchronous(request):
+        return True
+
+    with pytest.raises(TypeError):
+        ProcessWorld(provider, authorize=asynchronous)
+    assert ProcessWorld(provider, authorize=lambda request: asynchronous(request)).run_process(
+        **arguments(tmp_path))["state"] == "denied"
+
+    def failed_authority(request):
+        raise RuntimeError("private-host-diagnostic-canary")
+
+    result = ProcessWorld(provider, authorize=failed_authority).run_process(**arguments(tmp_path))
+    assert result["state"] == "denied" and "canary" not in json.dumps(result)
+    assert provider.launches == []
+
+
+def test_invalid_provider_output_cannot_publish_success(tmp_path):
+    provider = FixtureProvider()
+    provider.observation = replace(provider.observation, stdout=CapturedOutput(b"x" * 4097, 4097, True))
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(**arguments(tmp_path))
+    assert result["state"] == "unknown" and result["exit_code"] is None
+    assert decoded(result) == b"" and result["error"] == "readback_unknown"
+
+
+def test_registration_collision_installs_none_and_unknown_operations_do_not_launch(tmp_path):
+    provider = FixtureProvider()
+    registry = ToolRegistry()
+    registry.register("read_process", "Existing", {"type": "object"}, lambda: "existing")
+    with pytest.raises(ValueError):
+        register_process_tools(registry, provider=provider, authorize=lambda request: True)
+    assert [item["name"] for item in registry.specifications()] == ["read_process"]
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    assert world.read_process("missing")["error"]["code"] == "unknown_operation"
+    assert world.cancel_process("missing")["error"]["code"] == "unknown_operation"
+    assert provider.launches == []
+
+
+def test_documented_example_runs(tmp_path, monkeypatch):
+    import tempfile
+
+    guide = Path(__file__).resolve().parents[1] / "docs" / "process-tools.md"
+    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    exec(compile(example, str(guide), "exec"), {})
+
+
+def test_installed_wheel_process_api_works_outside_checkout_without_dispatcher(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    target = tmp_path / "installed"
+
+    def run(*args):
+        completed = subprocess.run([str(arg) for arg in args], cwd=tmp_path, capture_output=True,
+                                   text=True, encoding="utf-8", timeout=120,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return completed.stdout
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    run(sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps", "--target", target,
+        next(wheels.glob("*.whl")))
+    probe = """import base64, os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import plaino.process_tools
+from plaino.process_tools import LocalProcessProvider, ProcessWorld
+with LocalProcessProvider() as provider:
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    result = world.run_process('installed', sys.executable, ['-I','-c','print(6*7)'], os.getcwd(),
+                               'replace', {}, 5, '', 0, 16, 16)
+    assert result['state'] == 'exited' and result['exit_code'] == 0
+    assert base64.b64decode(result['stdout']['base64']) == b'42\\r\\n'
+assert 'plaino.tools' not in sys.modules
+assert pathlib.Path(plaino.process_tools.__file__).is_relative_to(pathlib.Path(sys.argv[1]))
+print('installed process API verified')
+"""
+    assert run(sys.executable, "-I", "-B", "-S", "-c", probe, target).strip() == "installed process API verified"
