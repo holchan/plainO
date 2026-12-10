@@ -1130,9 +1130,11 @@ def test_stored_invalid_decisions_block_full_history_without_repair(
     assert GoverningStore(path).load("other") == unrelated
 
 
-def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_path):
+@pytest.mark.parametrize("controls", ["", "\x00\t\n\x1f"], ids=["plain", "controls"])
+@pytest.mark.parametrize("raw_json", [False, True], ids=["escaped-json", "raw-utf8-json"])
+def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_path, controls, raw_json):
     path = tmp_path / "unicode.sqlite"
-    suffix = "\U0001f5c3 e\u0301 literal \\ud800"
+    suffix = "\U0001f5c3 e\u0301 literal \\ud800" + controls
     scope, key, proposal_id = (name + suffix for name in ("scope-", "key-", "proposal-"))
     source = Source(scope, "source-" + suffix, "revision-" + suffix, "assistant-" + suffix)
     text = "Keep " + suffix + " offline."
@@ -1146,6 +1148,18 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
     assert GoverningStore(path).proposal(scope, proposal_id) == saved
     accepted = store.adopt(scope, proposal_id, expected_revision=0,
                            decision=approval, current_record=original)
+    if raw_json:
+        # Exercise actual stored supplementary UTF-8 as well as JSON escapes.
+        with sqlite3.connect(path) as connection:
+            for table, columns in (("proposals", ("passage", "original_record")),
+                                   ("changes", ("decision",))):
+                for column in columns:
+                    encoded, = connection.execute(
+                        f"SELECT {column} FROM plaino_governing_{table}",
+                    ).fetchone()
+                    rewritten = json.dumps(json.loads(encoded), ensure_ascii=False)
+                    assert b"\xf0\x9f\x97\x83" in rewritten.encode("utf-8")
+                    connection.execute(f"UPDATE plaino_governing_{table} SET {column} = ?", (rewritten,))
     loaded = GoverningStore(path).load(scope)
     assert loaded == accepted
     assembled = assemble(scope, instructions=loaded.instructions, max_items=1, max_bytes=1000)
@@ -1428,3 +1442,251 @@ namespace["exercise_decoder_exhaustion"](Path(sys.argv[2]), *sys.argv[3:])
     )
     assert result.stderr == ""
     assert all(marker not in result.stdout + result.stderr for marker in _PRIVATE_READBACK_MARKERS)
+
+
+_PRIVATE_STORED_TEXT = b'{"private-stored-label":"private-stored-body"}|'
+_STORED_TEXT_CASES = [
+    pytest.param("text", suffix, id=name)
+    for name, suffix in (
+        ("invalid-byte", b"\xff"), ("incomplete-two", b"\xc3"),
+        ("incomplete-three", b"\xe2\x82"), ("incomplete-four", b"\xf0\x9f\x98"),
+        ("raw-high-surrogate", b"\xed\xa0\x80"), ("raw-low-surrogate", b"\xed\xbf\xbf"),
+    )
+] + [
+    pytest.param("blob", None, id="blob-valid-utf8"),
+    pytest.param("blob", b"\xff", id="blob-invalid-utf8"),
+]
+
+
+def stored_text_history(tmp_path, status):
+    path, original, authority, unrelated = later_decision_history(tmp_path, status)
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE unrelated (value BLOB)")
+        connection.execute("INSERT INTO unrelated VALUES (?)", (_PRIVATE_STORED_TEXT,))
+    return path, original, authority, unrelated
+
+
+def stored_text_snapshot(path):
+    # Independent raw rows, actual storage classes, and schema include other
+    # owners. No product decoder or reconstructed Authority supplies the oracle.
+    with sqlite3.connect(path) as connection:
+        connection.text_factory = bytes
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        return tuple(connection.execute(query).fetchall() for query in (
+            "SELECT * FROM sqlite_master ORDER BY type, name",
+            "SELECT *, typeof(singleton), typeof(schema_version) FROM plaino_governing_meta",
+            "SELECT rowid, *, typeof(scope), typeof(proposal_id), typeof(authority_revision), "
+            "typeof(instruction_key), typeof(passage), typeof(original_record) "
+            "FROM plaino_governing_proposals ORDER BY rowid",
+            "SELECT rowid, *, typeof(scope), typeof(revision), typeof(instruction_key), "
+            "typeof(decision), typeof(proposal_id) FROM plaino_governing_changes ORDER BY rowid",
+            "SELECT rowid, *, typeof(value) FROM unrelated ORDER BY rowid",
+        ))
+
+
+def replace_stored_cell(path, table, column, storage, suffix, *, revision=2):
+    assert (table, column) in (
+        ("proposals", "instruction_key"), ("proposals", "passage"),
+        ("proposals", "original_record"), ("changes", "instruction_key"), ("changes", "decision"),
+    )
+    where = "scope = 'catalogue' AND " + (
+        "proposal_id = 'candidate'" if table == "proposals" else f"revision = {revision}"
+    )
+    table_name = "plaino_governing_" + table
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        prior, = connection.execute(
+            f"SELECT CAST({column} AS BLOB) FROM {table_name} WHERE {where}",
+        ).fetchone()
+        encoded = prior if suffix is None else _PRIVATE_STORED_TEXT + suffix
+        expression = "CAST(? AS TEXT)" if storage == "text" else "?"
+        assert connection.execute(
+            f"UPDATE {table_name} SET {column} = {expression} WHERE {where}", (encoded,),
+        ).rowcount == 1
+        assert connection.execute(
+            f"SELECT typeof({column}), CAST({column} AS BLOB) FROM {table_name} WHERE {where}",
+        ).fetchone() == (storage, encoded)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        if storage == "text":
+            # Pin SQLite's unsafe default readback independently. The store must
+            # instead raise its private ValueError without displaying this error.
+            with pytest.raises(sqlite3.OperationalError):
+                connection.execute(f"SELECT {column} FROM {table_name} WHERE {where}").fetchone()
+
+
+def assert_stored_text_rejection(operation, capsys, caplog):
+    with pytest.raises(ValueError) as caught:
+        operation()
+    error = caught.value
+    assert type(error) is ValueError
+    assert str(error) == "invalid stored governing text"
+    assert error.__suppress_context__
+    assert error.__cause__ is None
+    captured = capsys.readouterr()
+    outputs = (str(error), repr(error), "".join(traceback.format_exception(error)),
+               captured.out, captured.err, caplog.text)
+    for output in outputs:
+        for private in ("private-stored-label", "private-stored-body", _PRIVATE_STORED_TEXT.decode(),
+                        "UnicodeDecodeError", "OperationalError", "During handling of the above exception",
+                        "The above exception was the direct cause"):
+            assert private not in output
+
+
+@pytest.mark.parametrize("storage,suffix", _STORED_TEXT_CASES)
+@pytest.mark.parametrize("column", ["instruction_key", "passage", "original_record"])
+@pytest.mark.parametrize("status", ["unaccepted", "active", "superseded", "revoked"])
+def test_stored_proposal_text_is_admitted_before_evidence_or_authority(
+    tmp_path, capsys, caplog, storage, suffix, column, status,
+):
+    path, original, authority, unrelated = stored_text_history(tmp_path, status)
+    replace_stored_cell(path, "proposals", column, storage, suffix)
+    before = stored_text_snapshot(path)
+    for _ in range(2):
+        store = GoverningStore(path)
+        assert stored_text_snapshot(path) == before
+        # A valid first row must never escape as a partial list.
+        assert store.proposal("catalogue", "earlier").original_record == original
+        operations = [lambda: store.proposal("catalogue", "candidate"),
+                      lambda: store.proposals("catalogue")]
+        if status == "unaccepted":
+            assert store.load("catalogue") == authority
+            with pytest.raises(RevisionConflict) as caught:
+                store.adopt("catalogue", "candidate", expected_revision=0,
+                            decision=decision(), current_record=original)
+            assert (caught.value.expected, caught.value.actual) == (0, 1)
+            assert stored_text_snapshot(path) == before
+            operations.append(lambda: store.adopt(
+                "catalogue", "candidate", expected_revision=1,
+                decision=decision(), current_record=original,
+            ))
+        else:
+            for revision in (authority.revision, 0):
+                operations.extend(history_operations(store, original, revision))
+        for operation in operations:
+            assert_stored_text_rejection(operation, capsys, caplog)
+            assert stored_text_snapshot(path) == before
+        assert store.load("other") == unrelated
+        assert store.proposals("other")[0].original_record.text == "Keep unrelated scope usable."
+        with pytest.raises(KeyError) as missing:
+            store.proposal("catalogue", "missing")
+        assert missing.value.args == (("catalogue", "missing"),)
+        assert stored_text_snapshot(path) == before
+
+
+@pytest.mark.parametrize("storage,suffix", _STORED_TEXT_CASES)
+@pytest.mark.parametrize("column", ["instruction_key", "decision"])
+@pytest.mark.parametrize("status", ["active", "superseded", "revoked", "revocation-decision"])
+def test_stored_change_text_blocks_full_history_and_mutations_without_repair(
+    tmp_path, capsys, caplog, storage, suffix, column, status,
+):
+    path, original, authority, unrelated = stored_text_history(tmp_path, status)
+    replace_stored_cell(path, "changes", column, storage, suffix,
+                        revision=3 if status == "revocation-decision" else 2)
+    before = stored_text_snapshot(path)
+    for _ in range(2):
+        store = GoverningStore(path)
+        assert stored_text_snapshot(path) == before
+        for revision in (authority.revision, 0):
+            for operation in history_operations(store, original, revision):
+                assert_stored_text_rejection(operation, capsys, caplog)
+                assert stored_text_snapshot(path) == before
+        assert store.proposal("catalogue", "candidate").original_record == original
+        assert store.load("other") == unrelated
+        assert stored_text_snapshot(path) == before
+
+
+def replace_stored_proposal_id(path, storage, suffix, *, accepted):
+    encoded = b"candidate" if suffix is None else _PRIVATE_STORED_TEXT + suffix
+    expression = "CAST(? AS TEXT)" if storage == "text" else "?"
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        # Insert the malformed parent first, then its matching child reference,
+        # then remove the old parent. Immediate FK enforcement stays enabled;
+        # passage/decision JSON and all revisions remain public-API originals.
+        assert connection.execute(f"""
+            INSERT INTO plaino_governing_proposals
+            SELECT scope, {expression}, authority_revision, instruction_key, passage, original_record
+            FROM plaino_governing_proposals WHERE scope = 'catalogue' AND proposal_id = 'candidate'
+        """, (encoded,)).rowcount == 1
+        if accepted:
+            assert connection.execute(f"""
+                UPDATE plaino_governing_changes SET proposal_id = {expression}
+                WHERE scope = 'catalogue' AND proposal_id = 'candidate'
+            """, (encoded,)).rowcount == 1
+        assert connection.execute("""
+            DELETE FROM plaino_governing_proposals WHERE scope = 'catalogue' AND proposal_id = 'candidate'
+        """).rowcount == 1
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("""
+            SELECT typeof(proposal_id), CAST(proposal_id AS BLOB)
+            FROM plaino_governing_proposals ORDER BY rowid DESC LIMIT 1
+        """).fetchone() == (storage, encoded)
+        if accepted:
+            assert connection.execute("""
+                SELECT typeof(proposal_id), CAST(proposal_id AS BLOB)
+                FROM plaino_governing_changes WHERE scope = 'catalogue' AND revision = 2
+            """).fetchone() == (storage, encoded)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize("storage,suffix", _STORED_TEXT_CASES)
+@pytest.mark.parametrize("status", ["unaccepted", "active", "superseded", "revoked"])
+def test_stored_proposal_ids_require_text_in_listing_and_referenced_history(
+    tmp_path, capsys, caplog, storage, suffix, status,
+):
+    path, original, authority, unrelated = stored_text_history(tmp_path, status)
+    replace_stored_proposal_id(path, storage, suffix, accepted=status != "unaccepted")
+    before = stored_text_snapshot(path)
+    for _ in range(2):
+        store = GoverningStore(path)
+        assert stored_text_snapshot(path) == before
+        assert store.proposal("catalogue", "earlier").proposal_id == "earlier"
+        operations = [lambda: store.proposals("catalogue")]
+        if status == "unaccepted":
+            assert store.load("catalogue") == authority
+        else:
+            for revision in (authority.revision, 0):
+                operations.extend(history_operations(store, original, revision))
+        for operation in operations:
+            assert_stored_text_rejection(operation, capsys, caplog)
+            assert stored_text_snapshot(path) == before
+        with pytest.raises(KeyError):
+            store.proposal("catalogue", "candidate")
+        assert store.load("other") == unrelated
+        assert stored_text_snapshot(path) == before
+
+
+@pytest.mark.parametrize("statement,diagnostic", [
+    ("ALTER TABLE plaino_governing_changes RENAME COLUMN decision TO hidden_decision", "no such column"),
+    ("DROP TABLE plaino_governing_changes", "no such table"),
+])
+def test_genuine_sqlite_query_failures_are_not_private_text_failures(tmp_path, statement, diagnostic):
+    path, original, authority, _ = stored_text_history(tmp_path, "active")
+    store = GoverningStore(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute(statement)
+    for operation in history_operations(store, original, authority.revision):
+        with pytest.raises(sqlite3.OperationalError, match=diagnostic):
+            operation()
+
+
+def test_genuine_sqlite_locking_and_file_failures_remain_visible(tmp_path):
+    path, original, authority, _ = stored_text_history(tmp_path, "active")
+    store = GoverningStore(path)
+    before = stored_text_snapshot(path)
+    with sqlite3.connect(path) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            store.load("catalogue")
+    assert stored_text_snapshot(path) == before
+    assert store.load("catalogue") == authority
+    assert store.proposal("catalogue", "candidate").original_record == original
+    with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+        GoverningStore(tmp_path / "absent" / "instructions.sqlite")
+    malformed = tmp_path / "not-sqlite.sqlite"
+    malformed.write_bytes(b"This file is not a SQLite database.")
+    with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
+        GoverningStore(malformed)
+    assert malformed.read_bytes() == b"This file is not a SQLite database."

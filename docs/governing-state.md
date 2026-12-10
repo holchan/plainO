@@ -105,6 +105,29 @@ Mismatches and invalid ranges raise `ValueError` with the fixed message
 original text. Rejection does not repair evidence, publish changes or advance
 revisions. Inconsistent evidence in another scope does not block a valid scope.
 
+Before SQLite can implicitly decode stored payloads, readback fetches raw bytes
+and admits their storage class and strict UTF-8 encoding locally. Returned
+instruction keys, returned or referenced proposal IDs, and serialized passages,
+original records and decisions must be SQLite `TEXT`. `BLOB` values fail even
+when their bytes are valid UTF-8; other storage classes fail too. SQL `NULL`
+remains the representation of an absent change proposal ID on revocation; its
+unused `LEFT JOIN` fields are not reconstructed. Invalid UTF-8, incomplete
+sequences and raw UTF-8 spellings of surrogate code points raise exactly
+`ValueError('invalid stored governing text')`. Displayed exception context is
+suppressed, so diagnostics do not expose private labels or JSON bodies. No cell
+is coerced, normalized, replaced, omitted or repaired.
+
+This storage admission precedes the decoded JSON and semantic checks below;
+successfully admitted text still receives their established diagnostics.
+`proposal` and `proposals` admit the evidence they return; `load`, `adopt` and
+`revoke` admit accepted history, including superseded and revoked instructions.
+Adoption admits its unaccepted target after the revision check. No evidence,
+partial proposal list or authority is returned on rejection. Failed operations
+and reopen preserve rows, storage types, schema and revisions; another selected
+valid scope remains usable. Genuine schema, query, locking, file and other
+SQLite failures retain their original exceptions rather than being relabeled
+as invalid stored text. Schema version 1 and foreign-key enforcement are unchanged.
+
 Stored proposal passages, retained original records and accepted adoption or
 revocation decisions are decoded with recursive duplicate-member rejection
 before reconstructing their `Source`, `Passage` or `Record` values. Both equal
@@ -220,7 +243,8 @@ no byte, memory, time or history-size bound and does not contain other resource
 failures such as `MemoryError`.
 These checks do not detect coordinated rewriting of mutually consistent, valid
 proposal and original records or decisions, or otherwise valid changes to
-original text outside the selected range. Unicode validation establishes
+original text outside the selected range. Stored TEXT admission also cannot
+detect replacement of the database with another valid database. Unicode validation establishes
 encodability, not authenticity, semantic safety or compliance with a consumer's
 size limits. The current record
 supplied to adoption is compared with the selected evidence; it is not archived
@@ -264,6 +288,14 @@ Unicode checks include a real competing writer to prove rejection before write
 transactions, escaped-surrogate fixtures, unchanged stored bytes after reopen,
 and loaded valid instructions composed through `assemble` and
 `prepare_context_request` without provider calls.
+Stored-text fixtures independently replace cells with `CAST(bound_bytes AS TEXT)`
+and BLOBs, including malformed proposal IDs with matching child references while
+foreign keys stay enabled and independent `foreign_key_check` remains empty.
+They compare raw rows, storage classes and schema across rejection and reopen,
+and inspect exception representations, complete formatted tracebacks, logs and
+captured output for fake private labels and bodies. Valid lifecycle fixtures
+cover raw supplementary UTF-8, combining sequences, permitted controls and literal
+backslash-u text, including complete prepared payload and provenance checks.
 Namespace isolation is tested
 against an independent SQLite table; combined TurnStore integration must also be
 qualified when that implementation is available.

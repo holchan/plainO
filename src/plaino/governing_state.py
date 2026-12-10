@@ -14,6 +14,7 @@ _INVALID_EVIDENCE = "proposal passage must match the original record"
 _INVALID_UNICODE = "governing strings must contain only Unicode scalar values"
 _INVALID_JSON = "stored governing JSON must be valid and have unique object members"
 _INVALID_DECISION = "stored governing decision must be a valid passage"
+_INVALID_TEXT = "invalid stored governing text"
 
 
 class RevisionConflict(ValueError):
@@ -80,6 +81,18 @@ def _decode(encoded: str):
         return json.loads(encoded, object_pairs_hook=_unique_members)
     except (TypeError, ValueError, RecursionError):
         raise ValueError(_INVALID_JSON) from None
+
+
+def _stored_text(storage: str, encoded: bytes) -> str:
+    # Queries fetch bytes with CAST AS BLOB, retaining typeof separately: a BLOB
+    # containing valid UTF-8 is still not stored TEXT. Never let sqlite3 decode
+    # these cells, since its decoding errors can display private payloads.
+    if storage != "text":
+        raise ValueError(_INVALID_TEXT) from None
+    try:
+        return encoded.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise ValueError(_INVALID_TEXT) from None
 
 
 def _passage(value: dict) -> Passage:
@@ -200,25 +213,53 @@ class GoverningStore:
     @staticmethod
     def _proposal(connection: sqlite3.Connection, scope: str, proposal_id: str) -> ProposalEvidence:
         row = connection.execute("""
-            SELECT authority_revision, instruction_key, passage, original_record
+            SELECT authority_revision,
+                   typeof(proposal_id), CAST(proposal_id AS BLOB),
+                   typeof(instruction_key), CAST(instruction_key AS BLOB),
+                   typeof(passage), CAST(passage AS BLOB),
+                   typeof(original_record), CAST(original_record AS BLOB)
             FROM plaino_governing_proposals WHERE scope = ? AND proposal_id = ?
         """, (scope, proposal_id)).fetchone()
         if row is None:
             raise KeyError((scope, proposal_id))
-        revision, key, passage, original = row
+        revision, *cells = row
+        proposal_id, key, passage, original = (
+            _stored_text(storage, encoded) for storage, encoded in zip(cells[::2], cells[1::2])
+        )
         return _evidence(scope, proposal_id, revision, key, passage, original)
 
     @staticmethod
     def _load(connection: sqlite3.Connection, scope: str) -> Authority:
         rows = connection.execute("""
-            SELECT c.revision, c.instruction_key, c.decision, c.proposal_id,
-                   p.authority_revision, p.instruction_key, p.passage, p.original_record
+            SELECT c.revision, p.authority_revision,
+                   typeof(c.instruction_key), CAST(c.instruction_key AS BLOB),
+                   typeof(c.decision), CAST(c.decision AS BLOB),
+                   typeof(c.proposal_id), CAST(c.proposal_id AS BLOB),
+                   typeof(p.proposal_id), CAST(p.proposal_id AS BLOB),
+                   typeof(p.instruction_key), CAST(p.instruction_key AS BLOB),
+                   typeof(p.passage), CAST(p.passage AS BLOB),
+                   typeof(p.original_record), CAST(p.original_record AS BLOB)
             FROM plaino_governing_changes AS c
             LEFT JOIN plaino_governing_proposals AS p
               ON p.scope = c.scope AND p.proposal_id = c.proposal_id
             WHERE c.scope = ? ORDER BY c.revision
         """, (scope,)).fetchall()
-        for _, key, _, proposal_id, *_ in rows:
+        admitted = []
+        for revision, proposal_revision, *cells in rows:
+            key = _stored_text(*cells[:2])
+            decision = _stored_text(*cells[2:4])
+            # Only SQL NULL denotes revocation. Its unused LEFT JOIN cells are
+            # also NULL; every referenced adoption cell must pass admission.
+            proposal_id = None if cells[4] == "null" else _stored_text(*cells[4:6])
+            proposal_key = passage = original = None
+            if proposal_id is not None:
+                _, proposal_key, passage, original = (
+                    _stored_text(storage, encoded)
+                    for storage, encoded in zip(cells[6::2], cells[7::2])
+                )
+            admitted.append((revision, key, decision, proposal_id, proposal_revision,
+                             proposal_key, passage, original))
+        for _, key, _, proposal_id, *_ in admitted:
             _name("key", key)
             if proposal_id is not None:
                 _name("proposal_id", proposal_id)
@@ -228,7 +269,7 @@ class GoverningStore:
                    _evidence(scope, proposal_id, proposal_revision, proposal_key,
                              passage, original).proposal)
             for revision, key, decision, proposal_id, proposal_revision, proposal_key,
-                passage, original in rows
+                passage, original in admitted
         )
         return Authority(scope, history)
 
@@ -277,10 +318,11 @@ class GoverningStore:
         _name("scope", scope)
         with self._transaction() as connection:
             ids = connection.execute("""
-                SELECT proposal_id FROM plaino_governing_proposals
+                SELECT typeof(proposal_id), CAST(proposal_id AS BLOB)
+                FROM plaino_governing_proposals
                 WHERE scope = ? ORDER BY rowid
             """, (scope,)).fetchall()
-            return tuple(self._proposal(connection, scope, row[0]) for row in ids)
+            return tuple(self._proposal(connection, scope, _stored_text(*row)) for row in ids)
 
     @staticmethod
     def _check_revision(authority: Authority, expected_revision: int) -> None:
