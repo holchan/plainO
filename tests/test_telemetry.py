@@ -1,13 +1,20 @@
+import gc
+import inspect
 import json
 from collections import UserDict
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
+import traceback
+import warnings
 
 import pytest
 
 from plaino.telemetry import TurnTelemetry
-from plaino.streaming_turn import StreamingTurn
+from plaino.event_output import OutputEvent
+from plaino.formatting import FormatEvent, SourceRef
+from plaino.streaming_turn import StreamingTurn, StreamingTurnResult
 
 
 def collector(*times):
@@ -29,6 +36,449 @@ def assert_content_free_json(snapshot, *markers):
     assert json.loads(encoded) == snapshot
     for marker in markers:
         assert marker.encode("utf-8") not in encoded
+
+
+_DEFERRED_NAME = "FAKE_PRIVATE_CLOCK_FUNCTION"
+_DEFERRED_BODY = "FAKE-PRIVATE-CLOCK-BODY"
+
+
+class DeferredClockProbe:
+    """Separate synchronous wrapper effects from entry into deferred bodies."""
+
+    def __init__(self, kind):
+        self.wrapper_calls = 0
+        self.body_entries = []
+        self.returned = []
+        self.awaitable_closes = 0
+
+        async def coroutine():
+            self.body_entries.append(_DEFERRED_BODY)
+            return 1000
+
+        def generator():
+            self.body_entries.append(_DEFERRED_BODY)
+            yield 1000
+
+        async def async_generator():
+            self.body_entries.append(_DEFERRED_BODY)
+            yield 1000
+
+        class Awaitable:
+            def __await__(inner):
+                self.body_entries.append(_DEFERRED_BODY)
+                yield 1000
+
+            def close(inner):
+                self.awaitable_closes += 1
+                raise AssertionError("custom close must stay caller-owned")
+
+        self.factory = {"coroutine": coroutine, "generator": generator,
+                        "async_generator": async_generator, "awaitable": Awaitable}[kind]
+        self.factory.__qualname__ = _DEFERRED_NAME
+
+    def wrapped(self):
+        self.wrapper_calls += 1
+        value = self.factory()
+        self.returned.append(value)
+        return value
+
+    def clock(self, form):
+        if form == "function":
+            return self.factory
+        if form == "wrapper":
+            return self.wrapped
+        if form == "deferred_callable":
+            # A native deferred __call__ stays lazy just like a native function.
+            factory = self.factory
+
+            class DeferredCallable:
+                pass
+
+            DeferredCallable.__call__ = staticmethod(factory)
+            return DeferredCallable()
+
+        class WrapperCallable:
+            def __call__(inner):
+                return self.wrapped()
+
+        return WrapperCallable()
+
+    def assert_disposed_and_discard(self):
+        assert self.body_entries == []
+        assert self.awaitable_closes == 0
+        for value in self.returned:
+            if inspect.iscoroutine(value):
+                assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+                assert value.cr_frame is None
+            elif inspect.isgenerator(value):
+                assert inspect.getgeneratorstate(value) == inspect.GEN_CLOSED
+                assert value.gi_frame is None
+            elif inspect.isasyncgen(value):
+                # No asynchronous close/finalization has been requested.
+                assert value.ag_frame is not None
+                assert value.ag_await is None
+            else:
+                assert inspect.isawaitable(value)
+        self.returned.clear()
+
+
+class StartedDeferredClockProbe:
+    """A caller wrapper advances its result before transferring it to telemetry."""
+
+    def __init__(self, kind, failure_type=RuntimeError):
+        self.wrapper_calls = 0
+        self.body_entries = []
+        self.finalizer_calls = []
+        self.returned = []
+
+        class Pause:
+            def __await__(inner):
+                yield None
+
+        async def coroutine():
+            self.body_entries.append("entered by caller")
+            try:
+                await Pause()
+            finally:
+                self.finalizer_calls.append("closed")
+                raise failure_type(_DEFERRED_BODY)
+
+        def generator():
+            self.body_entries.append("entered by caller")
+            try:
+                yield None
+            finally:
+                self.finalizer_calls.append("closed")
+                raise failure_type(_DEFERRED_BODY)
+
+        self.factory = {"coroutine": coroutine, "generator": generator}[kind]
+        self.factory.__qualname__ = _DEFERRED_NAME
+
+    def wrapped(self):
+        self.wrapper_calls += 1
+        value = self.factory()
+        self.returned.append(value)
+        # These effects belong to the clock wrapper, before result admission.
+        assert value.send(None) is None
+        return value
+
+    def assert_disposed_and_discard(self):
+        assert self.body_entries == ["entered by caller"]
+        assert self.finalizer_calls == ["closed"]
+        assert self.wrapper_calls == 1
+        assert len(self.returned) == 1
+        value = self.returned.pop()
+        if inspect.iscoroutine(value):
+            assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+            assert value.cr_frame is None
+        else:
+            assert inspect.getgeneratorstate(value) == inspect.GEN_CLOSED
+            assert value.gi_frame is None
+
+    def clock(self, form):
+        if form == "wrapper":
+            return self.wrapped
+
+        class WrapperCallable:
+            def __call__(inner):
+                return self.wrapped()
+
+        return WrapperCallable()
+
+
+def deferred_probe(kind):
+    if kind.startswith("started_"):
+        return StartedDeferredClockProbe(kind.removeprefix("started_"))
+    return DeferredClockProbe(kind)
+
+
+@contextmanager
+def deferred_diagnostics(capsys, caplog):
+    """Collect even diagnostics delayed until exception frames are released."""
+    errors = []
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always")
+        yield errors
+        diagnostics = []
+        for error in errors:
+            diagnostics.extend((str(error), repr(error),
+                                "".join(traceback.format_exception(error))))
+            error.__traceback__ = None
+            # Caller-context frames can retain pytest's ExceptionInfo and its
+            # original traceback, including an otherwise unreachable result.
+            error.__context__ = None
+            error.__cause__ = None
+        errors.clear()
+        gc.collect()
+    diagnostics.extend(str(item.message) for item in emitted)
+    assert not any(issubclass(item.category, RuntimeWarning)
+                   and "never awaited" in str(item.message) for item in emitted)
+    captured = capsys.readouterr()
+    diagnostics.extend((captured.out, captured.err, caplog.text))
+    for marker in (_DEFERRED_NAME, _DEFERRED_BODY):
+        assert all(marker not in diagnostic for diagnostic in diagnostics)
+    assert captured == ("", "")
+    assert caplog.text == ""
+
+
+def reject_clock_result(action, errors):
+    # An active caller exception must not leak into the displayed rejection.
+    try:
+        raise LookupError(_DEFERRED_BODY)
+    except LookupError:
+        with pytest.raises(ValueError) as caught:
+            action()
+    assert str(caught.value) == "clock must return finite monotonic seconds"
+    assert caught.value.__suppress_context__
+    errors.append(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable"])
+@pytest.mark.parametrize("form", ["function", "deferred_callable", "wrapper", "wrapper_callable"])
+@pytest.mark.parametrize("detailed", [False, True])
+def test_deferred_initial_clock_is_disposed_without_execution_or_diagnostics(
+        kind, form, detailed, capsys, caplog):
+    probe = DeferredClockProbe(kind)
+    constructed = []
+    clock = probe.clock(form)
+
+    def construct():
+        constructed.append(TurnTelemetry(clock=clock, include_usage_details=detailed))
+
+    with deferred_diagnostics(capsys, caplog) as errors:
+        reject_clock_result(construct, errors)
+        assert constructed == []
+        assert probe.wrapper_calls == int(form in ("wrapper", "wrapper_callable"))
+        probe.assert_disposed_and_discard()
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable",
+                                 "started_coroutine", "started_generator"])
+@pytest.mark.parametrize("form", ["wrapper", "wrapper_callable"])
+@pytest.mark.parametrize("operation", ["terminal", "text", "finish"])
+@pytest.mark.parametrize("recovery", ["terminal", "finish"])
+@pytest.mark.parametrize("detailed", [False, True])
+def test_deferred_later_clock_preserves_full_state_and_numeric_boundary(
+        kind, form, operation, recovery, detailed, capsys, caplog):
+    probe = deferred_probe(kind)
+    deferred = probe.clock(form)
+    # Independent prefix: start=10, created=11, first text=13. Recovery at
+    # exactly 13 proves rejection did not replace the last numeric boundary.
+    samples = iter([10, 11, 13, None, 12, 13])
+    calls = []
+
+    def clock():
+        calls.append("sample")
+        value = next(samples)
+        return deferred() if value is None else value
+
+    turn = TurnTelemetry(clock=clock, include_usage_details=detailed)
+    turn.record({"type": "response.created"})
+    turn.record({"type": "response.output_text.delta", "delta": "accepted"})
+    unknown_usage = {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+    if detailed:
+        unknown_usage.update(total_tokens=None, reasoning_tokens=None)
+    preceding = {
+        "status": "in_progress", "time_to_first_event_seconds": 1,
+        "time_to_first_text_seconds": 3, "total_latency_seconds": None,
+        "usage": unknown_usage, "event_count": 2,
+        "event_counts": {"response.created": 1, "response.output_text.delta": 1},
+    }
+    assert turn.snapshot() == preceding
+    terminal = {"type": "response.completed", "response": {"usage": {
+        "input_tokens": 5, "output_tokens": 3,
+        "input_tokens_details": {"cached_tokens": 2}, "total_tokens": 19,
+        "output_tokens_details": {"reasoning_tokens": 1},
+    }}}
+
+    def attempt():
+        if operation == "finish":
+            turn.finish("completed")
+        else:
+            turn.record(terminal if operation == "terminal" else {
+                "type": "response.output_text.delta", "delta": _DEFERRED_BODY,
+            })
+
+    with deferred_diagnostics(capsys, caplog) as errors:
+        reject_clock_result(attempt, errors)
+        assert len(calls) == 4 and probe.wrapper_calls == 1
+        assert turn.snapshot() == preceding
+        probe.assert_disposed_and_discard()
+        with pytest.raises(ValueError, match="nondecreasing finite elapsed seconds"):
+            turn.finish("failed")
+        assert turn.snapshot() == preceding
+        if recovery == "terminal":
+            turn.record(terminal)
+            usage = {"input_tokens": 5, "output_tokens": 3, "cached_tokens": 2}
+            if detailed:
+                usage.update(total_tokens=19, reasoning_tokens=1)
+        else:
+            turn.finish("cancelled")
+            usage = unknown_usage
+        assert turn.snapshot() == {
+            "status": "completed" if recovery == "terminal" else "cancelled",
+            "time_to_first_event_seconds": 1, "time_to_first_text_seconds": 3,
+            "total_latency_seconds": 3, "usage": usage,
+            "event_count": 3 if recovery == "terminal" else 2,
+            "event_counts": {"response.created": 1, "response.output_text.delta": 1,
+                             **({"response.completed": 1} if recovery == "terminal" else {})},
+        }
+        assert len(calls) == 6 and probe.wrapper_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator"])
+@pytest.mark.parametrize("failure_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("detailed", [False, True])
+def test_started_deferred_initial_clock_cleanup_failure_keeps_fixed_rejection(
+        kind, failure_type, detailed, capsys, caplog):
+    probe = StartedDeferredClockProbe(kind, failure_type)
+    constructed = []
+
+    def construct():
+        constructed.append(TurnTelemetry(
+            clock=probe.wrapped, include_usage_details=detailed,
+        ))
+
+    with deferred_diagnostics(capsys, caplog) as errors:
+        reject_clock_result(construct, errors)
+        assert constructed == []
+        probe.assert_disposed_and_discard()
+
+
+@pytest.mark.parametrize("boundary", ["constructor", "record", "finish"])
+@pytest.mark.parametrize("failure_type", [ValueError, RuntimeError, KeyboardInterrupt, SystemExit])
+def test_clock_implementation_exceptions_keep_identity_and_wrapper_effects(boundary, failure_type):
+    sentinel = failure_type(_DEFERRED_BODY)
+    effects = []
+
+    def clock():
+        effects.append("called")
+        if boundary != "constructor" and len(effects) == 1:
+            return 10
+        raise sentinel
+
+    if boundary == "constructor":
+        with pytest.raises(failure_type) as caught:
+            TurnTelemetry(clock=clock)
+        assert effects == ["called"]
+    else:
+        turn = TurnTelemetry(clock=clock)
+        before = turn.snapshot()
+        with pytest.raises(failure_type) as caught:
+            if boundary == "record":
+                turn.record({"type": "response.completed"})
+            else:
+                turn.finish("failed")
+        assert turn.snapshot() == before
+        assert effects == ["called", "called"]
+    assert caught.value is sentinel
+    assert str(caught.value) == _DEFERRED_BODY
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable",
+                                 "started_coroutine", "started_generator"])
+@pytest.mark.parametrize("initial", [True, False])
+def test_real_streaming_turn_owns_deferred_clock_failure_and_stream_cleanup(
+        kind, initial, capsys, caplog):
+    events = [
+        {"type": "response.created", "response": {
+            "id": "resp-clock", "status": "in_progress",
+        }},
+        {"type": "response.output_text.delta", "item_id": "msg-1",
+         "output_index": 0, "content_index": 0, "delta": "Earlier text"},
+        {"type": "response.output_text.delta", "item_id": "msg-1",
+         "output_index": 0, "content_index": 0, "delta": "Rejected text"},
+        {"type": "response.completed", "response": {
+            "id": "resp-clock", "status": "completed", "output": [],
+            "usage": {"input_tokens": 500, "output_tokens": 300},
+        }},
+    ]
+
+    class DictionaryStream:
+        def __init__(self):
+            self.pulls = 0
+            self.closes = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            event = events[self.pulls]
+            self.pulls += 1
+            return event
+
+        def close(self):
+            self.closes += 1
+
+    class Client:
+        def __init__(self):
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return stream
+
+    stream, client = DictionaryStream(), Client()
+    probe = deferred_probe(kind)
+    samples = iter([None] if initial else [10, 11, 13, None, 15])
+    clock_calls = []
+
+    def clock():
+        clock_calls.append("sample")
+        value = next(samples)
+        return probe.wrapped() if value is None else value
+
+    constructed = []
+
+    def construct():
+        constructed.append(StreamingTurn(
+            client, {"model": "m", "input": "question"}, clock=clock, turn="turn-clock",
+        ))
+
+    with deferred_diagnostics(capsys, caplog) as errors:
+        if initial:
+            reject_clock_result(construct, errors)
+            assert constructed == client.payloads == []
+            assert stream.pulls == stream.closes == 0
+            assert len(clock_calls) == 1
+        else:
+            construct()
+            turn = constructed[0]
+            reject_clock_result(lambda: turn.run(raise_errors=True), errors)
+            result = turn.result
+            expected_outputs = tuple(
+                OutputEvent(
+                    FormatEvent(
+                        SourceRef("responses", f"events/{index}", "turn-clock"),
+                        "metadata" if index == 0 else "assistant",
+                        None if index == 0 else "Earlier text", False,
+                        json.dumps(event, ensure_ascii=True, separators=(",", ":")), "json",
+                    ),
+                    index, event["type"], "resp-clock", None if index == 0 else "msg-1",
+                    None, None if index == 0 else 0, None if index == 0 else 0,
+                    "in_progress", "in_progress",
+                ) for index, event in enumerate(events[:2])
+            )
+            expected = StreamingTurnResult(
+                status="failed", terminal_status=None, response_id="resp-clock",
+                raw_evidence=tuple(events[:2]), output_events=expected_outputs,
+                telemetry={
+                    "status": "failed", "time_to_first_event_seconds": 1,
+                    "time_to_first_text_seconds": 3, "total_latency_seconds": 5,
+                    "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+                    "event_count": 2,
+                    "event_counts": {"response.created": 1, "response.output_text.delta": 1},
+                },
+                error="telemetry_failure", cleanup_error=None,
+            )
+            assert result == expected
+            assert turn.telemetry.snapshot() == expected.telemetry
+            assert turn.result is turn.run() is turn.run(raise_errors=True) is turn.close() is result
+            assert client.payloads == [{"model": "m", "input": "question"}]
+            assert stream.pulls == 3 and stream.closes == 1
+            assert len(clock_calls) == 5
+        assert probe.wrapper_calls == 1
+        probe.assert_disposed_and_discard()
 
 
 @pytest.mark.parametrize("base", [2**54, -(2**54)])
