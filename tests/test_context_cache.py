@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import textwrap
 import traceback
 
 import pytest
@@ -190,6 +191,180 @@ def test_unicode_ranges_are_characters_and_payload_budget_is_strict_utf8():
     too_small = ContextCache(max_entries=2, max_bytes=size - 1)
     assert too_small.put(key, context) is False
     assert len(too_small) == too_small.size_bytes == 0
+
+
+@pytest.mark.parametrize("text, wire", [
+    ("ASCII", b'"ASCII"'),
+    ("\u00e9", b'"\xc3\xa9"'),
+    ("\u4e2d", b'"\xe4\xb8\xad"'),
+    ("\U0001f642", b'"\xf0\x9f\x99\x82"'),
+    ("e\u0301", b'"e\xcc\x81"'),
+    ('"\\', b'"\\"\\\\"'),
+    ("\b\f\n\r\t", b'"\\b\\f\\n\\r\\t"'),
+    ("\x00\x01\x1f", b'"\\u0000\\u0001\\u001f"'),
+    (r"\ud83d\ude42", b'"\\\\ud83d\\\\ude42"'),
+    ("", b'""'),
+])
+def test_literal_json_string_charges(text, wire):
+    selected = Passage(Source("a", "k", "r", "d"), 12, 12 + len(text), text)
+    key = ContextKey.from_passages("c", instruction_revision="i", selected=[selected])
+    context = (ContextItem("evidence", selected),)
+    expected = (b'["c","i",[["evidence","a","k","r","d",12,'
+                + str(12 + len(text)).encode("ascii") + b',' + wire + b']]]')
+    cache = ContextCache(max_entries=1, max_bytes=len(expected))
+    assert cache.put(key, context) is True
+    assert cache.size_bytes == len(expected)
+    assert cache.get(key)[0].passage is selected
+    too_small = ContextCache(max_entries=1, max_bytes=len(expected) - 1)
+    assert too_small.put(key, context) is False
+    assert len(too_small) == too_small.size_bytes == 0
+
+
+def test_literal_json_mixed_groups_repeated_occurrences_and_empty_context():
+    selected = Passage(Source("c", "k", "r", "user"), 10, 11, "x")
+    key = ContextKey.from_passages(
+        "c", instruction_revision="i", instructions=[selected],
+        selected=[selected, selected], messages=[selected],
+    )
+    context = tuple(ContextItem(kind, selected) for kind in (
+        "instruction", "evidence", "evidence", "message",
+    ))
+    expected = (
+        b'["c","i",[["instruction","c","k","r","user",10,11,"x"],'
+        b'["evidence","c","k","r","user",10,11,"x"],'
+        b'["evidence","c","k","r","user",10,11,"x"],'
+        b'["message","c","k","r","user",10,11,"x"]]]'
+    )
+    cache = ContextCache(max_entries=1, max_bytes=len(expected))
+    assert cache.put(key, context) is True
+    assert cache.size_bytes == len(expected)
+    assert cache.get(key) == context
+    assert ContextCache(max_entries=1, max_bytes=len(expected) - 1).put(key, context) is False
+    empty = ContextKey("c", "i")
+    size = len(b'["c","i",[]]')
+    cache = ContextCache(max_entries=1, max_bytes=size)
+    assert cache.put(empty, ()) is True
+    assert cache.size_bytes == size
+    assert cache.get(empty) == ()
+    assert ContextCache(max_entries=1, max_bytes=size - 1).put(empty, ()) is False
+
+
+@pytest.mark.parametrize("field", [
+    "scope", "instruction_revision", "source_scope", "source_key",
+    "source_revision", "source_role",
+])
+def test_escaped_metadata_counts_every_retained_label(field):
+    label = '\U0001f642\u4e2de\u0301"\\\b\f\n\r\t\x00\x1f'
+    labels = dict(scope="c", instruction_revision="i", source_scope="a",
+                  source_key="k", source_revision="r", source_role="d")
+    labels[field] = label
+    source = Source(*(labels[f"source_{name}"] for name in ("scope", "key", "revision", "role")))
+    selected = Passage(source, 0, 0, "")
+    key = ContextKey.from_passages(
+        labels["scope"], instruction_revision=labels["instruction_revision"], selected=[selected],
+    )
+    context = (ContextItem("evidence", selected),)
+    expected = json.dumps([
+        labels["scope"], labels["instruction_revision"],
+        [["evidence", source.scope, source.key, source.revision, source.role, 0, 0, ""]],
+    ], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    cache = ContextCache(max_entries=1, max_bytes=len(expected))
+    assert cache.put(key, context) is True
+    assert cache.size_bytes == len(expected)
+    assert cache.get(key)[0].passage is selected
+    assert ContextCache(max_entries=1, max_bytes=len(expected) - 1).put(key, context) is False
+
+
+def test_long_mixed_escaping_preserves_exact_charge_across_chunks():
+    body = ('\x00"\\\b\f\n\r\t\x1f\u00e9\u4e2d\U0001f642e\u0301' * 73)
+    selected = Passage(Source("a", "k", "r", "d"), 1234, 1234 + len(body), body)
+    key = ContextKey.from_passages("c", instruction_revision="i", selected=[selected] * 2)
+    context = (ContextItem("evidence", selected),) * 2
+    expected = json.dumps([
+        "c", "i", [["evidence", "a", "k", "r", "d", 1234, 1234 + len(body), body]] * 2,
+    ], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    cache = ContextCache(max_entries=1, max_bytes=len(expected))
+    assert cache.put(key, context) is True
+    assert cache.size_bytes == len(expected)
+    assert all(item.passage is selected for item in cache.get(key))
+    too_small = ContextCache(max_entries=1, max_bytes=len(expected) - 1)
+    assert too_small.put(key, context) is False
+    assert len(too_small) == too_small.size_bytes == 0
+
+
+@pytest.mark.parametrize("case", [
+    "body-reject", "body-retain", "body-one-byte-short", "control-body",
+    "scope", "instruction_revision", "source_scope", "source_key",
+    "source_revision", "source_role", "control-label",
+])
+def test_large_entry_accounting_has_bounded_temporary_storage(case, tmp_path):
+    # Each case gets a fresh supplied interpreter. Imports and all caller-owned
+    # fixtures precede tracing; only the real public put operation is measured.
+    probe = textwrap.dedent(r'''
+        import json
+        from pathlib import Path
+        import sys
+        import tracemalloc
+        sys.path.insert(0, sys.argv[1])
+        from plaino.context import ContextItem, Passage, Source
+        from plaino.context_cache import ContextCache, ContextKey
+
+        case = sys.argv[2]
+        count = 2_000_000
+        scalar = "\U0001f642"
+        body = scalar * count if case.startswith("body-") else "x"
+        if case == "control-body":
+            body = ('"\\\b\f\n\r\t\x00\x01\x1f' * 200_000)
+        labels = dict(scope="c", instruction_revision="i", source_scope="a",
+                      source_key="k", source_revision="r", source_role="d")
+        if case in labels:
+            labels[case] = scalar * count
+        if case == "control-label":
+            # Interleave a supplementary scalar to exercise wide escaped chunks.
+            labels["instruction_revision"] = ("\x00" * 255 + scalar) * 8_000
+        source = Source(*(labels["source_" + name] for name in ("scope", "key", "revision", "role")))
+        selected = Passage(source, 0, len(body), body)
+        key = ContextKey.from_passages(
+            labels["scope"], instruction_revision=labels["instruction_revision"], selected=[selected],
+        )
+        context = (ContextItem("evidence", selected),)
+        # Independent literal framing and four UTF-8 bytes per actual scalar.
+        expected_size = len(b'["c","i",[["evidence","a","k","r","d",0,2000000,""]]]') + 4 * count
+        capacity = expected_size if case == "body-retain" else 1
+        if case == "body-one-byte-short":
+            capacity = expected_size - 1
+        cache = ContextCache(max_entries=1, max_bytes=capacity)
+        original_labels = labels.copy()
+        original_body = body
+
+        tracemalloc.start()
+        retained = cache.put(key, context)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        assert retained is (case == "body-retain")
+        assert len(cache) == int(retained)
+        assert cache.size_bytes == (expected_size if retained else 0)
+        assert body is original_body and selected.text is original_body
+        assert labels == original_labels
+        assert context == (ContextItem("evidence", selected),)
+        if case.startswith("body-"):
+            assert len(body) == count and body == scalar * count
+        if retained:
+            result = cache.get(key)
+            assert result == context and result[0] is context[0]
+            assert result[0].passage is selected and result[0].passage.text is original_body
+        print(json.dumps({"case": case, "peak": peak, "retained": retained}))
+    ''')
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-c", probe,
+         str(Path(__file__).resolve().parents[1] / "src"), case],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    measurement = json.loads(result.stdout)
+    assert measurement["case"] == case
+    assert measurement["peak"] < 512 * 1024, measurement
 
 
 def test_opaque_unicode_revisions_and_scope_are_not_normalized():
@@ -403,6 +578,125 @@ def assert_next_insertion_evicts_a(state):
     assert cache.get(candidates[2][0]) == expected[2]
     assert len(cache) == 2
     assert cache.size_bytes == 2 * size
+
+
+def test_oversized_insertion_preserves_values_charges_and_lru(populated_cache):
+    cache, candidates, _, _ = populated_cache
+    huge_key = replace(candidates[0][0], instruction_revision="\U0001f642" * 10_000)
+    assert cache.put(huge_key, candidates[0][1]) is False
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+@pytest.mark.parametrize("observe_value", [False, True], ids=["lru", "previous-value"])
+def test_oversized_replacement_does_not_refresh_use_or_evict_other_entries(observe_value):
+    selected = passage("x" * 500, revision="a")
+    key = ContextKey.from_passages("chat", instruction_revision="rules-1", selected=[selected])
+    old_context = (ContextItem("evidence", selected),)
+    b, c = entry(revision="b"), entry(revision="c")
+    cache = ContextCache(max_entries=2, max_bytes=800)
+    assert cache.put(key, old_context)
+    assert cache.put(*b)
+    old_size = len(b'["chat","rules-1",[["evidence","archive","note","a","document",0,500,""]]]') + 500
+    small_size = len(b'["chat","rules-1",[["evidence","archive","note","b","document",0,5,"quote"]]]')
+    assert cache.size_bytes == old_size + small_size
+    # Reused revisions are caller errors, but even this same-key/range attempt
+    # must preserve the old entry and its LRU position on capacity rejection.
+    oversized = (ContextItem("evidence", replace(selected, text="\U0001f642" * 500)),)
+    assert cache.put(key, oversized) is False
+    assert len(cache) == 2 and cache.size_bytes == old_size + small_size
+    if observe_value:
+        assert cache.get(key) == old_context
+        assert cache.get(key)[0].passage is selected
+        assert cache.get(b[0]) == b[1]
+        return
+    assert cache.put(*c) is True
+    assert cache.get(key) is None
+    assert cache.get(b[0]) == b[1]
+    assert cache.get(c[0]) == c[1]
+
+
+@pytest.mark.parametrize("limits", [
+    None,
+    dict(max_entries=0, max_bytes=1_000),
+    dict(max_entries=2, max_bytes=0),
+    dict(max_entries=2, max_bytes=1),
+])
+@pytest.mark.parametrize("failure", [
+    "item", "body", "label", "mismatch", "iterator", "missing", "excess",
+])
+def test_oversized_valid_prefix_still_validates_the_entire_input(populated_cache, limits, failure):
+    first = passage("\U0001f642" * 10_000)
+    second = passage("valid", key="private-label-marker")
+    key = ContextKey.from_passages("chat", instruction_revision="i", selected=[first, second])
+    valid = [ContextItem("evidence", first), ContextItem("evidence", second)]
+    inputs = valid.copy()
+    error, message = ValueError, "does not match key"
+    if failure == "item":
+        inputs[1] = object()
+        error, message = TypeError, "context must contain ContextItem values"
+    elif failure == "body":
+        inputs[1] = ContextItem("evidence", replace(second, text="x\ud800!!!"))
+        message = "context body must contain only Unicode scalar values"
+    elif failure == "label":
+        inputs[1] = ContextItem("evidence", replace(
+            second, source=replace(second.source, key="private-label-marker\udfff"),
+        ))
+        message = "source key must contain only Unicode scalar values"
+    elif failure == "mismatch":
+        inputs[1] = ContextItem("message", second)
+    elif failure == "iterator":
+        error, message = RuntimeError, "caller iterator failed"
+    elif failure == "missing":
+        inputs.pop()
+    else:
+        inputs.append(object())
+    visited = []
+    iterator_failure = RuntimeError("caller iterator failed")
+
+    def occurrences():
+        for index, item in enumerate(inputs):
+            visited.append(index)
+            yield item
+        if failure == "iterator":
+            raise iterator_failure
+        if failure == "excess":
+            pytest.fail("cache consumed more than the expected count plus one")
+
+    cache = populated_cache[0] if limits is None else ContextCache(**limits)
+    with pytest.raises(error, match=message) as caught:
+        cache.put(key, occurrences())
+    if failure == "iterator":
+        assert caught.value is iterator_failure
+    assert visited == list(range(len(inputs)))
+    if limits is None:
+        assert_next_insertion_evicts_a(populated_cache)
+    else:
+        assert len(cache) == cache.size_bytes == 0
+    assert valid[0].passage is first and valid[1].passage is second
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    assert "private-label-marker" not in diagnostic
+    assert "UnicodeEncodeError" not in diagnostic
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude42"])
+def test_large_direct_body_rejects_late_surrogates_without_payloads(populated_cache, bad):
+    cache, candidates, _, _ = populated_cache
+    body = "private-body-marker" + "x" * 200_000 + bad + "!"
+    source = Source("archive", "private-label-marker", "r1", "document")
+    selected = Passage(source, 0, len(body), body)
+    key = ContextKey.from_passages("chat", instruction_revision="i", selected=[selected])
+    context = (ContextItem("evidence", selected),)
+    with pytest.raises(ValueError) as caught:
+        cache.put(key, context)
+    assert type(caught.value) is ValueError
+    assert caught.value.args == ("context body must contain only Unicode scalar values",)
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    diagnostic = "".join(traceback.format_exception(caught.value))
+    for marker in ("private-body-marker", "private-label-marker", "UnicodeEncodeError"):
+        assert marker not in diagnostic
+    assert context[0].passage.text is body and body.endswith(bad + "!")
+    assert cache.get(key) is None
+    assert_next_insertion_evicts_a(populated_cache)
 
 
 @pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude42"])

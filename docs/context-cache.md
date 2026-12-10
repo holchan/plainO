@@ -120,12 +120,21 @@ the strict UTF-8 encoding of compact JSON with `ensure_ascii=False` and separato
 ```
 
 JSON escaping and punctuation count. Invalid Unicode is rejected at key or body
-admission before encoding. The charge is a deterministic payload budget, not a
-measurement of Python heap usage. Object/container overhead, temporary
-validation/encoding allocations and caller-owned inputs are excluded. Entry count
-additionally bounds fixed entry
-overhead. Key construction consumes caller iterables; callers must bound those
-iterables and metadata themselves.
+admission before encoding. Accounting encodes strings in chunks of at most 256
+Python characters, counting string quotes once and preserving the exact JSON
+charge above. Live encoding/escaping scratch stays below 64 KiB independently of
+body, scope, instruction revision or retained source-label length. This applies
+to complete admitted entries and capacity rejections; every retained occurrence
+still counts, including repeated passages and metadata.
+
+The charge is a deterministic payload budget, not a measurement or bound of total
+Python heap usage. Caller-owned strings, key construction, validation costs,
+integer formatting and per-item/container bookkeeping remain outside the scratch
+bound and byte charge. Validation and accounting scan the complete input before
+capacity rejection or mutation, including when either capacity limit is zero;
+their running time grows with input size. Entry count additionally bounds fixed
+entry overhead. Key construction consumes caller iterables; callers must bound
+those iterables and metadata themselves.
 
 Assembly's `max_items` and text-only `max_bytes` are separate from cache capacity.
 This cache stores complete validated assembly values and never truncates them.
@@ -152,4 +161,7 @@ scopes, changed/deleted caller-owned files, mutable containers, Unicode ranges
 and bytes, early key admission, payload-free invalid-body diagnostics, failed
 insertions, explicit invalidation and deterministic eviction. They also exercise
 cache-to-request composition and the documented example from an installed wheel
-in an isolated temporary target.
+in an isolated temporary target. Fresh interpreter processes measure accounting
+allocations with `tracemalloc` after fixture construction, covering large retained
+and rejected supplementary-character bodies, large labels and control escaping.
+Literal JSON fixtures independently check exact charges and capacity boundaries.

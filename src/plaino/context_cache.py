@@ -102,16 +102,31 @@ def _key(value: ContextKey) -> None:
         raise TypeError("key must be a ContextKey")
 
 
+def _json_string_size(encoder: json.JSONEncoder, value: str) -> int:
+    # JSON escapes each scalar independently. Count the enclosing quotes once,
+    # discarding each chunk's quotes. At 256 characters, even six-character
+    # escapes in a four-byte Python string leave encoding scratch below 64 KiB.
+    size = 2
+    for start in range(0, len(value), 256):
+        size += len(encoder.encode(value[start:start + 256]).encode("utf-8")) - 2
+    return size
+
+
 def _entry_size(key: ContextKey, items: tuple[ContextItem, ...]) -> int:
-    # One deterministic UTF-8 payload accounts for text, metadata and framing.
-    payload = [key.scope, key.instruction_revision, [
-        [item.kind, item.passage.source.scope, item.passage.source.key,
-         item.passage.source.revision, item.passage.source.role,
-         item.passage.start, item.passage.end, item.passage.text]
-        for item in items
-    ]]
     encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
-    return sum(len(chunk.encode("utf-8")) for chunk in encoder.iterencode(payload))
+    # [scope,revision,[...]] has six framing bytes, excluding string quotes.
+    size = 6 + _json_string_size(encoder, key.scope)
+    size += _json_string_size(encoder, key.instruction_revision)
+    for index, item in enumerate(items):
+        passage = item.passage
+        source = passage.source
+        # Eight fields: two brackets, seven commas, and an inter-item comma.
+        size += 9 + int(index > 0)
+        for value in (item.kind, source.scope, source.key, source.revision,
+                      source.role, passage.text):
+            size += _json_string_size(encoder, value)
+        size += len(str(passage.start)) + len(str(passage.end))
+    return size
 
 
 class ContextCache:
