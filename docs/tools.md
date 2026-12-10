@@ -135,6 +135,53 @@ Extra provider metadata such as `id`, `type` and `status` is ignored;
 only the three protocol fields enter observations or execution. The caller must
 assemble complete streamed calls before dispatching them.
 
+## Structural JSON admission
+
+Parameter schemas, decoded dispatch arguments and handler results each have the
+same admission allowance: maximum depth **64** and maximum **200000 visited
+nodes**, checked before serialization. Each complete value gets one counter.
+The root has depth zero and counts as one node, including an empty container or
+scalar. Every dictionary key, dictionary value and list element counts as a node
+at its parent's depth plus one. Keys are charged separately from values; empty
+containers and scalar leaves count and are subject to the depth limit too.
+For example, `{"payload": [null, ...]}` with 199997 nulls has exactly 200000
+nodes: root, key, list and its elements. One more null is rejected.
+
+Admission visits depth first, in dictionary insertion order (key before value)
+and list order. It stops at the first excessive depth, excessive node count or
+container already on the active ancestor path. Depth is checked before charging
+the node; the node allowance is checked before examining its contents. Structural
+failures use fixed, payload-free `ValueError` categories: `JSON value exceeds
+maximum depth`, `JSON value exceeds maximum node count`, and `JSON value contains
+a cycle`. Registration prefixes these with `invalid parameters: `. Existing
+strict JSON types, string keys, scalar Unicode and finite-number rules still
+apply. Admission does not mutate caller values.
+
+An ancestor revisit is a cycle and is rejected. Sharing outside the active path
+is legal: two references to the same subtree produce two complete JSON
+occurrences, each charged with all its descendants. There is no deduplication or
+discarding of repeated evidence. A chain of 17 shared binary lists, each holding
+two references to the preceding value, expands to 262143 nodes even though the
+caller owns only 17 list containers; it exceeds the allowance.
+
+A structural parameter failure anywhere in `register_many` publishes none of
+that batch and preserves existing definitions and handlers. Excess decoded
+arguments return correlated `invalid_arguments`, with attempted then failed
+observations and `handler_started: false`. An excessive or cyclic handler result
+returns `invalid_result` after one invocation, with attempted then failed
+observations and `handler_started: true`. Effects already performed remain; no
+retry or rollback occurs. Both dispatch failures consume the valid call ID;
+reuse returns `duplicate_call` without another observation or handler entry.
+Diagnostic messages omit payloads; original argument text and correlation IDs
+remain factual evidence in the caller-owned observations.
+
+This is a structural traversal allowance, not a general execution, memory or
+request-size bound. It does not bound caller-owned strings or allocations,
+argument text or JSON decoder costs (decoding precedes admission), schema
+comparison work, batch iterator execution, handler execution or registry
+lifetime. Callers own those limits, including string sizes and the accumulation
+of registered definitions, observations and consumed call IDs.
+
 ## Results and observations
 
 Successful results serialize the handler's JSON value directly into `output`;

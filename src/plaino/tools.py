@@ -12,30 +12,54 @@ from threading import Lock
 from typing import Any
 
 
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 200000
+
+
 def _scalar_string(value: str) -> None:
     if any("\ud800" <= char <= "\udfff" for char in value):
         raise ValueError("strings must contain only Unicode scalar values")
 
 
 def _json_value(value: Any) -> None:
-    """Reject Python coercions, non-scalar strings and non-finite JSON data."""
-    if type(value) is str:
-        _scalar_string(value)
-        return
-    if value is None or type(value) in (bool, int):
-        return
-    if type(value) is float and math.isfinite(value):
-        return
-    if type(value) is list:
-        for item in value:
-            _json_value(item)
-        return
-    if type(value) is dict and all(type(key) is str for key in value):
-        for key, item in value.items():
-            _scalar_string(key)
-            _json_value(item)
-        return
-    raise ValueError("value must contain only finite JSON data")
+    """Admit strict JSON within one occurrence budget before it can expand."""
+    nodes = 0
+    ancestors: set[int] = set()
+
+    def visit(item: Any, depth: int) -> None:
+        nonlocal nodes
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON value exceeds maximum depth")
+        nodes += 1
+        if nodes > _MAX_JSON_NODES:
+            raise ValueError("JSON value exceeds maximum node count")
+        if type(item) is str:
+            _scalar_string(item)
+            return
+        if item is None or type(item) in (bool, int):
+            return
+        if type(item) is float and math.isfinite(item):
+            return
+        if type(item) not in (list, dict):
+            raise ValueError("value must contain only finite JSON data")
+        identity = id(item)
+        if identity in ancestors:
+            raise ValueError("JSON value contains a cycle")
+        ancestors.add(identity)
+        # Remove only on exit: sharing off the active path is legal, but each
+        # occurrence must pay for all its descendants as serialization would.
+        if type(item) is dict:
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError("value must contain only finite JSON data")
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        else:
+            for child in item:
+                visit(child, depth + 1)
+        ancestors.remove(identity)
+
+    visit(value, 0)
 
 
 def _encode(value: Any) -> str:
