@@ -21,7 +21,18 @@ payload = to_responses_input(history)
 ```
 
 `Message` accepts exactly the provider-supported roles `user`, `assistant`,
-and `tool`. `TextPart` is the supported content part. An assistant tool call
+and `tool`. `TextPart` accepts Unicode scalar text, including empty text,
+supplementary characters, combining sequences, control characters and literal
+backslash-u text, without normalization or replacement. Python surrogate code
+points, including adjacent high/low code units, raise the fixed
+`ValueError("text must contain only Unicode scalar values")` before UTF-8
+encoding. Its diagnostic and displayed exception chain contain no supplied
+text. Nonstring text still raises `TypeError`. The existing 262,144-byte limit
+uses strict UTF-8 accounting: the character-count rejection runs first, so text
+longer than 262,144 characters still raises `text exceeds 262144 UTF-8 bytes`,
+even if it contains a surrogate.
+
+An assistant tool call
 uses `FunctionCallPart(call_id, name, arguments)` where `arguments` is bounded,
 valid JSON whose top level is an object. Numbers must remain finite when parsed
 as Python numbers, including nested values; exponent overflow such as `1e999`
@@ -35,6 +46,15 @@ Unicode, control escapes such as `\n`, and literal backslash-u text such as
 `arguments` boundary without displaying keys or argument contents.
 Validation preserves the exact original argument string, including whitespace,
 escape case and numeric spelling, both on the call and in converted history.
+The 262,144-byte argument limit is separate from the standard JSON decoder's
+runtime nesting capacity. A below-limit argument string can still exhaust that
+capacity; `FunctionCallPart` contains the decoder's `RecursionError` with the
+fixed `ValueError("arguments exceed JSON decoder nesting capacity")`, suppressing
+displayed exception context and exposing no keys or body text. It does not
+change interpreter recursion settings or impose an additional depth limit on
+arguments the decoder can handle. Invalid text and decoder exhaustion return
+no value or partial conversion and leave existing history and caller collections
+unchanged; callers must supply usable text or decodable arguments.
 A tool result has one `TextPart` and a
 matching `tool_call_id`. Calls and results must occur in order, each call has
 exactly one result, and duplicate call IDs are rejected.

@@ -33,10 +33,13 @@ def _bounded_text(value: object, name: str, max_bytes: int) -> str:
     # A Unicode code point always needs at least one UTF-8 byte. Check length
     # before encoding so a clearly oversized value cannot trigger a copy.
     if len(value) > max_bytes:
-        raise ValueError(f"{name} exceeds {max_bytes} UTF-8 bytes")
+        raise ValueError(f"{name} exceeds {max_bytes} UTF-8 bytes") from None
+    # Reject code units before encoding can create a payload-bearing exception.
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values") from None
     size = len(value.encode("utf-8"))
     if size > max_bytes:
-        raise ValueError(f"{name} exceeds {max_bytes} UTF-8 bytes")
+        raise ValueError(f"{name} exceeds {max_bytes} UTF-8 bytes") from None
     return value
 
 
@@ -148,10 +151,7 @@ class FunctionCallPart:
         _bounded_name(self.call_id, "call_id", max_chars=MAX_CALL_ID_CHARS)
         if not isinstance(self.name, str) or not _FUNCTION_NAME.fullmatch(self.name):
             raise ValueError("name must contain 1-64 letters, digits, '_' or '-'")
-        try:
-            _bounded_text(self.arguments, "arguments", MAX_ARGUMENT_BYTES)
-        except UnicodeEncodeError:
-            raise ValueError("arguments must contain only Unicode scalar values") from None
+        _bounded_text(self.arguments, "arguments", MAX_ARGUMENT_BYTES)
         try:
             arguments = json.loads(
                 self.arguments,
@@ -159,6 +159,8 @@ class FunctionCallPart:
                 parse_constant=_reject_json_constant,
                 parse_float=_finite_json_float,
             )
+        except RecursionError:
+            raise ValueError("arguments exceed JSON decoder nesting capacity") from None
         except (json.JSONDecodeError, ValueError) as error:
             raise ValueError("arguments must be unambiguous valid JSON") from error
         if not isinstance(arguments, dict):

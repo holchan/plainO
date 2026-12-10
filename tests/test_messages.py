@@ -1,7 +1,10 @@
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
+import io
 import json
 import logging
 from pathlib import Path
+import subprocess
 import sys
 import traceback
 
@@ -11,11 +14,261 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from plaino.messages import (  # noqa: E402
     FunctionCallPart,
+    MAX_ARGUMENT_BYTES,
+    MAX_TEXT_BYTES,
     Message,
     SourceReference,
     TextPart,
     to_responses_input,
 )
+
+
+def _assert_payload_free_admission_error(error, expected, markers):
+    # UnicodeEncodeError is itself a ValueError: checking only the base class
+    # or str(error) misses its payload-bearing repr.
+    assert repr(error) == f"ValueError({expected!r})"
+    assert str(error) == expected
+    assert type(error) is ValueError
+    assert error.__cause__ is None
+    assert error.__suppress_context__ is True
+    diagnostic = "".join(traceback.format_exception(error))
+    assert "UnicodeEncodeError" not in diagnostic
+    assert "RecursionError" not in diagnostic
+    for marker in markers:
+        assert marker not in str(error) + repr(error) + diagnostic
+
+
+@pytest.mark.parametrize("surrogate", [
+    "\ud800", "\udbff", "\udc00", "\udfff", "\ud800\udc00", "\udbff\udfff",
+])
+@pytest.mark.parametrize("active_exception", [False, True])
+def test_invalid_text_is_private_and_leaves_history_unchanged(
+    surrogate, active_exception, caplog, capsys,
+):
+    markers = ("FAKE_PRIVATE_TEXT_BODY", "FAKE_PRIVATE_AMBIENT_KEY")
+    text = markers[0] + surrogate
+    expected = "text must contain only Unicode scalar values"
+    # Pin the original lower-level failure and prove the diagnostic oracle
+    # rejects its repr rather than accepting its ValueError ancestry.
+    with pytest.raises(UnicodeEncodeError) as raw:
+        text.encode("utf-8", errors="strict")
+    assert markers[0] in repr(raw.value)
+    with pytest.raises(AssertionError):
+        _assert_payload_free_admission_error(raw.value, expected, markers)
+
+    parts = [TextPart("Existing conversation")]
+    reference = SourceReference("archive", "note.txt", "rev-1", "document")
+    references = [reference, reference]
+    message = Message("user", parts, references)
+    history = [message]
+    original = history.copy()
+    value = converted = None
+    with pytest.raises(ValueError) as failure:
+        try:
+            if active_exception:
+                raise RuntimeError(markers[1], text)
+        except RuntimeError:
+            value = TextPart(text)
+        else:
+            value = TextPart(text)
+        history.append(Message("user", [value]))
+        converted = to_responses_input(history)
+
+    _assert_payload_free_admission_error(failure.value, expected, markers)
+    assert caplog.text == ""
+    logging.getLogger(__name__).error(expected, exc_info=(
+        type(failure.value), failure.value, failure.value.__traceback__,
+    ))
+    captured = capsys.readouterr()
+    assert captured == ("", "")
+    for marker in markers:
+        assert marker not in caplog.text + captured.out + captured.err
+    assert value is None and converted is None
+    assert history == original and history[0] is message
+    assert parts == [TextPart("Existing conversation")]
+    assert message.content == (parts[0],) and message.content[0] is parts[0]
+    assert references == [reference, reference]
+    assert message.source_references == (reference, reference)
+    assert all(item is reference for item in references + list(message.source_references))
+    assert to_responses_input(history) == [{
+        "role": "user", "content": [{"type": "input_text", "text": "Existing conversation"}],
+    }]
+    assert TextPart("Subsequent valid text").text == "Subsequent valid text"
+
+
+def test_text_rejects_every_surrogate_code_point():
+    for code_point in range(0xD800, 0xE000):
+        with pytest.raises(ValueError) as failure:
+            TextPart(chr(code_point))
+        assert type(failure.value) is ValueError
+        assert str(failure.value) == "text must contain only Unicode scalar values"
+
+
+@pytest.mark.parametrize("value", [None, 1, b"text", ["text"]])
+def test_text_preserves_nonstring_type_error(value):
+    with pytest.raises(TypeError, match="^text must be a string$"):
+        TextPart(value)
+
+
+def test_text_byte_limits_preserve_admission_order_and_strict_utf8():
+    assert TextPart("x" * MAX_TEXT_BYTES).text == "x" * MAX_TEXT_BYTES
+    assert TextPart("\U0001f600" * (MAX_TEXT_BYTES // 4)).text == (
+        "\U0001f600" * (MAX_TEXT_BYTES // 4)
+    )
+    for text in (
+        "x" * (MAX_TEXT_BYTES + 1),
+        "x" * MAX_TEXT_BYTES + "\ud800",
+        "x" * MAX_TEXT_BYTES + "\udfff",
+        "\U0001f600" * (MAX_TEXT_BYTES // 4) + "x",
+        "\u00e9" * (MAX_TEXT_BYTES // 2) + "x",
+    ):
+        with pytest.raises(ValueError) as failure:
+            TextPart(text)
+        assert type(failure.value) is ValueError
+        assert str(failure.value) == "text exceeds 262144 UTF-8 bytes"
+
+
+def _check_argument_decoder_exhaustion(shape):
+    """Run in a fresh supplied interpreter without changing recursion settings."""
+    recursion_limit = sys.getrecursionlimit()
+    # CPython's C decoder capacity can exceed the Python recursion limit.
+    # This fixture reaches the supplied runtime's decoder ceiling while both
+    # shapes remain comfortably below the argument byte cap.
+    depth = 10_000
+    markers = ("FAKE_PRIVATE_ARGUMENT_BODY", "FAKE_PRIVATE_ARGUMENT_KEY")
+    # Hand-authored JSON, not json.dumps (which has its own nesting ceiling).
+    if shape == "array":
+        arguments = '{"FAKE_PRIVATE_ARGUMENT_KEY":' + "[" * depth
+        arguments += '"FAKE_PRIVATE_ARGUMENT_BODY"' + "]" * depth + "}"
+    else:
+        assert shape == "object"
+        arguments = '{"FAKE_PRIVATE_ARGUMENT_KEY":' + '{"child":' * depth
+        arguments += '"FAKE_PRIVATE_ARGUMENT_BODY"' + "}" * depth + "}"
+    assert len(arguments.encode("utf-8", errors="strict")) < MAX_ARGUMENT_BYTES
+    # A failure to exhaust the actual decoder fails this prerequisite outright.
+    with pytest.raises(RecursionError) as raw:
+        json.loads(arguments)
+    assert type(raw.value) is RecursionError
+    expected = "arguments exceed JSON decoder nesting capacity"
+    with pytest.raises(AssertionError):
+        _assert_payload_free_admission_error(raw.value, expected, markers)
+
+    parts = [TextPart("Existing conversation")]
+    reference = SourceReference("archive", "note.txt", "rev-1", "document")
+    references = [reference, reference]
+    message = Message("user", parts, references)
+    history = [message]
+    original = history.copy()
+    stdout, stderr, logs = io.StringIO(), io.StringIO(), io.StringIO()
+    handler = logging.StreamHandler(logs)
+    logger = logging.getLogger()
+    logger.addHandler(handler)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            for active_exception in (False, True):
+                value = converted = None
+                with pytest.raises(ValueError) as failure:
+                    try:
+                        if active_exception:
+                            raise RuntimeError(markers[0], markers[1])
+                    except RuntimeError:
+                        value = FunctionCallPart("call-1", "lookup", arguments)
+                    else:
+                        value = FunctionCallPart("call-1", "lookup", arguments)
+                    history.append(Message("assistant", [value]))
+                    converted = to_responses_input(history)
+                _assert_payload_free_admission_error(failure.value, expected, markers)
+                assert logs.getvalue() == ""
+                logger.error(expected, exc_info=(
+                    type(failure.value), failure.value, failure.value.__traceback__,
+                ))
+                assert "RecursionError" not in logs.getvalue()
+                for marker in markers:
+                    assert marker not in logs.getvalue() + stdout.getvalue() + stderr.getvalue()
+                logs.seek(0)
+                logs.truncate(0)
+                assert value is None and converted is None
+                assert history == original and history[0] is message
+                assert parts == [TextPart("Existing conversation")]
+                assert message.content == (parts[0],) and message.content[0] is parts[0]
+                assert references == [reference, reference]
+                assert message.source_references == (reference, reference)
+                assert all(item is reference for item in references + list(message.source_references))
+                assert to_responses_input(history) == [{
+                    "role": "user", "content": [
+                        {"type": "input_text", "text": "Existing conversation"},
+                    ],
+                }]
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    assert stdout.getvalue() == stderr.getvalue() == ""
+
+    # Substantial, decodable nesting remains accepted, with its wire spelling.
+    depth = recursion_limit // 2
+    if shape == "array":
+        valid = ' { "nested": ' + "[" * depth + "0" + "]" * depth + " } "
+    else:
+        valid = ' { "nested": ' + '{"child":' * depth + "0" + "}" * depth + " } "
+    decoded = json.loads(valid)["nested"]
+    for _ in range(depth):
+        decoded = decoded[0] if shape == "array" else decoded["child"]
+    assert decoded == 0
+    call = FunctionCallPart("nested-call", "lookup", valid)
+    assert call.arguments == valid
+    assert to_responses_input([
+        Message("assistant", [call]),
+        Message("tool", [TextPart("done")], tool_call_id="nested-call"),
+    ]) == [
+        {"type": "function_call", "call_id": "nested-call", "name": "lookup", "arguments": valid},
+        {"type": "function_call_output", "call_id": "nested-call", "output": "done"},
+    ]
+    assert FunctionCallPart("next-call", "lookup", "{}").arguments == "{}"
+    assert sys.getrecursionlimit() == recursion_limit
+
+
+@pytest.mark.parametrize("shape", ["array", "object"])
+def test_argument_decoder_exhaustion_is_contained_in_isolated_interpreter(shape):
+    script = (
+        "import runpy, sys; "
+        "runpy.run_path(sys.argv[1])['_check_argument_decoder_exhaustion'](sys.argv[2])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(Path(__file__).resolve()), shape],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize("text", ["", "\U0001f600", "e\u0301", "\x00\b\f\n\r\t", r"\ud800\uDFFF"])
+def test_scalar_text_and_complete_history_preserve_exact_finite_json(text):
+    arguments = ' \n{ "\\uD83d\\uDe00": ["e\\u0301", {"n":1.2500e+02}], "literal":"\\\\ud800" }\t'
+    user_parts, assistant_parts, result_parts = [TextPart(text)], [TextPart(text)], [TextPart(text)]
+    call_parts = [FunctionCallPart("call-1", "lookup", arguments)]
+    history = [
+        Message("user", user_parts),
+        Message("assistant", assistant_parts),
+        Message("assistant", call_parts),
+        Message("tool", result_parts, tool_call_id="call-1"),
+    ]
+    expected = [
+        {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": text}]},
+        {"type": "function_call", "call_id": "call-1", "name": "lookup",
+         "arguments": ' \n{ "\\uD83d\\uDe00": ["e\\u0301", {"n":1.2500e+02}], "literal":"\\\\ud800" }\t'},
+        {"type": "function_call_output", "call_id": "call-1", "output": text},
+    ]
+    assert json.loads(arguments) == {"\U0001f600": ["e\u0301", {"n": 125.0}], "literal": r"\ud800"}
+    payload = to_responses_input(history)
+    assert payload == expected
+    wire = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+    assert json.loads(wire.decode("utf-8", errors="strict")) == expected
+    for parts in (user_parts, assistant_parts, result_parts):
+        assert parts[0].text == text
+        parts.clear()
+    call_parts.clear()
+    assert to_responses_input(history) == expected
 
 
 def _assert_easy_input_message(value):
