@@ -51,8 +51,12 @@ with TemporaryDirectory() as directory:
 max_read_bytes=65536)` returns the `ScopedFiles` instance used by the handlers.
 Both limits must be positive integers. An invalid or missing root raises a
 sanitized `ValueError`. The two fixed names must be available. Registration uses
-two public `registry.register` calls: if the second name collides, the first
-registration remains. There is no replacement or transactional rollback API.
+one public `registry.register_many` batch: both tools become available together.
+If either name collides, `ValueError` leaves the registry's definitions and
+preexisting handlers unchanged. Configuration or definition validation failures
+also install neither tool. Concurrent overlapping registrations have one complete
+winner; specifications cannot expose a partially installed file-tool batch.
+Registration performs no content reads, and handlers run only on explicit dispatch.
 
 `ScopedFiles(allowed_root, *, max_source_bytes=1048576, max_read_bytes=65536)`
 also works directly, with these methods returning JSON-compatible dictionaries:

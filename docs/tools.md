@@ -47,6 +47,32 @@ they receive decoded arguments as keyword arguments. Signature binding occurs
 before invoking the handler. No positional calling convention or asynchronous
 execution is provided.
 
+`register_many(definitions)` accepts an iterable of
+`(name, description, parameters, handler)` tuples and returns `None`. It validates
+and snapshots the entire batch before publication. Invalid definitions, an error
+while consuming the iterable, or duplicate names within the batch or registry
+leave existing definitions and handlers unchanged. An empty batch does nothing.
+For example:
+
+```python
+from plaino.tools import ToolRegistry
+
+registry = ToolRegistry()
+registry.register_many([
+    ("double", "Double a value", {"type": "object"}, lambda value: value * 2),
+    ("negate", "Negate a value", {"type": "object"}, lambda value: -value),
+])
+assert [tool["name"] for tool in registry.specifications()] == ["double", "negate"]
+```
+
+Batch publication and collision checking share the registry lock with single
+registration, specifications and dispatch lookup. Concurrent overlapping
+registrations have one winner; a losing batch raises `ValueError` and installs
+nothing. Specifications reflect the complete batch before or after publication,
+never an intermediate subset. Successful batches append definitions in input
+order. Validation and iterable consumption occur outside the lock; registration
+never invokes handlers. `register(...)` uses the same boundary for one definition.
+
 Parameters must be a finite JSON object schema with root `type: "object"`.
 Supported schema keywords are deliberately limited:
 

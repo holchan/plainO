@@ -1,6 +1,6 @@
 """Explicit synchronous function dispatch with caller-owned observations."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass
 import inspect
@@ -155,6 +155,23 @@ class ToolRegistry:
 
     def register(self, name: str, description: str, parameters: dict, handler: Callable) -> None:
         """Register a synchronous handler invoked with decoded keyword arguments."""
+        self.register_many([(name, description, parameters, handler)])
+
+    def register_many(self, definitions: Iterable[tuple[str, str, dict, Callable]]) -> None:
+        """Validate all definitions, then publish the complete batch or none of it."""
+        pending: dict[str, _Tool] = {}
+        for name, description, parameters, handler in definitions:
+            tool = self._prepare_tool(name, description, parameters, handler)
+            if name in pending:
+                raise ValueError("tool name is already registered in this batch")
+            pending[name] = tool
+        with self._lock:
+            if self._tools.keys() & pending.keys():
+                raise ValueError("tool name is already registered")
+            self._tools = self._tools | pending
+
+    @staticmethod
+    def _prepare_tool(name: str, description: str, parameters: dict, handler: Callable) -> _Tool:
         if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
             raise ValueError("name must contain 1-64 ASCII letters, digits, underscores or hyphens")
         if not isinstance(description, str) or not description.strip():
@@ -174,10 +191,7 @@ class ToolRegistry:
             "type": "function", "name": name, "description": description,
             "parameters": snapshot, "strict": False,
         }
-        with self._lock:
-            if name in self._tools:
-                raise ValueError("tool name is already registered")
-            self._tools[name] = _Tool(specification, handler, signature)
+        return _Tool(specification, handler, signature)
 
     def specifications(self) -> list[dict]:
         """Return independent Responses function-tool definitions in registration order."""
