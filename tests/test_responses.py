@@ -239,7 +239,8 @@ def observe_disconnect(handler, disconnected):
     try:
         if handler.rfile.read(1) == b"":
             disconnected.set()
-    except ConnectionResetError:
+    except (ConnectionResetError, ConnectionAbortedError):
+        # Windows may report an abort when close leaves provider bytes unread.
         disconnected.set()
     finally:
         handler.close_connection = True
@@ -712,6 +713,237 @@ def test_stream_is_lazy_and_close_before_iteration_does_not_send():
         assert requests == []
         events.close()
         assert requests == []
+
+
+def assert_separator_diagnostic(error, capsys, caplog):
+    assert type(error) is ResponsesProtocolError
+    assert str(error) == "Invalid HTTP chunk-data separator"
+    diagnostic = str(error) + repr(error) + "".join(traceback.format_exception(error))
+    stdout, stderr = capsys.readouterr()
+    for marker in ("fake-credential-marker", "fake-body-marker", "fake-adjacent-marker"):
+        assert marker not in diagnostic + stdout + stderr + caplog.text
+    assert (stdout, stderr) == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("separator", [b"XX", b"\n\n", b"\rX"])
+@pytest.mark.parametrize("operation,status", [("create", 200), ("create", 429), ("stream", 429)])
+def test_malformed_separator_rejects_completed_direct_or_http_error_body(
+    separator, operation, status, capsys, caplog,
+):
+    disconnected = threading.Event()
+    body = b'{"id":"resp_test","status":"completed","output":[],"detail":"fake-body-marker"}'
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(
+            f"{len(body):x};private=fake-adjacent-marker\r\n".encode("ascii")
+            + body + separator + b"0;private=fake-adjacent-marker\r\n\r\n"
+        )
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base, api_key="fake-credential-marker")
+        with pytest.raises(ResponsesProtocolError) as caught:
+            if operation == "stream":
+                list(client.stream(PAYLOAD))
+            else:
+                client.create(PAYLOAD)
+        assert disconnected.wait(3), "Reject framing and release the HTTP socket"
+        assert len(requests) == 1
+        assert json.loads(requests[0]["body"])["stream"] == (operation == "stream")
+    assert_separator_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("separator", [b"XX", b"\n\n", b"\rX"])
+@pytest.mark.parametrize("first_kind", ["delta", "unknown"])
+def test_stream_malformed_separator_retains_first_event_and_rejects_later_terminal(
+    separator, first_kind, capsys, caplog,
+):
+    disconnected = threading.Event()
+    # Wire fixtures and expected dictionaries are independent; use real iter_sse.
+    if first_kind == "delta":
+        first_wire = (
+            'data: {"type":"response.output_text.delta","response_id":"resp_test",'
+            '"item_id":"msg_test","output_index":0,"content_index":0,"delta":"caf\u00e9 \U0001f680"}\n\n'
+        ).encode("utf-8")
+        first = {"type": "response.output_text.delta", "response_id": "resp_test",
+                 "item_id": "msg_test", "output_index": 0, "content_index": 0, "delta": "caf\u00e9 \U0001f680"}
+    else:
+        first_wire = b'data: {"type":"future.provider.telemetry","response_id":"resp_test","observed":7}\n\n'
+        first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    terminal_wire = (
+        'data: {"type":"response.completed","response":{"id":"resp_test",'
+        '"status":"completed","output":[{"id":"msg_test","type":"message",'
+        '"role":"assistant","status":"completed","content":[{"type":"output_text",'
+        '"text":"caf\u00e9 \U0001f680","annotations":[]}]}],"detail":"fake-body-marker"}}\n\n'
+    ).encode("utf-8")
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(
+            f"{len(first_wire):x};private=fake-adjacent-marker\r\n".encode("ascii")
+            + first_wire + separator
+            + f"{len(terminal_wire):x};private=fake-adjacent-marker\r\n".encode("ascii")
+            + terminal_wire + b"\r\n0\r\n\r\n"
+        )
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        events = ResponsesClient(base, api_key="fake-credential-marker").stream(PAYLOAD)
+        with pytest.raises(ResponsesProtocolError) as caught:
+            for event in events:
+                yielded.append(event)
+        assert yielded == [first]
+        assert all(event["type"] != "response.completed" for event in yielded)
+        assert list(events) == []
+        assert disconnected.wait(3)
+        assert len(requests) == 1
+    assert_separator_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("operation,status", [
+    ("create", 200), ("create", 429), ("stream", 200), ("stream", 429),
+])
+def test_malformed_separator_rejects_before_next_size_or_eof(
+    operation, status, capsys, caplog,
+):
+    disconnected = threading.Event()
+    release = threading.Event()
+    first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    body = (frame(first) if operation == "stream" and status == 200 else
+            b'{"id":"resp_test","status":"completed","output":[],"detail":"fake-body-marker"}')
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/event-stream" if status == 200 and operation == "stream" else "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(
+            f"{len(body):x};private=fake-adjacent-marker\r\n".encode("ascii") + body + b"XX"
+        )
+        handler.wfile.flush()
+        # Withhold the next size line AND EOF until rejection and peer release.
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        try:
+            client = ResponsesClient(base, api_key="fake-credential-marker", timeout=0.75)
+            with pytest.raises(ResponsesProtocolError) as caught:
+                if operation == "stream":
+                    for event in client.stream(PAYLOAD):
+                        yielded.append(event)
+                else:
+                    client.create(PAYLOAD)
+            assert not release.is_set()
+            assert disconnected.wait(3), "Reject the separator and release before any next size or EOF"
+            assert yielded == ([first] if operation == "stream" and status == 200 else [])
+            assert len(requests) == 1
+        finally:
+            release.set()
+    assert_separator_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("separator", [b"", b"\r", b"X"])
+@pytest.mark.parametrize("operation,status", [
+    ("create", 200), ("create", 429), ("stream", 200), ("stream", 429),
+])
+def test_truncated_chunk_separator_remains_transport_failure(separator, operation, status):
+    first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    body = frame(first) if operation == "stream" and status == 200 else json.dumps(RESULT).encode("utf-8")
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/event-stream" if operation == "stream" and status == 200 else "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + separator)
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base)
+        with pytest.raises(ResponsesTransportError, match="unknown"):
+            if operation == "stream":
+                for event in client.stream(PAYLOAD):
+                    yielded.append(event)
+            else:
+                client.create(PAYLOAD)
+        assert yielded == ([first] if operation == "stream" and status == 200 else [])
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete", "close"])
+@pytest.mark.parametrize("unfinished_chunk", [False, True])
+def test_chunked_stream_stops_without_consuming_unused_separator(status, unfinished_chunk):
+    disconnected = threading.Event()
+    release = threading.Event()
+    first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    terminal = {"type": "response." + status, "response": {"id": "resp_test", "status": status, "output": []}}
+    body = frame(first) + (frame(terminal) if status != "close" else b"")
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        # A partial large chunk must deliver events incrementally; an exhausted
+        # chunk must not validate unused framing after a terminal or early close.
+        size = len(body) + (16 * 1024 * 1024 if unfinished_chunk else 0)
+        handler.wfile.write(f"{size:x};extension=valid\r\n".encode("ascii") + body)
+        if not unfinished_chunk:
+            handler.wfile.write(b"XX-1\r\n")
+        handler.wfile.flush()
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    with provider(respond) as (base, requests):
+        try:
+            events = ResponsesClient(base, timeout=0.75).stream(PAYLOAD)
+            assert next(events) == first
+            if status == "close":
+                events.close()
+            else:
+                assert next(events) == terminal
+            assert list(events) == []
+            assert disconnected.wait(3)
+            assert not release.is_set()
+            assert len(requests) == 1
+        finally:
+            release.set()
+
+
+def test_direct_chunk_extensions_preserve_unicode_result():
+    expected = {"id": "resp_test", "status": "completed", "output": [], "detail": "caf\u00e9 \U0001f680"}
+    body = '{"id":"resp_test","status":"completed","output":[],"detail":"caf\u00e9 \U0001f680"}'.encode("utf-8")
+    split = body.index("\U0001f680".encode("utf-8")) + 1
+
+    def respond(handler):
+        direct_headers(handler, "chunked", 0)
+        for part in (body[:split], body[split:]):
+            handler.wfile.write(f'{len(part):x};name="valid extension"\r\n'.encode("ascii") + part + b"\r\n")
+        handler.wfile.write(b"0;last=yes\r\n\r\n")
+        handler.wfile.flush()
+
+    with provider(respond) as (base, requests):
+        assert ResponsesClient(base).create(PAYLOAD) == expected
+        assert len(requests) == 1
 
 
 def assert_negative_chunk_diagnostic(error, capsys, caplog):

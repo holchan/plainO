@@ -102,6 +102,17 @@ credentials. Rejection releases the HTTP response and connection without waiting
 for chunk data or retrying, even after a complete direct JSON value was received.
 Valid HTTP-error bodies retain their existing 64 KiB evidence limit.
 
+When consumption reaches the boundary after a positive-sized HTTP transfer
+chunk, its two-byte chunk-data separator must be CRLF. A fully read separator
+with any other spelling raises
+`ResponsesProtocolError("Invalid HTTP chunk-data separator")` before the next
+chunk-size line or its body is read. This fixed diagnostic omits body data,
+separator-adjacent contents and credentials. It applies to `create`, `stream`
+and bounded HTTP-error evidence reads that reach the boundary. The client closes
+the transport without retry or waiting for the next size line or EOF. EOF or
+truncation while obtaining the two bytes remains a `ResponsesTransportError`.
+Valid positive chunk extensions remain supported.
+
 Direct JSON decoding rejects duplicate object members at every nesting level,
 including names equal after JSON escape decoding. It also rejects `NaN`,
 `Infinity`, `-Infinity` and numeric literals such as `1e400` that overflow to a
@@ -159,12 +170,16 @@ nonempty string `type`. Text, tool, usage and unfamiliar typed events retain
 their original dictionaries and order. Nothing aggregates deltas or executes
 tool calls.
 
-If consumption encounters a negative HTTP transfer chunk, earlier valid events
+If consumption encounters a negative HTTP transfer chunk or a malformed
+chunk-data separator, earlier valid events
 remain delivered once and unchanged, and iteration fails visibly before any data
-from that chunk can reach the SSE parser. A terminal event carried by malformed
-chunk framing is never accepted, including when it would otherwise complete an
-empty-output response. This validation covers only transfer chunks encountered
-during consumption; the client does not read beyond an accepted terminal event.
+from the rejected or following chunk can reach the SSE parser. A later terminal
+event following that corrupt framing is never accepted, including when it would
+otherwise complete an empty-output response. Validation occurs only as consumption
+reaches a boundary; chunk data stays incremental without buffering a whole HTTP
+chunk. The client stops at an accepted terminal event without reading ahead to
+inspect its unused chunk-data separator or any later framing. Explicit early
+close also leaves unused framing unexamined.
 
 `response.completed` and `response.incomplete` must contain a valid `response`
 with the matching status. Their events are yielded and then iteration ends.
@@ -192,14 +207,17 @@ python -m pytest tests/test_responses.py tests/test_streaming.py tests/test_stre
 The tests use an explicit provider simulation on real ephemeral loopback HTTP
 sockets. They verify headers, payloads, status/error handling, no redirects or
 retries, direct-body byte limits (with declared length, EOF framing and chunked
-transfer), rejection of negative chunk sizes before chunk data arrives, strict
+transfer), rejection of negative chunk sizes before chunk data arrives and of
+encountered non-CRLF chunk-data separators before the next size line, strict
 direct JSON decoding, recursive request-key rejection before any connection,
 decoded scalar validation before envelope interpretation, exact Unicode and
 provider-error evidence preservation, excessive nesting, incremental delivery,
 interruption and socket release.
-Streaming tests for negative transfer chunks and valid chunked Unicode events
-use the real SSE parser, including success/error reads held open without chunk
-data or EOF, earlier-event preservation and rejection of malformed completion.
+Streaming tests for negative transfer chunks, corrupt chunk-data separators and
+valid chunked Unicode events use the real SSE parser, including success/error
+reads held open without subsequent data or EOF, earlier-event preservation,
+rejection of a later completion after framing failure, truncated separators,
+incremental large chunks and accepted-terminal/early-close stopping.
 Tests explicitly named `with_injected_parser` inject a small parser boundary
 for their LF-delimited fixtures; those cases do not establish real parser
 behavior. `tests/test_streaming_turn.py` also exercises the real client/parser
