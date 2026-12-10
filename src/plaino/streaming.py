@@ -86,8 +86,9 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     even when both arrive in one chunk. ``[DONE]`` ends iteration without
     validating trailing bytes and is not yielded. It is a transport terminator,
     not evidence that a response completed successfully. An unterminated frame,
-    invalid UTF-8 or JSON, duplicate object member (at any depth), non-finite
-    number, lone surrogate in any decoded string or key, non-object event, or
+    invalid UTF-8 or JSON (including decoder recursion exhaustion), duplicate
+    object member (at any depth), non-finite number, lone surrogate in any
+    decoded string or key, non-object event, or
     frame larger than :data:`MAX_FRAME_BYTES` raises ``ValueError`` (or its
     specific subclass).
     A complete final event must therefore include its SSE blank-line delimiter.
@@ -129,7 +130,7 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
                     parse_float=_parse_finite_float,
                     object_pairs_hook=_unique_object,
                 )
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 raise ValueError("SSE data event is not valid JSON") from None
             if not isinstance(event, dict):
                 raise ValueError("SSE data event must be a JSON object")

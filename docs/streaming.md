@@ -63,6 +63,16 @@ including member names or values. Through `ResponsesClient.stream`, earlier
 text remains delivered and this error releases the HTTP transport without
 retrying or accepting a terminal completion.
 
+JSON nesting can exhaust the local Python JSON decoder even when the frame is
+below `MAX_FRAME_BYTES`. A decoder `RecursionError` becomes the same fixed
+`ValueError("SSE data event is not valid JSON")`, with displayed exception context
+suppressed and no payload in the diagnostic. Earlier events remain delivered
+once; the rejected event and later terminal events are not yielded, and later
+chunks are not requested. Through `ResponsesClient.stream`, HTTP resources are
+released without retry and partial text remains available. The parser does not
+change interpreter recursion settings or add a nesting cap to decodable JSON;
+the decoder's allowance depends on the local runtime, not a provider-wide limit.
+
 Decoded JSON strings and object keys must contain only Unicode scalar values,
 including inside nested objects and arrays. Escaped lone high or low surrogates
 raise `ValueError("SSE data event contains a lone surrogate")` before the event
