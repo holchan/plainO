@@ -1,0 +1,633 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+import pytest
+
+from plaino.file_tools import ScopedFiles
+from plaino.search_tools import (
+    ProviderUnavailable, ScopedSearch, StandardSearchProvider, register_search_tools,
+)
+from plaino.tools import ToolRegistry
+
+
+LIMITS = {"max_files": 100, "max_bytes": 4096, "max_results": 100}
+
+
+def revision(raw):
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def dispatch(registry, name, call_id="call", **arguments):
+    result = registry.dispatch({"name": name, "call_id": call_id,
+                                "arguments": json.dumps(arguments)})
+    assert result["call_id"] == call_id
+    return json.loads(result["output"])
+
+
+class RegexFixtureProvider:
+    """Independent test engine using the same real scoped access, without a model."""
+
+    def execute(self, sources, request):
+        results = []
+        seen = set()
+        for candidate in sources.paths():
+            path = candidate["path"]
+            seen.add(path)
+            if request.operation == "file_discovery":
+                found = [candidate] if re.search(re.escape(request.query), path) else []
+            else:
+                snapshot = sources.read(path)
+                if snapshot is None:
+                    if "max_bytes" in sources.reasons:
+                        break
+                    continue
+                found = ({"source": snapshot["source"], "start": match.start(),
+                          "end": match.end(), "text": match.group()}
+                         for match in re.finditer(re.escape(request.query), snapshot["text"]))
+            for result in found:
+                if len(results) >= request.max_results:
+                    sources.reasons.add("max_results")
+                    break
+                results.append(result)
+            if "max_results" in sources.reasons:
+                break
+        if not sources.reasons and all(issue["code"] == "binary_file" for issue in sources.issues):
+            for path, _ in request.expected_revisions:
+                if path not in seen:
+                    sources.issue(path, "source_changed")
+        return sources.outcome(results)
+
+
+@pytest.fixture(params=[StandardSearchProvider, RegexFixtureProvider], ids=["standard", "regex-fixture"])
+def provider(request):
+    return request.param()
+
+
+@pytest.fixture(params=[False, True], ids=["direct", "registry"])
+def invoke(tmp_path, provider, request):
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=provider)
+    sequence = 0
+
+    def call(name="search_text", **arguments):
+        nonlocal sequence
+        sequence += 1
+        values = {**LIMITS, **arguments}
+        if request.param:
+            return dispatch(registry, name, str(sequence), **values)
+        return getattr(search, name)(**values)
+
+    return call
+
+
+def test_literal_unicode_ranges_order_revisions_and_file_selection(tmp_path, invoke):
+    # Deliberately create sources in a different order from lexical path order.
+    (tmp_path / "z.txt").write_bytes(b"not selected")
+    (tmp_path / "notes").mkdir()
+    raw = "\ufeffA\U0001f642e\u0301\r\n\U0001f642e\u0301".encode("utf-8")
+    (tmp_path / "notes" / "résumé.txt").write_bytes(raw)
+    (tmp_path / "a.txt").write_bytes(b"a+b a+b")
+    result = invoke(query="\U0001f642e\u0301", include=["*.txt"], exclude=["z.*"])
+    assert result["status"] == "complete"
+    assert [(m["source"]["path"], m["start"], m["end"], m["text"]) for m in result["results"]] == [
+        ("notes/résumé.txt", 2, 5, "\U0001f642e\u0301"),
+        ("notes/résumé.txt", 7, 10, "\U0001f642e\u0301"),
+    ]
+    source = result["results"][0]["source"]
+    info = (tmp_path / "notes" / "résumé.txt").stat()
+    assert source == {"path": "notes/résumé.txt", "scope": f"{tmp_path.stat().st_dev}:{tmp_path.stat().st_ino}",
+                      "identity": f"{info.st_dev}:{info.st_ino}", "revision": revision(raw),
+                      "encoding": "utf-8", "bytes": len(raw), "characters": 10}
+    assert result["bytes_read"] == len(raw) + 7
+    for match in result["results"]:
+        evidence = ScopedFiles(tmp_path).read_file(source["path"], source["revision"],
+                                                   match["start"], match["end"], 7)
+        assert evidence["kind"] == "evidence" and evidence["text"] == match["text"]
+    literal = invoke(query="a+b")
+    assert [(m["start"], m["end"]) for m in literal["results"]] == [(0, 3), (4, 7)]
+
+
+def test_lexical_order_and_subdirectory_scope(tmp_path, invoke):
+    for name in ["z.txt", "a/z.txt", "a.txt", "a/a.txt"]:
+        file = tmp_path / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(b"hit")
+    result = invoke(query="hit")
+    assert [m["source"]["path"] for m in result["results"]] == ["a.txt", "a/a.txt", "a/z.txt", "z.txt"]
+    result = invoke(query="hit", path="a", include=["a/*.txt"], exclude=["a/z.txt"])
+    assert [m["source"]["path"] for m in result["results"]] == ["a/a.txt"]
+
+
+def test_discovery_is_not_content_evidence(tmp_path, invoke, monkeypatch):
+    (tmp_path / "needle.txt").write_bytes(b"no match here")
+    (tmp_path / "needle.bin").write_bytes(b"\xff\x00")
+    (tmp_path / "other.txt").write_bytes(b"needle")
+
+    def forbidden(*args):
+        pytest.fail("filename discovery read source bytes")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        result = invoke("discover_files", query="needle")
+    assert result["status"] == "complete"
+    assert [m["path"] for m in result["results"]] == ["needle.bin", "needle.txt"]
+    assert all(m["revision"] is None and m["content_inspected"] is False for m in result["results"])
+    assert result["bytes_read"] == 0
+    result = invoke(query="needle", include=["*.txt"])
+    assert [m["source"]["path"] for m in result["results"]] == ["other.txt"]
+
+
+def test_discovery_reports_real_identities_for_distinct_files_and_hard_links(tmp_path, invoke, monkeypatch):
+    nested = tmp_path / "notes"
+    nested.mkdir()
+    (nested / "a.txt").write_bytes(b"hit")
+    (nested / "b.txt").write_bytes(b"hit")
+    os.link(nested / "a.txt", nested / "linked.txt")
+    expected = {}
+    for name in ("a.txt", "b.txt", "linked.txt"):
+        info = (nested / name).stat()
+        assert info.st_ino != 0
+        expected[f"notes/{name}"] = f"{info.st_dev}:{info.st_ino}"
+    assert expected["notes/a.txt"] != expected["notes/b.txt"]
+    assert expected["notes/a.txt"] == expected["notes/linked.txt"]
+
+    def forbidden(*args):
+        pytest.fail("identity discovery read source bytes")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        result = invoke("discover_files", query=".txt", path="notes")
+    assert result["status"] == "complete" and result["issues"] == []
+    assert result["bytes_read"] == 0
+    assert [source["path"] for source in result["results"]] == list(expected)
+    assert {source["path"]: source["identity"] for source in result["results"]} == expected
+    assert all(source["revision"] is None and source["content_inspected"] is False
+               for source in result["results"])
+    matches = invoke(query="hit", path="notes")
+    assert matches["status"] == "complete"
+    assert {match["source"]["path"]: match["source"]["identity"]
+            for match in matches["results"]} == expected
+
+
+def test_discovery_observes_replacement_identity_without_reading_contents(tmp_path, invoke, monkeypatch):
+    file = tmp_path / "notes.txt"
+    file.write_bytes(b"hit")
+    # Retain the original object so the filesystem cannot reuse its identity.
+    os.link(file, tmp_path / "retained.txt")
+    original = file.stat()
+    before = invoke("discover_files", query="notes.txt")
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_bytes(b"hit")
+    replacement.replace(file)
+    current = file.stat()
+    assert (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino)
+
+    def forbidden(*args):
+        pytest.fail("replacement discovery read source bytes")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        after = invoke("discover_files", query="notes.txt")
+    assert before["status"] == after["status"] == "complete"
+    assert before["bytes_read"] == after["bytes_read"] == 0
+    assert before["results"][0]["identity"] == f"{original.st_dev}:{original.st_ino}"
+    assert after["results"][0]["identity"] == f"{current.st_dev}:{current.st_ino}"
+    assert before["results"][0]["identity"] != after["results"][0]["identity"]
+    assert before["results"][0]["revision"] is after["results"][0]["revision"] is None
+
+
+def test_empty_and_binary_sources_and_nonoverlapping_matches(tmp_path, invoke):
+    for name, raw in [("a.empty", b""), ("b.invalid", b"\xffhit"),
+                      ("c.nul", b"hit\x00"), ("d.txt", b"aaaaa")]:
+        (tmp_path / name).write_bytes(raw)
+    result = invoke(query="aa")
+    assert result["status"] == "complete"
+    assert [(m["start"], m["end"]) for m in result["results"]] == [(0, 2), (2, 4)]
+    assert result["bytes_read"] == 13
+    assert result["issues"] == [{"path": "b.invalid", "code": "binary_file"},
+                                {"path": "c.nul", "code": "binary_file"}]
+
+
+@pytest.mark.parametrize("change", ["rewrite", "replace", "remove"])
+def test_stale_pins_never_publish_changed_text(tmp_path, invoke, change):
+    file = tmp_path / "notes.txt"
+    file.write_bytes(b"old content")
+    old = invoke(query="content")["results"][0]["source"]["revision"]
+    if change == "remove":
+        file.unlink()
+    elif change == "replace":
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"new content")
+        replacement.replace(file)
+    else:
+        before = file.stat()
+        file.write_bytes(b"new content")
+        os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+    result = invoke(query="content", expected_revisions={"notes.txt": old})
+    assert result["status"] == "stale"
+    assert result["results"] == []
+    assert result["issues"] == [{"path": "notes.txt", "code": "source_changed" if change == "remove" else "stale_revision"}]
+    assert "new content" not in json.dumps(result)
+    if change != "remove":
+        fresh = invoke(query="content")
+        assert fresh["results"][0]["source"]["revision"] == revision(b"new content")
+
+
+@pytest.mark.parametrize("limit,value,paths,reason", [
+    ("max_files", 1, ["a.txt"], "max_files"),
+    ("max_bytes", 3, ["a.txt"], "max_bytes"),
+    ("max_results", 1, ["a.txt"], "max_results"),
+])
+def test_finite_scan_limits_are_visible(tmp_path, invoke, limit, value, paths, reason):
+    (tmp_path / "b.txt").write_bytes(b"hit")
+    (tmp_path / "a.txt").write_bytes(b"hit")
+    result = invoke(query="hit", **{limit: value})
+    assert result["status"] == "truncated"
+    assert result["limits_reached"] == [reason]
+    assert [m["source"]["path"] for m in result["results"]] == paths
+    assert result["files_considered"] <= (value if limit == "max_files" else 100)
+    assert result["bytes_read"] <= (value if limit == "max_bytes" else 4096)
+
+
+def test_exact_limits_can_complete_and_oversized_file_is_not_partially_searched(tmp_path, invoke):
+    (tmp_path / "only.txt").write_bytes(b"hit")
+    result = invoke(query="hit", max_files=1, max_bytes=3, max_results=1)
+    assert result["status"] == "complete"
+    assert len(result["results"]) == 1
+    result = invoke(query="hit", max_bytes=2)
+    assert result["status"] == "truncated"
+    assert result["bytes_read"] == 0 and result["results"] == []
+
+
+@pytest.mark.parametrize("path", ["../outside", "a/../../outside", "/outside", "C:/outside", "C:outside",
+                                 "\\\\server\\share", "a\\..\\outside", ".", "a//b", "a/", "NUL", "con.txt",
+                                 "x:stream", "x.", "x ", "\x00", "x\ud800"])
+def test_invalid_paths_never_reach_filesystem_or_provider(tmp_path, path, monkeypatch):
+    class ForbiddenProvider:
+        def execute(self, *args):
+            pytest.fail("invalid path reached provider")
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=ForbiddenProvider())
+    for name in ("discover_files", "search_text"):
+        assert getattr(search, name)(query="x", path=path, **LIMITS)["error"]["code"] == "invalid_arguments"
+        assert dispatch(registry, name, name, query="x", path=path, **LIMITS)["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("field", ["max_files", "max_bytes", "max_results"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, float("inf"), float("nan"), 2**40])
+def test_invalid_limits_rejected_without_search(tmp_path, field, value):
+    class ForbiddenProvider:
+        def execute(self, *args):
+            pytest.fail("invalid limit reached provider")
+
+    search = ScopedSearch(tmp_path, provider=ForbiddenProvider())
+    assert search.search_text(query="x", **{**LIMITS, field: value})["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("configuration", [
+    {"max_files": 0}, {"max_bytes": False}, {"max_results": float("inf")},
+    {"max_entries": -1}, {"max_entries": 2**40}, {"max_depth": 0}, {"max_depth": 129},
+])
+def test_invalid_configuration_installs_no_tools(tmp_path, configuration):
+    registry = ToolRegistry()
+    with pytest.raises(ValueError, match="finite positive integer"):
+        register_search_tools(registry, allowed_root=tmp_path, **configuration)
+    assert registry.specifications() == []
+
+
+def test_callers_cannot_raise_configured_ceilings(tmp_path):
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, max_files=2, max_bytes=3, max_results=1)
+    for field in ("max_files", "max_bytes", "max_results"):
+        arguments = {"query": "hit", "max_files": 2, "max_bytes": 3, "max_results": 1}
+        arguments[field] += 1
+        assert search.search_text(**arguments)["error"]["code"] == "invalid_arguments"
+        assert dispatch(registry, "search_text", field, **arguments)["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("arguments", [
+    {"query": ""}, {"query": "\ud800"}, {"query": "x" * 4097},
+    {"include": ["../*"]}, {"exclude": ["C:*"]}, {"include": ["/*.txt"]},
+    {"include": "*.txt"}, {"include": ["*"] * 33},
+    {"expected_revisions": {"../x": "sha256:" + "0" * 64}},
+    {"expected_revisions": {"x": "unknown"}},
+    {"include": ["*.txt"], "expected_revisions": {"x.bin": "sha256:" + "0" * 64}},
+])
+def test_invalid_queries_filters_and_pins_are_visible(tmp_path, arguments):
+    result = ScopedSearch(tmp_path).search_text(**{**LIMITS, "query": "x", **arguments})
+    assert result["error"]["code"] == "invalid_arguments"
+
+
+def test_construction_registration_and_specs_are_idle_and_atomic(tmp_path, monkeypatch):
+    class ForbiddenProvider:
+        def execute(self, *args):
+            pytest.fail("registration invoked provider")
+
+    def forbidden(*args):
+        pytest.fail("registration searched sources")
+
+    registry = ToolRegistry()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        patch.setattr(os, "scandir", forbidden)
+        register_search_tools(registry, allowed_root=tmp_path, provider=ForbiddenProvider())
+        assert [s["name"] for s in registry.specifications()] == ["discover_files", "search_text"]
+    for collision in ("discover_files", "search_text"):
+        registry = ToolRegistry()
+        registry.register(collision, "Existing", {"type": "object"}, lambda: "original")
+        before = registry.specifications()
+        with pytest.raises(ValueError, match="already registered"):
+            register_search_tools(registry, allowed_root=tmp_path)
+        assert registry.specifications() == before
+        assert dispatch(registry, collision) == "original"
+
+
+@pytest.mark.parametrize("outcome", [
+    {"status": "unavailable", "provider": "fixture", "reason": "offline"},
+    {"status": "stale", "results": [], "revision": "provider-revision:17"},
+    {"status": "truncated", "results": [{"revision": "opaque:4", "start": 0, "end": 2}], "cursor": "page:2"},
+])
+def test_provider_outcomes_and_revision_pins_pass_through_without_retry(tmp_path, outcome):
+    class FixtureProvider:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, sources, request):
+            self.calls.append(request)
+            return outcome
+
+    provider = FixtureProvider()
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=provider)
+    assert provider.calls == []
+    pins = {"notes.txt": revision(b"fixture")}
+    assert search.search_text("needle", **LIMITS, expected_revisions=pins) is outcome
+    assert dispatch(registry, "search_text", query="needle", **LIMITS, expected_revisions=pins) == outcome
+    assert len(provider.calls) == 2
+    assert all(request.expected_revisions == tuple(pins.items()) for request in provider.calls)
+    assert all(request.query == "needle" for request in provider.calls)
+
+
+def test_provider_unavailability_is_explicit_and_unexpected_failures_stay_visible(tmp_path):
+    class Unavailable:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, sources, request):
+            self.calls += 1
+            raise ProviderUnavailable("private provider details")
+
+    provider = Unavailable()
+    registry = ToolRegistry()
+    register_search_tools(registry, allowed_root=tmp_path, provider=provider)
+    result = dispatch(registry, "search_text", query="x", **LIMITS)
+    assert result["status"] == "unavailable" and result["error"]["code"] == "provider_unavailable"
+    assert "private" not in json.dumps(result) and provider.calls == 1
+
+    class Broken:
+        def execute(self, sources, request):
+            raise RuntimeError("private exception")
+
+    with pytest.raises(RuntimeError, match="private exception"):
+        ScopedSearch(tmp_path, provider=Broken()).search_text("x", **LIMITS)
+    registry = ToolRegistry()
+    register_search_tools(registry, allowed_root=tmp_path, provider=Broken())
+    assert dispatch(registry, "search_text", query="x", **LIMITS)["error"]["code"] == "handler_error"
+
+
+def directory_alias(alias, target):
+    """Use a real NTFS junction on Windows without requiring symlink privilege."""
+    if os.name != "nt":
+        alias.symlink_to(target, target_is_directory=True)
+        return
+    import ctypes
+    from ctypes import wintypes
+    import struct
+
+    alias.mkdir()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    ioctl = kernel.DeviceIoControl
+    ioctl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                      wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    ioctl.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = create(str(alias), 0x40000000, 0, None, 3, 0x02200000, None)
+    assert handle != wintypes.HANDLE(-1).value, ctypes.WinError(ctypes.get_last_error())
+    substitute = ("\\??\\" + str(target.resolve())).encode("utf-16-le")
+    display = str(target.resolve()).encode("utf-16-le")
+    paths = substitute + b"\0\0" + display + b"\0\0"
+    body = struct.pack("<HHHH", 0, len(substitute), len(substitute) + 2, len(display)) + paths
+    packet = struct.pack("<IHH", 0xA0000003, len(body), 0) + body
+    returned = wintypes.DWORD()
+    try:
+        assert ioctl(handle, 0x000900A4, packet, len(packet), None, 0, ctypes.byref(returned), None), ctypes.WinError(ctypes.get_last_error())
+    finally:
+        close(handle)
+
+
+def test_links_are_not_followed_inside_or_outside_scope(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "safe.txt").write_bytes(b"hit")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "private.txt").write_bytes(b"outside-canary hit")
+    directory_alias(root / "escape", outside)
+    directory_alias(root / "loop", root)
+    registry = ToolRegistry()
+    register_search_tools(registry, allowed_root=root)
+    result = dispatch(registry, "search_text", query="hit", **LIMITS)
+    assert result["status"] == "unavailable"
+    assert [m["source"]["path"] for m in result["results"]] == ["safe.txt"]
+    assert result["issues"] == [{"path": "escape", "code": "unsafe_path"}, {"path": "loop", "code": "unsafe_path"}]
+    selected = dispatch(registry, "search_text", "selected", query="hit", path="escape", **LIMITS)
+    assert selected["status"] == "unavailable" and selected["results"] == []
+    assert "outside-canary" not in json.dumps([result, selected])
+
+
+def test_hard_links_are_ordinary_files_with_same_identity_and_revision(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"hit")
+    os.link(tmp_path / "a.txt", tmp_path / "b.txt")
+    result = ScopedSearch(tmp_path).search_text("hit", **LIMITS)
+    first, second = [m["source"] for m in result["results"]]
+    assert first["path"] == "a.txt" and second["path"] == "b.txt"
+    assert first["identity"] == second["identity"] and first["revision"] == second["revision"]
+
+
+def test_swapping_open_ancestor_cannot_read_outside_scope(tmp_path, monkeypatch):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    outside.mkdir()
+    (nested / "notes.txt").write_bytes(b"selected hit")
+    (outside / "notes.txt").write_bytes(b"outside-canary hit")
+    real_read = os.read
+    attempted = False
+
+    def swap(fd, size):
+        nonlocal attempted
+        if not attempted:
+            attempted = True
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    nested.rename(root / "former")
+                with pytest.raises(PermissionError):
+                    (nested / "notes.txt").unlink()
+            else:
+                nested.rename(root / "former")
+                directory_alias(nested, outside)
+        return real_read(fd, size)
+
+    monkeypatch.setattr(os, "read", swap)
+    result = ScopedSearch(root).search_text("hit", **LIMITS)
+    assert attempted and result["results"][0]["source"]["revision"] == revision(b"selected hit")
+    assert "outside-canary" not in json.dumps(result)
+
+
+def test_change_between_reads_is_stale_or_denied_by_windows_sharing(tmp_path, monkeypatch):
+    file = tmp_path / "notes.txt"
+    file.write_bytes(b"hit")
+    real_read = os.read
+    attempted = False
+
+    def change(fd, size):
+        nonlocal attempted
+        data = real_read(fd, size)
+        if not attempted:
+            attempted = True
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    file.write_bytes(b"new")
+            else:
+                file.write_bytes(b"new")
+        return data
+
+    monkeypatch.setattr(os, "read", change)
+    result = ScopedSearch(tmp_path).search_text("hit", **LIMITS)
+    assert attempted
+    if os.name == "nt":
+        assert result["status"] == "complete" and len(result["results"]) == 1
+    else:
+        assert result["status"] == "stale" and result["results"] == []
+
+
+def test_root_replacement_and_unavailable_directory_are_explicit(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    search = ScopedSearch(root)
+    root.rename(tmp_path / "former")
+    root.mkdir()
+    (root / "notes.txt").write_bytes(b"hit")
+    result = search.search_text("hit", **LIMITS)
+    assert result["status"] == "stale" and result["results"] == []
+
+    def denied(*args):
+        raise PermissionError("private absolute path")
+
+    fresh = ScopedSearch(root)
+    monkeypatch.setattr(os, "scandir", denied)
+    result = fresh.search_text("hit", **LIMITS)
+    assert result["status"] == "unavailable" and result["results"] == []
+    assert "private" not in json.dumps(result)
+
+
+def test_unavailable_tree_does_not_claim_unseen_pins_are_stale(tmp_path, invoke, monkeypatch):
+    (tmp_path / "notes.txt").write_bytes(b"hit")
+
+    def denied(*args):
+        raise PermissionError("unreadable directory")
+
+    monkeypatch.setattr(os, "scandir", denied)
+    result = invoke(query="hit", expected_revisions={"notes.txt": revision(b"hit")})
+    assert result["status"] == "unavailable"
+    assert result["issues"] == [{"path": "", "code": "source_unavailable"}]
+
+
+def test_directory_and_depth_limits_bound_discovery(tmp_path):
+    (tmp_path / "nested" / "deeper").mkdir(parents=True)
+    (tmp_path / "nested" / "deeper" / "notes.txt").write_bytes(b"hit")
+    result = ScopedSearch(tmp_path, max_depth=1).search_text("hit", **LIMITS)
+    assert result["status"] == "truncated" and result["limits_reached"] == ["max_depth"]
+    for index in range(10):
+        (tmp_path / f"file-{index}").write_bytes(b"hit")
+    result = ScopedSearch(tmp_path, max_entries=3).search_text("hit", **LIMITS)
+    assert result["status"] == "truncated" and result["limits_reached"] == ["max_entries"]
+    assert result["entries_considered"] == 3 and result["results"] == []
+
+
+def test_deep_tree_below_depth_limit_and_early_exit_release_handles(tmp_path):
+    directory = tmp_path
+    for _ in range(32):
+        directory = directory / "d"
+        directory.mkdir()
+    (directory / "notes.txt").write_bytes(b"hit hit")
+    search = ScopedSearch(tmp_path, max_depth=32)
+    result = search.search_text("hit", **{**LIMITS, "max_results": 1})
+    assert result["status"] == "truncated" and result["limits_reached"] == ["max_results"]
+    assert len(result["results"]) == 1
+    # Open Windows handles denying delete would prevent either rename.
+    (directory / "notes.txt").rename(directory / "renamed.txt")
+    directory.rename(directory.with_name("renamed"))
+
+
+def test_injected_provider_capability_enforces_selection_root_and_byte_budget(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"hit")
+    (tmp_path / "excluded.txt").write_bytes(b"private-canary")
+
+    class BoundaryProvider:
+        def execute(self, sources, request):
+            for path in ("../outside.txt", "C:/outside.txt", "a\\..\\outside.txt", "excluded.txt"):
+                with pytest.raises(ValueError):
+                    sources.read(path)
+            candidates = list(sources.paths())
+            assert [candidate["path"] for candidate in candidates] == ["a.txt"]
+            with pytest.raises(ValueError):
+                list(sources.paths())
+            first = sources.read("a.txt")
+            assert first["text"] == "hit"
+            assert sources.read("a.txt") is None
+            return sources.outcome([])
+
+    result = ScopedSearch(tmp_path, provider=BoundaryProvider()).search_text(
+        "hit", **{**LIMITS, "max_bytes": 3}, exclude=["excluded.txt"],
+    )
+    assert result["status"] == "truncated" and result["bytes_read"] == 3
+    assert result["limits_reached"] == ["max_bytes"]
+    assert "private-canary" not in json.dumps(result)
+
+
+def test_byte_budget_counts_real_reads_including_binary_files(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(b"hit")
+    (tmp_path / "b.bin").write_bytes(b"\xff" * 5)
+    (tmp_path / "c.txt").write_bytes(b"hit")
+    real_read = os.read
+    returned = []
+
+    def counted(fd, size):
+        data = real_read(fd, size)
+        returned.append(len(data))
+        return data
+
+    monkeypatch.setattr(os, "read", counted)
+    result = ScopedSearch(tmp_path).search_text("hit", **{**LIMITS, "max_bytes": 8})
+    assert result["status"] == "truncated"
+    assert sum(returned) == result["bytes_read"] == 8
+    assert result["limits_reached"] == ["max_bytes"]
+
+
+def test_documented_example_runs(tmp_path, monkeypatch):
+    guide = Path(__file__).resolve().parents[1] / "docs" / "search-tools.md"
+    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    exec(compile(example, str(guide), "exec"), {})
