@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from copy import deepcopy
+import json
 import math
 import os
 import re
@@ -68,14 +69,16 @@ def _parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     parser.add_argument("prompt", nargs="?", help="one prompt; omit for interactive or piped lines")
-    parser.add_argument("--model", required=True, help="explicit provider model name")
-    parser.add_argument("--base-url", required=True, type=_base_url, help="API base URL (before /responses)")
+    parser.add_argument("--model", help="explicit provider model name (required for chat)")
+    parser.add_argument("--base-url", type=_base_url, help="API base URL (required for chat, before /responses)")
     parser.add_argument("--timeout", type=_timeout, default=60.0, metavar="SECONDS")
     parser.add_argument("--stream", action="store_true",
                         help="opt in to bounded streaming assistant text previews")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
                         help="environment variable containing the credential (default: OPENAI_API_KEY)")
     parser.add_argument("--state", metavar="FILE", help="optional local TurnStore database")
+    parser.add_argument("--state-status", action="store_true",
+                        help="inspect saved recovery IDs and statuses without sending work; requires --state")
     parser.add_argument("--session-id", default="chat", metavar="ID",
                         help="conversation identity (default: chat); reuse with --state to continue")
     return parser
@@ -324,13 +327,47 @@ def _streaming_component():
     return StreamingTurn
 
 
+def _state_status(path: str, session_id: str) -> int:
+    try:
+        _configure_stdio()
+        from plaino.store import TurnStore
+
+        with TurnStore(path, read_only=True) as store:
+            turns = store.recover(session_id)
+        status = {
+            "session_id": session_id,
+            "turns": [{
+                "turn_id": turn["turn_id"], "status": turn["status"],
+                "effects": [{key: effect[key] for key in ("effect_id", "call_id", "status")}
+                            for effect in turn["effects"]],
+            } for turn in turns],
+        }
+        print(json.dumps(status, ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception:
+        print("plaino: could not inspect saved state; check the file, schema and read permissions.",
+              file=sys.stderr)
+        return 1
+
+
 def main(argv=None, *, components=None) -> int:
     """Run the CLI; components optionally supplies explicit atomic test boundaries.
 
     components(state_enabled) returns client, registry, runner and store factories.
     No default runtime component is substituted when a prerequisite is missing.
     """
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.state_status:
+        if not args.state or not args.state.strip() or not args.session_id.strip():
+            print("plaino: --state-status requires --state FILE and a nonblank session ID.", file=sys.stderr)
+            return 2
+        if args.prompt is not None or args.stream:
+            print("plaino: --state-status cannot be combined with a prompt or --stream.", file=sys.stderr)
+            return 2
+        return _state_status(args.state, args.session_id)
+    if args.model is None or args.base_url is None:
+        parser.error("chat requires --model and --base-url")
     if not args.model.strip() or not args.session_id.strip() or not args.api_key_env.strip():
         print("plaino: model, session ID and credential variable name must not be blank.", file=sys.stderr)
         return 2

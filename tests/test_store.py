@@ -294,3 +294,130 @@ def test_invalid_unicode_is_rejected_before_transaction_without_durable_mutation
 
     with TurnStore(path) as reopened:
         assert (reopened.recover(), reopened.events("chat"), reopened.messages("chat")) == before
+
+
+def database_snapshot(path):
+    """Independent SQL oracle including schema, sequences and every stored row."""
+    with sqlite3.connect(path) as connection:
+        schema = connection.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
+        tables = [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
+        )]
+        rows = {table: connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
+                for table in tables}
+        return schema, rows
+
+
+@pytest.fixture
+def recovery_database(tmp_path):
+    directory = tmp_path / "caf\u00e9 # %25 & +"
+    directory.mkdir()
+    # Question marks are valid URI-significant filename characters on POSIX.
+    path = directory / ("turns?#%.sqlite" if os.name != "nt" else "turns#%.sqlite")
+    with TurnStore(path) as store:
+        for session in ("chat", "other"):
+            store.create_session(session)
+            store.append_user_message(session, "private conversation")
+            for state in ("proposed", "unknown", "observed", "published"):
+                turn_id = f"{session}-{state}"
+                store.begin_turn(session, turn_id, {"input": "private request"})
+                if state != "proposed":
+                    store.record_attempt(turn_id, turn_id, tool_call(turn_id))
+                    if state != "unknown":
+                        store.record_observation(turn_id, turn_id, {"output": "private result"})
+                if state == "published":
+                    store.publish_turn(turn_id, {"status": "completed", "text": "private response"})
+    return path
+
+
+def test_read_only_reads_match_recovery_after_reopen_and_remain_detached(recovery_database):
+    path = recovery_database
+    before = database_snapshot(path)
+    with TurnStore(path) as writable:
+        expected = writable.recover()
+        messages = writable.messages("chat")
+        events = writable.events("chat")
+    with TurnStore(path, read_only=True) as reader:
+        assert reader.recover() == expected
+        assert [turn["status"] for turn in reader.recover("chat")] == [
+            "proposed", "needs_reconciliation", "proposed", "published",
+        ]
+        assert reader.messages("chat") == messages
+        assert reader.events("chat") == events
+        assert reader.recover("missing") == []
+        assert reader.messages("missing") == reader.events("missing") == []
+        detached = reader.recover()
+        detached[0]["request"].clear()
+        assert reader.recover() == expected
+        # Verify native SQLite protection too, independently of the API guard.
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader._connection.execute("INSERT INTO sessions VALUES ('forbidden')")
+    assert database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("method, arguments", [
+    ("create_session", ("new-session",)),
+    ("append_user_message", ("chat", "must not be written")),
+    ("begin_turn", ("chat", "new-turn", {"input": "must not be written"})),
+    ("record_attempt", ("chat-proposed", "new-effect", tool_call("new-call"))),
+    ("record_observation", ("chat-unknown", "chat-unknown", {"result": "must not be written"})),
+    ("publish_turn", ("chat-observed", {"status": "completed"})),
+])
+def test_read_only_rejects_every_mutation_before_transaction(recovery_database, method, arguments):
+    path = recovery_database
+    before = database_snapshot(path)
+    with TurnStore(path, read_only=True) as reader:
+        statements = []
+        reader._connection.set_trace_callback(statements.append)
+        with pytest.raises(PermissionError, match="TurnStore is read-only"):
+            getattr(reader, method)(*arguments)
+        assert not statements
+        assert not reader._connection.in_transaction
+    assert database_snapshot(path) == before
+    with TurnStore(path, read_only=True) as reopened:
+        assert reopened.recover("chat")[1]["status"] == "needs_reconciliation"
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
+def test_read_only_option_accepts_only_bool_without_creating_file(tmp_path, value):
+    path = tmp_path / "absent.sqlite"
+    with pytest.raises(TypeError, match="read_only must be a bool"):
+        TurnStore(path, read_only=value)
+    assert not path.exists()
+
+
+def test_read_only_missing_file_and_directory_do_not_create_state(tmp_path):
+    path = tmp_path / "absent #%.sqlite"
+    before = list(tmp_path.iterdir())
+    for invalid in (path, tmp_path, tmp_path / "absent-parent" / "absent.sqlite"):
+        with pytest.raises(sqlite3.OperationalError):
+            TurnStore(invalid, read_only=True)
+    assert list(tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("kind", ["empty", "unrelated", "missing-column", "wrong-type", "view", "not-sqlite"])
+def test_read_only_incompatible_schema_is_rejected_without_changes(tmp_path, kind):
+    path = tmp_path / "incompatible.sqlite"
+    if kind == "not-sqlite":
+        path.write_bytes(b"fake-private-invalid-database")
+    elif kind in ("empty", "unrelated"):
+        with sqlite3.connect(path) as connection:
+            if kind == "unrelated":
+                connection.execute("CREATE TABLE private_data (payload TEXT)")
+                connection.execute("INSERT INTO private_data VALUES ('fake-private-text')")
+    else:
+        with TurnStore(path):
+            pass
+        with sqlite3.connect(path) as connection:
+            if kind == "missing-column":
+                connection.execute("ALTER TABLE effects DROP COLUMN result_json")
+            elif kind == "wrong-type":
+                connection.execute("DROP TABLE messages")
+                connection.execute("CREATE TABLE messages (message_id INTEGER, session_id TEXT, role TEXT, content BLOB)")
+            else:
+                connection.execute("DROP TABLE sessions")
+                connection.execute("CREATE VIEW sessions AS SELECT 'chat' AS session_id")
+    before = path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError):
+        TurnStore(path, read_only=True)
+    assert path.read_bytes() == before

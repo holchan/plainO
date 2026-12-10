@@ -104,19 +104,65 @@ work or offer automatic recovery. After an interrupted or failed saved turn,
 inspect the store's recovery records before deliberately sending further work;
 an interruption does not prove the provider stopped.
 
+## Inspect saved recovery state
+
+After an interrupted or failed saved chat, inspect the selected session:
+
+```console
+python -m plaino.cli --state-status --state chat.sqlite3 --session-id notes
+```
+
+This mode requires an existing compatible state file. It opens SQLite in
+read-only mode, calls `TurnStore.recover`, and prints one JSON object. It needs
+no model, base URL, credential or stdin input and does not load the model runtime.
+A positional prompt or `--stream` is rejected with exit code 2. The default
+session is `chat`; a session with no saved turns returns an empty `turns` list
+without creating a session.
+
+To try interruption and inspection entirely offline, run these commands once in
+a directory without `interrupted.sqlite3`. The first command records an attempt
+and deliberately exits with code 23, simulating a crash before an observation.
+It does not execute a tool or send a provider request.
+
+```console
+python -c "import os; from plaino.store import TurnStore; s = TurnStore('interrupted.sqlite3'); s.create_session('chat'); s.begin_turn('chat', 'turn-1', {'input': 'Example'}); s.record_attempt('turn-1', 'effect-1', {'call_id': 'call-1', 'name': 'example', 'arguments': {}}); os._exit(23)"
+python -m plaino.cli --state-status --state interrupted.sqlite3
+```
+
+Expected inspection output (exit code 0):
+
+```json
+{"session_id": "chat", "turns": [{"turn_id": "turn-1", "status": "needs_reconciliation", "effects": [{"effect_id": "effect-1", "call_id": "call-1", "status": "unknown"}]}]}
+```
+
+Turns and effects retain recovery order. Only session/turn/effect/call IDs and
+statuses are included. Requests, responses, conversation text, tool names,
+arguments, results and telemetry are omitted. An observed but unpublished turn
+still has status `proposed`; an unobserved attempt makes its turn
+`needs_reconciliation`. Successful inspection exits 0 even when reconciliation
+is needed. Missing files, directories, incompatible schemas and read failures
+exit 1 with a stable diagnostic that excludes saved payloads and file paths.
+
+The next step is caller-owned reconciliation: use these local locators to
+inspect the original evidence and independently check the external operation's
+actual outcome before deciding on further action. IDs are neither permission
+to execute nor proof of provider completion. Inspection changes no saved state
+and does not dispatch, settle, resume or retry work. See [store recovery](store.md).
+
 ## Options and output
 
 | Option | Meaning |
 | --- | --- |
-| `--model NAME` | Required explicit provider model. No fallback model. |
-| `--base-url URL` | Required HTTP(S) API prefix. Credentials, query strings and fragments in URLs are rejected. |
+| `--model NAME` | Required for chat: explicit provider model. No fallback model. |
+| `--base-url URL` | Required for chat: HTTP(S) API prefix. Credentials, query strings and fragments in URLs are rejected. |
 | `--timeout SECONDS` | Positive finite transport timeout; default `60`. Passed to `ResponsesClient`, not a whole-session deadline. |
 | `--stream` | Opt in to bounded assistant text previews; default is non-streaming. |
 | `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
 | `--state FILE` | Optional local `TurnStore` file. |
+| `--state-status` | Inspect recovery metadata only; requires an existing `--state FILE`. |
 | `--session-id ID` | Conversation identity; default `chat`. |
 
-Stdout contains completed assistant text, with a final newline for each turn.
+Chat stdout contains completed assistant text, with a final newline for each turn.
 Assistant refusal text is displayed too. Intermediate responses and tool
 proposals are not replies. Diagnostics and terminal input prompts (`You> `)
 go to stderr. Piped input has no prompts. By default this command uses atomic
@@ -128,7 +174,7 @@ Applications needing tools should explicitly register handlers and use
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | All submitted prompts completed; a validated incomplete stream stopped chat; or EOF without input. |
+| `0` | Successful state inspection (including empty or ambiguous recovery); all submitted prompts completed; a validated incomplete stream stopped chat; or EOF without input. |
 | `1` | Input/output, component, state or turn failure. Interactive processing stops. |
 | `2` | Invalid command arguments or missing/invalid credential configuration. |
 | `130` | Interrupted by Ctrl-C. Remote completion can remain unknown. |

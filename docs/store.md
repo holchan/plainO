@@ -36,4 +36,38 @@ All object keys must be strings, including objects nested inside arrays or tool 
 
 Each mutating method uses a short `BEGIN IMMEDIATE` SQLite transaction with foreign keys and a busy timeout. A failed insert or constraint rolls back its complete event batch. SQLite provides writer serialization across connections; external I/O must remain between committed store calls. This implementation does not claim remote idempotency, distributed locking, or exactly-once external effects.
 
-The store creates its schema with `CREATE TABLE IF NOT EXISTS`; it has no migration support for an incompatible existing schema. Use a new database or migrate deliberately if the schema is changed in a future version.
+The default writable store creates its schema with `CREATE TABLE IF NOT EXISTS`; it has no migration support for an incompatible existing schema. Use a new database or migrate deliberately if the schema is changed in a future version.
+
+## Read-only inspection
+
+`TurnStore(path, read_only=True)` opens only the explicitly selected existing
+SQLite file using a `mode=ro` URI. Paths are escaped for Unicode and literal URI
+characters on Windows and POSIX. `read_only` accepts only `bool`, defaults to
+`False`, and is a keyword option. No schema creation or migration runs in
+read-only mode: opening validates the required tables, column types and rowid
+access used by the store. Missing files, directories, non-SQLite files and
+incompatible schemas raise SQLite errors without creating a fallback database.
+
+```python
+from plaino.store import TurnStore
+
+with TurnStore("interrupted.sqlite3", read_only=True) as store:
+    turns = store.recover("chat")
+```
+
+Read-only stores support `messages`, `events` and `recover` with their normal
+detached return values and ordering. These APIs include original payloads; use
+the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
+identity/status projection. Every mutation (`create_session`,
+`append_user_message`, `begin_turn`, `record_attempt`, `record_observation`,
+`publish_turn`) rejects with `PermissionError` before starting a write
+transaction when given valid inputs. SQLite also enforces read-only access at
+the connection boundary. Invalid inputs can fail validation first.
+
+Inspection does not create a session, publish an outcome or retry an attempt.
+An observed effect remains `observed` even when its turn is still `proposed`;
+only a published response makes a turn `published`. The caller owns
+reconciliation using the original evidence and independent external outcome
+checks. Recovery IDs are local locators, not grants or provider completion
+claims. The CLI guide includes an executable offline interruption-to-inspection
+example with no external dispatch.
