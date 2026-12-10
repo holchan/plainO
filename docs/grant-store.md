@@ -181,14 +181,29 @@ legitimate consumption, expiry or revocation does not invalidate a saved receipt
 or make it fresh authority. Stale-revision and permission denials still precede
 duplicate-receipt lookup, so those denials do not return invalid receipt evidence.
 
+For both current grant rows (including revoked grants) and historical receipt
+snapshots, a retained one-use consumption must satisfy
+`granted_at <= consumed_at < expires_at` in that snapshot's original validity
+interval: the start is inclusive and expiry is exclusive. Consumption exactly at
+expiry or later raises the same fixed consistency error without changing storage.
+This checks the exact decoded JSON numbers, without sampling a wall clock or
+comparing historical evidence with current authority. Unconsumed expired grants
+and originally valid receipts remain readable after expiry or later revocation.
+
 The existing `claimed_at REAL` column stores binary64 timestamps. JSON snapshots
 retain the original integer or float values, and the immediate claim result keeps
 the caller's timestamp. Readback compares one-use consumption with `claimed_at`
-using that existing REAL representation, without rounding to a new precision.
+using `float(consumed_at) == claimed_at` solely for receipt metadata consistency,
+without rounding to a new precision. The original consumption interval is judged
+from exact JSON values, independently of REAL rounding.
 For example, an admitted integer timestamp `9007199254740993` remains exact in
 the JSON snapshot but reads back as `9007199254740992.0` in `claimed_at`. Exactly
 representable fractional timestamps such as `110.125` remain exact. This is the
 existing storage representation, not row repair or coercion of malformed metadata.
+An admission at integer `9007199254740995` with expiry `9007199254740996` also
+remains valid: its REAL `claimed_at` rounds to `9007199254740996.0`, while its exact
+JSON consumption is below expiry. These checks do not transfer authentication or
+effect reconciliation from the caller to the store.
 
 These structural checks do not authenticate the source user event or detect
 coordinated valid rewriting of indexed fields and payloads. Matching admissible
@@ -234,6 +249,13 @@ verify unchanged rows after rejection, check complete formatted exception chains
 and captured output for private fixture markers, and retain usable unrelated
 authority. Fractional and large integer lifecycles verify the REAL timestamp
 representation through later claims, expiry, revocation and reopen.
+Consumption-window fixtures alter only current JSON consumption or insert
+otherwise consistent historical receipts at and after original expiry. They
+verify rejection through current read/claim/revoke and receipt/duplicate paths,
+unchanged raw rows and schema through reopen, private diagnostics, denial ordering
+and deliberate valid admission. Valid lifecycles include the inclusive start,
+the immediately preceding float below expiry, and positive/negative integer
+consumptions whose REAL receipt timestamps round to expiry.
 Indexed-identity fixtures alter only conversation/event columns using bound raw
 bytes cast to TEXT, with otherwise valid payloads and existing public histories.
 Receipt fixtures prepare a distinct malformed parent identity before inserting
