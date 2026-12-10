@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -44,9 +45,10 @@ def _json_object(name: str, value: Any) -> tuple[str, dict[str, Any]]:
 class TurnStore:
     """Persist sessions, proposed turns, effect attempts, and published results.
 
-    Each method is one short SQLite transaction. Callers perform model and tool
-    I/O between methods. An attempt without an observation remains ambiguous and
-    is reported by :meth:`recover`; this class never retries an external effect.
+    Mutations use short SQLite transactions; recovery reads one snapshot.
+    Callers perform model and tool I/O between methods. An attempt without an
+    observation remains ambiguous and is reported by :meth:`recover`; this class
+    never retries an external effect.
     """
 
     def __init__(self, path: str | Path, *, read_only: bool = False):
@@ -304,6 +306,7 @@ class TurnStore:
         return {"turn_id": turn_id, "status": "published", "response": response_value}
 
     def recover(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        """Project turns and effects from one snapshot without replaying effects."""
         if session_id is not None:
             session_id = _identifier("session_id", session_id)
         clauses = []
@@ -312,34 +315,47 @@ class TurnStore:
             clauses.append("t.session_id = ?")
             parameters.append(session_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        turns = self._connection.execute(
-            "SELECT t.turn_id, t.session_id, t.request_json, t.response_json FROM turns t" + where + " ORDER BY t.rowid",
-            parameters,
-        )
-        recovered = []
-        for turn in turns:
-            effects = self._connection.execute(
-                "SELECT effect_id, call_id, tool_call_json, result_json FROM effects WHERE turn_id = ? ORDER BY rowid",
-                (turn["turn_id"],),
-            )
-            effect_values = []
-            for effect in effects:
-                effect_values.append({
-                    "effect_id": effect["effect_id"], "call_id": effect["call_id"],
-                    "status": "observed" if effect["result_json"] is not None else "unknown",
-                    "tool_call": json.loads(effect["tool_call_json"]),
-                    "result": json.loads(effect["result_json"]) if effect["result_json"] is not None else None,
-                })
-            status = "published" if turn["response_json"] is not None else "proposed"
-            if any(effect["status"] == "unknown" for effect in effect_values):
-                status = "needs_reconciliation"
-            recovered.append({
-                "turn_id": turn["turn_id"], "session_id": turn["session_id"], "status": status,
-                "request": json.loads(turn["request_json"]),
-                "response": json.loads(turn["response_json"]) if turn["response_json"] is not None else None,
-                "effects": effect_values,
-            })
-        return recovered
+        # A savepoint keeps even the final turn's effects on the turn query's
+        # snapshot. Inspection does not issue BEGIN or reserve the writer;
+        # admission may inspect recovery before validating a new request.
+        owns_snapshot = not self._connection.in_transaction
+        if owns_snapshot:
+            self._connection.execute("SAVEPOINT plaino_recovery")
+        try:
+            with closing(self._connection.cursor()) as turns, closing(self._connection.cursor()) as effects:
+                turns.execute(
+                    "SELECT t.turn_id, t.session_id, t.request_json, t.response_json FROM turns t"
+                    + where + " ORDER BY t.rowid", parameters,
+                )
+                recovered = []
+                for turn in turns:
+                    effects.execute(
+                        "SELECT effect_id, call_id, tool_call_json, result_json FROM effects "
+                        "WHERE turn_id = ? ORDER BY rowid", (turn["turn_id"],),
+                    )
+                    effect_values = []
+                    for effect in effects:
+                        effect_values.append({
+                            "effect_id": effect["effect_id"], "call_id": effect["call_id"],
+                            "status": "observed" if effect["result_json"] is not None else "unknown",
+                            "tool_call": json.loads(effect["tool_call_json"]),
+                            "result": json.loads(effect["result_json"]) if effect["result_json"] is not None else None,
+                        })
+                    status = "published" if turn["response_json"] is not None else "proposed"
+                    if any(effect["status"] == "unknown" for effect in effect_values):
+                        status = "needs_reconciliation"
+                    recovered.append({
+                        "turn_id": turn["turn_id"], "session_id": turn["session_id"], "status": status,
+                        "request": json.loads(turn["request_json"]),
+                        "response": json.loads(turn["response_json"]) if turn["response_json"] is not None else None,
+                        "effects": effect_values,
+                    })
+                return recovered
+        finally:
+            # Nothing was written, so releasing also handles query/JSON errors.
+            # A caller's transaction and its snapshot belong to that caller.
+            if owns_snapshot:
+                self._connection.execute("RELEASE SAVEPOINT plaino_recovery")
 
     def close(self) -> None:
         self._connection.close()

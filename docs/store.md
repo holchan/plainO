@@ -34,6 +34,25 @@ All object keys must be strings, including objects nested inside arrays or tool 
 
 `recover(session_id=None)` returns every proposed turn with its request, effects and response. An unobserved attempt has status `unknown`, and its turn has status `needs_reconciliation`. This is the ambiguous window after a process can have crossed an external boundary but lost its acknowledgement. Recovery does not replay it, infer success, or permit publication until a caller reconciles the effect and records an observation. A turn with no effects remains `proposed` and can be published once its response is ready.
 
+Each `recover` call reads its selected turns and all their effects from one
+SQLite snapshot, including when no session filter is supplied. Requests,
+responses, observations and derived statuses therefore describe the same
+snapshot even if another connection publishes or inserts records during the
+read. Results retain turn/effect insertion order and contain detached values.
+This applies to both writable and read-only stores.
+
+When the connection has no active transaction, recovery opens a savepoint for
+its read snapshot. The first query establishes that snapshot; recovery closes
+its cursors and releases the savepoint before returning or propagating a query
+or decoding failure. This inspection does not issue `BEGIN`, reserve the writer
+or change journal mode, including when called during request admission.
+If the caller already owns a transaction, recovery uses that transaction's
+snapshot (including its local changes) and leaves its lifetime to the caller,
+without committing, rolling back or releasing a caller savepoint. Separate
+public read calls (`recover`, `messages`, `events`) do not share a snapshot unless
+the caller supplies a surrounding transaction; a later call normally sees newly
+committed records.
+
 Each mutating method uses a short `BEGIN IMMEDIATE` SQLite transaction with foreign keys and a busy timeout. A failed insert or constraint rolls back its complete event batch. SQLite provides writer serialization across connections; external I/O must remain between committed store calls. This implementation does not claim remote idempotency, distributed locking, or exactly-once external effects.
 
 The default writable store creates its schema with `CREATE TABLE IF NOT EXISTS`; it has no migration support for an incompatible existing schema. Use a new database or migrate deliberately if the schema is changed in a future version.
