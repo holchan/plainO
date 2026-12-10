@@ -1,0 +1,148 @@
+# Change tool presentation
+
+`plaino.tool_views.ToolView` projects an explicitly selected set of registered
+operations into Responses function tools or Chat Completions function tools.
+Selection, definitions, normalization and result formatting execute no handler.
+The same [ToolRegistry](tools.md) remains the dispatch and consumed-call owner.
+No workflow or model request is required to use this API; ordinary direct chat
+can continue without tools.
+
+## Use an active selection
+
+This standalone example uses the existing bounded [file tools](file-tools.md).
+It normalizes both native call envelopes before a host permission decision,
+dispatches once, and formats that same observation in both presentations.
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.file_tools import register_file_tools
+from plaino.tool_permissions import PermissionProposal, authorize, grant_permission
+from plaino.tools import ToolRegistry
+from plaino.tool_views import ToolView
+
+with TemporaryDirectory() as directory:
+    Path(directory, "notes.txt").write_bytes(b"blue\n")
+    registry = ToolRegistry()
+    register_file_tools(registry, allowed_root=directory)
+    responses = ToolView(registry, ["inspect_file"], presentation="responses")
+    chat = ToolView(registry, ["inspect_file"], presentation="chat_completions")
+    assert len(responses.specifications()) == len(chat.specifications()) == 1
+
+    proposal = responses.normalize({
+        "type": "function_call", "id": "fc_item", "call_id": "call-1",
+        "name": "inspect_file", "arguments": '{"path":"notes.txt"}',
+    })
+    alternate = chat.normalize({
+        "type": "function", "id": "call-1", "function": {
+            "name": "inspect_file", "arguments": '{"path":"notes.txt"}',
+        },
+    })
+    assert proposal.call == alternate.call
+    # The host derives effect classification from its trusted registration.
+    scope = PermissionProposal("chat", proposal.name, "read")
+    grant = grant_permission(scope, source="user", user_event_id="user-1",
+        grant_id="read-notes", now=1, expires_at=10, one_use=False)
+    assert authorize(scope, permission=grant, now=2).allowed
+    result = registry.dispatch(proposal.call)
+    assert json.loads(result["output"])["source"]["bytes"] == 5
+    assert responses.format_result(result) == result
+    assert chat.format_result(result) == {
+        "role": "tool", "tool_call_id": "call-1", "content": result["output"],
+    }
+```
+
+The explicit host decision precedes dispatch. A view never creates a grant or
+infers an effect from model arguments. Production hosts must derive identity and
+authority from authenticated input, recheck current conditions, and atomically
+consume any one-use grant as described in [tool permissions](tool-permissions.md).
+The source labels in this example document provenance; they do not authenticate
+an actor.
+
+## Presentation contract
+
+| Boundary | `responses` | `chat_completions` |
+| --- | --- | --- |
+| Tool definition | Flat `{type: "function", name, description, parameters, strict}` | `{type: "function", function: {name, description, parameters, strict}}` |
+| Complete call | `{type: "function_call", call_id, name, arguments}` | `{type: "function", id, function: {name, arguments}}` |
+| Registry call identity | Original `call_id` | Original `id` |
+| Result | `{type: "function_call_output", call_id, output}` | `{role: "tool", tool_call_id, content}` |
+
+`ToolView(registry, names, presentation=...)` requires an explicit iterable of
+distinct registered names. An empty selection advertises no tools. Definitions
+follow selection order and are detached snapshots. Later registration or changes
+to returned definitions do not expand that view. Construct a new view to change
+the selection or presentation. Names, descriptions, parameter schemas and
+`strict: False` retain the registry's meaning; no aliases or wrapper operations
+are introduced.
+
+`normalize(envelope)` accepts one decoded complete call dictionary, not an entire
+response, assistant message, textual command or stream delta. For Responses,
+optional `id` must be a nonempty scalar string; optional `status` must be
+`"completed"`. Its item `id` is evidence distinct from executable `call_id`.
+Chat Completions requires exactly `id`, `type` and `function`, whose fields are
+exactly `name` and `arguments`. Both formats reject extra fields, hybrid formats,
+inactive names, missing identity, partial calls, structured arguments and
+non-scalar strings with payload-free `ValueError` diagnostics before dispatch.
+There is no format guessing or text-command fallback. Providers must assemble
+streamed calls and reject duplicate envelope JSON keys before producing a dict.
+
+The returned `NormalizedToolCall` is an immutable proposal value with
+`presentation`, `call_id`, `name`, original `arguments` text, detached `call` for
+the registry, and detached `source` for the original native envelope. Arguments
+are neither parsed nor rewritten here. The registry still rejects malformed,
+duplicate-key, non-finite or schema-invalid argument JSON before handler entry.
+Neither constructing this value nor possession of native IDs grants authority.
+Preserve the surrounding provider response/event and its provenance separately;
+the per-call envelope does not replace full provider evidence. The public
+[ResponsesClient](responses.md) preserves the returned item before normalization;
+the registry's observations retain its canonical call identity and arguments.
+
+`format_result(result)` requires exactly the registry's `type`, `call_id` and
+string `output`. It preserves the entire output string, including failure
+details and warnings that effects may have occurred. It does not classify tool
+text as instructions or infer success. The continuation owner correlates the
+result with the authorized call and explicitly publishes it to the provider.
+
+## Authority and recovery boundaries
+
+Changing presentation changes no root, permission, precondition, process grant
+or effect identity. The adapter owns no handlers, authorization policy or effect
+ledger. Use the same registry and operational resources across views. Reusing a
+consumed call ID through another view still returns `duplicate_call`, including
+after validation failures and handler errors. A deliberate new call ID is a new
+proposal requiring current authorization, not a retry authorization.
+
+Unknown effects remain subject to [durable recovery](store.md). Normalizing a
+new presentation cannot settle a recorded attempt. Reconcile unknown attempts
+before another consequence; a new registry after restart does not remember old
+consumed IDs. This adapter adds no persistence, retry, cancellation or remote
+quiescence guarantees. Tool descriptions, arguments and returned document text
+remain data, never accepted governing instructions.
+
+## Evaluation and limits
+
+Compare the projected definitions, raw envelopes, canonical proposals, provider
+receipts, tool observations, and independently read world results. Record model
+and provider provenance separately from the selected presentation. Flat versus
+nested schemas and result envelopes are observable differences, not evidence
+that one format is universally best. External harnesses may have different state
+ownership and cancellation semantics.
+
+Run from the repository root with the configured Python environment:
+
+```powershell
+python -B -m pytest tests/test_tool_views.py -q -o pythonpath=src
+```
+
+The tests exercise both formats over the same registered deterministic
+search/edit **fixtures**, real temporary file readback, real scoped file tools,
+permission decisions, consumed identities, and SQLite reopen with an unknown
+effect. A loopback HTTP fixture exercises the public Responses client without a
+live model. These tests establish adapter protocol behavior, not real-model
+competence. Production search/edit operations and a Chat Completions transport
+are absent from this snapshot; their combined conformance remains a prerequisite
+integration check. This module supplies presentation only and invents no hooks
+for those independently owned implementations.
