@@ -148,7 +148,17 @@ unchanged.
 
 Within each existing read or write transaction, grant readback checks that decoded
 `grant_id`, `proposal.conversation_id` and `user_event_id` exactly match the indexed
-row fields. A revocation timestamp must be present if and only if
+row fields. Before interpreting or comparing those indexed identities, the query
+requires SQLite TEXT storage and fetches its bytes without implicit Python text
+decoding. The store then admits only strict UTF-8, nonblank Unicode scalar
+strings inside its fixed-error boundary. Receipt-row `grant_id` uses the same
+admission boundary. BLOBs, invalid bytes, encoded surrogates, incomplete multibyte
+sequences and blank identities raise the fixed `ValueError` with no displayed
+payload-bearing exception context. Identities are never replaced, normalized,
+coerced or repaired; combining sequences and literal backslash-u text retain their
+exact identity. Malformed stored values are consistency failures; SQLite schema,
+locking, I/O and transaction failures retain their existing exception boundaries.
+A revocation timestamp must be present if and only if
 `revocation_user_event_id` is present. Stored grant revisions must be integers at
 least 1, and a present revocation event must be a nonblank Unicode scalar string.
 Revocation event TEXT is decoded as UTF-8 inside the fixed-error boundary; BLOB
@@ -181,7 +191,9 @@ representable fractional timestamps such as `110.125` remain exact. This is the
 existing storage representation, not row repair or coercion of malformed metadata.
 
 These structural checks do not authenticate the source user event or detect
-coordinated rewriting of indexed fields and payloads. Database administrators can
+coordinated valid rewriting of indexed fields and payloads. Matching admissible
+identities remain structurally consistent, even when externally rewritten; this
+validation does not establish their provenance. Database administrators can
 still alter the file/schema; this is not a tamper-proof security boundary. Protect
 the file and its backups as authority. Restoring an old backup or replacing the
 database can restore old authority; this module cannot detect database rollback
@@ -222,5 +234,15 @@ verify unchanged rows after rejection, check complete formatted exception chains
 and captured output for private fixture markers, and retain usable unrelated
 authority. Fractional and large integer lifecycles verify the REAL timestamp
 representation through later claims, expiry, revocation and reopen.
+Indexed-identity fixtures alter only conversation/event columns using bound raw
+bytes cast to TEXT, with otherwise valid payloads and existing public histories.
+Receipt fixtures prepare a distinct malformed parent identity before inserting
+its referencing receipt, with foreign keys enabled and immutability triggers
+intact. They check `foreign_key_check`, raw grant/receipt/schema snapshots, full
+formatted diagnostics and captured output/logs, denial ordering and unrelated
+authority. Valid one-use and reusable histories retain supplementary characters,
+combining sequences and literal backslash-u identities through expiry, revocation
+and reopen. Real exclusive locks and missing-column failures verify that SQLite
+errors remain visible rather than becoming consistency failures.
 These tests do not establish live tool/provider behavior or a combined TurnStore
 integration.
