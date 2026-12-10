@@ -29,18 +29,32 @@ class ToolObservations:
         return _snapshot(self._events)
 
 
+def _scalar_string(value: str) -> None:
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        raise ValueError("strings must contain only Unicode scalar values") from None
+
+
+def _identifier(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string") from None
+    _scalar_string(value)
+
+
 def _snapshot(value: Any) -> Any:
     """Validate JSON without coercing caller-owned objects, then detach it."""
     def validate(item):
         if type(item) is dict:
             if any(type(key) is not str for key in item):
                 raise ValueError("JSON object keys must be strings")
-            for child in item.values():
+            for key, child in item.items():
+                _scalar_string(key)
                 validate(child)
         elif type(item) is list:
             for child in item:
                 validate(child)
-        elif type(item) not in (str, int, float, bool, type(None)):
+        elif type(item) is str:
+            _scalar_string(item)
+        elif type(item) not in (int, float, bool, type(None)):
             raise ValueError("unsupported JSON value")
 
     validate(value)
@@ -92,6 +106,8 @@ class MemoryTurnStore:
                              "type": kind, "data": data})
 
     def begin_turn(self, session_id, turn_id, request):
+        _identifier("session_id", session_id)
+        _identifier("turn_id", turn_id)
         request = _snapshot(request)
         with self._lock:
             if turn_id in self._turns:
@@ -100,6 +116,8 @@ class MemoryTurnStore:
             self._event(turn_id, "proposal", request)
 
     def record_attempt(self, turn_id, effect_id, tool_call):
+        _identifier("turn_id", turn_id)
+        _identifier("effect_id", effect_id)
         call = _snapshot(tool_call)
         if any(not isinstance(call.get(key), str) or not call[key].strip()
                for key in ("call_id", "name")) or not isinstance(call.get("arguments"), (str, dict)):
@@ -114,6 +132,8 @@ class MemoryTurnStore:
             self._event(turn_id, "attempt", call, effect_id)
 
     def record_observation(self, turn_id, effect_id, result):
+        _identifier("turn_id", turn_id)
+        _identifier("effect_id", effect_id)
         result = _snapshot(result)
         with self._lock:
             effect = self._effects[effect_id]
@@ -123,6 +143,7 @@ class MemoryTurnStore:
             self._event(turn_id, "observation", result, effect_id)
 
     def publish_turn(self, turn_id, response):
+        _identifier("turn_id", turn_id)
         response = _snapshot(response)
         content = json.dumps(response, separators=(",", ":"), ensure_ascii=True)
         with self._lock:
@@ -264,6 +285,8 @@ class TurnRunner:
             raise TypeError("user_input must be a string")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a nonempty string")
+        for text in (session_id, model, user_input):
+            _scalar_string(text)
         if type(max_tool_rounds) is not int or max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must be a nonnegative integer")
 

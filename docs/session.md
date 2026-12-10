@@ -35,6 +35,24 @@ messages. The runner reads prior messages from the supplied store, strips local
 message IDs, and adds the submitted user text. A continuation uses the returned
 `previous_response_id` and correlated tool outputs. There are no implicit retries.
 
+`run` validates `session_id`, `model` and `user_input` as Unicode scalar text
+before calling an injected store, obtaining tool specifications or invoking the
+client. Empty user text is valid. Session snapshots recursively reject every
+surrogate code point, including dictionary keys and unknown extension fields,
+before JSON detachment or retention. Adjacent Python high/low surrogate code
+units are rejected rather than combined into a supplementary character. Tool
+definitions and the assembled request must pass this boundary before a proposal
+is recorded. Rejection preserves caller-owned dictionaries and containers.
+
+Snapshots still require strict JSON types, string keys and finite numbers.
+They do not normalize, drop or repair evidence. Supplementary characters,
+combining sequences, empty payload strings and literal backslash-u text keep
+their exact spelling; retained offsets are unchanged. Admitted snapshots can be
+encoded with `ensure_ascii=False`, `allow_nan=False` and strict UTF-8. Invalid
+Unicode raises a fixed, payload-free `ValueError` without a displayed underlying
+exception chain; failures inside a running turn retain the usual `TurnError`
+wrapper with that safe cause.
+
 `tools` implements `specifications() -> list[dict]` and `dispatch(call) -> dict`,
 matching `plaino.tools.ToolRegistry`. Its definitions are captured for the turn
 and supplied in every model request. Only explicit `function_call` output items
@@ -141,6 +159,18 @@ The attempt envelope is evidence; it is never passed to the tool registry.
 Tool attempts contain the original function-call envelope and their observations
 contain the registry's returned output. Each boundary receives a detached finite
 JSON snapshot. A failed observation write stops further work.
+
+If an injected client returns unusable Unicode (even in an unknown field or key),
+the entire response is rejected before it becomes an observation. No tool in
+that response is dispatched, even if a valid call precedes the invalid field;
+no continuation or publication follows. The admitted model attempt remains
+unknown, and a later run stays fenced for caller-owned reconciliation. Earlier
+admitted response rounds and observed effects remain retained. The rejected
+response is absent from `TurnResult.responses` and `pending_observation`; it
+cannot be represented faithfully as a session snapshot. The caller must inspect
+actual consequences and supply valid reconciliation evidence through the store,
+as before. These semantics apply to the default memory store and to composition
+with the SQLite store, including after reopen.
 
 If the registry reports `phase="failed", handler_started=true` (including
 `handler_error` and `invalid_result`), the turn stops with
@@ -287,6 +317,12 @@ reconciliation. The runner has no resume/replay operation.
 envelope and separates proposal, attempt, observation and publication, but keeps
 everything in process memory. It does not claim crash durability or implement
 remote reconciliation. Use the SQLite store for retained recovery evidence.
+Its public mutations validate session, turn and effect identity text before
+mutation. `begin_turn`, `record_attempt`, `record_observation`, `publish_turn`
+and the caller-owned `ToolObservations` bridge also admit all nested snapshot
+values and keys before retention. Rejection consumes no turn/effect/call identity,
+marks no effect observed and appends no observer event; a later valid operation
+can use the intended identities.
 Serialize runs for a session in the caller; this runner does not claim a session
 lease or concurrent conversation ordering.
 
@@ -299,10 +335,11 @@ timeouts and handler deadlines belong to those boundaries.
 
 This API uses `create`, not `stream`: telemetry is retained for the direct turn,
 without live deltas or stream aggregation. Tests simulate a provider and do not
-claim live-provider conformance. Run from the repository root with `PYTHONPATH=src`:
+claim live-provider conformance. Run the session and compatibility suites from
+the repository root:
 
 ```powershell
-python -m pytest tests/test_session.py -q
+python -m pytest tests/test_session.py tests/test_cli.py tests/test_streaming_store.py -q -o pythonpath=src
 ```
 
 The suite uses the real tool registry and explicit malformed/custom boundary controls.
