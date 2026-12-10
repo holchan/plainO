@@ -9,6 +9,8 @@ import sys
 import threading
 import traceback
 from copy import deepcopy
+from contextlib import contextmanager
+from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,6 +18,59 @@ import pytest
 
 from plaino.session import MemoryTurnStore, ToolObservations, TurnError, TurnRunner
 from plaino.tools import ToolRegistry
+
+
+class InstructionRule(StrEnum):
+    EMPTY = ""
+    CURRENT = " \tUse e\u0301 and \U0001f680.\x00\nLiteral \\ud800\r "
+    INVALID = "private-pair-\ud83d\ude80"
+
+
+class InstructionText(str):
+    def __str__(self):
+        return "Display label, not instruction contents"
+
+    def __iter__(self):
+        return iter(())
+
+
+@contextmanager
+def direct_provider(*replies):
+    """Capture real POSTs; None drops the acknowledgement after receipt."""
+    requests, errors = [], []
+    remaining = iter(replies)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            try:
+                reply = next(remaining)
+                if reply is None:
+                    self.close_connection = True
+                    return
+                body = json.dumps(reply).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except BaseException as error:
+                errors.append(error)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert not errors, errors
 
 
 class Client:
@@ -117,6 +172,211 @@ def test_direct_chat_is_one_payload_request_and_preserves_original_response():
     assert publication["responses"] == [raw]
     assert publication["telemetry"]["total_latency_seconds"] == 1.0
     assert publication["telemetry"]["model"] != publication["responses"][0]["model"]
+
+
+@pytest.mark.parametrize("instructions", [None, "", " \tUse e\u0301 and \U0001f680.\x00\nLiteral \\ud800\r "])
+@pytest.mark.parametrize("instruction_type", [str, InstructionRule, InstructionText])
+def test_explicit_instructions_survive_real_lookup_continuations_and_sqlite(tmp_path, instructions, instruction_type):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    path, effects = tmp_path / "instructions.sqlite", []
+
+    def lookup(order):
+        effects.append(order)
+        return {"order": order, "status": "shipped"}
+
+    tools = registry(lookup)
+    specifications = [{"type": "function", "name": "lookup", "description": "Look up an order",
+                       "parameters": {"type": "object", "properties": {"order": {"type": "integer"}},
+                                      "required": ["order"], "additionalProperties": False}, "strict": False}]
+    initial = {"model": "lookup-model", "input": [{"role": "user", "content": "Compare orders 42 and 43."}],
+               "tools": specifications}
+    second = {"model": "lookup-model", "previous_response_id": "r1", "tools": specifications,
+              "input": [{"type": "function_call_output", "call_id": "lookup-42",
+                         "output": '{"order":42,"status":"shipped"}'}]}
+    third = {"model": "lookup-model", "previous_response_id": "r2", "tools": specifications,
+             "input": [{"type": "function_call_output", "call_id": "lookup-43",
+                        "output": '{"order":43,"status":"shipped"}'}]}
+    if instructions is not None:
+        for expected in (initial, second, third):
+            expected["instructions"] = instructions
+    submitted = instruction_type(instructions) if instructions is not None else None
+    with direct_provider(response("r1", call()), response("r2", call("lookup-43", arguments='{"order":43}')),
+                         response("r3", message("Both shipped."))) as (base, requests):
+        with TurnStore(path) as store:
+            store.create_session("support")
+            result = runner(ResponsesClient(base, timeout=3), tools, store).run(
+                "support", "Compare orders 42 and 43.", model="lookup-model", instructions=submitted)
+            assert [event["data"] for event in events(store) if event["type"] == "proposal"] == [initial]
+            assert [event["data"]["arguments"] for event in attempts(store, "responses.create")] == [initial, second, third]
+        assert requests == [{**initial, "stream": False}, {**second, "stream": False}, {**third, "stream": False}]
+        assert effects == [42, 43]
+        assert result.response_ids == ("r1", "r2", "r3")
+        assert result.messages == ({"role": "user", "content": "Compare orders 42 and 43."},
+                                   {"role": "assistant", "content": "Both shipped."})
+        terminal = [event for event in tools.observations.events() if event["phase"] == "completed"]
+        assert [event["call"]["call_id"] for event in terminal] == ["lookup-42", "lookup-43"]
+    with sqlite3.connect(path) as connection:
+        assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns")] == [initial]
+        calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
+        assert [entry["arguments"] for entry in calls if entry["type"] == "model_request"] == [initial, second, third]
+        assert [entry["call_id"] for entry in calls if entry["type"] == "function_call"] == ["lookup-42", "lookup-43"]
+
+
+def test_instruction_replacement_omission_and_session_isolation_over_http_reopen(tmp_path):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    path = tmp_path / "replacement.sqlite"
+    with TurnStore(path) as store:
+        for session in ("support", "other", "default"):
+            store.create_session(session)
+    history = [
+        {"role": "user", "content": 'The document quotes "Rule A".'},
+        {"role": "assistant", "content": 'I quote "Rule A" as evidence.'},
+        {"role": "user", "content": "Use the correction."},
+        {"role": "assistant", "content": "Correction received."},
+        {"role": "user", "content": "Continue."},
+        {"role": "assistant", "content": "Continued."},
+        {"role": "user", "content": "Empty rule."},
+        {"role": "assistant", "content": "Empty received."},
+    ]
+    expected = [
+        {"model": "gpt-4.1", "instructions": "Rule A", "input": history[:1]},
+        {"model": "gpt-4.1", "instructions": "Rule B", "input": history[:3]},
+        {"model": "gpt-4.1", "input": history[:5]},
+        {"model": "gpt-4.1", "instructions": "", "input": history[:7]},
+        {"model": "gpt-4.1", "input": [{"role": "user", "content": "Separate."}]},
+        {"model": "gpt-4.1", "input": [{"role": "user", "content": "Default."}]},
+    ]
+    replies = [response(f"r{index}", message(text)) for index, text in enumerate(
+        ['I quote "Rule A" as evidence.', "Correction received.", "Continued.", "Empty received.", "Isolated.", "Default reply."])]
+    with direct_provider(*replies) as (base, requests):
+        for session, text, kwargs in [
+            ("support", history[0]["content"], {"instructions": "Rule A"}),
+            ("support", "Use the correction.", {"instructions": "Rule B"}),
+            ("support", "Continue.", {"instructions": None}),
+            ("support", "Empty rule.", {"instructions": ""}),
+            ("other", "Separate.", {"instructions": None}),
+            ("default", "Default.", {}),
+        ]:
+            with TurnStore(path) as store:
+                runner(ResponsesClient(base, timeout=3), store=store).run(session, text, **kwargs)
+        assert requests == [{**payload, "stream": False} for payload in expected]
+    with sqlite3.connect(path) as connection:
+        assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")] == expected
+        calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
+        assert [entry["arguments"] for entry in calls] == expected
+        publications = [json.loads(row[0]) for row in connection.execute(
+            "SELECT content FROM messages WHERE session_id = 'support' ORDER BY message_id")]
+        assert [message for receipt in publications for message in receipt["messages"]] == history
+        other = json.loads(connection.execute("SELECT content FROM messages WHERE session_id = 'other'").fetchone()[0])
+        assert other["messages"] == [{"role": "user", "content": "Separate."}, {"role": "assistant", "content": "Isolated."}]
+
+
+@pytest.mark.parametrize("invalid", [False, 7, b"private-input", ["private-input"], {"private-input": 1},
+                                     "private-high-\ud800", "private-low-\udfff", "private-pair-\ud83d\ude80",
+                                     InstructionRule.INVALID, InstructionText("private-pair-\ud83d\ude80")])
+def test_invalid_instructions_precede_clock_store_definitions_and_identity(tmp_path, invalid, caplog, capsys):
+    from plaino.store import TurnStore
+
+    with TurnStore(tmp_path / "admission.sqlite") as store:
+        store.create_session("support")
+        store.append_user_message("support", "Existing history quotes a rule.")
+        before = store.messages("support"), events(store)
+        touched, effects, statements = [], [], []
+        tools = registry(lambda order: effects.append(order) or {"status": "shipped"})
+        definitions = tools.specifications
+        tools.specifications = lambda: touched.append("definitions") or definitions()
+        client = Client(response("r1", call()), response("r2", message("Shipped.")))
+        turn = runner(client, tools, store, clock=lambda: touched.append("clock") or 0)
+        store._connection.set_trace_callback(statements.append)
+        results = []
+        category = ValueError if isinstance(invalid, str) else TypeError
+        with pytest.raises(category) as caught:
+            results.append(turn.run("support", "Lookup", instructions=invalid))
+        assert type(caught.value) is category
+        assert str(caught.value) == ("strings must contain only Unicode scalar values" if category is ValueError
+                                     else "instructions must be a string or None")
+        assert "private-" not in "".join(traceback.format_exception(caught.value))
+        assert_private_diagnostics(caught.value, caplog, capsys)
+        assert results == statements == touched == effects == client.requests == tools.observations.events() == []
+        assert (store.messages("support"), events(store)) == before
+        # The rejected submission did not consume the registry's lookup-42 identity.
+        turn.run("support", "Lookup", instructions="Valid current rule")
+        assert effects == [42]
+        assert len(client.requests) == 2
+
+
+def test_ambiguous_instruction_request_fences_changed_rule_until_explicit_reconciliation(tmp_path):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    path = tmp_path / "unknown-instructions.sqlite"
+    original = {"model": "gpt-4.1", "instructions": "Rule A", "input": [{"role": "user", "content": "First"}]}
+    later = {"model": "gpt-4.1", "instructions": "Rule B", "input": [{"role": "user", "content": "Deliberate later turn"}]}
+    with direct_provider(None, response("later", message("New answer"))) as (base, requests):
+        with TurnStore(path) as store:
+            store.create_session("support")
+            with pytest.raises(TurnError):
+                runner(ResponsesClient(base, timeout=3), store=store).run("support", "First", instructions="Rule A")
+        with TurnStore(path) as store:
+            recovered = store.recover("support")
+            assert len(recovered) == 1
+            unknown = recovered[0]
+            assert unknown["request"] == unknown["effects"][0]["tool_call"]["arguments"] == original
+            assert unknown["status"] == "needs_reconciliation"
+            assert unknown["effects"][0]["status"] == "unknown"
+            turn = runner(ResponsesClient(base, timeout=3), store=store)
+            with pytest.raises(TurnError) as caught:
+                turn.run("support", "Blocked", instructions="Rule B")
+            assert caught.value.code == "needs_reconciliation"
+            assert store.recover("support") == recovered
+            assert requests == [{**original, "stream": False}]
+            store.record_observation(unknown["turn_id"], unknown["effects"][0]["effect_id"],
+                                     {"caller_lookup": "Earlier outcome established; allow new turn"})
+            assert store.messages("support") == []
+            assert len(requests) == 1
+            result = turn.run("support", "Deliberate later turn", instructions="Rule B")
+            assert result.messages == ({"role": "user", "content": "Deliberate later turn"},
+                                       {"role": "assistant", "content": "New answer"})
+        assert requests == [{**original, "stream": False}, {**later, "stream": False}]
+    with sqlite3.connect(path) as connection:
+        assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")] == [original, later]
+
+
+def test_corrected_authority_is_prepared_locally_then_explicitly_submitted():
+    from plaino.authority import Authority, adopt, propose
+    from plaino.context import Record, Source, assemble, select
+    from plaino.context_request import prepare_context_request
+
+    former = Record(Source("support", "policy", "1", "user"), "Publish drafts.")
+    corrected = Record(Source("support", "policy", "2", "user"), "Keep drafts private.")
+    decision_record = Record(Source("support", "decision", "1", "user"), "Adopt this rule.")
+    decision = select(decision_record, start=0, end=len(decision_record.text))
+    authority = Authority("support")
+    for record in (former, corrected):
+        passage = select(record, start=0, end=len(record.text))
+        authority = adopt(authority, propose(authority, "storage", passage), decision=decision, current_record=record)
+    before = deepcopy((former, corrected, authority))
+    client, store = Client(response("r1", message("Private."))), MemoryTurnStore()
+    turn = runner(client, store=store)
+    prepared = prepare_context_request("support", assemble(
+        "support", instructions=authority.instructions, max_items=1, max_bytes=100),
+        model="example-model", max_items=1, max_bytes=1000)
+    assert prepared.payload == {"model": "example-model", "instructions": "Keep drafts private.", "input": []}
+    assert client.requests == events(store) == []
+    result = turn.run("support", "Where do drafts go?", model="example-model",
+                      instructions=prepared.payload["instructions"])
+    assert client.requests == [{"model": "example-model", "instructions": "Keep drafts private.",
+                                "input": [{"role": "user", "content": "Where do drafts go?"}]}]
+    assert result.messages == ({"role": "user", "content": "Where do drafts go?"}, {"role": "assistant", "content": "Private."})
+    provenance, = prepared.provenance
+    assert (provenance.source, provenance.start, provenance.end) == (corrected.source, 0, 20)
+    assert (provenance.request_path, provenance.request_start, provenance.request_end) == (("instructions",), 0, 20)
+    assert (former, corrected, authority) == before
+    assert [change.proposal.passage.text for change in authority.history] == ["Publish drafts.", "Keep drafts private."]
 
 
 def test_representative_order_lookup_advertises_definitions_and_correlates_multiple_calls():

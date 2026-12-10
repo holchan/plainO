@@ -273,17 +273,27 @@ class DurableStreamingTurnRunner:
         })
         self.store.record_observation(turn_id, evidence_id, {"type": "stream_evidence_recorded"})
 
-    def run(self, session_id, user_input, *, model="gpt-4.1", cancellation=None):
+    def run(self, session_id, user_input, *, model="gpt-4.1",
+            instructions: str | None = None, cancellation=None):
+        if instructions is not None:
+            if not isinstance(instructions, str):
+                raise TypeError("instructions must be a string or None") from None
+            # Capture string contents, bypassing subclass display/iteration hooks.
+            instructions = str.__str__(instructions)
+            if any(0xD800 <= ord(character) <= 0xDFFF for character in instructions):
+                raise ValueError("strings must contain only Unicode scalar values") from None
         _name(session_id, "session_id")
         _name(model, "model")
         if not isinstance(user_input, str):
             raise TypeError("user_input must be a string")
         if any(turn["status"] == "needs_reconciliation" for turn in self.recover(session_id)):
             raise DurableStreamingTurnError("needs_reconciliation")
-        request = _snapshot({"model": model, "stream": True,
-                             "input": [*self._history(session_id),
-                                       {"role": "user", "content": user_input}]},
-                            self.max_request_chars)
+        request = {"model": model, "stream": True,
+                   "input": [*self._history(session_id),
+                             {"role": "user", "content": user_input}]}
+        if instructions is not None:
+            request["instructions"] = instructions
+        request = _snapshot(request, self.max_request_chars)
         proposal = _snapshot({"schema": _PROPOSAL, "request": request,
                               "limits": asdict(self.limits)}, self.max_stored_chars)
         turn_id, effect_id, publication_id = (uuid.uuid4().hex for _ in range(3))

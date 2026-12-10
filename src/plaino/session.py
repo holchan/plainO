@@ -278,7 +278,14 @@ class TurnRunner:
         self.clock = clock
 
     def run(self, session_id: str, user_input: str, *, model: str = "gpt-4.1",
+            instructions: str | None = None,
             max_tool_rounds: int = 8, cancel: threading.Event | None = None) -> TurnResult:
+        if instructions is not None:
+            if not isinstance(instructions, str):
+                raise TypeError("instructions must be a string or None") from None
+            # Capture string contents, bypassing subclass display/iteration hooks.
+            instructions = str.__str__(instructions)
+            _scalar_string(instructions)
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a nonempty string")
         if not isinstance(user_input, str):
@@ -382,6 +389,8 @@ class TurnRunner:
                 raise ValueError("specifications must return an array of definitions")
             request = {"model": model, "input": [*_history(self.store.messages(session_id)),
                                                    {"role": "user", "content": user_input}]}
+            if instructions is not None:
+                request["instructions"] = instructions
             if definitions:
                 request["tools"] = definitions
             self.store.begin_turn(session_id, turn_id, _snapshot(request))
@@ -480,6 +489,8 @@ class TurnRunner:
                     pending = None
                     continuation.append(observation)
                 request = {"model": model, "previous_response_id": response["id"], "input": continuation}
+                if instructions is not None:
+                    request["instructions"] = instructions
                 if definitions:
                     request["tools"] = definitions
 

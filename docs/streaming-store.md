@@ -15,7 +15,8 @@ client = ResponsesClient("https://provider.example/v1", api_key="YOUR_API_KEY")
 with TurnStore("conversation.sqlite") as store:
     store.create_session("chat")  # once, when creating this session
     runner = DurableStreamingTurnRunner(client, store)
-    result = runner.run("chat", "Compare these labels.", model="YOUR_MODEL")
+    result = runner.run("chat", "Compare these labels.", model="YOUR_MODEL",
+                        instructions="Compare the supplied label text only.")
     for message in result.publication["messages"]:
         if message["role"] == "assistant":
             print(message["content"])
@@ -28,11 +29,44 @@ exist. Serialize execution and reconciliation within a session; this API does
 not provide a session lease. Different sessions can run concurrently using
 separate `TurnStore` connections. The caller owns connection lifetime.
 
+`run(session_id, user_input, *, model="gpt-4.1", instructions=None,
+cancellation=None)` accepts optional `instructions: str | None = None`.
+`None` preserves the default request shape exactly by omitting the field. A
+supplied string, including `""`, is sent exactly as the separate Responses
+`instructions` field; it adds no system/developer or canonical conversation
+message. Instructions belong to one invocation. Explicitly supply corrected
+instructions on a later turn, or omit them; the runner never reuses an earlier
+request's rule. User/assistant content quoting a rule stays ordinary history.
+
+String subclasses, including `enum.StrEnum` constants, are captured once as
+built-in text before validation or store/clock access. Their exact contents are
+used without calling overridden display or iteration methods.
+
+The caller owns authenticity and currentness. Editing, adopting, assembling and
+preparing instructions alone do no provider work. The [direct turn guide's
+composition](session.md#explicit-current-instructions) shows real `Authority`
+adoption/correction, `assemble` and `prepare_context_request`. The same explicit
+handoff works here: `runner.run("chat", "Where do drafts go?",
+instructions=prepared.payload["instructions"])`. Only that string enters the
+runner; the instruction-only prepared request and its source provenance remain
+local, caller-owned values. Submission tests establish exact wire and retained
+request evidence, not model instruction-following.
+
+Before any store access, clock sample or stream construction, instructions reject
+nonstrings other than `None` with a fixed, payload-free `TypeError`, and every
+surrogate code point (including adjacent Python high/low units) with a fixed,
+payload-free `ValueError` without displayed payload-bearing exception context.
+Invalid admission creates no proposal, attempt or observation and leaves prior
+history intact. Empty text, whitespace, controls, supplementary characters,
+combining sequences and literal backslash-u text retain their exact spelling.
+
 ## Durable boundaries
 
 The proposal has schema `plaino.streaming.proposal/1`, containing the captured
 `request` and composition `limits`. The request includes the explicit model,
-`stream: true` and ordinary text history. A stable model attempt follows, using
+`stream: true`, ordinary text history and the exact `instructions` field when
+supplied. The proposal and model attempt retain that field as original request
+evidence across SQLite reopen. A stable model attempt follows, using
 `type="model_request"`, `name="responses.stream"`,
 `call_id="<turn_id>:model:0"` and the request as `arguments`. A second, local
 `stream_publication` attempt uses `name="stream.publish"`,
@@ -150,7 +184,16 @@ runner.reconcile("chat", pending["turn_id"], {
     "decision": "Allow a deliberate new turn; preserve the earlier evidence.",
 })
 # Only an explicit later run sends another request.
+result = runner.run("chat", "Make a new comparison.", instructions="Use the corrected label rule.")
 ```
+
+A partial stream or failed publication retains the earlier request's exact
+instructions. Supplying a different rule cannot bypass its recovery fence.
+Reconciliation never resends the old rule or request, publishes the rejected
+answer, or settles tool effects automatically; the later invocation above owns
+its newly supplied instructions. Direct `TurnRunner` tool continuations resubmit
+the current invocation's instructions on each request, while this streamed runner
+continues to submit exactly one request and dispatches no tools.
 
 `reconcile` requires a nonempty JSON evidence object. Before any write or writer
 transaction, it validates every retained string and dictionary key as Unicode
@@ -233,3 +276,12 @@ reopen. It also checks concurrent session isolation, bounded evidence, source pa
 reconciliation, ordinary continuation after successful publication or explicit
 reconciliation, and absence of automatic replay, tool dispatch or publication.
 These are deterministic provider simulations, not live-provider conformance.
+Instruction tests additionally compare complete captured POST bodies with
+independently reopened proposal/attempt JSON, ordinary canonical history,
+deliberate correction and omission, explicit empty text, session isolation,
+early invalid admission, partial delivery and failed publication recovery.
+Run the required conversation compatibility suites with:
+
+```text
+python -m pytest tests/test_session.py tests/test_streaming_store.py tests/test_cli.py tests/test_context_request.py -q -o pythonpath=src
+```
