@@ -57,12 +57,21 @@ class _ResponsesHTTPResponse(http.client.HTTPResponse):
         return super()._get_chunk_left()
 
     def _read_next_chunk_size(self):
-        size = super()._read_next_chunk_size()
-        # CPython can parse a negative hex size and pass it to fp.read(), where
-        # -1 means read until EOF even when HTTPResponse.read(n) was bounded.
-        if size < 0:
+        # Retain the stdlib acquisition bound, but validate the spelling before
+        # int(..., 16) can accept signs, whitespace, underscores or a 0x prefix.
+        line = self.fp.readline(http.client._MAXLINE + 1)
+        if len(line) > http.client._MAXLINE:
+            raise http.client.LineTooLong("chunk size")
+        if not line.endswith(b"\n"):
+            raise http.client.IncompleteRead(b"")
+        token = line.removesuffix(b"\n").removesuffix(b"\r").split(b";", 1)[0]
+        digits = token.removeprefix(b"-")
+        if not digits or any(byte not in b"0123456789abcdefABCDEF" for byte in digits):
+            raise ResponsesProtocolError("Invalid HTTP chunk size token")
+        # Preserve the established diagnostic for negative-size fixtures.
+        if token.startswith(b"-"):
             raise ResponsesProtocolError("Invalid negative HTTP chunk size")
-        return size
+        return int(token, 16)
 
 
 def _invalid_constant(value):
