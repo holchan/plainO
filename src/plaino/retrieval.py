@@ -340,12 +340,16 @@ def retrieve(
             context_omissions += 1
             continue
         record = original[0]
-        passage = select(record, start=candidate.start, end=candidate.end)
-        size = sum(len(passage.text[start:start + 4096].encode("utf-8"))
-                   for start in range(0, len(passage.text), 4096))
+        # Count on the original before copying a range that might be omitted.
+        # Each slice and strict encoding have at most 16 KiB of payload apiece;
+        # live counting scratch stays below 64 KiB regardless of range length.
+        size = sum(len(record.text[start:min(start + 4096, candidate.end)].encode(
+            "utf-8", errors="strict"))
+            for start in range(candidate.start, candidate.end, 4096))
         if size > query.limits.max_context_bytes - used:
             context_omissions += 1
             continue
+        passage = select(record, start=candidate.start, end=candidate.end)
         matched = tuple(sorted(terms & _terms(passage.text)))
         hits.append(RetrievalHit(
             passage, candidate.sha256, candidate.score, matched, len(matched) / len(terms) if terms else 0,
