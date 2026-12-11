@@ -121,6 +121,29 @@ submission or close attempt.
 `cleanup_error="stream_close_failure"` records a failed close attempt separately
 from the primary `error`. Cleanup failure makes an otherwise completed turn
 `failed`, while preserving validated terminal evidence and provider telemetry.
+The owned iterator's `close()` is invoked at most once and must finish
+synchronously. A returned coroutine, generator, async generator or other
+awaitable is a cleanup failure; nothing returned is awaited, scheduled or
+iterated. Unstarted native coroutines and generators are disposed by synchronous
+`close()` without entering their bodies. Started native resources, custom
+awaitables and async generators remain caller-owned; their finalizers are not
+executed by this boundary. Synchronous wrapper effects have already happened and
+are neither rolled back nor retried.
+
+Deferred cleanup sets both `error` and `cleanup_error` to
+`"stream_close_failure"` when no primary failure exists. After an accepted
+completed or incomplete terminal, `status` becomes `failed` while
+`terminal_status`, raw evidence, output and provider telemetry retain the
+accepted facts. Immediate `turn.close()` instead returns a failed result with
+`terminal_status=None` and empty evidence, without pulling events. A primary
+stream failure keeps its category and evidence, with cleanup recorded
+independently. For cleanup-only deferred returns, `run(raise_errors=True)` raises
+`TypeError("stream close must complete synchronously")` after recording the
+result, without including payloads in the diagnostic. An existing primary stream
+exception remains the exception re-raised. Explicit `close()` returns its failed
+result for this error. Repeated calls return the same result without invoking
+cleanup again.
+
 A clock failure is visible as `telemetry_failure`; unavailable measurements stay
 unknown rather than being invented. Telemetry snapshots and the `metrics` and
 `usage` accessors are detached from the collector.
@@ -224,6 +247,9 @@ retain complete terminal evidence. Runtime fixtures distinguish wrapper executio
 from deferred body entry, retain exact earlier previews and telemetry, and guard
 following event pulls.
 They inspect formatted errors, output/logs and warnings after garbage collection.
+Module setup first collects unreachable resources left by earlier test modules,
+under pytest's warning policy, before each scenario captures its own
+cleanup warnings.
 Started generator/coroutine fixtures retain caller ownership and verify that
 neither normal nor failing finalizers execute during rejection, including when
 the provider stream's independent cleanup also fails.
