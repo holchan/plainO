@@ -56,7 +56,8 @@ def select_records(
 
     Limits count source entries, selection entries (including empty ranges),
     and aggregate strict UTF-8 passage bytes (including repeated ranges).
-    Encoding scratch stays within 64 KiB, excluding selected substring storage.
+    Count source ranges before copying admitted passages. Encoding scratch stays
+    within 64 KiB, excluding admitted substring storage.
     Invalid limits fail before opening either input. Count overflow consumes
     only the first excess entry; any failure raises without a partial result.
     """
@@ -98,22 +99,24 @@ def select_records(
                 raise MissingSourceError("no caller-supplied record matches the requested scope and key")
             raise StaleSourceError("requested pinned revision is unavailable")
         # Every valid UTF-8 character needs at least one byte. Reject obvious
-        # overflow before select copies the range or encoding allocates bytes.
+        # overflow before range validation or encoding allocates bytes.
         remaining = max_selected_bytes - selected_bytes
         if selection.end - selection.start > remaining:
             raise ValueError("selection exceeds max_selected_bytes; select less text")
-        passage = select(record, start=selection.start, end=selection.end)
+        if not 0 <= selection.start <= selection.end <= len(record.text):
+            raise ValueError("selection must satisfy 0 <= start <= end <= text length")
         try:
             # Each 4096-character slice and its strict encoding need at most
             # 16 KiB of payload apiece, keeping counting scratch below 64 KiB.
             # Finish admission even after byte overflow: an invalid tail must
             # retain precedence over the byte-limit diagnostic.
-            for offset in range(0, len(passage.text), 4096):
-                selected_bytes += len(passage.text[offset:offset + 4096].encode("utf-8", errors="strict"))
+            for offset in range(selection.start, selection.end, 4096):
+                chunk_end = min(offset + 4096, selection.end)
+                selected_bytes += len(record.text[offset:chunk_end].encode("utf-8", errors="strict"))
         except UnicodeEncodeError:
             # The encoding exception retains selected text in its repr.
             raise ValueError("selected text must be valid UTF-8") from None
         if selected_bytes > max_selected_bytes:
             raise ValueError("selection exceeds max_selected_bytes; select less text")
-        passages.append(passage)
+        passages.append(select(record, start=selection.start, end=selection.end))
     return tuple(passages)
