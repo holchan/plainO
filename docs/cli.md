@@ -174,6 +174,9 @@ an interruption does not prove the provider stopped.
 
 ## Inspect saved recovery state
 
+For the durable streamed composition described below, add `--durable-stream` to
+inspection so reconciled turns are distinguished from unpublished streams.
+
 After an interrupted or failed saved chat, inspect the selected session:
 
 ```console
@@ -212,11 +215,123 @@ still has status `proposed`; an unobserved attempt makes its turn
 is needed. Missing files, directories, incompatible schemas and read failures
 exit 1 with a stable diagnostic that excludes saved payloads and file paths.
 
-The next step is caller-owned reconciliation: use these local locators to
+For older saved turns, the next step is caller-owned reconciliation: use these local locators to
 inspect the original evidence and independently check the external operation's
 actual outcome before deciding on further action. IDs are neither permission
 to execute nor proof of provider completion. Inspection changes no saved state
 and does not dispatch, settle, resume or retry work. See [store recovery](store.md).
+
+## Governed durable streaming
+
+Use an existing `GoverningStore` containing explicitly adopted project rules
+(see [governing state](governing-state.md)). The CLI reads those decisions;
+it never infers adoption from chat. Select the project and state explicitly:
+
+```console
+python -m plaino.cli --durable-stream --state chat.sqlite3 --session-id notes --governing-state rules.sqlite3 --project-scope catalogue --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY "Where do drafts go?"
+```
+
+Repeat the same configuration to continue `notes`, or choose a new session ID
+to begin another conversation under the same project. The resolved governing
+file path and project scope are persisted as the session's binding. Changing or
+omitting either on reentry is rejected; use a new session ID for a new binding.
+An existing unbound conversation cannot be retroactively bound. Keep the files
+at their selected locations. Serialize processes using the same session,
+including reconciliation: the runner has no cross-process session lease.
+
+Each new prompt reloads current authority, including corrections made between
+piped lines. `prepare_conversation_context` supplies complete context with
+explicit project/session/revision binding. History comes from the durable
+runner's published conversation and the new input occurs exactly once.
+The CLI submits `prepared_context` and `authority` to the runner, retaining the
+exact binding, original source identities/ranges and origin labels in the
+proposal's `context` member before provider I/O. Prepared messages use Responses
+content blocks (`input_text`); local provenance metadata does not enter the wire.
+Before the runner can create any proposal, attempt or event, the CLI checks
+decoded strings and mapping keys across the complete preparation, including
+binding, source provenance and context passages. A credential in governing text
+or a source identity is rejected even when it contains quotes or backslashes;
+the CLI neither redacts governing instructions nor alters their provenance.
+Historical rules stay history. Optional
+`--instructions TEXT` is appended after project rules for this process only;
+its distinct `cli-process-instructions` source has revision `process`. It extends
+only the invocation authority's instructions; the project's revision, decisions
+and database remain unchanged. Empty and whitespace text preserve their exact
+contents, including the separator after project rules. It does not reload on
+reentry unless explicitly supplied. Without governing options, `--durable-stream`
+also supports ordinary saved chat with only explicit process instructions.
+The preparation limits are 256 items, 1,000,000 UTF-8 passage bytes and 2,000,000
+wire bytes; overflow fails rather than dropping a rule. The durable runner
+independently bounds the entire request to 1,000,000 JSON characters and uses
+the stream limits listed above. No tool handlers or persisted grants are loaded.
+
+This composition retains bounded sanitized stream events, telemetry, partial
+diagnostics and separate model/publication attempts. Original events are charged
+against limits before credential redaction. Provider-declared failures raised by
+the transport pass the same original-event
+admission and collision checks before sanitized exception evidence is retained.
+Successful sanitization preserves the provider failure category. Rejected evidence
+cannot settle an attempt or publish an answer.
+
+Completed terminals containing tool proposals are rejected before publication,
+even when they also contain assistant text. This composition cannot continue
+tools; it exits 1, stops input and retains the recovery fence without dispatch.
+Accepted deltas are previews; terminal-only replies display after durable
+publication. A partial stream,
+including a provider `incomplete` terminal, exits 1 and fences the session.
+Reopening inspects outcomes before a proposal or request: unresolved turn and
+effect IDs/statuses appear on stderr. A new rule cannot bypass the fence.
+There is no boot retry, tool dispatch, effect settlement or answer replay.
+The older `--stream` behavior described earlier remains available independently.
+
+Inspect without a model, credential or stdin:
+
+```console
+python -m plaino.cli --state-status --durable-stream --state chat.sqlite3 --session-id notes
+```
+
+After independently checking the provider's actual terminal outcome and that
+the local answer is unpublished, prepare a UTF-8 JSON file (at most 64 KiB).
+Copy the exact turn ID and **all unknown effect IDs in inspection order**:
+
+```json
+{
+  "session_id": "notes",
+  "turn_id": "TURN_ID_FROM_INSPECTION",
+  "effect_ids": ["MODEL_EFFECT_ID", "PUBLICATION_EFFECT_ID"],
+  "provider": {"status": "cancelled", "response_id": "ACTUAL_RESPONSE_ID", "readback_id": "CHECK_RECEIPT_ID"},
+  "publication": {"status": "not_published"},
+  "authority": {"actor": "YOUR_OPERATOR_ID", "decision": "allow_new_turn"}
+}
+```
+
+`provider.status` must be `completed`, `failed` or `cancelled`; a local disconnect
+alone establishes none of these. The response ID must match retained stream
+identity when available. Missing, stale or mismatched evidence is rejected.
+These fields are operator attestations: the CLI cannot authenticate provider
+readback or the operator. Supply them only with sufficient evidence and authority.
+Reconciliation supports durable streamed turns without tool effects; other
+effect types need their owning public APIs. Do not put credentials in readback.
+
+```console
+python -m plaino.cli --state chat.sqlite3 --session-id notes --reconcile-turn TURN_ID_FROM_INSPECTION --reconciliation readback.json
+```
+
+This command needs no provider configuration, credential lookup or stdin. It
+records reconciliation, prints updated statuses, and sends nothing. Partial
+evidence stays intact; no answer is published. Inspect again after a write
+failure. Only a subsequent deliberate chat invocation submits a new turn.
+
+`examples/durable_chat.py` demonstrates installed public APIs with explicit
+provider, project, session and state arguments. It previews by default; `--help`
+and preview send nothing and do not create a turn store. Add `--send` for one
+bounded request. The example deliberately leaves binding management to its
+explicit caller arguments; use the CLI for persisted binding enforcement.
+
+```console
+python examples/durable_chat.py --help
+python examples/durable_chat.py --model YOUR_MODEL --base-url https://api.openai.com/v1 --state example.sqlite3 --session-id notes --governing-state rules.sqlite3 --project-scope catalogue "Where do drafts go?"
+```
 
 ## Options and output
 
@@ -227,6 +342,11 @@ and does not dispatch, settle, resume or retry work. See [store recovery](store.
 | `--timeout SECONDS` | Positive finite transport timeout; default `60`. Passed to `ResponsesClient`, not a whole-session deadline. |
 | `--max-prompt-bytes BYTES` | Positive integer UTF-8 byte limit per new prompt; default `1048576`. |
 | `--stream` | Opt in to bounded assistant text previews; default is non-streaming. |
+| `--durable-stream` | Use durable bounded streaming; requires `--state`. Also selects durable recovery inspection. |
+| `--governing-state FILE` | Existing governing database; requires `--project-scope` and `--durable-stream`. |
+| `--project-scope ID` | Explicit persisted project/session binding. |
+| `--reconcile-turn ID` | Reconcile an identified streamed turn; requires `--state` and `--reconciliation`. |
+| `--reconciliation FILE` | Identified readback and operator authority JSON; no new chat work. |
 | `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
 | `--state FILE` | Optional local `TurnStore` file. |
 | `--state-status` | Inspect recovery metadata only; requires an existing `--state FILE`. |
@@ -362,7 +482,7 @@ to the streamed-evidence prerequisite, not to a second CLI journal.
 Run the CLI checks from the checkout with `PYTHONPATH=src`:
 
 ```console
-python -m pytest tests/test_cli.py -q -o pythonpath=src
+python -B -m pytest tests/test_cli.py -q -o pythonpath=src
 python -m pytest tests/test_cli.py -q -k product
 ```
 
@@ -410,6 +530,21 @@ A wheel is installed into a
 temporary target and invoked outside the checkout with isolated Python and site
 packages disabled, in both modes. Nothing is installed into the shared dependency
 environment.
+
+Durable composition cases additionally exercise a correction during a piped
+conversation, separate process/session reentry, immutable bindings, exact wire
+requests and SQLite rows, partial-event retention, unchanged recovery fences,
+rejection of missing authority or wrong effect/response identities, and explicit
+reconciliation followed by a new deliberate turn. Reopened proposals assert the
+original governing revision and provenance for completed, partial and reconciled
+turns. Escaped credentials in governing text and credentials in source keys or
+revisions are rejected before requests or durable evidence rows, including on
+reopen. Both `function_call` and `custom_tool_call` proposals stop publication and
+successor requests. Request/effect counts exclude
+duplicate submission or hidden tool dispatch. An isolated installed-wheel check
+executes the public-API example's help, preview and explicit send outside the
+checkout. These fixture-provider assertions establish protocol behavior, not
+real-model competence or authenticated readback.
 
 The checks explicitly report missing prerequisites as skipped. Those skips are
 pending required integration checks, not passed acceptance. No live provider
