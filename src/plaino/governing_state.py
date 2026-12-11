@@ -48,6 +48,16 @@ def _name(name: str, value: str) -> None:
     _unicode(value)
 
 
+def _check_encoding(connection: sqlite3.Connection, identities: tuple[str, ...]) -> None:
+    # SQLite replaces these scalars with U+FFFD in UTF-8 -> UTF-16 bindings.
+    # Reject before predicates as well as writes, so distinct names cannot alias.
+    if connection.execute("PRAGMA encoding").fetchone()[0] in (b"UTF-16le", b"UTF-16be"):
+        if any("\ufffe" in value or "\uffff" in value for value in identities):
+            raise ValueError(
+                "U+FFFE and U+FFFF are unsupported in UTF-16 governing identities; use UTF-8"
+            )
+
+
 def _retained(value: Passage | Record) -> None:
     if not isinstance(value, (Passage, Record)):
         raise TypeError("expected a Passage or Record")
@@ -83,11 +93,11 @@ def _decode(encoded: str):
         raise ValueError(_INVALID_JSON) from None
 
 
-def _stored_text(storage: str, encoded: bytes) -> str:
-    # Queries fetch bytes with CAST AS BLOB, retaining typeof separately: a BLOB
-    # containing valid UTF-8 is still not stored TEXT. Never let sqlite3 decode
-    # these cells, since its decoding errors can display private payloads.
-    if storage != "text":
+def _stored_text(storage: bytes, encoded: bytes) -> str:
+    # text_factory=bytes uses SQLite's UTF-8 conversion interface independently
+    # of the file encoding. Retain typeof: valid UTF-8 in a BLOB is not TEXT.
+    # Decode locally so failures cannot display private payloads.
+    if storage != b"text":
         raise ValueError(_INVALID_TEXT) from None
     try:
         return encoded.decode("utf-8", errors="strict")
@@ -201,6 +211,7 @@ class GoverningStore:
     @contextmanager
     def _transaction(self, *, write: bool = False):
         with closing(sqlite3.connect(self._db_path, isolation_level=None)) as connection:
+            connection.text_factory = bytes
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
@@ -212,12 +223,13 @@ class GoverningStore:
 
     @staticmethod
     def _proposal(connection: sqlite3.Connection, scope: str, proposal_id: str) -> ProposalEvidence:
+        _check_encoding(connection, (scope, proposal_id))
         row = connection.execute("""
             SELECT authority_revision,
-                   typeof(proposal_id), CAST(proposal_id AS BLOB),
-                   typeof(instruction_key), CAST(instruction_key AS BLOB),
-                   typeof(passage), CAST(passage AS BLOB),
-                   typeof(original_record), CAST(original_record AS BLOB)
+                   typeof(proposal_id), proposal_id,
+                   typeof(instruction_key), instruction_key,
+                   typeof(passage), passage,
+                   typeof(original_record), original_record
             FROM plaino_governing_proposals WHERE scope = ? AND proposal_id = ?
         """, (scope, proposal_id)).fetchone()
         if row is None:
@@ -230,15 +242,16 @@ class GoverningStore:
 
     @staticmethod
     def _load(connection: sqlite3.Connection, scope: str) -> Authority:
+        _check_encoding(connection, (scope,))
         rows = connection.execute("""
             SELECT c.revision, p.authority_revision,
-                   typeof(c.instruction_key), CAST(c.instruction_key AS BLOB),
-                   typeof(c.decision), CAST(c.decision AS BLOB),
-                   typeof(c.proposal_id), CAST(c.proposal_id AS BLOB),
-                   typeof(p.proposal_id), CAST(p.proposal_id AS BLOB),
-                   typeof(p.instruction_key), CAST(p.instruction_key AS BLOB),
-                   typeof(p.passage), CAST(p.passage AS BLOB),
-                   typeof(p.original_record), CAST(p.original_record AS BLOB)
+                   typeof(c.instruction_key), c.instruction_key,
+                   typeof(c.decision), c.decision,
+                   typeof(c.proposal_id), c.proposal_id,
+                   typeof(p.proposal_id), p.proposal_id,
+                   typeof(p.instruction_key), p.instruction_key,
+                   typeof(p.passage), p.passage,
+                   typeof(p.original_record), p.original_record
             FROM plaino_governing_changes AS c
             LEFT JOIN plaino_governing_proposals AS p
               ON p.scope = c.scope AND p.proposal_id = c.proposal_id
@@ -250,7 +263,7 @@ class GoverningStore:
             decision = _stored_text(*cells[2:4])
             # Only SQL NULL denotes revocation. Its unused LEFT JOIN cells are
             # also NULL; every referenced adoption cell must pass admission.
-            proposal_id = None if cells[4] == "null" else _stored_text(*cells[4:6])
+            proposal_id = None if cells[4] == b"null" else _stored_text(*cells[4:6])
             proposal_key = passage = original = None
             if proposal_id is not None:
                 _, proposal_key, passage, original = (
@@ -299,6 +312,7 @@ class GoverningStore:
         _validate_original(proposal.passage, original_record)
         passage, original = _dump(proposal.passage), _dump(original_record)
         with self._transaction(write=True) as connection:
+            _check_encoding(connection, (proposal.scope, proposal_id, proposal.key))
             connection.execute("""
                 INSERT INTO plaino_governing_proposals
                     (scope, proposal_id, authority_revision, instruction_key, passage, original_record)
@@ -317,8 +331,9 @@ class GoverningStore:
         """Read all proposals in recording order, without promoting any to authority."""
         _name("scope", scope)
         with self._transaction() as connection:
+            _check_encoding(connection, (scope,))
             ids = connection.execute("""
-                SELECT typeof(proposal_id), CAST(proposal_id AS BLOB)
+                SELECT typeof(proposal_id), proposal_id
                 FROM plaino_governing_proposals
                 WHERE scope = ? ORDER BY rowid
             """, (scope,)).fetchall()
@@ -339,6 +354,7 @@ class GoverningStore:
         _expected_revision(expected_revision)
         _retained(decision)
         with self._transaction(write=True) as connection:
+            _check_encoding(connection, (scope, proposal_id))
             authority = self._load(connection, scope)
             self._check_revision(authority, expected_revision)
             proposal = self._proposal(connection, scope, proposal_id).proposal
@@ -359,6 +375,7 @@ class GoverningStore:
         _expected_revision(expected_revision)
         _retained(decision)
         with self._transaction(write=True) as connection:
+            _check_encoding(connection, (scope, key))
             authority = self._load(connection, scope)
             self._check_revision(authority, expected_revision)
             updated = revoke(authority, key, decision=decision, expected_revision=expected_revision)
