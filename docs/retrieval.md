@@ -145,6 +145,16 @@ context space is omitted; a smaller later range may fit. Result-count overflow
 omits remaining valid ranges. No qualifier is cut to fit. Context assembly and
 provider-request framing retain their own separate budgets.
 
+After scope/revision, full-original digest and range checks, deduplication and
+result capacity, retrieval first rejects ranges whose character count already
+exceeds the remaining byte allowance. It then counts strict UTF-8 bytes directly
+over the original range in chunks of at most 4096 characters. Live range-counting
+and encoding scratch stays below 64 KiB independently of range length. Only a
+range that fits is copied into a `Passage`; substring and encoding allocations
+for rejected ranges are limited to those chunks. Full archive Unicode
+validation and hashing still precede provider search, including text outside
+selected ranges and disallowed scopes.
+
 Each `RetrievalHit` includes its exact passage, full-original text digest, provider
 score, lexically matched query terms and their coverage, and booleans for covering
 the whole record or one whole paragraph. These flags describe text boundaries,
@@ -162,10 +172,16 @@ valid candidates. Results never claim recall of unexamined rows.
 
 The reference index scans its bounded derived rows and retains at most candidate
 budget ranking rows. Original scan/index memory grows with configured
-archive size; word sets and paragraph objects add overhead. Encoding uses small
-chunks. Budgets exclude caller-owned objects and time spent inside iterators or
-custom providers. There is no persistent index, concurrent writer coordination or
-archive subscription; callers own snapshot selection and publication.
+archive size; word sets and paragraph objects add overhead. The scratch bound
+above covers range byte admission, not total process memory. Caller-owned
+originals, archive/index storage, provider computation, candidate/result
+bookkeeping, admitted substrings and output, and lexical term sets and boundary
+metrics have separate storage costs. Budgets exclude time spent inside iterators
+or custom providers. There is no persistent index, concurrent writer coordination
+or archive subscription; callers own snapshot selection and publication. An
+omission does not trigger a retry or scope expansion. Selecting it later requires
+another deliberate retrieval with sufficient limits and explicit originals/pins;
+the earlier result remains independent.
 
 ## Verification and limits of the evidence
 
@@ -183,6 +199,15 @@ budget omissions, deterministic ordering, current/pinned failures, corpus change
 rebuilds and stale rows. Real JSONL export/import and independent selection
 readback exercise archive boundaries; context request preparation keeps hostile
 quotes in evidence envelopes and creates no tools or instructions.
+
+Isolated subprocess `tracemalloc` checks allocate imports and caller inputs before
+tracing the real retrieval, including archive validation and hashing. An interior
+range of two million supplementary scalars is omitted at both a character-sized
+byte allowance and one byte below its eight-million-byte UTF-8 size, with peak
+additional traced allocation below 512 KiB. This fixture threshold does not bound
+total memory or admitted output. Other tests cover exact-fit Unicode ranges,
+aggregate and overlapping budgets, counted provider closure, ranked fallthrough
+to `Falcon staging only.`, and a separate later retrieval of the omitted range.
 
 The second provider is a deterministic fixture establishing replacement protocol
 behavior, not search quality. No real model, embedding service, FTS, relation or
