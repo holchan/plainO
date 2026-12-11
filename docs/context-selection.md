@@ -69,14 +69,16 @@ Determining that a generator ends at an exact limit still requires its normal
 end-of-iteration probe; iterator failures propagate unchanged.
 
 Byte overflow raises `ValueError` without truncating text. The range's character
-length is checked against the remaining byte allowance before slicing or
-encoding; admitted ranges are then charged by their actual strict UTF-8 bytes.
-Accounting uses fixed-size strict encoding chunks with at most 64 KiB of live
-encoding/counting scratch, independently of selected passage length. This bound
-excludes caller-owned strings and input containers, actual selected substring
-and output storage, source indexes, result bookkeeping, iterator execution and
-total process memory. Selection still materializes the requested substring;
-the scratch bound does not bound that substring or the returned passages.
+length is checked against the remaining byte allowance before range validation,
+slicing or encoding. The exact half-open range is then validated and counted
+directly from the original text in fixed-size strict UTF-8 encoding chunks,
+with at most 64 KiB of live encoding/counting scratch independently of passage
+length. Only after byte admission is the complete requested substring copied
+into a `Passage`; rejected ranges allocate neither a full substring nor a full
+encoded copy. This bound excludes caller-owned strings and input containers,
+admitted substring and output storage, source indexes, result bookkeeping,
+iterator execution and total process memory. It does not bound the admitted
+substrings or returned passages.
 An otherwise admitted selected range containing surrogate code points raises
 `ValueError` with the fixed diagnostic `selected text must be valid UTF-8`.
 The underlying `UnicodeEncodeError` is not exposed as the selection error, and

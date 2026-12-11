@@ -564,32 +564,122 @@ def test_large_pinned_selection_has_bounded_accounting_allocation(byte_limit):
     assert peak < 512 * 1024, f"accounting allocated {peak:,} bytes"
 
 
-@pytest.mark.parametrize("text,start,end,selected,byte_total", [
-    ("!ASCII?", 1, 6, "ASCII", 5),
-    ("!\u00e9\u07ff?", 1, 3, "\u00e9\u07ff", 4),
-    ("!\u0800\u20ac\uffff?", 1, 4, "\u0800\u20ac\uffff", 9),
-    ("!\U00010000\U0010ffff?", 1, 3, "\U00010000\U0010ffff", 8),
-    ("!e\u0301?", 1, 3, "e\u0301", 3),
-    ("!\x00\t\n\r\x7f?", 1, 6, "\x00\t\n\r\x7f", 5),
-    ("!A\u00e9\u20ac\U0001f642e\u0301\x00?", 1, 8, "A\u00e9\u20ac\U0001f642e\u0301\x00", 14),
+@pytest.mark.parametrize("with_earlier", [False, True])
+def test_rejected_interior_range_is_not_copied(with_earlier):
+    process = subprocess.run(
+        [sys.executable, "-c", dedent(r'''
+            from dataclasses import asdict
+            import json
+            import sys
+            import tracemalloc
+
+            from plaino.context import Passage, Record, Source
+            from plaino.context_selection import RecordSelection, select_records
+
+            with_earlier = bool(int(sys.argv[1]))
+            original_text = "A" + "\U0001f642" * 2_000_000 + "Z"
+            source = Source("archive", "interior", "original", "assistant")
+            original = Record(source, original_text)
+            earlier = RecordSelection("archive", "interior", "original", 0, 1)
+            rejected = RecordSelection("archive", "interior", "original", 1, 2_000_001)
+            later = RecordSelection("archive", "interior", "original", 2_000_001, 2_000_002)
+            records = (original,)
+            criteria = ((earlier,) if with_earlier else ()) + (rejected, later)
+            yielded = []
+
+            def selections():
+                for criterion in criteria:
+                    if criterion is later:
+                        raise AssertionError("selection after byte rejection requested")
+                    yielded.append(criterion)
+                    yield criterion
+
+            selection_input = selections()
+            before = (asdict(original), tuple(asdict(s) for s in criteria))
+            previous = select_records(records, (earlier,), max_selected_bytes=1)
+            # Leave the full character allowance after the optional first byte,
+            # so both cases reach strict UTF-8 admission for the interior range.
+            byte_limit = 2_000_000 + int(with_earlier)
+            result = None
+            diagnostic = None
+
+            tracemalloc.start()
+            try:
+                result = select_records(records, selection_input, max_selected_bytes=byte_limit)
+            except ValueError as error:
+                assert type(error) is ValueError
+                diagnostic = str(error)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            assert diagnostic == "selection exceeds max_selected_bytes; select less text"
+            assert result is None
+            assert yielded == list(criteria[:-1])
+            assert criteria == ((earlier,) if with_earlier else ()) + (rejected, later)
+            assert records == (original,)
+            assert original.source is source
+            assert original.text is original_text
+            assert original.text == "A" + "\U0001f642" * 2_000_000 + "Z"
+            assert (asdict(original), tuple(asdict(s) for s in criteria)) == before
+            assert previous == (Passage(source, 0, 1, "A"),)
+
+            admitted = select_records(records, (rejected,), max_selected_bytes=8_000_000)
+            assert len(admitted) == 1
+            assert admitted[0].source is source
+            assert (admitted[0].start, admitted[0].end) == (1, 2_000_001)
+            assert admitted[0].text == "\U0001f642" * 2_000_000
+            assert previous == (Passage(source, 0, 1, "A"),)
+            assert original.source is source
+            assert original.text is original_text
+            assert (asdict(original), tuple(asdict(s) for s in criteria)) == before
+            print(json.dumps({"peak": peak}))
+        '''), str(int(with_earlier))],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert process.stderr == ""
+    peak = json.loads(process.stdout)["peak"]
+    # The pinned public reproducer previously peaked at 8,033,769 bytes:
+    # bounded encoding alone still copied the entire rejected interior range.
+    assert peak < 512 * 1024, f"rejected interior range allocated {peak:,} bytes"
+
+
+@pytest.mark.parametrize("text,start,end,selected,byte_total,overlap,overlap_bytes", [
+    ("!ASCII?", 1, 6, "ASCII", 5, "SCII", 4),
+    ("!\u00e9\u07ff?", 1, 3, "\u00e9\u07ff", 4, "\u07ff", 2),
+    ("!\u0800\u20ac\uffff?", 1, 4, "\u0800\u20ac\uffff", 9, "\u20ac\uffff", 6),
+    ("!\U00010000\U0010ffff?", 1, 3, "\U00010000\U0010ffff", 8, "\U0010ffff", 4),
+    ("!e\u0301?", 1, 3, "e\u0301", 3, "\u0301", 2),
+    ("!\x00\t\n\r\x7f?", 1, 6, "\x00\t\n\r\x7f", 5, "\t\n\r\x7f", 4),
+    ("!A\r\nB?", 1, 5, "A\r\nB", 4, "\r\nB", 3),
+    ("!A\u00e9\u20ac\U0001f642e\u0301\x00?", 1, 8, "A\u00e9\u20ac\U0001f642e\u0301\x00", 14,
+     "\u00e9\u20ac\U0001f642e\u0301\x00", 13),
 ])
-def test_selected_byte_totals_and_complete_passages(text, start, end, selected, byte_total):
+def test_selected_byte_totals_and_complete_passages(
+    text, start, end, selected, byte_total, overlap, overlap_bytes,
+):
     source = Source("archive", "quote", "caller revision\udfff", "assistant")
     original = Record(source, text)
-    criteria = (pin(source, start, end), pin(source, end, end), pin(source, start, end))
+    criteria = (
+        pin(source, start, end), pin(source, end, end),
+        pin(source, start, end), pin(source, start + 1, end),
+    )
     expected = (
         Passage(source, start, end, selected),
         Passage(source, end, end, ""),
         Passage(source, start, end, selected),
+        Passage(source, start + 1, end, overlap),
     )
     records = (original,)
     before = (asdict(original), tuple(asdict(s) for s in criteria))
 
-    passages = select_records(records, criteria, max_selected_bytes=2 * byte_total)
+    total = 2 * byte_total + overlap_bytes
+    passages = select_records(records, criteria, max_selected_bytes=total)
     assert passages == expected
     published = []
     with pytest.raises(ValueError, match="max_selected_bytes"):
-        published.append(select_records(records, criteria, max_selected_bytes=2 * byte_total - 1))
+        published.append(select_records(records, criteria, max_selected_bytes=total - 1))
     assert published == []
     assert passages == expected
     assert (asdict(original), tuple(asdict(s) for s in criteria)) == before
