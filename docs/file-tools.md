@@ -89,6 +89,21 @@ an error, never partial/truncated output. The source limit bounds full-file work
 even for a small selection. Limits cover source and selected text bytes, excluding
 JSON escapes and metadata; the registry caller owns protocol request/output limits.
 
+After acquiring and strictly decoding the whole source, reading checks its
+revision and range before counting the selection's UTF-8 bytes. Counting uses
+chunks of at most 4,096 characters, within 64 KiB of live counting/encoding scratch
+independent of selection length, and stops once the call's `max_bytes` is exceeded.
+Selections no longer than one chunk count scalar widths without copying a slice.
+A character-count lower bound rejects obvious overflow before slicing. The result
+substring is created only after admission; a rejected selection allocates neither
+its complete slice nor a complete encoded buffer. Full-source size, change and
+UTF-8 checks still apply, including invalid encoding outside the selected range.
+
+This scratch bound excludes original acquisition buffers and decoded source,
+caller-owned storage, admitted result text, registry observations/output encoding
+and total process memory. It does not avoid whole-source reading, decoding or
+revision hashing, retain a source cache, or change the output limits above.
+
 ## Paths and operating-system boundary
 
 Paths are exact, nonempty root-relative names using `/` between components. There

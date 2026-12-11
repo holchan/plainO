@@ -337,6 +337,286 @@ def test_ranges_and_budgets_are_exact_not_clamped(tmp_path, arguments, code):
     assert files.read_file(**selection)["error"]["code"] == code
 
 
+@pytest.mark.parametrize("character,allowance", [("\U0001f642", 2_000_000), ("a", 32)],
+                         ids=["supplementary", "ascii"])
+def test_rejected_selection_has_bounded_allocation_after_real_snapshot(tmp_path, character, allowance):
+    probe = r'''
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tracemalloc
+
+sys.path.insert(0, sys.argv[1])
+from plaino.file_tools import ScopedFiles
+
+# Preserve the parent's product boundary, including installed-wheel runs.
+assert Path(sys.modules[ScopedFiles.__module__].__file__).resolve() == (
+    Path(sys.argv[1]) / "plaino" / "file_tools.py"
+).resolve()
+root = Path(sys.argv[2])
+raw = ("A" + chr(int(sys.argv[3])) * 2_000_000 + "Z").encode("utf-8")
+file = root / "large.txt"
+file.write_bytes(raw)
+revision = "sha256:" + hashlib.sha256(raw).hexdigest()
+files = ScopedFiles(root, max_source_bytes=len(raw), max_read_bytes=2_000_000)
+real_snapshot = files._snapshot
+
+def measured_snapshot(parts):
+    # Acquire, validate and strictly decode the actual file before measuring.
+    buffers = real_snapshot(parts)
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    return buffers
+
+files._snapshot = measured_snapshot
+result = files.read_file("large.txt", revision, 1, 2_000_001, int(sys.argv[4]))
+_, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+files._snapshot = real_snapshot
+print(json.dumps({"peak_additional_bytes": peak, "result": result}))
+assert result == {"error": {"code": "read_too_large",
+    "message": "Selected UTF-8 text exceeds max_bytes; select less text."}}
+assert peak < 512 * 1024, peak
+assert file.read_bytes() == raw
+source = {"path": "large.txt", "revision": revision, "encoding": "utf-8",
+          "bytes": len(raw), "characters": 2_000_002}
+assert files.read_file("large.txt", revision, 0, 1, 1) == {
+    "kind": "evidence", "source": source, "start": 0, "end": 1,
+    "text": "A", "selected_bytes": 1,
+}
+assert files.inspect_file("large.txt") == {"kind": "file_metadata", "source": source}
+assert file.read_bytes() == raw
+# Real handle cleanup: Windows would reject rename/delete if handles leaked.
+moved = file.rename(root / "moved.txt")
+assert moved.read_bytes() == raw
+moved.unlink()
+'''
+    # Follow the actual imported product, including an isolated installed wheel.
+    # The test file can remain in the checkout during product verification.
+    product_root = Path(inspect.getfile(ScopedFiles)).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(product_root),
+         str(tmp_path), str(ord(character)), str(allowance)],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    print(completed.stdout.strip())
+
+
+def test_large_mixed_selection_preserves_exact_bytes_and_offsets(tmp_path, registry):
+    tools, _ = registry
+    selected = "a" * 4095 + "\u00e9\u20ac\U0001f642e\u0301\x00\t\r\n" + "a" * 4096 + "\U0010ffff"
+    raw = b"before" + selected.encode("utf-8") + b"after"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 8222, "characters": 8212}
+    expected = {"kind": "evidence", "source": source, "start": 6, "end": 8207,
+                "text": selected, "selected_bytes": 8211}
+    files = register_file_tools(tools, allowed_root=tmp_path)
+    arguments = {"path": "notes.txt", "revision": revision(raw),
+                 "start": 6, "end": 8207, "max_bytes": 8211}
+    assert files.inspect_file("notes.txt") == {"kind": "file_metadata", "source": source}
+    for index in range(2):
+        assert files.read_file(**arguments) == expected
+        assert dispatch(tools, "read_file", f"exact-{index}", **arguments) == expected
+    short = {**arguments, "max_bytes": 8210}
+    error = {"error": {"code": "read_too_large",
+                       "message": "Selected UTF-8 text exceeds max_bytes; select less text."}}
+    assert files.read_file(**short) == error
+    assert dispatch(tools, "read_file", "short", **short) == error
+    assert files.read_file(**arguments) == expected
+    assert file.read_bytes() == raw
+
+
+@pytest.mark.parametrize("start,end,selected,charge", [
+    (0, 12, "\ufeffA\u00e9\u20ac\U0001f642e\u0301\x00\t\r\nZ", 21),
+    (0, 1, "\ufeff", 3), (1, 2, "A", 1), (2, 3, "\u00e9", 2),
+    (3, 4, "\u20ac", 3), (4, 5, "\U0001f642", 4),
+    (5, 7, "e\u0301", 3), (6, 7, "\u0301", 2),
+    (7, 9, "\x00\t", 2), (9, 11, "\r\n", 2),
+    (2, 7, "\u00e9\u20ac\U0001f642e\u0301", 12),
+    (0, 0, "", 0), (4, 4, "", 0), (12, 12, "", 0),
+])
+def test_exact_selection_admission_directly_and_through_registry(
+    tmp_path, registry, start, end, selected, charge,
+):
+    tools, events = registry
+    raw = b"\xef\xbb\xbfA\xc3\xa9\xe2\x82\xac\xf0\x9f\x99\x82e\xcc\x81\x00\t\r\nZ"
+    path = "selected/e\u0301-\U0001f642.txt"
+    file = tmp_path / path
+    file.parent.mkdir()
+    file.write_bytes(raw)
+    source = {"path": path, "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 21, "characters": 12}
+    metadata = {"kind": "file_metadata", "source": source}
+    evidence = {"kind": "evidence", "source": source, "start": start, "end": end,
+                "text": selected, "selected_bytes": charge}
+    files = ScopedFiles(tmp_path, max_source_bytes=21, max_read_bytes=21)
+    register_file_tools(tools, allowed_root=tmp_path, max_source_bytes=21, max_read_bytes=21)
+    assert files.inspect_file(path) == metadata
+    expected_events = []
+
+    def invoke(name, call_id, arguments, expected):
+        call = {"name": name, "call_id": call_id, "arguments": json.dumps(arguments)}
+        result = tools.dispatch(call)
+        expected_result = {"type": "function_call_output", "call_id": call_id,
+                           "output": json.dumps(expected, ensure_ascii=True, separators=(",", ":"))}
+        assert result == expected_result
+        expected_events.extend([
+            {"phase": "attempted", "call": dict(call)},
+            {"phase": "completed", "call": dict(call), "result": expected_result, "handler_started": True},
+        ])
+        assert events == expected_events
+        # Caller mutations cannot change retained attempted/completed facts.
+        call["arguments"] = "{}"
+        result["output"] = "null"
+        assert events == expected_events
+
+    invoke("inspect_file", "inspect", {"path": path}, metadata)
+    selection = {"path": path, "revision": revision(raw), "start": start,
+                 "end": end, "max_bytes": charge}
+    # Repeat deliberately with distinct dispatch identities; no range is consumed.
+    for index in range(2):
+        assert files.read_file(**selection) == evidence
+        invoke("read_file", f"exact-{index}", selection, evidence)
+    if charge:
+        short = {**selection, "max_bytes": charge - 1}
+        rejected = {"error": {"code": "read_too_large",
+                              "message": "Selected UTF-8 text exceeds max_bytes; select less text."}}
+        assert files.read_file(**short) == rejected
+        invoke("read_file", "one-byte-short", short, rejected)
+    assert selection == {"path": path, "revision": revision(raw), "start": start,
+                         "end": end, "max_bytes": charge}
+    small = {"kind": "evidence", "source": source, "start": 1, "end": 2,
+             "text": "A", "selected_bytes": 1}
+    assert files.read_file(path, revision(raw), 1, 2, 1) == small
+    invoke("read_file", "small", {"path": path, "revision": revision(raw),
+                                 "start": 1, "end": 2, "max_bytes": 1}, small)
+    assert files.inspect_file(path) == metadata
+    invoke("inspect_file", "inspect-after", {"path": path}, metadata)
+    assert file.read_bytes() == raw
+
+
+@pytest.mark.parametrize("scalar,charge", [
+    ("\x7f", 1), ("\u0080", 2), ("\u07ff", 2), ("\u0800", 3),
+    ("\uffff", 3), ("\U00010000", 4), ("\U0010ffff", 4),
+])
+def test_utf8_scalar_width_boundaries(tmp_path, scalar, charge):
+    raw = ("A" + scalar + "Z").encode("utf-8")
+    (tmp_path / "notes.txt").write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": charge + 2, "characters": 3}
+    assert files.read_file("notes.txt", revision(raw), 1, 2, charge) == {
+        "kind": "evidence", "source": source, "start": 1, "end": 2,
+        "text": scalar, "selected_bytes": charge,
+    }
+    assert files.read_file("notes.txt", revision(raw), 1, 2, charge - 1) == {
+        "error": {"code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text."},
+    }
+
+
+@pytest.mark.parametrize("count", [4095, 4096, 4097])
+def test_selection_admission_at_counting_boundary(tmp_path, count):
+    # Literal UTF-8 bytes independently specify the charge of four-byte scalars.
+    raw = b"L" + b"\xf0\x9f\x99\x82" * count + b"R"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 4 * count + 2, "characters": count + 2}
+    expected = {"kind": "evidence", "source": source, "start": 1, "end": count + 1,
+                "text": "\U0001f642" * count, "selected_bytes": 4 * count}
+    for allowance in (4 * count, 4 * count - 1, 4 * count):
+        result = expected if allowance == 4 * count else {"error": {
+            "code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text.",
+        }}
+        assert files.read_file("notes.txt", revision(raw), 1, count + 1, allowance) == result
+    assert files.inspect_file("notes.txt") == {"kind": "file_metadata", "source": source}
+    assert file.read_bytes() == raw
+
+
+def test_multichunk_selection_charges_every_byte_before_admission(tmp_path, registry):
+    tools, events = registry
+    # Put a four-byte scalar at a counting boundary, then vary scalar widths.
+    selected = "a" * 4095 + "\U0001f642" + "\u00e9\u20ace\u0301" * 900
+    raw = b"L" + b"a" * 4095 + b"\xf0\x9f\x99\x82" + b"\xc3\xa9\xe2\x82\xace\xcc\x81" * 900 + b"R"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 11301, "characters": 7698}
+    metadata = {"kind": "file_metadata", "source": source}
+    expected = {"kind": "evidence", "source": source, "start": 1, "end": 7697,
+                "text": selected, "selected_bytes": 11299}
+    files = register_file_tools(tools, allowed_root=tmp_path, max_source_bytes=11301, max_read_bytes=11299)
+    for allowance in (11299, 11298, 11299):
+        result = expected if allowance == 11299 else {"error": {
+            "code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text.",
+        }}
+        arguments = {"path": "notes.txt", "revision": revision(raw), "start": 1,
+                     "end": 7697, "max_bytes": allowance}
+        assert files.read_file(**arguments) == result
+        assert dispatch(tools, "read_file", f"read-{len(events)}", **arguments) == result
+        assert events[-1]["phase"] == "completed" and events[-1]["handler_started"] is True
+        assert json.loads(events[-1]["result"]["output"]) == result
+    assert files.inspect_file("notes.txt") == metadata
+    assert file.read_bytes() == raw
+
+
+@pytest.mark.parametrize("raw,expected_revision,end,allowance,code,message", [
+    (b"A\xff", b"A\xff", 1, 1, "invalid_encoding", "Source must contain valid UTF-8 text."),
+    (b"AB\xff", b"AB\xff", 2, 0, "invalid_encoding", "Source must contain valid UTF-8 text."),
+    (b"A\xff", b"old", 20, 0, "invalid_encoding", "Source must contain valid UTF-8 text."),
+    (b"abc", b"old", 20, 0, "stale_revision", "Source revision differs; inspect again before selecting text."),
+    (b"abc", b"old", 3, 0, "stale_revision", "Source revision differs; inspect again before selecting text."),
+    (b"abc", b"abc", 20, 0, "invalid_range", "Selection must satisfy 0 <= start <= end <= characters."),
+])
+def test_whole_source_validation_and_revision_precede_result_admission(
+    tmp_path, registry, raw, expected_revision, end, allowance, code, message,
+):
+    tools, events = registry
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    register_file_tools(tools, allowed_root=tmp_path)
+    arguments = {"path": "notes.txt", "revision": revision(expected_revision),
+                 "start": 0, "end": end, "max_bytes": allowance}
+    error = {"error": {"code": code, "message": message}}
+    assert files.read_file(**arguments) == error
+    assert dispatch(tools, "read_file", "reject", **arguments) == error
+    assert [event["phase"] for event in events] == ["attempted", "completed"]
+    assert events[-1]["handler_started"] is True
+    assert json.loads(events[-1]["result"]["output"]) == error
+    assert file.read_bytes() == raw
+    file.unlink()  # All acquisition handles closed even on validation failure.
+
+
+@pytest.mark.parametrize("arguments,code,message", [
+    ({"revision": "bad"}, "invalid_arguments", "revision must be an inspection SHA-256 revision."),
+    ({"start": -1}, "invalid_arguments", "start must be an integer >= 0."),
+    ({"end": True}, "invalid_arguments", "end must be an integer >= 0."),
+    ({"max_bytes": -1}, "invalid_arguments", "max_bytes must be an integer >= 0."),
+    ({"start": 2, "end": 1}, "invalid_range", "Selection must satisfy 0 <= start <= end <= characters."),
+    ({"max_bytes": 4}, "read_too_large", "max_bytes exceeds the configured max_read_bytes."),
+])
+def test_selection_configuration_rejection_precedes_filesystem_access(tmp_path, monkeypatch, arguments, code, message):
+    files = ScopedFiles(tmp_path, max_read_bytes=3)
+    selection = {"path": "missing.txt", "revision": revision(b"abc"),
+                 "start": 0, "end": 3, "max_bytes": 3}
+    selection.update(arguments)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid selection configuration reached the filesystem")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("plaino.file_tools._windows_open", forbidden)
+        for name in ("open", "stat", "fstat", "read"):
+            patch.setattr(os, name, forbidden)
+        assert files.read_file(**selection) == {"error": {"code": code, "message": message}}
+
+
 def test_source_limit_and_multibyte_output_limit_are_independent(tmp_path):
     (tmp_path / "notes.txt").write_bytes("é🙂".encode())
     assert ScopedFiles(tmp_path, max_source_bytes=5).inspect_file("notes.txt")["error"]["code"] == "source_too_large"
@@ -450,7 +730,8 @@ def test_directory_and_os_errors_are_visible_and_sanitized(tmp_path, monkeypatch
     assert str(tmp_path) not in json.dumps(result)
 
 
-def test_source_changes_during_read_do_not_publish_mixed_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["inspect_file", "read_file"])
+def test_source_changes_during_read_do_not_publish_mixed_evidence(tmp_path, monkeypatch, method):
     file = tmp_path / "notes.txt"
     file.write_bytes(b"abc")
     files = ScopedFiles(tmp_path)
@@ -471,12 +752,20 @@ def test_source_changes_during_read_do_not_publish_mixed_evidence(tmp_path, monk
         return chunk
 
     monkeypatch.setattr(os, "read", change_after_read)
-    result = files.inspect_file("notes.txt")
+    if method == "inspect_file":
+        result = files.inspect_file("notes.txt")
+    else:
+        result = files.read_file("notes.txt", revision(b"abc"), 0, 3, 0)
     if os.name == "nt":
-        assert result["source"]["revision"] == revision(b"abc")
+        if method == "inspect_file":
+            assert result["source"]["revision"] == revision(b"abc")
+        else:
+            assert result == {"error": {"code": "read_too_large",
+                                        "message": "Selected UTF-8 text exceeds max_bytes; select less text."}}
         assert file.read_bytes() == b"abc"
     else:
-        assert result["error"]["code"] == "source_changed"
+        assert result == {"error": {"code": "source_changed",
+                                    "message": "Source changed during inspection; inspect again."}}
 
 
 def test_replaced_root_is_not_silently_adopted(tmp_path):
