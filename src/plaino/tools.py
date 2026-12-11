@@ -21,6 +21,27 @@ def _scalar_string(value: str) -> None:
         raise ValueError("strings must contain only Unicode scalar values")
 
 
+def _argument_bytes(value: str, allowance: int) -> None:
+    """Count strict UTF-8 widths without allocating an encoded copy or slices."""
+    if len(value) > allowance:
+        raise ValueError("argument text exceeds byte allowance")
+    used = 0
+    for character in value:
+        scalar = ord(character)
+        if 0xD800 <= scalar <= 0xDFFF:
+            raise ValueError("strings must contain only Unicode scalar values")
+        if scalar <= 0x7F:
+            used += 1
+        elif scalar <= 0x7FF:
+            used += 2
+        elif scalar <= 0xFFFF:
+            used += 3
+        else:
+            used += 4
+        if used > allowance:
+            raise ValueError("argument text exceeds byte allowance")
+
+
 def _json_value(value: Any) -> None:
     """Admit strict JSON within one occurrence budget before it can expand."""
     nodes = 0
@@ -194,7 +215,13 @@ class ToolRegistry:
     for this registry's lifetime, including failures; no retry occurs implicitly.
     """
 
-    def __init__(self, *, observe: Callable[[dict], None] | None = None):
+    def __init__(self, *, observe: Callable[[dict], None] | None = None,
+                 max_argument_bytes: int | None = None):
+        if max_argument_bytes is not None and (
+            type(max_argument_bytes) is not int or max_argument_bytes < 0
+        ):
+            raise ValueError("max_argument_bytes must be a nonnegative integer or None")
+        self._max_argument_bytes = max_argument_bytes
         if observe is not None and (not callable(observe) or inspect.iscoroutinefunction(observe)
                                     or inspect.isasyncgenfunction(observe)
                                     or inspect.isgeneratorfunction(observe)):
@@ -307,6 +334,8 @@ class ToolRegistry:
             try:
                 if type(captured.get("arguments")) is not str:
                     raise ValueError("arguments must be a JSON string")
+                if self._max_argument_bytes is not None:
+                    _argument_bytes(captured["arguments"], self._max_argument_bytes)
                 arguments = json.loads(captured["arguments"], object_pairs_hook=_pairs)
                 _json_value(arguments)
                 _arguments(arguments, tool.specification["parameters"])

@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+import subprocess
+import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -7,6 +10,7 @@ from threading import Event
 
 import pytest
 
+import plaino.tools
 from plaino.tools import ObservationError, ToolRegistry
 from plaino.session import MemoryTurnStore, ToolObservations, TurnRunner
 
@@ -25,6 +29,368 @@ def call(call_id="call-1", name="increment", arguments='{"amount":2}'):
 def error_code(result):
     assert result["type"] == "function_call_output"
     return json.loads(result["output"])["error"]["code"]
+
+
+def invalid_arguments_output(call_id):
+    return {"type": "function_call_output", "call_id": call_id, "output":
+        '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+
+
+@pytest.mark.parametrize("invalid", [
+    -1, True, False, 1.0, float("inf"), float("nan"), [], {}, object(),
+    "FAKE_PRIVATE_ARGUMENT_MARKER",
+    {"FAKE_PRIVATE_KEY_MARKER": "FAKE_PRIVATE_IDENTITY_MARKER"},
+])
+def test_argument_byte_configuration_rejects_invalid_values_without_payloads(invalid, capsys, caplog):
+    observations = []
+    with pytest.raises(ValueError) as failure:
+        ToolRegistry(max_argument_bytes=invalid, observe=observations.append)
+    assert str(failure.value) == "max_argument_bytes must be a nonnegative integer or None"
+    diagnostics = repr(failure.value) + "".join(traceback.format_exception(failure.value))
+    captured = capsys.readouterr()
+    diagnostics += captured.out + captured.err + caplog.text
+    for marker in ("FAKE_PRIVATE_ARGUMENT_MARKER", "FAKE_PRIVATE_KEY_MARKER",
+                   "FAKE_PRIVATE_IDENTITY_MARKER"):
+        assert marker not in diagnostics
+    assert observations == []
+
+
+@pytest.mark.parametrize("arguments,value", [
+    ('{"value":""}', ""),
+    ('{"value":"ASCII"}', "ASCII"),
+    ('{"value":"\x7f\u0080\u07ff\u0800\uffff"}', "\x7f\u0080\u07ff\u0800\uffff"),
+    ('{"value":"\U0001f642"}', "\U0001f642"),
+    ('{"value":"e\u0301"}', "e\u0301"),
+    (r'{"value":"\ud83d\ude42"}', "\U0001f642"),
+    (r'{"value":"\u0061"}', "a"),
+    (r'{"value":"\\u0061"}', r"\u0061"),
+    (' \t\r\n{"value":"a"} \n', "a"),
+])
+@pytest.mark.parametrize("shortfall", [0, 1], ids=["exact-fit", "one-byte-over"])
+def test_argument_byte_allowance_charges_original_text_and_preserves_facts(arguments, value, shortfall):
+    effects, observations = [], []
+    allowance = len(arguments.encode("utf-8")) - shortfall
+    registry = ToolRegistry(max_argument_bytes=allowance, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    proposal = call("original", "collect", arguments)
+    original = deepcopy(proposal)
+    result = registry.dispatch(proposal)
+    if shortfall:
+        assert result == invalid_arguments_output("original")
+        assert effects == []
+        terminal = "failed"
+    else:
+        assert result == {"type": "function_call_output", "call_id": "original", "output": "null"}
+        assert effects == [{"value": value}]
+        terminal = "completed"
+    assert proposal == original
+    assert observations == [
+        {"phase": "attempted", "call": original},
+        {"phase": terminal, "call": original, "result": result,
+         "handler_started": not bool(shortfall)},
+    ]
+    retained = deepcopy(observations)
+    before = deepcopy(effects)
+    assert error_code(registry.dispatch(call("original", "collect", "{}"))) == "duplicate_call"
+    assert effects == before
+    assert observations == retained
+    proposal["arguments"] = "edited draft"
+    result["output"] = "edited result"
+    observations[0]["call"]["arguments"] = "edited observation"
+    assert observations[1] == retained[1]
+    fresh = call("deliberate", "collect", "{}")
+    fresh_result = registry.dispatch(fresh)
+    assert fresh_result == {"type": "function_call_output", "call_id": "deliberate", "output": "null"}
+    assert effects == before + [{}]
+    assert observations[2:] == [
+        {"phase": "attempted", "call": fresh},
+        {"phase": "completed", "call": fresh, "result": fresh_result, "handler_started": True},
+    ]
+
+
+def test_actual_and_escaped_supplementary_scalars_have_different_byte_costs():
+    actual = '{"value":"\U0001f642"}'
+    escaped = r'{"value":"\ud83d\ude42"}'
+    assert len(actual.encode("utf-8")) == 16
+    assert len(escaped.encode("utf-8")) == 24
+    effects, observations = [], []
+    registry = ToolRegistry(max_argument_bytes=16, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda value: effects.append(value))
+    assert registry.dispatch(call("escaped", "collect", escaped)) == invalid_arguments_output("escaped")
+    assert effects == []
+    assert json.loads(registry.dispatch(call("actual", "collect", actual))["output"]) is None
+    assert effects == ["\U0001f642"]
+    assert [(event["phase"], event.get("handler_started")) for event in observations] == [
+        ("attempted", None), ("failed", False), ("attempted", None), ("completed", True),
+    ]
+
+
+@pytest.mark.parametrize("configuration", [{}, {"max_argument_bytes": None}], ids=["default", "none"])
+def test_unbounded_argument_text_preserves_large_whitespace_and_string_payloads(configuration):
+    value = "\U0001f642" * 65537
+    arguments = " " * 65537 + '{"value":"' + value + '"}'
+    effects, observations = [], []
+    registry = ToolRegistry(**configuration, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda value: effects.append(value))
+    proposal = call(name="collect", arguments=arguments)
+    result = registry.dispatch(proposal)
+    assert result == {"type": "function_call_output", "call_id": "call-1", "output": "null"}
+    assert effects == [value]
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "completed", "call": proposal, "result": result, "handler_started": True},
+    ]
+
+
+@pytest.mark.parametrize("arguments", [
+    "", "{", "  ", '{"value":}', '{"value":"\ud800"}', '{"\udfff":"value"}',
+    '{"value":"\ud800\udc00"}',
+])
+def test_byte_admission_keeps_empty_malformed_and_raw_surrogate_arguments_invalid(arguments):
+    effects, observations = [], []
+    # surrogatepass is only an independent test allowance; admission must be strict.
+    allowance = max(2, len(arguments.encode("utf-8", errors="surrogatepass")))
+    registry = ToolRegistry(max_argument_bytes=allowance, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    proposal = call("rejected", "collect", arguments)
+    result = registry.dispatch(proposal)
+    assert result == invalid_arguments_output("rejected")
+    assert effects == []
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(call("rejected", "collect", "{}"))) == "duplicate_call"
+    assert observations == retained
+    assert effects == []
+    assert json.loads(registry.dispatch(call("fresh", "collect", "{}"))["output"]) is None
+    assert effects == [{}]
+
+
+@pytest.mark.parametrize("arguments", ["", "{}", " " * 1000])
+def test_zero_argument_byte_allowance_rejects_without_effects_or_replay(arguments):
+    effects, observations = [], []
+    registry = ToolRegistry(max_argument_bytes=0, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    proposal = call(name="collect", arguments=arguments)
+    result = registry.dispatch(proposal)
+    assert result == invalid_arguments_output("call-1")
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(proposal)) == "duplicate_call"
+    assert observations == retained
+    assert effects == []
+
+
+@pytest.mark.parametrize("arguments", [
+    " " * 50 + "{}", '{"value":"' + "\U0001f642" * 20 + '"}',
+    '{"value":"\ud800"}', None, {},
+])
+def test_rejected_byte_admission_never_enters_json_decoder(arguments, monkeypatch):
+    effects, observations, decodes = [], [], []
+    registry = ToolRegistry(max_argument_bytes=32, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+
+    def forbidden_decoder(*args, **kwargs):
+        decodes.append(True)
+        raise AssertionError("decoder must not receive rejected text")
+
+    proposal = call(name="collect", arguments=arguments)
+    with monkeypatch.context() as patch:
+        patch.setattr("plaino.tools.json.loads", forbidden_decoder)
+        result = registry.dispatch(proposal)
+    assert result == invalid_arguments_output("call-1")
+    assert decodes == effects == []
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(proposal)) == "duplicate_call"
+    assert observations == retained
+    assert effects == []
+    assert registry.dispatch(call("fresh", "collect", "{}")) == {
+        "type": "function_call_output", "call_id": "fresh", "output": "null",
+    }
+    assert effects == [{}]
+
+
+@pytest.mark.parametrize("name,code", [(None, "invalid_call"), ([], "invalid_call"),
+                                       ("bad name", "invalid_call"), ("absent", "unknown_tool")])
+def test_name_and_duplicate_precedence_survives_zero_byte_allowance(name, code):
+    effects, observations = [], []
+    registry = ToolRegistry(max_argument_bytes=0, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    proposal = call(name=name, arguments=None)
+    result = registry.dispatch(proposal)
+    assert error_code(result) == code
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(call(name="collect", arguments="{}"))) == "duplicate_call"
+    assert observations == retained
+    assert effects == []
+
+
+@pytest.mark.parametrize("phase", ["attempted", "failed"])
+def test_observer_failure_precedence_survives_argument_byte_rejection(phase):
+    effects, observations = [], []
+
+    def observe(event):
+        observations.append(event)
+        if event["phase"] == phase:
+            raise OSError("observer unavailable")
+
+    registry = ToolRegistry(max_argument_bytes=2, observe=observe)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    proposal = call(name="collect", arguments=" {} ")
+    with pytest.raises(ObservationError) as failure:
+        registry.dispatch(proposal)
+    assert failure.value.observation == observations[-1]
+    assert failure.value.observation["phase"] == phase
+    assert isinstance(failure.value.__cause__, OSError)
+    expected = [{"phase": "attempted", "call": proposal}]
+    if phase == "failed":
+        expected.append({"phase": "failed", "call": proposal,
+                         "result": invalid_arguments_output("call-1"), "handler_started": False})
+    assert observations == expected
+    retained = deepcopy(observations)
+    assert error_code(registry.dispatch(proposal)) == "duplicate_call"
+    assert observations == retained
+    assert effects == []
+
+
+def test_argument_admission_diagnostics_do_not_disclose_private_payloads(capsys, caplog):
+    markers = ("FAKE_PRIVATE_ARGUMENT_MARKER", "FAKE_PRIVATE_KEY_MARKER",
+               "FAKE_PRIVATE_IDENTITY_MARKER")
+    arguments = json.dumps({markers[1]: [markers[0], markers[2]]})
+    effects, observations = [], []
+    registry = ToolRegistry(max_argument_bytes=2, observe=observations.append)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    proposal = call(name="collect", arguments=arguments)
+    result = registry.dispatch(proposal)
+    assert result == invalid_arguments_output("call-1")
+    captured = capsys.readouterr()
+    diagnostics = str(result) + repr(result) + captured.out + captured.err + caplog.text
+    assert all(marker not in diagnostics for marker in markers)
+    assert observations == [
+        {"phase": "attempted", "call": proposal},
+        {"phase": "failed", "call": proposal, "result": result, "handler_started": False},
+    ]
+    assert effects == []
+
+
+def test_argument_byte_admission_has_bounded_allocation_in_isolated_process(tmp_path):
+    script = r'''
+import json
+from pathlib import Path
+import sys
+import tracemalloc
+sys.path.insert(0, sys.argv[1])
+from plaino.tools import ToolRegistry
+assert Path(sys.modules["plaino.tools"].__file__).resolve() == Path(sys.argv[2])
+
+effects, observations = [], []
+arguments = '{"value":"' + "\U0001f642" * 2000000 + '"}'
+registry = ToolRegistry(max_argument_bytes=len(arguments), observe=observations.append)
+registry.register("collect", "Collect", {"type": "object"},
+                  lambda **kwargs: effects.append(kwargs))
+proposal = {"call_id": "large", "name": "collect", "arguments": arguments}
+expected = {"type": "function_call_output", "call_id": "large", "output":
+    '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+tracemalloc.start()
+result = registry.dispatch(proposal)
+_, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+assert result == expected
+assert effects == []
+assert proposal["arguments"] == arguments
+assert observations == [
+    {"phase": "attempted", "call": proposal},
+    {"phase": "failed", "call": proposal, "result": expected, "handler_started": False},
+]
+assert all(event["call"]["arguments"] == arguments for event in observations)
+assert peak < 512 * 1024, peak
+retained = list(observations)
+duplicate = registry.dispatch(proposal)
+assert json.loads(duplicate["output"])["error"]["code"] == "duplicate_call"
+assert observations == retained
+assert effects == []
+assert registry.dispatch({"call_id": "fresh", "name": "collect", "arguments": "{}"}) == {
+    "type": "function_call_output", "call_id": "fresh", "output": "null",
+}
+assert effects == [{}]
+print(json.dumps({"peak_additional_bytes": peak}))
+'''
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", script,
+         str(Path(plaino.tools.__file__).resolve().parents[1]),
+         str(Path(plaino.tools.__file__).resolve())],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stderr == ""
+    assert json.loads(completed.stdout)["peak_additional_bytes"] < 512 * 1024
+
+
+def test_oversized_tool_arguments_continue_through_real_turn_runner():
+    effects = []
+    observations, store = ToolObservations(), MemoryTurnStore()
+    registry = ToolRegistry(max_argument_bytes=2, observe=observations)
+    registry.register("collect", "Collect", {"type": "object"},
+                      lambda **kwargs: effects.append(kwargs))
+    oversized = {"type": "function_call", **call("large", "collect", '{"value":"too large"}')}
+    answer = {"type": "message", "role": "assistant", "content": [
+        {"type": "output_text", "text": "No collection was performed."},
+    ]}
+
+    class DictionaryClient:
+        def __init__(self):
+            self.requests = []
+            self.responses = iter([
+                {"id": "r1", "status": "completed", "output": [oversized]},
+                {"id": "r2", "status": "completed", "output": [answer]},
+            ])
+
+        def create(self, payload):
+            self.requests.append(deepcopy(payload))
+            return next(self.responses)
+
+    client = DictionaryClient()
+    result = TurnRunner(client, registry, store, tool_observations=observations).run(
+        "collection", "Collect the proposed value")
+    assert len(client.requests) == 2
+    assert client.requests[1]["input"] == [invalid_arguments_output("large")]
+    assert result.output == (oversized, answer)
+    assert result.messages[-1] == {"role": "assistant", "content": "No collection was performed."}
+    assert result.telemetry["status"] == "completed"
+    assert result.telemetry["tool_calls"] == 1
+    assert effects == []
+    captured = {key: oversized[key] for key in ("call_id", "name", "arguments")}
+    assert observations.events() == [
+        {"phase": "attempted", "call": captured},
+        {"phase": "failed", "call": captured, "result": invalid_arguments_output("large"),
+         "handler_started": False},
+    ]
+    assert [event["type"] for event in store.events("collection")] == [
+        "proposal", "attempt", "observation", "attempt", "observation",
+        "attempt", "observation", "published",
+    ]
 
 
 def test_proposal_and_specification_do_not_execute_and_explicit_dispatch_is_correlated():
