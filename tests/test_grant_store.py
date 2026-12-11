@@ -26,8 +26,11 @@ def grant(**changes):
 
 
 @pytest.fixture
-def store(tmp_path):
-    return GrantStore(tmp_path / "authority.sqlite")
+def store(tmp_path, request):
+    path = tmp_path / "authority.sqlite"
+    if hasattr(request, "param"):
+        initialize_encoded_database(path, request.param)
+    return GrantStore(path)
 
 
 def claim(store, **changes):
@@ -56,6 +59,248 @@ def database_records(path):
                        ).fetchall(),
             storage_types,
         )
+
+
+def initialize_encoded_database(path, encoding):
+    # Encoding is selected by an independent owner before GrantStore exists.
+    with sqlite3.connect(path) as db:
+        db.execute(f"PRAGMA encoding = '{encoding}'")
+        db.execute("PRAGMA user_version = 42")
+        db.execute("CREATE TABLE unrelated_records (value TEXT, body BLOB)")
+        db.execute("INSERT INTO unrelated_records VALUES (?, ?)",
+                   ("retained-\U0001f680-e\u0301-\\u0065", b"original bytes"))
+        assert db.execute("PRAGMA encoding").fetchone() == (encoding,)
+
+
+@pytest.fixture(params=["UTF-8", "UTF-16le", "UTF-16be"])
+def encoded_database(tmp_path, request):
+    path = tmp_path / "shared.sqlite"
+    initialize_encoded_database(path, request.param)
+    return path, request.param
+
+
+def shared_database_records(path):
+    with sqlite3.connect(path) as db:
+        return (database_records(path), db.execute("PRAGMA encoding").fetchone(),
+                db.execute("PRAGMA user_version").fetchone(),
+                db.execute("SELECT * FROM unrelated_records").fetchall())
+
+
+@pytest.mark.parametrize("one_use", [True, False])
+@pytest.mark.parametrize(("start", "timestamp", "expiry", "rounded"), [
+    (100, 100, 200, 100.0),
+    (9007199254740990, 9007199254740995, 9007199254740996, 9007199254740996.0),
+])
+def test_selected_sqlite_encoding_preserves_public_authority_lifecycle(
+    encoded_database, one_use, start, timestamp, expiry, rounded,
+):
+    path, encoding = encoded_database
+    suffix = "-\U0001f680-e\u0301-\\u0065"
+    grant_id, conversation, event, tool, attempt, call_id, revocation = (
+        name + suffix for name in ("grant", "conversation", "event", "tool", "attempt", "call", "revoke")
+    )
+    call = PermissionProposal(conversation, tool, "external")
+    original = grant_permission(call, source="user", user_event_id=event, grant_id=grant_id,
+                                now=start, expires_at=expiry, one_use=one_use)
+    store = GrantStore(path)
+    saved = store.create(original)
+    assert (saved.grant, saved.revision, saved.revocation_user_event_id) == (original, 1, None)
+    before = shared_database_records(path)
+    store = GrantStore(path)
+    # Pinned pre-repair oracle: successful create must remain exactly readable.
+    assert store.get(grant_id) == saved
+    assert shared_database_records(path) == before
+
+    def admit(*, revision=1, at=timestamp, pair=call_id, proposal=call):
+        return store.claim(grant_id, proposal, expected_revision=revision,
+                           attempt_id=attempt, call_id=pair, now=at)
+
+    with pytest.raises(GrantConflict, match="stale"):
+        admit(revision=2)
+    for at, reason in ((start - 1, "not_yet_valid"), (expiry, "expired")):
+        denied = admit(at=at)
+        assert (denied.allowed, denied.reason, denied.revision, denied.receipt) == (False, reason, 1, None)
+    denied = admit(proposal=replace(call, tool_name="other"))
+    assert (denied.allowed, denied.reason, denied.receipt) == (False, "scope_mismatch", None)
+    assert shared_database_records(path) == before
+
+    admitted = admit()
+    consumed = replace(original, consumed_at=timestamp) if one_use else original
+    assert (admitted.allowed, admitted.reason, admitted.revision) == (True, "granted", 2)
+    assert (admitted.receipt.attempt_id, admitted.receipt.call_id, admitted.receipt.grant,
+            admitted.receipt.revision, admitted.receipt.claimed_at) == (
+                attempt, call_id, consumed, 2, timestamp)
+    historical = replace(admitted.receipt, claimed_at=rounded)
+    current = store.get(grant_id)
+    assert (current.grant, current.revision, current.revocation_user_event_id) == (consumed, 2, None)
+    with sqlite3.connect(path) as db:
+        row = db.execute("SELECT attempt_id, call_id, grant_id, revision, claimed_at, "
+                         "typeof(claimed_at), payload FROM plaino_grant_receipts").fetchone()
+        assert row[:6] == (attempt, call_id, grant_id, 2, rounded, "real")
+        payload = json.loads(row[6])
+        assert payload == {
+            "grant_id": grant_id, "proposal": {"conversation_id": conversation,
+                                                "tool_name": tool, "effect": "external"},
+            "source": "user", "user_event_id": event, "granted_at": start, "expires_at": expiry,
+            "one_use": one_use, "consumed_at": timestamp if one_use else None, "revoked_at": None,
+        }
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        db.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, 2, ?, ?)",
+                       ("orphan", "orphan", "missing", timestamp, row[6]))
+        for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 0",
+                          "DELETE FROM plaino_grant_receipts"):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(statement)
+    before = shared_database_records(path)
+    store = GrantStore(path)
+    assert store.get_receipt(attempt, call_id) == historical
+    with pytest.raises(GrantConflict, match="stale"):
+        admit()
+    duplicate = admit(revision=2)
+    assert (duplicate.allowed, duplicate.reason, duplicate.receipt) == (
+        False, "already_used" if one_use else "already_claimed", None if one_use else historical)
+    assert shared_database_records(path) == before
+    revision = 2
+    if not one_use:
+        later = admit(revision=2, pair="later" + suffix)
+        assert (later.allowed, later.revision, later.receipt.grant) == (True, 3, original)
+        revision = 3
+    revoked = store.revoke(grant_id, expected_revision=revision, source="user",
+                           user_event_id=revocation, now=expiry)
+    assert (revoked.grant, revoked.revision, revoked.revocation_user_event_id) == (
+        replace(consumed, revoked_at=expiry), revision + 1, revocation)
+    assert saved.grant == original and admitted.receipt.grant == consumed
+    before = shared_database_records(path)
+    store = GrantStore(path)
+    assert store.get(grant_id) == revoked
+    assert store.get_receipt(attempt, call_id) == historical
+    denied = admit(revision=revision + 1)
+    assert (denied.allowed, denied.reason, denied.receipt) == (False, "revoked", None)
+    assert store.revoke(grant_id, expected_revision=revision + 1, source="user",
+                        user_event_id="later-revocation", now=expiry + 10) == revoked
+    assert shared_database_records(path) == before
+    assert before[1:] == ((encoding,), (42,), [("retained-\U0001f680-e\u0301-\\u0065", b"original bytes")])
+
+
+@pytest.mark.parametrize("noncharacter", ["\ufffe", "\uffff"])
+def test_sqlite_noncharacter_conversion_is_encoding_specific(encoded_database, noncharacter):
+    path, encoding = encoded_database
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE conversion_probe (value TEXT)")
+        value = "private_indexed_marker-" + noncharacter
+        db.execute("INSERT INTO conversion_probe VALUES (?)", (value,))
+        expected = value if encoding == "UTF-8" else "private_indexed_marker-\ufffd"
+        assert db.execute("SELECT value, typeof(value) FROM conversion_probe").fetchone() == (
+            expected, "text")
+
+
+@pytest.mark.parametrize("encoded_database", ["UTF-16le", "UTF-16be"], indirect=True)
+@pytest.mark.parametrize("noncharacter", ["\ufffe", "\uffff"])
+@pytest.mark.parametrize(("operation", "field"), [
+    ("create", "grant_id"), ("create", "conversation_id"), ("create", "user_event_id"),
+    ("get", "grant_id"), ("claim", "grant_id"), ("claim", "conversation_id"),
+    ("claim", "attempt_id"), ("claim", "call_id"),
+    ("revoke", "grant_id"), ("revoke", "user_event_id"),
+    ("get_receipt", "attempt_id"), ("get_receipt", "call_id"),
+])
+def test_utf16_rejects_aliasing_identity_before_read_or_mutation(
+    encoded_database, noncharacter, operation, field, capsys, caplog,
+):
+    path, _ = encoded_database
+    retained = "private_indexed_marker-\ufffd"
+    rejected = "private_indexed_marker-" + noncharacter
+    call = PermissionProposal(retained, "private_payload_marker", "external")
+    original = grant_permission(call, source="user", user_event_id=retained,
+                                grant_id=retained, now=100, expires_at=200, one_use=False)
+    store = GrantStore(path)
+    saved = store.create(original)
+    historical = store.claim(retained, call, expected_revision=1,
+                             attempt_id=retained, call_id=retained, now=110).receipt
+    store = GrantStore(path)
+    before = shared_database_records(path)
+    with pytest.raises(ValueError) as error:
+        if operation == "create":
+            proposed = replace(original, grant_id="new-grant", user_event_id="new-event")
+            proposed = (replace(proposed, proposal=replace(call, conversation_id=rejected))
+                        if field == "conversation_id" else replace(proposed, **{field: rejected}))
+            store.create(proposed)
+        elif operation == "get":
+            store.get(rejected)
+        elif operation == "claim":
+            values = dict(grant_id=retained, call=call, attempt_id=retained, call_id=retained)
+            if field == "conversation_id":
+                values["call"] = replace(call, conversation_id=rejected)
+            else:
+                values[field] = rejected
+            store.claim(**values, expected_revision=2, now=110)
+        elif operation == "revoke":
+            values = dict(grant_id=retained, user_event_id=retained)
+            values[field] = rejected
+            store.revoke(**values, expected_revision=2, source="user", now=120)
+        else:
+            values = dict(attempt_id=retained, call_id=retained)
+            values[field] = rejected
+            store.get_receipt(**values)
+    assert type(error.value) is ValueError
+    assert str(error.value) == "grant store identities must round-trip exactly in the database encoding"
+    captured = capsys.readouterr()
+    diagnostics = (str(error.value) + repr(error.value) + "".join(traceback.format_exception(error.value))
+                   + captured.out + captured.err + caplog.text)
+    assert "private_indexed_marker" not in diagnostics and "private_payload_marker" not in diagnostics
+    assert shared_database_records(path) == before
+    store = GrantStore(path)
+    assert shared_database_records(path) == before
+    assert store.get(retained) == replace(saved, revision=2)
+    assert store.get_receipt(retained, retained) == historical
+    assert store.claim(retained, call, expected_revision=2, attempt_id="deliberate",
+                       call_id=retained, now=111).allowed
+    assert store.get_receipt(retained, retained) == historical
+
+
+@pytest.mark.parametrize("noncharacter", ["\ufffe", "\uffff", "\ufdd0", "\U0001fffe", "\U0010ffff"])
+def test_noncharacters_preserved_in_escaped_payloads_and_exact_utf8_identities(
+    encoded_database, noncharacter,
+):
+    path, encoding = encoded_database
+    # Indexed noncharacters that SQLite can retain, and escaped unindexed source
+    # evidence, must not inherit the two UTF-16 identity restrictions.
+    identity = "identity-" + (noncharacter if encoding == "UTF-8" or noncharacter not in "\ufffe\uffff"
+                              else "\ufffd")
+    call = PermissionProposal(identity, "tool-" + noncharacter, "external")
+    original = grant_permission(call, source="user", user_event_id=identity,
+                                grant_id=identity, now=100, expires_at=200)
+    store = GrantStore(path)
+    replacement_identity = "identity-\ufffd"
+    if identity != replacement_identity:
+        replacement_call = replace(call, conversation_id=replacement_identity)
+        replacement_original = replace(original, grant_id=replacement_identity,
+                                       user_event_id=replacement_identity, proposal=replacement_call)
+        store.create(replacement_original)
+        replacement_receipt = store.claim(replacement_identity, replacement_call, expected_revision=1,
+                                           attempt_id=replacement_identity, call_id=replacement_identity,
+                                           now=105).receipt
+        replacement_saved = store.get(replacement_identity)
+    saved = store.create(original)
+    store = GrantStore(path)
+    assert store.get(identity) == saved
+    admitted = store.claim(identity, call, expected_revision=1,
+                           attempt_id=identity, call_id=identity, now=110)
+    assert admitted.receipt.grant == replace(original, consumed_at=110)
+    revoked = store.revoke(identity, expected_revision=2, source="user",
+                           user_event_id=identity, now=120)
+    assert revoked.grant == replace(original, consumed_at=110, revoked_at=120)
+    store = GrantStore(path)
+    assert store.get(identity) == revoked
+    assert store.get_receipt(identity, identity) == admitted.receipt
+    if identity != replacement_identity:
+        assert store.get(replacement_identity) == replacement_saved
+        assert store.get_receipt(replacement_identity, replacement_identity) == replacement_receipt
+    with sqlite3.connect(path) as db:
+        payload = db.execute("SELECT payload FROM plaino_grants WHERE grant_id = ?", (identity,)).fetchone()[0]
+        assert json.loads(payload)["proposal"]["tool_name"] == "tool-" + noncharacter
+        assert payload.isascii()
 
 
 # Hand-authored storage fixtures: a default decoder selects valid final values,
@@ -123,6 +368,16 @@ INVALID_GRANT_JSON = [
 ]
 
 
+# Raw malformed UTF-8 is retained only in a UTF-8 file. SQLite converts it on
+# insertion into UTF-16, so those files cannot establish the same byte oracle.
+STORED_JSON_CASES = [
+    pytest.param(encoding, case.values[0], id=f"{case.id}-{encoding}")
+    for case in AMBIGUOUS_GRANT_JSON + INVALID_GRANT_JSON
+    for encoding in ("UTF-8", "UTF-16le", "UTF-16be")
+    if encoding == "UTF-8" or not isinstance(case.values[0], bytes)
+]
+
+
 def assert_stored_json_error(error):
     assert type(error.value) is ValueError
     assert str(error.value) == "inconsistent grant store record"
@@ -150,7 +405,8 @@ def assert_private_identity_error(error, capsys, caplog):
     diagnostics = (str(error.value) + repr(error.value)
                    + "".join(traceback.format_exception(error.value))
                    + captured.out + captured.err + caplog.text)
-    for marker in ("private_indexed_marker", "private_payload_marker"):
+    for marker in ("private_indexed_marker", "private_payload_marker",
+                   "private_member_marker", "private_metadata_marker"):
         assert marker not in diagnostics
 
 
@@ -257,9 +513,9 @@ def test_invalid_receipt_grant_identity_preserves_evidence_and_denial_order(
     assert database_records(store.db_path) == before
 
 
-@pytest.mark.parametrize("payload", AMBIGUOUS_GRANT_JSON + INVALID_GRANT_JSON)
+@pytest.mark.parametrize(("store", "payload"), STORED_JSON_CASES, indirect=["store"])
 @pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
-def test_strict_stored_grant_json_rejects_without_mutation(store, payload, operation):
+def test_strict_stored_grant_json_rejects_without_mutation(store, payload, operation, capsys, caplog):
     store.create(grant(one_use=False))
     unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
     with sqlite3.connect(store.db_path) as db:
@@ -279,15 +535,15 @@ def test_strict_stored_grant_json_rejects_without_mutation(store, payload, opera
         else:
             reopened.revoke("grant-1", expected_revision=1, source="user",
                             user_event_id="revocation-1", now=110)
-    assert_stored_json_error(error)
+    assert_private_identity_error(error, capsys, caplog)
     assert database_records(store.db_path) == before
     assert reopened.get("unrelated-grant") == unrelated
     assert reopened.claim("unrelated-grant", CALL, expected_revision=1,
                           attempt_id="unrelated-attempt", call_id="call-1", now=110).allowed
 
 
-@pytest.mark.parametrize("payload", AMBIGUOUS_GRANT_JSON + INVALID_GRANT_JSON)
-def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, payload):
+@pytest.mark.parametrize(("store", "payload"), STORED_JSON_CASES, indirect=["store"])
+def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, payload, capsys, caplog):
     store.create(grant(one_use=False))
     with sqlite3.connect(store.db_path) as db:
         db.execute("PRAGMA foreign_keys = ON")
@@ -309,7 +565,7 @@ def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, 
                       lambda: claim(reopened)):
         with pytest.raises(ValueError) as error:
             operation()
-        assert_stored_json_error(error)
+        assert_private_identity_error(error, capsys, caplog)
         assert database_records(store.db_path) == before
     # An unrelated identity still admits; the invalid receipt is never repaired.
     assert claim(reopened, attempt_id="distinct-attempt").allowed
@@ -449,6 +705,7 @@ def test_get_boundary_rejects_nontext_or_blank_grant_primary_identity(
     # Exercise the same read boundary with a real connection for stored PKs that
     # are addressable by SQLite but cannot be supplied through that public API.
     with sqlite3.connect(store.db_path) as db:
+        db.text_factory = bytes  # Match the store's SQLite UTF-8 read interface.
         with pytest.raises(ValueError) as error:
             GrantStore._get(db, grant_id)
     assert_private_identity_error(error, capsys, caplog)
@@ -709,6 +966,7 @@ def test_invalid_receipt_admission_metadata_preserves_rows_and_precedence(
                           attempt_id="unrelated-attempt", call_id="call-1", now=110).allowed
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize("consumed_at", [200, 201], ids=["at-expiry", "after-expiry"])
 @pytest.mark.parametrize("revoked", [False, True], ids=["consumed", "consumed-then-revoked"])
 @pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
@@ -770,6 +1028,7 @@ def test_out_of_window_current_consumption_rejects_without_mutation(
     assert GrantStore(store.db_path).get_receipt("attempt-1", "deliberate-call") == deliberate.receipt
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize("consumed_at", [200, 201], ids=["at-expiry", "after-expiry"])
 @pytest.mark.parametrize("operation", ["get_receipt", "duplicate-claim"])
 def test_out_of_window_receipt_consumption_preserves_evidence_and_denial_order(
@@ -841,6 +1100,7 @@ def test_out_of_window_receipt_consumption_preserves_evidence_and_denial_order(
     assert GrantStore(store.db_path).get_receipt("attempt-1", "deliberate-call") == deliberate.receipt
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize(("granted_at", "expires_at", "claimed_at"), [
     pytest.param(100, 200, 99.0, id="before-start"),
     pytest.param(100, 200, 201.0, id="after-expiry"),
@@ -922,6 +1182,7 @@ def test_outlying_reusable_receipt_time_preserves_evidence_and_denial_order(
     assert GrantStore(store.db_path).get_receipt("attempt-1", "deliberate-call") == deliberate.receipt
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize(("granted_at", "timestamp", "expires_at", "claimed_at"), [
     pytest.param(100, 100, 200, 100.0, id="inclusive-start"),
     pytest.param(100.125, 110.125, 200.625, 110.125, id="positive-fractional"),
@@ -974,6 +1235,7 @@ def test_valid_reusable_receipt_survives_complete_lifecycle(
     assert database_records(store.db_path) == before
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize(("granted_at", "expires_at", "claimed_at"), [
     pytest.param(100, 200, 100.0, id="equal-start"),
     pytest.param(100, 200, 200.0, id="equal-expiry"),
@@ -1004,6 +1266,7 @@ def test_reusable_receipt_rounded_endpoints_retain_precision_ambiguity(
     assert database_records(store.db_path) == before
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize(("granted_at", "consumed_at", "expires_at", "claimed_at"), [
     pytest.param(100, 100, 200, 100.0, id="inclusive-start"),
     pytest.param(100, 199.99999999999997, 200, 199.99999999999997, id="immediately-before-expiry"),
@@ -1398,6 +1661,7 @@ def run_child(code, *args):
                           text=True, capture_output=True, timeout=20, check=False)
 
 
+@pytest.mark.parametrize("store", ["UTF-8", "UTF-16le", "UTF-16be"], indirect=True)
 @pytest.mark.parametrize("after_dispatch", [False, True])
 def test_process_failure_after_claim_never_restores_authority(store, tmp_path, after_dispatch):
     store.create(grant())
