@@ -1307,3 +1307,412 @@ def test_reconciliation_evidence_preserves_json_scalar_types(via_replace, read_v
 def test_plan_requires_typed_record_children(via_replace, field, message, capsys):
     values, _ = direct_plan_fixture("reconcile_success")
     assert_disposition_rejected(values, {field: {"private-key": "private-value"}}, via_replace, message, capsys)
+
+
+EXPORT_ALIASES = ("to_mapping", "as_mapping", "to_record")
+
+
+def assert_export_rejected(operation, retained, error_type, message, capsys, caplog):
+    before = pickle.dumps(retained)
+    result = "no mapping returned"
+    with pytest.raises(error_type) as error:
+        result = operation()
+    assert result == "no mapping returned"
+    assert str(error.value) == message
+    output = capsys.readouterr()
+    diagnostic = (
+        str(error.value) + repr(error.value) + "".join(traceback.format_exception(error.value))
+        + output.out + output.err + caplog.text
+    )
+    for marker in ("private-identity", "private-key", "private-value", "78173"):
+        assert marker not in diagnostic
+    assert pickle.dumps(retained) == before
+
+
+@pytest.mark.parametrize("side", ["readback", "reconciled_observation"])
+@pytest.mark.parametrize("edit", ["target_exists", "nested-bool-number", "nested-int-float", "empty"])
+def test_exports_reject_edited_reconciliation_without_changing_unknown_effect(side, edit, capsys, caplog):
+    original = proposal(attempt=deepcopy(ATTEMPT))
+    readback = {
+        "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-1",
+        "outcome": "success", "readback_id": "private-identity",
+        "evidence": {"target_exists": True, "private-key": [{"private-value": 1}]},
+    }
+    original_before = deepcopy(original)
+    readback_before = deepcopy(readback)
+    plan = plan_recovery(turn(), original, readback=readback)
+    expected = {
+        "turn": turn(), "effect": original_before, "classification": "observed_success",
+        "decision": "reconcile_readback", "actions": ["record_readback", "publish_success"],
+        "readback": readback_before,
+        "reconciled_observation": {
+            "attempt_id": "attempt-1", "outcome": "success", "observation_id": "private-identity",
+            "evidence": deepcopy(readback_before["evidence"]),
+        },
+    }
+    earlier = plan.to_mapping()
+    assert earlier == expected
+    evidence = getattr(plan, side).evidence
+    if edit == "target_exists":
+        evidence["target_exists"] = False
+    elif edit == "nested-bool-number":
+        evidence["private-key"][0]["private-value"] = True
+    elif edit == "nested-int-float":
+        evidence["private-key"][0]["private-value"] = 1.0
+    else:
+        evidence.clear()
+    message = ("readback evidence must be a nonempty JSON mapping" if side == "readback" and edit == "empty"
+               else "reconciled observation must match readback")
+    for alias in EXPORT_ALIASES:
+        assert_export_rejected(getattr(plan, alias), plan, ValueError, message, capsys, caplog)
+    assert plan.actions == (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_SUCCESS)
+    assert plan.effect.observations == ()
+    assert earlier == expected
+    assert original == original_before
+    assert readback == readback_before
+    assert plan_recovery(turn(), original).actions == (RecoveryAction.AWAIT_READBACK,)
+    # Reconciliation is a separate deliberate call, not a repair during export.
+    assert plan_recovery(turn(), original, readback=readback).to_mapping() == expected
+
+
+def export_record_fixture(boundary):
+    values, _ = direct_plan_fixture("reconcile_success")
+    if boundary == "attempt":
+        record = EffectAttempt("attempt-1", 1, "turn-r4", {})
+        return record, record.request, record.to_mapping
+    if boundary == "observation":
+        record = EffectObservation("attempt-1", "success", {})
+        return record, record.evidence, record.to_mapping
+    if boundary == "effect":
+        record = EffectRecord("effect-write-8", "turn-17", {})
+        return record, record.proposal, record.to_mapping
+    if boundary == "effect_attempt":
+        record = values["effect"]
+        return record, record.attempts[0].request, record.to_mapping
+    if boundary == "effect_observation":
+        record = values["effect"]
+        return record, record.observations[0].evidence, record.to_mapping
+    if boundary == "readback":
+        record = values["readback"]
+        return record, record.evidence, record.to_mapping
+    plan = RecoveryPlan(**values)
+    if boundary == "plan_effect":
+        return plan, plan.effect.proposal, plan.to_mapping
+    if boundary == "plan_attempt":
+        return plan, plan.effect.attempts[0].request, plan.to_mapping
+    if boundary == "plan_observation":
+        return plan, plan.effect.observations[0].evidence, plan.to_mapping
+    if boundary == "plan_readback":
+        return plan, plan.readback.evidence, plan.to_mapping
+    if boundary == "plan_reconciled_observation":
+        return plan, plan.reconciled_observation.evidence, plan.to_mapping
+    raise AssertionError(f"unknown test boundary: {boundary}")
+
+
+EXPORT_EVIDENCE_FIELDS = {
+    "attempt": "attempt request", "observation": "observation evidence", "effect": "proposal",
+    "effect_attempt": "attempt request", "effect_observation": "observation evidence",
+    "readback": "readback evidence", "plan_effect": "proposal", "plan_attempt": "attempt request",
+    "plan_observation": "observation evidence", "plan_readback": "readback evidence",
+    "plan_reconciled_observation": "observation evidence",
+}
+
+EXPORT_INVALID_PAYLOADS = [
+    pytest.param(("private-value",), "must be JSON-compatible", id="unsupported-object"),
+    pytest.param({78173: "private-value"}, "mapping keys must be strings", id="nonstring-key"),
+    pytest.param(float("nan"), "must contain finite JSON numbers", id="nan"),
+    pytest.param(float("inf"), "must contain finite JSON numbers", id="infinity"),
+    pytest.param(float("-inf"), "must contain finite JSON numbers", id="negative-infinity"),
+    pytest.param("private-value\ud800", "must contain only Unicode scalar values", id="high-surrogate"),
+    pytest.param("private-value\udfff", "must contain only Unicode scalar values", id="low-surrogate"),
+    pytest.param("\ud800\udfff", "must contain only Unicode scalar values", id="adjacent-surrogates"),
+    pytest.param({"private-key\ud800": None}, "must contain only Unicode scalar values", id="surrogate-key"),
+    pytest.param("depth", "recovery JSON depth limit exceeded", id="depth-limit"),
+    pytest.param("nodes", "recovery JSON node limit exceeded", id="node-limit"),
+    pytest.param("cycle", "recovery JSON container cycle", id="active-path-cycle"),
+    pytest.param("list-cycle", "recovery JSON container cycle", id="list-cycle"),
+    pytest.param("mixed-cycle", "recovery JSON container cycle", id="mixed-cycle"),
+]
+
+
+def export_invalid_value(invalid):
+    if invalid == "depth":
+        return nested_evidence(64)
+    if invalid == "nodes":
+        return structural_evidence("nodes")
+    if invalid in ("list-cycle", "mixed-cycle"):
+        return structural_evidence(invalid)
+    if invalid == "cycle":
+        value = {}
+        value["private-key"] = value
+        return value
+    return invalid
+
+
+@pytest.mark.parametrize("boundary", EXPORT_EVIDENCE_FIELDS)
+@pytest.mark.parametrize("invalid,message_fragment", EXPORT_INVALID_PAYLOADS)
+def test_exports_readmit_mutated_evidence_at_every_record_boundary(
+    boundary, invalid, message_fragment, capsys, caplog,
+):
+    record, evidence, export = export_record_fixture(boundary)
+    bad_value = export_invalid_value(invalid)
+    evidence["private-key"] = bad_value
+    if invalid in ("depth", "nodes", "cycle", "list-cycle", "mixed-cycle"):
+        message = message_fragment
+    else:
+        message = f"{EXPORT_EVIDENCE_FIELDS[boundary]} {message_fragment}"
+    error_type = TypeError if message_fragment in ("must be JSON-compatible", "mapping keys must be strings") else ValueError
+    assert_export_rejected(export, record, error_type, message, capsys, caplog)
+
+
+def test_plan_exports_reject_changed_identity_history_and_ownership_without_repair(capsys, caplog):
+    values, _ = direct_plan_fixture("reconcile_success")
+    plan = RecoveryPlan(**values)
+    earlier = plan.to_mapping()
+    plan.effect.attempts[0].request["private-key"] = "caller edit"
+    plan.effect.proposal["private-key"] = "caller edit"
+    object.__setattr__(plan.effect.attempts[0], "revision", "private-identity")
+    for alias in EXPORT_ALIASES:
+        assert_export_rejected(
+            getattr(plan, alias), plan, ValueError, "effect attempt revision is stale for this turn",
+            capsys, caplog,
+        )
+    assert earlier["actions"] == ["record_readback", "publish_success"]
+    assert plan.actions == (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_SUCCESS)
+
+
+def test_valid_coherent_retained_reconciliation_edits_export_exact_detached_snapshots():
+    original = proposal(attempt=deepcopy(ATTEMPT))
+    original_before = deepcopy(original)
+    readback = {
+        "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-1",
+        "outcome": "success", "readback_id": "check-1",
+        "evidence": {"target_exists": True, "nested": [1, True, 1.0], "text": "\U0001f680e\u0301" + r"\ud800"},
+    }
+    plan = plan_recovery(turn(), original, readback=readback)
+    earlier = plan.to_mapping()
+    edited = {"target_exists": False, "nested": [2, False, 2.0], "text": "\U0001f680e\u0301" + r"\ud800"}
+    plan.readback.evidence.clear()
+    plan.readback.evidence.update(deepcopy(edited))
+    plan.reconciled_observation.evidence.clear()
+    plan.reconciled_observation.evidence.update(deepcopy(edited))
+    expected = deepcopy(earlier)
+    expected["readback"]["evidence"] = deepcopy(edited)
+    expected["reconciled_observation"]["evidence"] = deepcopy(edited)
+    exports = [getattr(plan, alias)() for alias in EXPORT_ALIASES]
+    assert exports == [expected] * len(EXPORT_ALIASES)
+    for exported in exports:
+        assert json.loads(json.dumps(exported, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")) == expected
+    assert earlier["readback"]["evidence"] != edited
+    exports[0]["readback"]["evidence"]["nested"].append("export edit")
+    exports[1]["reconciled_observation"]["evidence"]["nested"].append("other export")
+    assert exports[2] == expected
+    assert plan.to_mapping() == expected
+    assert original == original_before
+
+
+@pytest.mark.parametrize("scenario,classification,decision,actions", DIRECT_DISPOSITIONS)
+def test_all_dispositions_export_complete_current_evidence_after_valid_edits(scenario, classification, decision, actions):
+    values, expected = direct_plan_fixture(scenario)
+    sources_before = deepcopy(values)
+    plan = RecoveryPlan(**values)
+    earlier = plan.to_mapping()
+    earlier_expected = deepcopy(expected)
+    child = {"items": [None, True, False, 0, -17, 2.5, "", "\U0001f680e\u0301", r"\ud800"]}
+    edited = {"left": child, "right": child}
+    payloads = [(plan.effect.proposal, expected["effect"]["proposal"])]
+    payloads += [(item.request, raw["request"]) for item, raw in zip(plan.effect.attempts, expected["effect"]["attempts"])]
+    payloads += [(item.evidence, raw["evidence"]) for item, raw in zip(plan.effect.observations, expected["effect"]["observations"])]
+    if plan.readback is not None:
+        payloads += [
+            (plan.readback.evidence, expected["readback"]["evidence"]),
+            (plan.reconciled_observation.evidence, expected["reconciled_observation"]["evidence"]),
+        ]
+    for retained, raw in payloads:
+        retained["retained_edit"] = edited
+        raw["retained_edit"] = deepcopy(edited)
+
+    exports = [getattr(plan, alias)() for alias in EXPORT_ALIASES]
+    for exported in exports:
+        assert exported == expected
+        wire = json.dumps(exported, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+        assert json.loads(wire) == expected
+    # Shared acyclic caller values become independent JSON occurrences.
+    exports[0]["effect"]["proposal"]["retained_edit"]["left"]["items"].append("export edit")
+    assert exports[0]["effect"]["proposal"]["retained_edit"]["right"] == child
+    assert exports[1] == exports[2] == expected
+    assert plan.to_mapping() == expected
+    assert earlier == earlier_expected
+    assert values == sources_before
+    child["items"].append("caller edit")
+    assert exports[1] == exports[2] == expected
+
+
+@pytest.mark.parametrize("kind,field", IDENTITY_FIELDS)
+def test_every_record_export_readmits_edited_identity_fields(kind, field, capsys, caplog):
+    _, original = recovery_snapshot(kind)
+    record = admit_record(kind, original, constructor=True)
+    object.__setattr__(record, field, "private-identity\ud800")
+    boundary = {
+        ("effect", "turn_id"): "effect turn_id", ("attempt", "revision"): "attempt revision",
+        ("observation", "attempt_id"): "observation attempt_id",
+        ("publication", "attempt_id"): "published attempt_id",
+    }.get((kind, field), f"readback {field}" if kind == "readback" and field != "readback_id" else field)
+    assert_export_rejected(
+        record.to_mapping, record, ValueError, f"{boundary} must contain only Unicode scalar values", capsys, caplog,
+    )
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("classification", EffectClassification.OBSERVED_FAILURE, "recovery plan disposition contradicts its evidence"),
+    ("decision", RecoveryDecision.PUBLISH_OBSERVED, "recovery plan reconciliation facts contradict its decision"),
+    ("actions", (), "recovery plan disposition contradicts its evidence"),
+    ("actions", (RecoveryAction.PUBLISH_SUCCESS, RecoveryAction.RECORD_READBACK), "recovery plan disposition contradicts its evidence"),
+    ("actions", (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_FAILURE), "recovery plan disposition contradicts its evidence"),
+    ("actions", (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_SUCCESS, RecoveryAction.DISPATCH), "recovery plan disposition contradicts its evidence"),
+    ("readback", None, "recovery plan reconciliation facts contradict its decision"),
+    ("reconciled_observation", None, "recovery plan reconciliation facts contradict its decision"),
+])
+def test_export_rejects_changed_complete_disposition(field, value, message, capsys, caplog):
+    values, expected = direct_plan_fixture("reconcile_success")
+    plan = RecoveryPlan(**values)
+    earlier = plan.to_mapping()
+    object.__setattr__(plan, field, value)
+    for alias in EXPORT_ALIASES:
+        assert_export_rejected(getattr(plan, alias), plan, ValueError, message, capsys, caplog)
+    assert earlier == expected
+
+
+@pytest.mark.parametrize("child,field,value,message", [
+    ("readback", "effect_id", "private-identity", "readback belongs to a different effect"),
+    ("readback", "turn_id", "private-identity", "readback belongs to a different turn"),
+    ("readback", "attempt_id", "attempt-1", "readback is stale; it must identify the latest attempt"),
+    ("readback", "turn_revision", "private-identity", "readback revision is stale"),
+    ("readback", "attempt_sequence", 1, "readback attempt sequence is stale"),
+    ("readback", "readback_id", "private-identity", "reconciled observation must match readback"),
+    ("reconciled_observation", "attempt_id", "private-identity", "reconciled observation must match readback"),
+    ("reconciled_observation", "outcome", "failure", "reconciled observation must match readback"),
+    ("reconciled_observation", "observation_id", "private-identity", "reconciled observation must match readback"),
+])
+def test_export_rechecks_readback_identity_and_observation_coherence(child, field, value, message, capsys, caplog):
+    values, expected = direct_plan_fixture("reconcile_success")
+    sources_before = deepcopy(values)
+    plan = RecoveryPlan(**values)
+    earlier = plan.to_mapping()
+    object.__setattr__(getattr(plan, child), field, value)
+    for alias in EXPORT_ALIASES:
+        assert_export_rejected(getattr(plan, alias), plan, ValueError, message, capsys, caplog)
+    assert earlier == expected
+    assert values == sources_before
+
+
+@pytest.mark.parametrize("in_plan", [False, True], ids=["effect", "plan"])
+@pytest.mark.parametrize("edit,message", [
+    ("duplicate", "attempt_id values must be unique"),
+    ("sequence", "attempt sequences must be strictly increasing"),
+    ("observation", "observation refers to an unknown attempt"),
+    ("publication", "published outcome must match its observed outcome"),
+])
+def test_export_readmits_current_nested_history(in_plan, edit, message, capsys, caplog):
+    values, _ = direct_plan_fixture("reconcile_success" if edit != "publication" else "published")
+    plan = RecoveryPlan(**values)
+    record = plan if in_plan else plan.effect
+    effect = plan.effect
+    if edit == "duplicate":
+        object.__setattr__(effect.attempts[-1], "attempt_id", "attempt-1")
+    elif edit == "sequence":
+        object.__setattr__(effect.attempts[-1], "sequence", 1)
+    elif edit == "observation":
+        object.__setattr__(effect.observations[0], "attempt_id", "private-identity")
+    else:
+        object.__setattr__(effect.published, "outcome", "failure")
+    assert_export_rejected(record.to_mapping, record, ValueError, message, capsys, caplog)
+
+
+@pytest.mark.parametrize("boundary", ["observation", "plan_effect"])
+@pytest.mark.parametrize("depth", [64, 65])
+def test_export_preserves_exact_depth_limit(boundary, depth):
+    _, evidence, export = export_record_fixture(boundary)
+    evidence.clear()
+    evidence.update(nested_evidence(depth, []))
+    if depth == 65:
+        with pytest.raises(ValueError, match="^recovery JSON depth limit exceeded$"):
+            export()
+    else:
+        result = export()
+        payload = result["evidence"] if boundary == "observation" else result["effect"]["proposal"]
+        assert payload == nested_evidence(64, [])
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+
+@pytest.mark.parametrize("boundary", ["observation", "plan_effect"])
+@pytest.mark.parametrize("excess", [False, True], ids=["exact-limit", "first-excess"])
+def test_export_preserves_exact_node_limit_and_stops_before_later_elements(boundary, excess):
+    _, evidence, export = export_record_fixture(boundary)
+    items = GuardedList([None] * (199997 + excess), sentinel=excess)
+    evidence.clear()
+    evidence["items"] = items
+    if excess:
+        with pytest.raises(ValueError, match="^recovery JSON node limit exceeded$"):
+            export()
+        assert items.visited == 199998
+    else:
+        result = export()
+        payload = result["evidence"] if boundary == "observation" else result["effect"]["proposal"]
+        assert payload == {"items": [None] * 199997}
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+
+@pytest.mark.parametrize("boundary", ["observation", "plan_readback"])
+@pytest.mark.parametrize("excess_at_key", [False, True], ids=["excess-value", "excess-key"])
+def test_export_stops_before_later_mapping_keys_and_excess_key_values(boundary, excess_at_key):
+    record, _, export = export_record_fixture(boundary)
+    evidence = GuardedMapping(excess_at_key=excess_at_key)
+    child = record if boundary == "observation" else record.readback
+    object.__setattr__(child, "evidence", evidence)
+    with pytest.raises(ValueError, match="^recovery JSON node limit exceeded$"):
+        export()
+    assert evidence.keys_visited == 100000
+    assert evidence.values_visited == 100000 - excess_at_key
+
+
+@pytest.mark.parametrize("container", ["mapping", "list"])
+def test_export_depth_excess_stops_before_lookups_and_later_items(container):
+    record = EffectObservation("attempt-1", "success", {})
+    child = GuardedMapping(excess_at_key=True) if container == "mapping" else GuardedList([None], sentinel=True)
+    record.evidence.update(nested_evidence(64, child))
+    with pytest.raises(ValueError, match="^recovery JSON depth limit exceeded$"):
+        record.to_mapping()
+    if container == "mapping":
+        assert child.keys_visited == 1
+        assert child.values_visited == 0
+    else:
+        assert child.visited == 1
+
+
+@pytest.mark.parametrize("boundary", ["attempt", "plan_readback"])
+@pytest.mark.parametrize("failure_at", ["keys", "lookup", "elements"])
+def test_export_preserves_caller_mapping_and_iterator_exception_ownership(boundary, failure_at):
+    failure = RuntimeError("caller-owned private-value")
+
+    class FailingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            if failure_at == "keys":
+                raise failure
+            yield "private-key"
+
+        def __getitem__(self, key):
+            raise failure
+
+    class FailingList(list):
+        def __iter__(self):
+            raise failure
+
+    _, evidence, export = export_record_fixture(boundary)
+    evidence["private-key"] = FailingList() if failure_at == "elements" else FailingMapping()
+    with pytest.raises(RuntimeError) as error:
+        export()
+    assert error.value is failure
