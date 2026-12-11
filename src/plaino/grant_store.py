@@ -90,7 +90,7 @@ def _encode(grant: PermissionGrant) -> str:
     return json.dumps(fields, allow_nan=False, sort_keys=True)
 
 
-def _decode(payload: bytes) -> PermissionGrant:
+def _decode(payload: bytes | None) -> PermissionGrant:
     if not isinstance(payload, bytes):
         raise ValueError("inconsistent grant store record") from None
     try:
@@ -185,7 +185,7 @@ class GrantStore:
     def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
         # Gate storage types; TEXT uses SQLite's UTF-8 interface, never a BLOB cast.
         row = db.execute(
-            """SELECT payload,
+            """SELECT CASE WHEN typeof(payload) = 'text' THEN payload END,
                       CASE WHEN typeof(revision) = 'integer' THEN revision END,
                       revocation_user_event_id,
                       CASE WHEN typeof(grant_id) = 'text' THEN grant_id END,
@@ -224,7 +224,7 @@ class GrantStore:
     def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
         # Invalid metadata must reach local validation without Python TEXT decoding.
         row = db.execute(
-            """SELECT payload,
+            """SELECT CASE WHEN typeof(payload) = 'text' THEN payload END,
                       CASE WHEN typeof(revision) = 'integer' THEN revision END,
                       CASE WHEN typeof(claimed_at) IN ('integer', 'real') THEN claimed_at END,
                       CASE WHEN typeof(grant_id) = 'text' THEN grant_id END

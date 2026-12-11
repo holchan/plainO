@@ -513,6 +513,112 @@ def test_invalid_receipt_grant_identity_preserves_evidence_and_denial_order(
     assert database_records(store.db_path) == before
 
 
+@pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
+def test_blob_grant_payload_rejects_valid_json_without_mutation(
+    encoded_database, operation, capsys, caplog,
+):
+    path, _ = encoded_database
+    store = GrantStore(path)
+    original = store.create(grant(user_event_id="private_payload_marker"))
+    unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event",
+                                   one_use=False))
+    historical = store.claim("unrelated-grant", CALL, expected_revision=1,
+                             attempt_id="historical-attempt", call_id="historical-call", now=105)
+    assert historical.allowed
+    unrelated = replace(unrelated, revision=2)
+    assert GrantStore(path).get("grant-1") == original
+    with sqlite3.connect(path) as db:
+        text = db.execute("SELECT payload FROM plaino_grants WHERE grant_id = 'grant-1'").fetchone()[0]
+        payload = text.encode("utf-8")
+        assert json.loads(payload)["user_event_id"] == original.grant.user_event_id
+        # Change only the storage class of otherwise valid public authority.
+        db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = 'grant-1'", (payload,))
+        assert db.execute("SELECT typeof(payload), payload, revision FROM plaino_grants "
+                          "WHERE grant_id = 'grant-1'").fetchone() == ("blob", payload, 1)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    before = shared_database_records(path)
+    reopened = GrantStore(path)
+    assert shared_database_records(path) == before
+    with pytest.raises(ValueError) as error:
+        if operation == "get":
+            reopened.get("grant-1")
+        elif operation == "claim":
+            claim(reopened)
+        else:
+            reopened.revoke("grant-1", expected_revision=1, source="user",
+                            user_event_id="revocation-1", now=110)
+    assert_private_identity_error(error, capsys, caplog)
+    reopened = GrantStore(path)
+    assert reopened.get("unrelated-grant") == unrelated
+    assert reopened.get_receipt("historical-attempt", "historical-call") == historical.receipt
+    assert shared_database_records(path) == before
+    assert reopened.claim("unrelated-grant", CALL, expected_revision=2,
+                          attempt_id="deliberate-attempt", call_id="call-1", now=110).allowed
+
+
+@pytest.mark.parametrize("operation", ["get_receipt", "duplicate-claim"])
+def test_blob_receipt_payload_preserves_evidence_and_denial_order(
+    encoded_database, operation, capsys, caplog,
+):
+    path, _ = encoded_database
+    store = GrantStore(path)
+    store.create(grant(one_use=False, user_event_id="private_payload_marker"))
+    historical = claim(store, attempt_id="historical-attempt", call_id="historical-call", now=105)
+    assert historical.allowed
+    current = store.get("grant-1")
+    unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        snapshot = db.execute("SELECT grant_id, revision, claimed_at, payload "
+                              "FROM plaino_grant_receipts").fetchone()
+        payload = snapshot[3].encode("utf-8")
+        assert json.loads(payload)["user_event_id"] == current.grant.user_event_id
+        # Keep the original receipt intact; independently insert its BLOB twin.
+        db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                   ("attempt-1", "call-1", *snapshot[:3], payload))
+        assert db.execute("SELECT typeof(payload), payload, revision, claimed_at "
+                          "FROM plaino_grant_receipts WHERE attempt_id = 'attempt-1'"
+                          ).fetchone() == ("blob", payload, 2, 105.0)
+        assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
+                          "DELETE FROM plaino_grant_receipts"):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(statement)
+    before = shared_database_records(path)
+    reopened = GrantStore(path)
+    with pytest.raises(GrantConflict, match="stale"):
+        claim(reopened)
+    for now, reason in ((99, "not_yet_valid"), (200, "expired")):
+        denied = claim(reopened, expected_revision=2, now=now)
+        assert (denied.allowed, denied.reason, denied.receipt) == (False, reason, None)
+    for call, reason in ((replace(CALL, tool_name="other_tool"), "scope_mismatch"),
+                         (replace(CALL, effect=None), "unknown_effect")):
+        denied = reopened.claim("grant-1", call, expected_revision=2,
+                                attempt_id="attempt-1", call_id="call-1", now=110)
+        assert (denied.allowed, denied.reason, denied.receipt) == (False, reason, None)
+    assert shared_database_records(path) == before
+    with pytest.raises(ValueError) as error:
+        if operation == "get_receipt":
+            reopened.get_receipt("attempt-1", "call-1")
+        else:
+            claim(reopened, expected_revision=2)
+    assert_private_identity_error(error, capsys, caplog)
+    reopened = GrantStore(path)
+    assert reopened.get("grant-1") == current
+    assert reopened.get("unrelated-grant") == unrelated
+    assert reopened.get_receipt("historical-attempt", "historical-call") == historical.receipt
+    assert shared_database_records(path) == before
+    revoked = reopened.revoke("grant-1", expected_revision=2, source="user",
+                              user_event_id="revocation-1", now=115)
+    before = shared_database_records(path)
+    reopened = GrantStore(path)
+    denied = claim(reopened, expected_revision=revoked.revision)
+    assert (denied.allowed, denied.reason, denied.receipt) == (False, "revoked", None)
+    assert reopened.get_receipt("historical-attempt", "historical-call") == historical.receipt
+    assert shared_database_records(path) == before
+
+
 @pytest.mark.parametrize(("store", "payload"), STORED_JSON_CASES, indirect=["store"])
 @pytest.mark.parametrize("operation", ["get", "claim", "revoke"])
 def test_strict_stored_grant_json_rejects_without_mutation(store, payload, operation, capsys, caplog):

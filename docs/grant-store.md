@@ -126,7 +126,9 @@ this module. The namespaced schema version is 1; unknown versions fail explicitl
 without migration. Receipt update/delete triggers prevent accidental rewriting.
 
 Before reconstructing authority or admission evidence, both grant and receipt
-payloads undergo strict JSON decoding. Duplicate object members at any depth are
+payloads must have SQLite TEXT storage before strict UTF-8 JSON decoding. Other
+storage classes are rejected, including BLOBs containing otherwise valid UTF-8
+JSON, regardless of the database encoding. Duplicate object members at any depth are
 rejected, even when their values agree or their names become equal after escape
 decoding (for example, `"one_use"` and `"one_\u0075se"`). Invalid JSON, nonfinite
 numbers (including exponent overflow), lone surrogates in strings or keys, and
@@ -272,6 +274,11 @@ revocations against unchanged persisted rows. Inconsistent receipt fixtures use
 valid foreign-key grants with the production immutability triggers active; reads
 and repeated claims reject them. Valid one-use and reusable receipts round-trip
 after later consumption, expiry, revocation and reopen.
+Payload storage tests bind otherwise valid public grant JSON as UTF-8 BLOBs and
+independently insert BLOB copies of public admission snapshots. All three database
+encodings reject these payloads without changing bytes, storage types, revisions,
+receipts, schema or unrelated authority; stale and permission denials retain priority
+over duplicate-receipt lookup, and diagnostics exclude private fixture values.
 Hand-authored ambiguous JSON fixtures retain otherwise valid final values and
 indexed identities; independent SQLite snapshots verify rejected reads and writes
 leave grants, revisions and receipts unchanged. Unicode tests cover rejected
