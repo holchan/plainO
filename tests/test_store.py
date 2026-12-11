@@ -305,7 +305,7 @@ def test_invalid_unicode_is_rejected_before_transaction_without_durable_mutation
 
 def database_snapshot(path):
     """Independent SQL oracle including schema, sequences and every stored row."""
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         schema = connection.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
         tables = [row[0] for row in connection.execute(
             "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
@@ -313,6 +313,32 @@ def database_snapshot(path):
         rows = {table: connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
                 for table in tables}
         return schema, rows
+
+
+def test_database_snapshots_release_connections_without_delayed_diagnostics(tmp_path):
+    # Keep garbage collection independent of earlier tests' resources. A
+    # transaction context alone leaves SQLite connections open until collection.
+    script = """
+import gc, pathlib, runpy, sys, warnings
+namespace = runpy.run_path(sys.argv[1])
+path = pathlib.Path(sys.argv[2])
+namespace["seed_stored_json_history"](path)
+before = path.read_bytes()
+with warnings.catch_warnings(record=True) as recorded:
+    warnings.simplefilter("always")
+    snapshots = [namespace["database_snapshot"](path) for _ in range(3)]
+    gc.collect()
+assert snapshots[0] == snapshots[1] == snapshots[2]
+assert path.read_bytes() == before
+assert recorded == [], [(item.category.__name__, str(item.message)) for item in recorded]
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, __file__, str(tmp_path / "snapshot-cleanup.sqlite")],
+        capture_output=True, text=True, check=False, timeout=30,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout == completed.stderr == ""
 
 
 @pytest.fixture
@@ -434,7 +460,7 @@ def test_recovery_keeps_atomic_publication_in_one_snapshot(
         assert reader.recover("missing") == []
         assert not reader._connection.in_transaction
         assert database_snapshot(path) == after
-        with sqlite3.connect(path) as check:
+        with closing(sqlite3.connect(path)) as check:
             assert check.execute("SELECT kind, count(*) FROM events GROUP BY kind ORDER BY kind").fetchall() == [
                 ("attempt", 1), ("observation", 1), ("proposal", len(after[1]["turns"])), ("published", 1),
             ]
@@ -687,14 +713,14 @@ def test_read_only_incompatible_schema_is_rejected_without_changes(tmp_path, kin
     if kind == "not-sqlite":
         path.write_bytes(b"fake-private-invalid-database")
     elif kind in ("empty", "unrelated"):
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             if kind == "unrelated":
                 connection.execute("CREATE TABLE private_data (payload TEXT)")
                 connection.execute("INSERT INTO private_data VALUES ('fake-private-text')")
     else:
         with TurnStore(path):
             pass
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             if kind == "missing-column":
                 connection.execute("ALTER TABLE effects DROP COLUMN result_json")
             elif kind == "wrong-type":
