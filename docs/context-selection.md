@@ -46,6 +46,22 @@ original records to choose an available pin. Neither error silently switches to 
 newer record. Repeated revision labels in the same scope and key are ambiguous
 even if their origin roles differ.
 
+Pin labels (`scope`, `key`, `revision`) must be nonempty strings containing
+only Unicode scalar values. `RecordSelection` rejects surrogate code points,
+including adjacent high/low surrogates, with a fixed `ValueError` diagnostic:
+`<field> must contain only Unicode scalar values`. After finding a pinned record,
+`select_records` checks all four retained source fields (`scope`, `key`,
+`revision`, `role`), even for an empty selected range. Invalid selected metadata
+raises `ValueError` with `source <field> must contain only Unicode scalar values`
+before range checks, body slicing or encoding. These diagnostics include no
+supplied values and suppress displayed exception context, including an active
+caller exception. No passage tuple is returned and no later selection is read.
+
+`Source` and `Record` construction remains unchanged. Unselected source labels
+and bodies are caller-owned and are not subject to Unicode admission here.
+Literal supplementary characters, combining sequences and backslash-u strings
+remain exact; labels and text are never normalized, combined or repaired.
+
 Both collections may be generators. The keyword limits accept nonnegative
 integers, excluding booleans; invalid limits raise `ValueError` before either
 input is opened. Callers may explicitly choose other finite limits. Counters are:
@@ -68,10 +84,11 @@ With a zero count limit, an empty collection succeeds and its first entry fails.
 Determining that a generator ends at an exact limit still requires its normal
 end-of-iteration probe; iterator failures propagate unchanged.
 
-Byte overflow raises `ValueError` without truncating text. The range's character
-length is checked against the remaining byte allowance before range validation,
-slicing or encoding. The exact half-open range is then validated and counted
-directly from the original text in fixed-size strict UTF-8 encoding chunks,
+Byte overflow raises `ValueError` without truncating text. After selected source
+metadata admission, the range's character length is checked against the remaining
+byte allowance before range validation, slicing or encoding. The exact half-open
+range is then validated and counted directly from the original text in fixed-size
+strict UTF-8 encoding chunks,
 with at most 64 KiB of live encoding/counting scratch independently of passage
 length. Only after byte admission is the complete requested substring copied
 into a `Passage`; rejected ranges allocate neither a full substring nor a full
@@ -85,9 +102,9 @@ The underlying `UnicodeEncodeError` is not exposed as the selection error, and
 its displayed exception context is suppressed so ordinary exception strings,
 representations and formatted tracebacks contain no selected payload. Text is
 never normalized, combined or repaired, and invalid unselected text is not
-scanned. Selection does not add encoding admission for source metadata.
-Item limits, range validation and the obvious byte-overflow precheck keep their
-existing order; `assemble` retains its separately owned encoding behavior.
+scanned. Item limits, range validation and the obvious byte-overflow precheck
+keep their relative order; `assemble` retains its separately owned admission
+behavior.
 Once a candidate reaches strict UTF-8 admission, its entire selected text is
 validated before reporting byte overflow. A surrogate near its end therefore
 still raises the invalid-text diagnostic even when an earlier valid prefix
@@ -97,9 +114,13 @@ An exact aggregate byte limit succeeds, including for multibyte characters.
 Every failure returns no partial tuple. Inputs are not modified, but already
 consumed generator entries cannot be restored; retry with fresh inputs and an
 appropriate explicit limit or a smaller caller-selected collection.
-Stale and invalid-text failures request no later selections. Caller iterator
-exceptions still propagate as the original exception objects; their diagnostics
-are caller-owned and are not sanitized by this API.
+For unusable labels, choose a source with scalar labels or supply a replacement
+record with usable provenance and a fresh explicit pin; originals are never
+rewritten to repair labels. Retry with fresh iterators. Missing and stale pins
+retain their distinct errors, and recovery never silently selects another revision.
+Stale, invalid-metadata and invalid-text failures request no later selections.
+Caller iterator exceptions still propagate as the original exception objects;
+their diagnostics are caller-owned and are not sanitized by this API.
 
 For example, this generator-backed selection preserves an archive quote and
 an explicit empty occurrence within an exact six-byte allowance. Run the Python

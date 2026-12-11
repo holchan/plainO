@@ -6,6 +6,12 @@ from dataclasses import dataclass
 from .context import Passage, Record, select
 
 
+def _scalar_text(name: str, value: str) -> None:
+    # Inspect code points directly so no encoding error retains private labels.
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values") from None
+
+
 @dataclass(frozen=True, slots=True)
 class RecordSelection:
     """A caller allowlist entry for one exact source revision and text range."""
@@ -21,6 +27,7 @@ class RecordSelection:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a nonempty string")
+            _scalar_text(name, value)
         for name in ("start", "end"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
@@ -58,6 +65,8 @@ def select_records(
     and aggregate strict UTF-8 passage bytes (including repeated ranges).
     Count source ranges before copying admitted passages. Encoding scratch stays
     within 64 KiB, excluding admitted substring storage.
+    Pin labels and all retained source fields must be Unicode scalar text.
+    Validate selected provenance before inspecting its body, even for empty ranges.
     Invalid limits fail before opening either input. Count overflow consumes
     only the first excess entry; any failure raises without a partial result.
     """
@@ -98,6 +107,8 @@ def select_records(
             if revisions is None:
                 raise MissingSourceError("no caller-supplied record matches the requested scope and key")
             raise StaleSourceError("requested pinned revision is unavailable")
+        for name in ("scope", "key", "revision", "role"):
+            _scalar_text(f"source {name}", getattr(record.source, name))
         # Every valid UTF-8 character needs at least one byte. Reject obvious
         # overflow before range validation or encoding allocates bytes.
         remaining = max_selected_bytes - selected_bytes
