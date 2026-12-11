@@ -166,6 +166,25 @@ and truthful outcome claims remain their responsibility.
 
 Provider dictionaries pass through unchanged, including statuses, revision pins
 and provider-specific details; registry serialization preserves their JSON values.
+Both methods validate the actual value returned by `execute` once. A coroutine,
+generator, async generator, custom awaitable (even a dictionary subclass), or any
+other non-dictionary raises `TypeError` with the fixed, payload-free message
+`Search provider must return a synchronous dictionary.` Direct callers receive
+that exception; registry dispatch returns its existing `handler_error` with
+`exception_type: "TypeError"`, without a completed search outcome. No awaiting,
+iteration, scheduling, retry or fallback occurs. Fresh native coroutine results
+(`CORO_CREATED`) are closed without entering their body to avoid
+unawaited-coroutine warnings. Started native coroutines, including suspended or
+running results, are rejected without being driven or closed: closing them could
+execute provider finalizers. Their lifecycle remains the provider's responsibility.
+No custom cleanup hooks are invoked.
+
+This is a return-value contract, not a sandbox or rollback: a synchronous wrapper
+enters once, and any work it performed before returning remains factual. A later
+explicit request can use a synchronous provider. The boundary preserves dictionary
+identity on direct calls and does not validate their contents or establish that a
+custom provider's claimed work occurred; registry JSON validation still applies.
+
 An explicit `ProviderUnavailable` exception becomes sanitized
 `status: "unavailable"` / `error.code: "provider_unavailable"`. Arbitrary exceptions
 are never silently converted to empty successful results. Invalid public arguments

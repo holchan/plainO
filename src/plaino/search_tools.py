@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import re
@@ -117,7 +118,7 @@ class SearchRequest:
 
 class SearchProvider(Protocol):
     def execute(self, sources: "SearchSources", request: SearchRequest) -> dict:
-        """Return a JSON-compatible outcome; do not retry or reinterpret revisions."""
+        """Return a synchronous JSON-compatible dictionary; preserve revisions."""
         ...
 
 
@@ -394,10 +395,19 @@ class ScopedSearch:
                               "message": "Use valid relative paths, query, filters, revision pins and finite limits."}}
         sources = SearchSources(self._root, self._identity, request, self._max_entries, self._max_depth)
         try:
-            return self._provider.execute(sources, request)
+            result = self._provider.execute(sources, request)
         except ProviderUnavailable:
             return {"status": "unavailable", "error": {"code": "provider_unavailable",
                     "message": "Search provider unavailable; choose a provider or try a new explicit request."}}
+        if (inspect.isawaitable(result) or inspect.isgenerator(result)
+                or inspect.isasyncgen(result) or not isinstance(result, dict)):
+            # Closing a fresh native coroutine avoids an unawaited warning.
+            # Closing started work can execute provider finalizers instead.
+            if (inspect.iscoroutine(result)
+                    and inspect.getcoroutinestate(result) == inspect.CORO_CREATED):
+                result.close()
+            raise TypeError("Search provider must return a synchronous dictionary.")
+        return result
 
     def discover_files(self, query: str, max_files: int, max_bytes: int, max_results: int,
                        path: str = "", include=("*",), exclude=()) -> dict:
