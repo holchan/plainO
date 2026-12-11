@@ -456,7 +456,18 @@ class StreamingTurn:
             return None
         self._closed = True
         try:
-            self._stream.close()
+            value = self._stream.close()
+            if (inspect.isawaitable(value) or inspect.isgenerator(value)
+                    or inspect.isasyncgen(value)):
+                # Dispose only native objects whose bodies have not started.
+                # Closing suspended resources can run caller finalizers; custom
+                # awaitables and async generators retain caller ownership.
+                if ((inspect.iscoroutine(value)
+                     and inspect.getcoroutinestate(value) == inspect.CORO_CREATED)
+                        or (inspect.isgenerator(value)
+                            and inspect.getgeneratorstate(value) == inspect.GEN_CREATED)):
+                    value.close()
+                raise TypeError("stream close must complete synchronously") from None
         except BaseException as error:
             return error
         return None
@@ -520,7 +531,9 @@ class StreamingTurn:
         finally:
             close_error = self._release()
             if original_error is None and close_error is not None:
-                status, category = "failed", "stream_close_failure"
+                status = "failed"
+                if category is None:
+                    category = "stream_close_failure"
                 original_error = close_error
             result = self._finish(status, category,
                                   cleanup_error="stream_close_failure" if close_error else None)

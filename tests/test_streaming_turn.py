@@ -1363,6 +1363,8 @@ def test_close_before_iteration_and_repeated_close_release_provider_once():
     assert first.raw_evidence == ()
     assert stream.index == 0
     assert stream.closed is True
+    assert turn.run() is first
+    assert stream.close_count == 1 and stream.pull_count == 0
 
 
 def test_cancellation_during_iteration_closes_without_retry_or_effect():
@@ -1387,11 +1389,14 @@ def test_cancellation_during_iteration_closes_without_retry_or_effect():
 def test_normal_completion_closes_and_does_not_retry():
     stream = ProviderStream([created(), completed()])
     client = Client(stream)
-    result = StreamingTurn(client, {"model": "m", "input": "x"},
-                           clock=iter([0, 1, 2]).__next__).run()
+    turn = StreamingTurn(client, {"model": "m", "input": "x"},
+                         clock=iter([0, 1, 2]).__next__)
+    result = turn.run()
     assert result.status == "completed"
     assert len(client.payloads) == 1
     assert stream.closed is True
+    assert turn.run() is turn.close() is result
+    assert stream.close_count == 1 and stream.pull_count == 2
 
 
 def test_terminal_stops_before_late_failure_or_conflicting_evidence():
@@ -1454,6 +1459,255 @@ def test_primary_failure_and_cleanup_failure_remain_visible_with_original_except
     assert turn.result.cleanup_error == "stream_close_failure"
     assert len(turn.result.raw_evidence) == 1
     assert stream.close_count == 1
+
+
+class DeferredCloseStream(ProviderStream):
+    """Count synchronous close effects separately from deferred body entries."""
+
+    def __init__(self, events, kind, *, error=None):
+        super().__init__(events, error=error)
+        self.wrapper_calls = []
+        self.entries = []
+        self.returned = []
+        self.kind = kind
+
+    def close(self):
+        super().close()
+        self.wrapper_calls.append("fake-private-stream")
+        if self.kind == "awaitable":
+            entries = self.entries
+
+            class Awaitable:
+                def __await__(self):
+                    entries.append("fake-private-body")
+                    yield
+
+                def close(self):
+                    pytest.fail("custom awaitables remain caller-owned")
+
+                def __bool__(self):
+                    pytest.fail("deferred cleanup must not be tested for truth")
+
+                def __repr__(self):
+                    return "fake-private-deferred"
+
+            value = Awaitable()
+        else:
+            value = deferred_probe(self.kind, self.entries)()
+        self.returned.append(value)
+        return value
+
+
+def assert_close_diagnostic(error):
+    assert type(error) is TypeError
+    assert str(error) == "stream close must complete synchronously"
+    diagnostic = "".join(traceback.format_exception(error))
+    for marker in (*PRIVATE_PROBE_MARKERS, "fake-private-stream", "fake-private-deferred"):
+        assert marker not in diagnostic
+    assert error.__cause__ is None and error.__suppress_context__
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("mode", ["completed", "incomplete", "immediate-close"])
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_deferred_close_fails_and_preserves_accepted_terminal(
+    kind, mode, raise_errors, capsys, caplog,
+):
+    terminal = completed("fake-private-provider")
+    if mode == "incomplete":
+        terminal["type"] = "response.incomplete"
+        terminal["response"]["status"] = "incomplete"
+    earlier = [created(), delta("Earlier preview"), terminal]
+    stream = DeferredCloseStream([*earlier, completed("Must not be pulled")], kind)
+    client = Client(stream)
+    turn = StreamingTurn(client, {"input": "fake-private-request"}, clock=count().__next__)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        try:
+            raise RuntimeError("fake-private-stream")
+        except RuntimeError:
+            if mode == "immediate-close":
+                result = turn.close()
+            elif raise_errors:
+                with pytest.raises(TypeError) as caught:
+                    turn.run(raise_errors=True)
+                assert_close_diagnostic(caught.value)
+                result = turn.result
+            else:
+                result = turn.run()
+        assert result.status == "failed"
+        assert result.error == result.cleanup_error == "stream_close_failure"
+        immediate = mode == "immediate-close"
+        assert result.terminal_status == (None if immediate else mode)
+        assert result.raw_evidence == (() if immediate else tuple(earlier))
+        assert result.telemetry == {
+            "status": "failed" if immediate else mode,
+            "time_to_first_event_seconds": None if immediate else 1.0,
+            "time_to_first_text_seconds": None if immediate else 2.0,
+            "total_latency_seconds": 1.0 if immediate else 3.0,
+            "event_count": 0 if immediate else 3,
+            "event_counts": {} if immediate else {
+                "response.created": 1, "response.output_text.delta": 1,
+                terminal["type"]: 1,
+            },
+            "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+            if immediate else {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3},
+        }
+        if immediate:
+            assert result.output_events == ()
+        else:
+            assert [json.loads(item.event.raw) for item in result.output_events[:3]] == earlier
+            assert result.output_events[1].event.text == "Earlier preview"
+            assert result.output_events[-1].event.text == "fake-private-provider"
+            assert result.output_events[-1].event.complete is (mode == "completed")
+            assert result.output_events[-1].event.reference.source == (
+                "events/2/response/output/0/content/0"
+            )
+        assert turn.run() is turn.run(raise_errors=True) is turn.close() is result
+        assert client.stream_constructions == stream.close_count == len(stream.wrapper_calls) == 1
+        assert stream.closed and stream.pull_count == (0 if immediate else 3)
+        assert stream.entries == [] and len(stream.returned) == 1
+        value = stream.returned.pop()
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(value) == inspect.GEN_CLOSED
+        elif kind == "async-generator":
+            assert value.ag_frame is not None  # No aclose() was scheduled.
+        del value
+        gc.collect()
+    assert recorded == []
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("raise_errors", [False, True])
+@pytest.mark.parametrize("error_type,category", [
+    (ConnectionError, "transport_failure"), (ValueError, "malformed_event"),
+])
+def test_deferred_close_preserves_primary_stream_exception(kind, raise_errors, error_type, category):
+    primary = error_type("fake-private-provider")
+    earlier = [created(), delta("Earlier preview")]
+    stream = DeferredCloseStream(earlier, kind, error=primary)
+    turn = StreamingTurn(Client(stream), {"input": "labels"}, clock=count().__next__)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        if raise_errors:
+            with pytest.raises(error_type) as caught:
+                turn.run(raise_errors=True)
+            assert caught.value is primary
+        else:
+            turn.run()
+        result = turn.result
+        assert result.status == result.telemetry["status"] == "failed"
+        assert result.error == category
+        assert result.cleanup_error == "stream_close_failure" and result.terminal_status is None
+        assert result.raw_evidence == tuple(earlier)
+        assert [json.loads(item.event.raw) for item in result.output_events] == earlier
+        assert result.output_events[-1].event.text == "Earlier preview"
+        assert not any(item.event.complete for item in result.output_events)
+        assert result.telemetry["event_count"] == 2
+        assert result.telemetry["total_latency_seconds"] == 3.0
+        assert result.usage == {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+        assert turn.run(raise_errors=True) is turn.close() is result
+        assert stream.close_count == len(stream.wrapper_calls) == 1
+        assert stream.entries == [] and stream.pull_count == 3
+        stream.returned.clear()
+        gc.collect()
+    assert recorded == []
+
+
+def test_deferred_close_preserves_accepted_provider_failure_category():
+    failure = {"type": "error", "code": "fake-private-provider"}
+    stream = DeferredCloseStream([created(), failure, completed("Must not be pulled")], "generator")
+    turn = StreamingTurn(Client(stream), {"input": "labels"})
+    result = turn.run()
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "provider_error" and result.cleanup_error == "stream_close_failure"
+    assert result.terminal_status is None and result.raw_evidence == (created(), failure)
+    assert [json.loads(item.event.raw) for item in result.output_events] == [created(), failure]
+    assert turn.run() is turn.close() is result
+    assert stream.close_count == len(stream.wrapper_calls) == 1
+    assert stream.entries == [] and stream.pull_count == 2
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+@pytest.mark.parametrize("immediate", [False, True])
+def test_native_deferred_close_methods_do_not_enter_their_bodies(kind, immediate):
+    entries = []
+
+    class NativeCloseStream(ProviderStream):
+        close = deferred_probe(kind, entries)
+
+    stream = NativeCloseStream([completed()])
+    turn = StreamingTurn(Client(stream), {"input": "labels"})
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        if immediate:
+            result = turn.close()
+        else:
+            with pytest.raises(TypeError) as caught:
+                turn.run(raise_errors=True)
+            assert_close_diagnostic(caught.value)
+            result = turn.result
+        assert result.status == "failed"
+        assert result.error == result.cleanup_error == "stream_close_failure"
+        assert turn.run() is turn.close() is result
+        assert entries == [] and stream.pull_count == (0 if immediate else 1)
+        gc.collect()
+    assert recorded == []
+
+
+@pytest.mark.parametrize("kind", ["generator", "coroutine"])
+def test_deferred_close_leaves_started_native_resource_caller_owned(kind):
+    entries, finalizations = [], []
+
+    def generator():
+        entries.append("body")
+        try:
+            yield
+        finally:
+            finalizations.append("finalizer")
+            raise ValueError("fake-private-finalizer")
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        entries.append("body")
+        try:
+            await Pause()
+        finally:
+            finalizations.append("finalizer")
+            raise ValueError("fake-private-finalizer")
+
+    owned = generator() if kind == "generator" else coroutine()
+    assert owned.send(None) is None
+
+    class StartedCloseStream(ProviderStream):
+        def close(self):
+            super().close()
+            return owned
+
+    stream = StartedCloseStream([completed()])
+    turn = StreamingTurn(Client(stream), {"input": "labels"})
+    try:
+        with pytest.raises(TypeError) as caught:
+            turn.run(raise_errors=True)
+        assert_close_diagnostic(caught.value)
+        assert entries == ["body"] and finalizations == []
+        state = inspect.getgeneratorstate if kind == "generator" else inspect.getcoroutinestate
+        assert state(owned) == (inspect.GEN_SUSPENDED if kind == "generator"
+                                else inspect.CORO_SUSPENDED)
+        assert turn.result.error == turn.result.cleanup_error == "stream_close_failure"
+        assert turn.result.terminal_status == "completed"
+        assert turn.run() is turn.close() is turn.result
+        assert stream.close_count == stream.pull_count == 1
+    finally:
+        with pytest.raises(ValueError, match="fake-private-finalizer"):
+            owned.close()
+    assert finalizations == ["finalizer"]
 
 
 def test_keyboard_interrupt_retains_partial_result_and_propagates_after_cleanup():
