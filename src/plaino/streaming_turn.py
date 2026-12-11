@@ -10,9 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 import copy
+import inspect
 import json
 import time
+import types
 from typing import Any
 
 from .cancellation import CancellationRequested
@@ -58,6 +61,68 @@ def _json_snapshot(value: object, *, label: str) -> object:
 
 class _BudgetExceeded(ValueError):
     """A composition admission limit, with a fixed content-free category."""
+
+
+def _is_deferred_probe(probe: object) -> bool:
+    """Inspect effective Python invocation without calling or unwrapping wrappers."""
+    # Binding descriptors can create temporary bound methods at each step.
+    # Retain them so a later binding cannot reuse an earlier object's identity
+    # and appear to be a cycle. Compare identity without caller-defined equality.
+    seen: list[object] = []
+    while not any(probe is visited for visited in seen):
+        seen.append(probe)
+        if inspect.ismethod(probe):
+            # Descriptors can bind callable instances as well as functions.
+            # Continue through their effective invocation implementation.
+            probe = probe.__func__
+        elif inspect.isfunction(probe) or inspect.isbuiltin(probe):
+            return (inspect.iscoroutinefunction(probe)
+                    or inspect.isasyncgenfunction(probe)
+                    or inspect.isgeneratorfunction(probe))
+        else:
+            # Special invocation looks up the raw descriptor on the type's MRO
+            # and binds it to the instance. Class access can return a different
+            # implementation, and an instance __call__ attribute is irrelevant.
+            owner = type(probe)
+            implementation = next((vars(base)["__call__"] for base in owner.__mro__
+                                   if "__call__" in vars(base)), None)
+            if implementation is None:
+                return False
+            if isinstance(probe, partial) and implementation is partial.__call__:
+                # Native partial invocation uses its stored target, even if a
+                # subclass shadows func via a property or __getattribute__.
+                probe = partial.func.__get__(probe)
+            elif (inspect.isbuiltin(implementation)
+                  or type(implementation) in (
+                      types.WrapperDescriptorType, types.MethodDescriptorType,
+                      types.ClassMethodDescriptorType,
+                  )):
+                # C-level invocation descriptors are terminal. Binding one
+                # creates a fresh method-wrapper whose own __call__ is another
+                # C descriptor; traversing those wrappers never reaches a new
+                # implementation and can retain an unbounded chain.
+                return False
+            else:
+                bind = getattr(type(implementation), "__get__", None)
+                probe = (bind(implementation, probe, owner) if bind is not None
+                         else implementation)
+    return False
+
+
+def _validate_cancellation(token: object | None) -> None:
+    if token is None:
+        return
+    checkpoint = getattr(token, "checkpoint", None)
+    if callable(checkpoint):
+        probes = (checkpoint,)
+    else:
+        # is_set can be false, so a callable predicate remains a possible probe.
+        probes = (getattr(token, "is_set", None), token)
+    if not any(callable(probe) for probe in probes):
+        raise TypeError("cancellation must provide checkpoint(), is_set(), or be callable")
+    for probe in probes:
+        if callable(probe) and _is_deferred_probe(probe):
+            raise TypeError("cancellation probes must be synchronous") from None
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -228,11 +293,7 @@ class StreamingTurn:
             raise TypeError("limits must be StreamingTurnLimits")
         if not callable(clock):
             raise TypeError("clock must be callable")
-        if cancellation is not None and not any((
-            callable(cancellation), callable(getattr(cancellation, "checkpoint", None)),
-            callable(getattr(cancellation, "is_set", None)),
-        )):
-            raise TypeError("cancellation must provide checkpoint(), is_set(), or be callable")
+        _validate_cancellation(cancellation)
 
         self.client = client
         self.payload = snapshot
@@ -256,10 +317,28 @@ class StreamingTurn:
         self._provider_failure: str | None = None
         self._measuring = False
         self._finish_error: BaseException | None = None
+        self._invalid_cancellation = False
 
     @property
     def result(self) -> StreamingTurnResult | None:
         return self._result
+
+    def _probe(self, probe: Callable[[], object]) -> object:
+        value = probe()
+        if (inspect.isawaitable(value) or inspect.isgenerator(value)
+                or inspect.isasyncgen(value)):
+            self._invalid_cancellation = True
+            # Only unstarted native objects can be closed without entering
+            # caller code. Started resources stay caller-owned: closing a
+            # suspended one runs its finally blocks; a running one cannot close.
+            # Async generators have no synchronous close; never run aclose().
+            if ((inspect.iscoroutine(value)
+                 and inspect.getcoroutinestate(value) == inspect.CORO_CREATED)
+                    or (inspect.isgenerator(value)
+                        and inspect.getgeneratorstate(value) == inspect.GEN_CREATED)):
+                value.close()
+            raise TypeError("cancellation probes must be synchronous") from None
+        return value
 
     def _check_cancelled(self) -> None:
         token = self.cancellation
@@ -267,12 +346,12 @@ class StreamingTurn:
             return
         checkpoint = getattr(token, "checkpoint", None)
         if callable(checkpoint):
-            checkpoint()
+            self._probe(checkpoint)
             return
         is_set = getattr(token, "is_set", None)
-        if callable(is_set) and is_set():
+        if callable(is_set) and self._probe(is_set):
             raise CancellationRequested("cancelled")
-        if callable(token) and token():
+        if callable(token) and self._probe(token):
             raise CancellationRequested("cancelled")
 
     def _make_adapter(self, identity: str | None) -> ResponsesEventAdapter:
@@ -429,7 +508,8 @@ class StreamingTurn:
                 status, category = "failed", "provider_error"
         except BaseException as error:
             original_error = error
-            category = "telemetry_failure" if self._measuring else _error_category(error)
+            category = ("invalid_cancellation" if self._invalid_cancellation else
+                        "telemetry_failure" if self._measuring else _error_category(error))
             if isinstance(error, ResponsesProviderError) and isinstance(error.event, dict):
                 try:
                     self._accept(error.event)

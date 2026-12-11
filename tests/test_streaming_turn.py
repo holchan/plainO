@@ -1,9 +1,13 @@
 """Behavioral checks for the closeable streamed-turn composition."""
 
 import copy
+import gc
+import inspect
 import json
+import operator
 from contextlib import contextmanager
 from dataclasses import asdict
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from pathlib import Path
@@ -11,6 +15,8 @@ import subprocess
 import sys
 import threading
 import traceback
+from types import MethodType
+import warnings
 
 import pytest
 
@@ -84,6 +90,877 @@ class Client:
 
 def collector():
     return iter([10.0, 10.25, 10.5, 10.75, 11.0, 11.25]).__next__
+
+
+PROBE_DIAGNOSTIC = "cancellation probes must be synchronous"
+PRIVATE_PROBE_MARKERS = (
+    "fake-private-probe", "fake-private-body", "fake-private-request",
+    "fake-private-finalizer",
+)
+
+
+def deferred_probe(kind, entries):
+    async def coroutine(*args):
+        entries.append("fake-private-body")
+
+    async def async_generator(*args):
+        entries.append("fake-private-body")
+        yield True
+
+    def generator(*args):
+        entries.append("fake-private-body")
+        yield True
+
+    return {"coroutine": coroutine, "async-generator": async_generator,
+            "generator": generator}[kind]
+
+
+def probe_form(probe, form):
+    class CallableProbe:
+        __call__ = probe
+
+    class PropertyCall:
+        @property
+        def __call__(self):
+            return probe
+
+    class PropertyPartial(partial):
+        @property
+        def __call__(self):
+            return probe
+
+    class CallableDescriptor(CallableProbe):
+        def __get__(self, instance, owner=None):
+            return self
+
+    class BoundProbe:
+        check = probe
+
+    class BindingDescriptor(CallableProbe):
+        def __get__(self, instance, owner=None):
+            return self if instance is None else MethodType(self, instance)
+
+    class BindingOwner:
+        check = BindingDescriptor()
+
+    class NestedBindingDescriptor(BindingDescriptor):
+        __call__ = BindingDescriptor()
+
+    class NestedBoundCallable:
+        __call__ = NestedBindingDescriptor()
+
+    class PartialProbe(partial):
+        pass
+
+    def nested(implementation):
+        inner = PartialProbe(implementation)
+        # A populated instance dictionary prevents Python's partial flattening.
+        inner.marker = "caller-owned"
+        return partial(inner)
+
+    return {
+        "direct": lambda: probe,
+        "bound": lambda: BoundProbe().check,
+        "callable": CallableProbe,
+        "partial": lambda: partial(probe),
+        "partial-callable": lambda: partial(CallableProbe()),
+        "nested-partial": lambda: nested(CallableProbe()),
+        "descriptor": CallableDescriptor,
+        "partial-descriptor": lambda: partial(CallableDescriptor()),
+        "nested-partial-descriptor": lambda: nested(CallableDescriptor()),
+        "bound-descriptor": lambda: BindingOwner().check,
+        "partial-bound-descriptor": lambda: partial(BindingOwner().check),
+        "nested-partial-bound-descriptor": lambda: nested(BindingOwner().check),
+        "nested-bound-callable": NestedBoundCallable,
+        "partial-nested-bound-callable": lambda: partial(NestedBoundCallable()),
+        "nested-partial-nested-bound-callable": lambda: nested(NestedBoundCallable()),
+        "property-call": PropertyCall,
+        "partial-property-call": lambda: partial(PropertyCall()),
+        "nested-partial-property-call": lambda: nested(PropertyCall()),
+        "property-partial-override": lambda: PropertyPartial(lambda: False),
+    }[form]()
+
+
+def cancellation_at(path, probe):
+    if path == "predicate":
+        return probe
+    token = type("ProbeToken", (), {})()
+    setattr(token, path, probe)
+    return token
+
+
+def assert_probe_diagnostic(error):
+    assert type(error) is TypeError
+    assert str(error) == PROBE_DIAGNOSTIC
+    assert repr(error) == f"TypeError('{PROBE_DIAGNOSTIC}')"
+    assert error.__cause__ is None and error.__suppress_context__
+    rendered = "".join(traceback.format_exception(error))
+    for marker in PRIVATE_PROBE_MARKERS:
+        assert marker not in rendered
+    assert "RuntimeError:" not in rendered
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("kind", ["coroutine", "async-generator", "generator"])
+@pytest.mark.parametrize("form", [
+    "direct", "bound", "callable", "partial", "partial-callable", "nested-partial",
+    "descriptor", "partial-descriptor", "nested-partial-descriptor",
+    "bound-descriptor", "partial-bound-descriptor", "nested-partial-bound-descriptor",
+    "nested-bound-callable", "partial-nested-bound-callable",
+    "nested-partial-nested-bound-callable",
+    "property-call", "partial-property-call", "nested-partial-property-call",
+    "property-partial-override",
+])
+@pytest.mark.parametrize("immediate_close", [False, True])
+def test_deferred_probes_reject_before_clock_or_stream(
+    path, kind, form, immediate_close, capsys, caplog,
+):
+    entries, samples, turns, results = [], [], [], []
+    probe = probe_form(deferred_probe(kind, entries), form)
+    if "nested-bound-callable" in form:
+        # Establish the fixture's effective Python invocation independently.
+        # Do not retain intermediate descriptor-bound methods: their temporary
+        # identities may be reused as admission follows the nested bindings.
+        witness = probe()
+        assert {"coroutine": inspect.iscoroutine,
+                "async-generator": inspect.isasyncgen,
+                "generator": inspect.isgenerator}[kind](witness)
+        if kind != "async-generator":
+            witness.close()
+        del witness
+    token = cancellation_at(path, probe)
+    payload = {"model": "m", "input": ["fake-private-request"]}
+    original = copy.deepcopy(payload)
+    original_input = payload["input"]
+    stream = ProviderStream([created(), completed()])
+    client = Client(stream)
+
+    def clock():
+        samples.append(0)
+        return 0
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError) as caught:
+            try:
+                raise RuntimeError("fake-private-probe")
+            except RuntimeError:
+                turns.append(StreamingTurn(client, payload, cancellation=token, clock=clock))
+                results.append(turns[-1].close() if immediate_close else turns[-1].run())
+        assert_probe_diagnostic(caught.value)
+        gc.collect()
+    assert recorded == []
+    assert samples == entries == turns == results == client.payloads == []
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 0
+    assert payload == original and payload["input"] is original_input
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("form", [
+    "direct", "bound", "callable", "partial", "partial-callable", "nested-partial",
+    "descriptor", "partial-descriptor", "nested-partial-descriptor",
+    "bound-descriptor", "partial-bound-descriptor", "nested-partial-bound-descriptor",
+    "nested-bound-callable", "partial-nested-bound-callable",
+    "nested-partial-nested-bound-callable",
+    "property-call", "partial-property-call", "nested-partial-property-call",
+    "property-partial-override",
+    "partial-override", "event", "token",
+])
+def test_synchronous_probes_preserve_complete_evidence(path, form):
+    from plaino.cancellation import CancellationToken
+
+    calls = []
+
+    def synchronous(*args):
+        calls.append("probe")
+        # A checkpoint's ordinary return is ignored, even if truthy.
+        return path == "checkpoint"
+
+    if form == "partial-override":
+        class SynchronousPartial(partial):
+            __call__ = synchronous
+
+        probe = SynchronousPartial(deferred_probe("coroutine", []))
+    elif form == "event":
+        probe = threading.Event().is_set
+    elif form == "token":
+        probe = CancellationToken().checkpoint
+    else:
+        probe = probe_form(synchronous, form)
+    events = [created(), delta("Preview"), completed("Final answer")]
+    original = copy.deepcopy(events)
+    stream = ProviderStream(events)
+    client = Client(stream)
+    result = StreamingTurn(client, {"model": "m", "input": "labels"},
+                           cancellation=cancellation_at(path, probe), clock=collector()).run()
+    assert result.status == result.terminal_status == "completed"
+    assert result.error is result.cleanup_error is None
+    assert result.raw_evidence == tuple(original) and events == original
+    assert result.output_events[1].event.text == "Preview"
+    assert result.output_events[-1].event.text == "Final answer"
+    assert result.output_events[-1].event.complete
+    assert result.telemetry["event_count"] == 3
+    assert result.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}
+    assert calls == ([] if form in ("event", "token") else ["probe"] * 6)
+    assert client.stream_constructions == stream.close_count == 1
+    assert stream.pull_count == 3
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_call_descriptor_uses_instance_binding_instead_of_class_access(path, wrapped):
+    entries, calls, bindings = [], [], []
+
+    def synchronous():
+        calls.append("probe")
+        return path == "checkpoint"
+
+    class CallDescriptor:
+        def __get__(self, instance, owner=None):
+            bindings.append(instance)
+            return deferred_probe("coroutine", entries) if instance is None else synchronous
+
+    class Probe:
+        __call__ = CallDescriptor()
+
+    class PartialProbe(partial):
+        __call__ = CallDescriptor()
+
+    probe = PartialProbe(deferred_probe("generator", entries)) if wrapped else Probe()
+    # Special-method lookup must also ignore an instance attribute of this name.
+    probe.__call__ = deferred_probe("async-generator", entries)
+    events = [created(), delta("Preview"), completed("Final answer")]
+    stream = ProviderStream(events)
+    client = Client(stream)
+    turn = StreamingTurn(client, {"input": "labels"},
+                         cancellation=cancellation_at(path, probe), clock=collector())
+    try:
+        assert calls == entries == []
+        result = turn.run(raise_errors=True)
+        assert result.status == result.terminal_status == "completed"
+        assert result.error is result.cleanup_error is None
+        assert result.raw_evidence == tuple(events)
+        assert result.output_events[1].event.text == "Preview"
+        assert result.output_events[-1].event.text == "Final answer"
+        assert result.output_events[-1].event.complete
+        assert result.telemetry["event_count"] == 3
+        assert result.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}
+        assert calls == ["probe"] * 6 and entries == []
+        assert bindings and all(instance is probe for instance in bindings)
+        assert client.stream_constructions == stream.close_count == 1
+        assert stream.pull_count == 3
+        assert turn.run() is turn.close() is result
+    finally:
+        turn.close()
+
+
+def test_checkpoint_excludes_unused_deferred_fallbacks_and_truth_testing():
+    calls, entries = [], []
+
+    class NoTruth:
+        def __bool__(self):
+            pytest.fail("checkpoint return must not be tested for truth")
+
+    class Token:
+        def checkpoint(self):
+            calls.append("checkpoint")
+            return NoTruth()
+
+        @property
+        def is_set(self):
+            pytest.fail("effective checkpoint excludes fallback lookup")
+
+        __call__ = deferred_probe("coroutine", entries)
+
+    result = StreamingTurn(Client(ProviderStream([completed()])), {"input": "labels"},
+                           cancellation=Token()).run()
+    assert result.status == "completed"
+    assert calls == ["checkpoint", "checkpoint"] and entries == []
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "async-generator", "generator"])
+@pytest.mark.parametrize("form", [
+    "direct", "nested-bound-callable", "partial-nested-bound-callable",
+    "nested-partial-nested-bound-callable",
+])
+def test_synchronous_checkpoint_ignores_deferred_event_and_predicate(kind, form):
+    entries, calls = [], []
+    unused = probe_form(deferred_probe(kind, entries), form)
+
+    class Token:
+        def checkpoint(self):
+            calls.append("checkpoint")
+
+        is_set = unused
+        __call__ = unused
+
+    events = [created(), completed("Answer")]
+    result = StreamingTurn(Client(ProviderStream(events)), {"input": "labels"},
+                           cancellation=Token()).run()
+    assert result.status == "completed" and result.raw_evidence == tuple(events)
+    assert entries == [] and calls == ["checkpoint"] * 4
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "async-generator", "generator"])
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_partial_subclass_effective_call_overrides_wrapped_synchronous_function(kind, path, nested):
+    entries = []
+
+    class DeferredPartial(partial):
+        __call__ = deferred_probe(kind, entries)
+
+    probe = DeferredPartial(lambda: False)
+    if nested:
+        probe.marker = "caller-owned"
+        probe = partial(probe)
+    client = Client(ProviderStream([completed()]))
+    with pytest.raises(TypeError) as caught:
+        StreamingTurn(client, {"input": "labels"},
+                      cancellation=cancellation_at(path, probe))
+    assert_probe_diagnostic(caught.value)
+    assert entries == [] and client.stream_constructions == 0
+
+
+def shadowed_partial(target, shadow, lookup, nested, lookups):
+    class PropertyPartial(partial):
+        @property
+        def func(self):
+            lookups.append("func")
+            return shadow
+
+    class AttributePartial(partial):
+        def __getattribute__(self, name):
+            if name == "func":
+                lookups.append("func")
+                return shadow
+            return super().__getattribute__(name)
+
+    owner = PropertyPartial if lookup == "property" else AttributePartial
+    probe = owner(target)
+    # Keep the outer native partial from flattening away the subclass instance.
+    probe.marker = "caller-owned"
+    return partial(probe) if nested else probe
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("kind", ["coroutine", "async-generator", "generator"])
+@pytest.mark.parametrize("lookup", ["property", "getattribute"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("immediate_close", [False, True])
+def test_shadowed_partial_deferred_target_rejects_before_boundaries(
+    path, kind, lookup, nested, immediate_close, capsys, caplog,
+):
+    entries, shadow_calls, lookups, samples, turns, results = [], [], [], [], [], []
+
+    def shadow():
+        shadow_calls.append("shadow")
+        return False
+
+    probe = shadowed_partial(deferred_probe(kind, entries), shadow, lookup, nested, lookups)
+    stream = ProviderStream([created(), completed()])
+    client = Client(stream)
+    payload = {"input": ["fake-private-request"]}
+    original = copy.deepcopy(payload)
+    original_input = payload["input"]
+
+    def clock():
+        samples.append(0)
+        return 0
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        # Independently establish what native partial invocation actually does.
+        witness = probe()
+        assert {"coroutine": inspect.iscoroutine,
+                "async-generator": inspect.isasyncgen,
+                "generator": inspect.isgenerator}[kind](witness)
+        if kind != "async-generator":
+            witness.close()
+        del witness
+        with pytest.raises(TypeError) as caught:
+            try:
+                raise RuntimeError("fake-private-probe")
+            except RuntimeError:
+                turns.append(StreamingTurn(client, payload,
+                                           cancellation=cancellation_at(path, probe), clock=clock))
+                results.append(turns[-1].close() if immediate_close else turns[-1].run())
+        assert_probe_diagnostic(caught.value)
+        gc.collect()
+    assert recorded == []
+    assert entries == shadow_calls == lookups == samples == turns == results == client.payloads == []
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 0
+    assert payload == original and payload["input"] is original_input
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("shadow_kind", ["coroutine", "async-generator", "generator"])
+@pytest.mark.parametrize("lookup", ["property", "getattribute"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_shadowed_partial_synchronous_target_preserves_complete_evidence(
+    path, shadow_kind, lookup, nested,
+):
+    calls, entries, lookups, samples = [], [], [], []
+
+    def target():
+        calls.append("probe")
+        return path == "checkpoint"
+
+    probe = shadowed_partial(target, deferred_probe(shadow_kind, entries), lookup, nested, lookups)
+    assert probe() is (path == "checkpoint")
+    assert calls == ["probe"]
+    calls.clear()
+    events = [created(), delta("Earlier preview"), completed("Final answer")]
+    original = copy.deepcopy(events)
+    stream = ProviderStream(events)
+    client = Client(stream)
+
+    def clock():
+        samples.append(float(len(samples)))
+        return samples[-1]
+
+    turn = StreamingTurn(client, {"input": "labels"},
+                         cancellation=cancellation_at(path, probe), clock=clock)
+    try:
+        assert calls == entries == lookups == []
+        assert samples == [0.0] and turn.result is None
+        result = turn.run(raise_errors=True)
+        assert result.status == result.terminal_status == "completed"
+        assert result.error is result.cleanup_error is None
+        assert result.raw_evidence == tuple(original) and events == original
+        assert [json.loads(item.event.raw) for item in result.output_events[:3]] == original
+        assert result.output_events[1].event.text == "Earlier preview"
+        assert result.output_events[-1].event.text == "Final answer"
+        assert result.output_events[-1].event.complete
+        assert result.telemetry["event_count"] == 3
+        assert result.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}
+        assert calls == ["probe"] * 6 and entries == lookups == []
+        assert client.stream_constructions == stream.close_count == 1
+        assert stream.pull_count == 3
+        assert samples == [0.0, 1.0, 2.0, 3.0]
+        assert turn.run() is turn.close() is result
+    finally:
+        turn.close()
+
+
+@pytest.mark.parametrize("kind", ["event", "token", "wrapped-instance"])
+def test_ordinary_token_objects_and_synchronous_wrappers_are_admitted(kind):
+    from plaino.cancellation import CancellationToken
+
+    calls, entries = [], []
+
+    class Wrapped:
+        # Metadata is not the implementation invoked by Python.
+        __wrapped__ = deferred_probe("coroutine", entries)
+
+        def __call__(self):
+            calls.append("wrapper")
+            return False
+
+    token = {"event": threading.Event, "token": CancellationToken,
+             "wrapped-instance": Wrapped}[kind]()
+    result = StreamingTurn(Client(ProviderStream([completed("Answer")])),
+                           {"input": "labels"}, cancellation=token).run()
+    assert result.status == "completed" and result.raw_evidence == (completed("Answer"),)
+    assert entries == []
+    assert calls == (["wrapper", "wrapper"] if kind == "wrapped-instance" else [])
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("form", [
+    "class", "bound-native", "wrapped-native-callable", "partial-class",
+    "nested-partial-native-callable", "nested-partial-class",
+])
+def test_native_synchronous_probes_terminate_inspection_and_complete(path, form):
+    event = threading.Event()
+    native_methodcaller = operator.methodcaller("is_set")
+    probe = {
+        "class": bool,
+        "bound-native": False.__bool__,
+        "wrapped-native-callable": partial(native_methodcaller, event),
+        "partial-class": partial(bool),
+        "nested-partial-native-callable": partial(partial(native_methodcaller, event)),
+        "nested-partial-class": partial(partial(bool)),
+    }[form]
+    events = [created(), delta("Native probe"), completed("Complete")]
+    expected = copy.deepcopy(events)
+    stream = ProviderStream(events)
+    client = Client(stream)
+    clock_samples = []
+
+    def clock():
+        clock_samples.append(len(clock_samples))
+        return float(clock_samples[-1])
+
+    result = StreamingTurn(client, {"input": "labels"},
+                           cancellation=cancellation_at(path, probe),
+                           clock=clock).run()
+
+    assert result.status == result.terminal_status == "completed"
+    assert result.error is result.cleanup_error is None
+    assert result.raw_evidence == tuple(expected) and events == expected
+    assert result.output_events[1].event.text == "Native probe"
+    assert result.output_events[-1].event.text == "Complete"
+    assert result.output_events[-1].event.complete is True
+    assert result.telemetry["event_count"] == 3
+    assert client.stream_constructions == stream.close_count == 1
+    assert stream.pull_count == 3
+    assert clock_samples
+
+
+@pytest.mark.parametrize("event_value", [False, True])
+def test_event_precedes_predicate_with_ordinary_truth_semantics(event_value):
+    calls = []
+
+    class Truth:
+        def __init__(self, name, value):
+            self.name, self.value = name, value
+
+        def __bool__(self):
+            calls.append(self.name)
+            return self.value
+
+    class Token:
+        checkpoint = None
+
+        def is_set(self):
+            calls.append("event")
+            return Truth("event truth", event_value)
+
+        def __call__(self):
+            calls.append("predicate")
+            return Truth("predicate truth", True)
+
+    stream = ProviderStream([completed()])
+    result = StreamingTurn(Client(stream), {"input": "labels"}, cancellation=Token()).run()
+    assert result.status == result.error == "cancelled"
+    assert calls == (["event", "event truth"] if event_value else
+                     ["event", "event truth", "predicate", "predicate truth"])
+    assert stream.pull_count == 0 and stream.close_count == 1
+
+
+def test_potential_predicate_rejects_even_with_synchronous_event():
+    entries, samples = [], []
+
+    class Token:
+        def is_set(self):
+            pytest.fail("admission must not poll the event")
+
+        __call__ = deferred_probe("generator", entries)
+
+    client = Client(ProviderStream([completed()]))
+    with pytest.raises(TypeError) as caught:
+        StreamingTurn(client, {"input": "labels"}, cancellation=Token(),
+                      clock=lambda: samples.append(0))
+    assert_probe_diagnostic(caught.value)
+    assert entries == samples == [] and client.stream_constructions == 0
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "async-generator", "generator"])
+def test_deferred_event_rejects_before_synchronous_predicate(kind):
+    entries, calls = [], []
+
+    class Token:
+        checkpoint = None
+        is_set = deferred_probe(kind, entries)
+
+        def __call__(self):
+            calls.append("predicate")
+            return False
+
+    client = Client(ProviderStream([completed()]))
+    with pytest.raises(TypeError) as caught:
+        StreamingTurn(client, {"input": "labels"}, cancellation=Token())
+    assert_probe_diagnostic(caught.value)
+    assert entries == calls == [] and client.stream_constructions == 0
+
+
+class GuardedProbeStream(ProviderStream):
+    def __init__(self, prefix, *, cleanup_failure=False):
+        super().__init__([*prefix, completed("Must not be pulled")])
+        self.allowed_pulls = len(prefix)
+        self.cleanup_failure = cleanup_failure
+
+    def __next__(self):
+        assert self.pull_count < self.allowed_pulls, "pulled following provider evidence"
+        return super().__next__()
+
+    def close(self):
+        super().close()
+        if self.cleanup_failure:
+            raise OSError("fake-private-request")
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("kind", ["coroutine", "async-generator", "generator", "awaitable"])
+@pytest.mark.parametrize("prefix", [False, True], ids=["before-pull", "after-prefix"])
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_hidden_deferred_returns_fail_with_exact_prior_evidence(
+    path, kind, prefix, raise_errors, capsys, caplog,
+):
+    entries, calls, samples = [], [], []
+    earlier = [created(), delta("Earlier preview")] if prefix else []
+    stream = GuardedProbeStream(earlier)
+    client = Client(stream)
+    native = deferred_probe(kind, entries) if kind != "awaitable" else None
+
+    class Awaitable:
+        def __await__(self):
+            entries.append("fake-private-body")
+            yield
+
+        def __bool__(self):
+            pytest.fail("deferred return must not be tested for truth")
+
+    def wrapper():
+        calls.append("fake-private-probe")
+        if len(calls) == 2 * len(earlier) + 1:
+            return Awaitable() if native is None else native()
+        return False
+
+    def clock():
+        samples.append(float(len(samples)))
+        return samples[-1]
+
+    payload = {"model": "m", "input": ["fake-private-request"]}
+    original = copy.deepcopy(payload)
+    turn = StreamingTurn(client, payload, cancellation=cancellation_at(path, wrapper), clock=clock)
+    assert turn.result is None
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        try:
+            raise RuntimeError("fake-private-probe")
+        except RuntimeError:
+            if raise_errors:
+                with pytest.raises(TypeError) as caught:
+                    turn.run(raise_errors=True)
+                assert_probe_diagnostic(caught.value)
+            else:
+                turn.run()
+        gc.collect()
+    assert recorded == [] and entries == []
+    result = turn.result
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "invalid_cancellation" and result.cleanup_error is None
+    assert result.terminal_status is None
+    assert result.raw_evidence == tuple(earlier)
+    assert [json.loads(item.event.raw) for item in result.output_events] == earlier
+    assert [item.event.reference.source for item in result.output_events] == [
+        f"events/{index}" for index in range(len(earlier))
+    ]
+    assert not any(item.event.complete for item in result.output_events)
+    if prefix:
+        assert result.output_events[1].event.text == "Earlier preview"
+    assert result.telemetry == {
+        "status": "failed", "time_to_first_event_seconds": 1.0 if prefix else None,
+        "time_to_first_text_seconds": 2.0 if prefix else None,
+        "total_latency_seconds": 3.0 if prefix else 1.0,
+        "event_count": len(earlier),
+        "event_counts": {"response.created": 1, "response.output_text.delta": 1} if prefix else {},
+        "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+    }
+    assert payload == original
+    assert turn.run() is turn.run(raise_errors=True) is turn.close() is turn.result is result
+    assert len(calls) == 2 * len(earlier) + 1
+    assert len(samples) == len(earlier) + 2
+    assert client.stream_constructions == stream.close_count == 1
+    assert stream.pull_count == len(earlier)
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("kind", ["generator", "coroutine"])
+@pytest.mark.parametrize("failing_finalizer", [False, True])
+@pytest.mark.parametrize("prefix", [False, True], ids=["before-pull", "after-prefix"])
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_started_deferred_returns_keep_finalization_caller_owned(
+    path, kind, failing_finalizer, prefix, raise_errors, capsys, caplog,
+):
+    entries, finalizations, calls, samples = [], [], [], []
+    earlier = [created(), delta("Earlier preview")] if prefix else []
+    stream = GuardedProbeStream(earlier, cleanup_failure=failing_finalizer)
+    client = Client(stream)
+
+    def generator():
+        entries.append("fake-private-body")
+        try:
+            yield
+        finally:
+            finalizations.append("fake-private-finalizer")
+            if failing_finalizer:
+                raise ValueError("fake-private-finalizer")
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        entries.append("fake-private-body")
+        try:
+            await Pause()
+        finally:
+            finalizations.append("fake-private-finalizer")
+            if failing_finalizer:
+                raise ValueError("fake-private-finalizer")
+
+    # The synchronous wrapper starts and retains its resource. Rejection must
+    # neither resume it nor take over its eventual caller-owned finalization.
+    owned = []
+
+    def wrapper():
+        calls.append("fake-private-probe")
+        if len(calls) == 2 * len(earlier) + 1:
+            value = generator() if kind == "generator" else coroutine()
+            owned.append(value)
+            assert value.send(None) is None
+            return value
+        return False
+
+    def clock():
+        samples.append(float(len(samples)))
+        return samples[-1]
+
+    payload = {"model": "m", "input": ["fake-private-request"]}
+    original = copy.deepcopy(payload)
+    turn = StreamingTurn(client, payload, cancellation=cancellation_at(path, wrapper), clock=clock)
+    try:
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            try:
+                raise RuntimeError("fake-private-probe")
+            except RuntimeError:
+                if raise_errors:
+                    with pytest.raises(TypeError) as caught:
+                        turn.run(raise_errors=True)
+                    assert_probe_diagnostic(caught.value)
+                else:
+                    turn.run()
+            gc.collect()
+        assert recorded == []
+        assert finalizations == [] and entries == ["fake-private-body"]
+        if kind == "generator":
+            assert inspect.getgeneratorstate(owned[0]) == inspect.GEN_SUSPENDED
+        else:
+            assert inspect.getcoroutinestate(owned[0]) == inspect.CORO_SUSPENDED
+        result = turn.result
+        assert result.status == result.telemetry["status"] == "failed"
+        assert result.error == "invalid_cancellation" and result.terminal_status is None
+        assert result.cleanup_error == ("stream_close_failure" if failing_finalizer else None)
+        assert result.raw_evidence == tuple(earlier)
+        assert [json.loads(item.event.raw) for item in result.output_events] == earlier
+        assert not any(item.event.complete for item in result.output_events)
+        if prefix:
+            assert result.output_events[1].event.text == "Earlier preview"
+        assert result.telemetry == {
+            "status": "failed", "time_to_first_event_seconds": 1.0 if prefix else None,
+            "time_to_first_text_seconds": 2.0 if prefix else None,
+            "total_latency_seconds": 3.0 if prefix else 1.0,
+            "event_count": len(earlier),
+            "event_counts": {"response.created": 1, "response.output_text.delta": 1} if prefix else {},
+            "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
+        }
+        assert payload == original
+        assert turn.run() is turn.run(raise_errors=True) is turn.close() is turn.result is result
+        assert len(calls) == 2 * len(earlier) + 1
+        assert len(samples) == len(earlier) + 2
+        assert client.stream_constructions == stream.close_count == 1
+        assert stream.pull_count == len(earlier)
+        assert finalizations == []
+        assert capsys.readouterr() == ("", "") and caplog.text == ""
+    finally:
+        # Even on a regression, test cleanup belongs to the caller and must not
+        # leak the deliberately failing finalizer as an unraisable GC error.
+        for value in owned:
+            try:
+                value.close()
+            except ValueError as error:
+                assert str(error) == "fake-private-finalizer"
+    assert finalizations == ["fake-private-finalizer"]
+
+
+def test_invalid_cancellation_and_cleanup_failure_remain_independent():
+    entries = []
+    native = deferred_probe("coroutine", entries)
+    stream = GuardedProbeStream([created(), delta("Earlier preview")], cleanup_failure=True)
+    calls = []
+
+    def wrapper():
+        calls.append("wrapper")
+        return native() if len(calls) == 5 else False
+
+    turn = StreamingTurn(Client(stream), {"input": "labels"}, cancellation=wrapper)
+    with pytest.raises(TypeError) as caught:
+        turn.run(raise_errors=True)
+    assert_probe_diagnostic(caught.value)
+    assert turn.result.error == "invalid_cancellation"
+    assert turn.result.cleanup_error == "stream_close_failure"
+    assert turn.result.raw_evidence == (created(), delta("Earlier preview"))
+    assert turn.close() is turn.run() is turn.result
+    assert stream.close_count == 1 and stream.pull_count == 2 and entries == []
+    # A deliberate new valid turn is independent of the failed activation.
+    valid = StreamingTurn(Client(ProviderStream([completed("Separate answer")])),
+                          {"input": "labels"}, cancellation=lambda: False).run()
+    assert valid.status == "completed" and valid.raw_evidence == (completed("Separate answer"),)
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+@pytest.mark.parametrize("error", [
+    TypeError(PROBE_DIAGNOSTIC), ValueError("caller failure"),
+    KeyboardInterrupt(), SystemExit(3), GeneratorExit(),
+])
+def test_probe_callback_exceptions_keep_existing_ownership(path, error):
+    calls = []
+
+    def probe():
+        calls.append("probe")
+        raise error
+
+    stream = GuardedProbeStream([])
+    turn = StreamingTurn(Client(stream), {"input": "labels"},
+                         cancellation=cancellation_at(path, probe))
+    with pytest.raises(type(error)) as caught:
+        turn.run(raise_errors=True)
+    assert caught.value is error
+    expected = "cancelled" if isinstance(error, (KeyboardInterrupt, GeneratorExit)) else (
+        "malformed_event" if isinstance(error, (TypeError, ValueError)) else "failed"
+    )
+    assert turn.result.error == expected and turn.result.raw_evidence == ()
+    assert turn.run() is turn.close() is turn.result
+    assert calls == ["probe"] and stream.close_count == 1
+
+
+def test_probe_process_control_propagates_without_exception_option():
+    primary = KeyboardInterrupt()
+
+    def probe():
+        raise primary
+
+    stream = GuardedProbeStream([])
+    turn = StreamingTurn(Client(stream), {"input": "labels"}, cancellation=probe)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        turn.run()
+    assert caught.value is primary and turn.result.status == "cancelled"
+    assert turn.run() is turn.close() is turn.result and stream.close_count == 1
+
+
+def test_hidden_deferred_return_after_delivery_rejects_unadmitted_event():
+    entries, calls = [], []
+    native = deferred_probe("coroutine", entries)
+
+    def probe():
+        calls.append("wrapper")
+        return native() if len(calls) == 4 else False
+
+    stream = ProviderStream([created(), delta("Unadmitted preview"), completed()])
+    turn = StreamingTurn(Client(stream), {"input": "labels"}, cancellation=probe)
+    result = turn.run()
+    assert result.status == "failed" and result.error == "invalid_cancellation"
+    assert result.raw_evidence == (created(),) and len(result.output_events) == 1
+    assert result.telemetry["event_count"] == 1 and result.terminal_status is None
+    assert stream.pull_count == 2 and stream.close_count == 1
+    assert entries == [] and calls == ["wrapper"] * 4
 
 
 @pytest.mark.parametrize("field", ["response_id", "origin", "turn"])
@@ -849,6 +1726,119 @@ def loopback_provider(wire):
             thread.join(timeout=3)
             assert not thread.is_alive()
     assert not errors, errors
+
+
+def test_hidden_deferred_probe_releases_real_http_after_exact_prefix(capsys, caplog):
+    from plaino.responses import ResponsesClient
+
+    earlier = [created(), delta("Earlier preview")]
+    terminal = completed("Later answer must not be consumed")
+    requests, errors, calls, entries, pulls, closes = [], [], [], [], [], []
+    terminal_supplied, peer_closed = threading.Event(), threading.Event()
+    native = deferred_probe("coroutine", entries)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            try:
+                requests.append((self.path, json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"".join(sse_frame(event) for event in [*earlier, terminal]))
+                self.wfile.flush()
+                terminal_supplied.set()
+                # No EOF or timeout drives the failure: the client must release
+                # the still-open response while a valid terminal is available.
+                self.connection.settimeout(3)
+                assert self.rfile.read(1) == b""
+                peer_closed.set()
+            except ConnectionResetError:
+                peer_closed.set()
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                self.close_connection = True
+
+    class ObservedStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            assert len(pulls) < 2, "composition pulled the supplied later terminal"
+            pulls.append("pull")
+            return next(self.stream)
+
+        def close(self):
+            closes.append("close")
+            self.stream.close()
+
+    class ObservedClient(ResponsesClient):
+        def stream(self, payload):
+            return ObservedStream(super().stream(payload))
+
+    def probe():
+        calls.append("wrapper")
+        if len(calls) == 5:
+            assert terminal_supplied.wait(3), "peer did not supply the later terminal"
+            return native()
+        return False
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                turn = StreamingTurn(
+                    ObservedClient(f"http://127.0.0.1:{server.server_port}",
+                                   api_key="fake-private-probe", timeout=3),
+                    {"model": "m", "input": "fake-private-request"},
+                    cancellation=probe, clock=iter([0, 1, 2, 3]).__next__,
+                )
+                with pytest.raises(TypeError) as caught:
+                    turn.run(raise_errors=True)
+                assert_probe_diagnostic(caught.value)
+                assert peer_closed.wait(3), "peer did not observe client connection release"
+                result = turn.result
+                assert result.status == result.telemetry["status"] == "failed"
+                assert result.error == "invalid_cancellation" and result.cleanup_error is None
+                assert result.terminal_status is None and result.raw_evidence == tuple(earlier)
+                assert [json.loads(item.event.raw) for item in result.output_events] == earlier
+                assert result.output_events[1].event.text == "Earlier preview"
+                assert not any(item.event.complete for item in result.output_events)
+                assert result.telemetry["event_counts"] == {
+                    "response.created": 1, "response.output_text.delta": 1,
+                }
+                assert result.telemetry["event_count"] == 2
+                assert result.telemetry["time_to_first_event_seconds"] == 1
+                assert result.telemetry["time_to_first_text_seconds"] == 2
+                assert result.telemetry["total_latency_seconds"] == 3
+                assert result.usage == {
+                    "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+                }
+                assert turn.run() is turn.close() is result
+                assert requests == [("/responses", {
+                    "model": "m", "input": "fake-private-request", "stream": True,
+                })]
+                assert pulls == ["pull"] * 2 and closes == ["close"]
+                assert entries == [] and calls == ["wrapper"] * 5
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+                assert not thread.is_alive()
+        gc.collect()
+    assert recorded == errors == []
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
 
 
 @pytest.mark.parametrize("key", [7349281, True, 7349281.625, None, 1],

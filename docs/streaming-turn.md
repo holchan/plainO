@@ -131,6 +131,59 @@ a predicate returning true. Checks occur before each pull and after delivery.
 They cannot interrupt a blocking socket read; configure the client's timeout
 for that boundary. Local cancellation does not establish remote quiescence.
 
+Cancellation probes must be synchronous. Construction inspects the callable
+implementations without invoking them, before sampling the clock or constructing
+the provider stream. Recognizable coroutine, async-generator and generator
+implementations raise exactly `TypeError("cancellation probes must be synchronous")`
+with displayed exception context suppressed. This includes bound methods,
+callable instances (including callable non-data descriptors) and nested
+`functools.partial` values. Descriptor instances are checked through their
+effective `__call__` implementation, including when a descriptor binds a
+callable instance as a method's `__func__`, directly or inside partials.
+Nested descriptor bindings are inspected with visited objects kept alive, so
+temporary bound methods cannot be mistaken for cycles through identity reuse.
+Special-method lookup binds the type-defined `__call__` descriptor to the probe
+instance, including property-backed implementations. Class-access results and
+instance attributes named `__call__` do not determine the effective invocation.
+A partial subclass's effective `__call__` override takes precedence over its
+wrapped function. When it inherits native partial invocation, admission inspects
+the stored native target; a subclass property or attribute lookup named `func`
+cannot replace that target. This also applies to nested partials.
+Ordinary synchronous functions/methods, `threading.Event`, `CancellationToken`
+and synchronous partial overrides are accepted. Static rejection produces no
+stream, event pull, close attempt or result, even if the caller intended to close
+immediately.
+
+A callable `checkpoint()` takes precedence: its ordinary return is ignored,
+and neither `is_set` nor the predicate is inspected or polled. Without a callable
+checkpoint, `is_set()` is checked first; a truthy result cancels locally.
+Otherwise a callable token is checked as a predicate. Both possible fallback
+implementations must be synchronous, even when an event might return true.
+Ordinary synchronous return values keep their existing truth-value semantics.
+
+Static inspection cannot predict an arbitrary synchronous wrapper's return.
+After every actual probe invocation, the turn rejects awaitable, coroutine,
+generator and async-generator objects before ignoring checkpoint returns or
+testing event/predicate truthiness. Unstarted native coroutines and generators
+are closed synchronously without advancing their bodies. Already-started native
+objects remain caller-owned: the turn does not close suspended or running
+objects, resume their bodies, or execute their finalizers. The wrapper must
+retain and eventually release those resources. Nothing is awaited or scheduled,
+and async finalization is not executed by this boundary. Runtime rejection
+records `status="failed"`, `error="invalid_cancellation"`,
+`terminal_status=None` and failed local telemetry. Only earlier admitted raw/output
+evidence and its measurements survive; any delivered but unadmitted event is
+discarded, previews remain incomplete, and no terminal is fabricated. The owned
+stream is released once. With `raise_errors=True`, the same fixed `TypeError`
+is raised after cleanup and recording `turn.result`. A failed close is reported
+independently as `cleanup_error="stream_close_failure"`. Repeated `run()` or
+`close()` returns the recorded result without another probe or request.
+
+Wrapper executions and caller-owned attribute lookups may already have ordinary
+side effects; this boundary does not roll them back. Exceptions raised by caller
+probes retain the existing error and process-control behavior, rather than being
+reclassified as locally detected deferred returns.
+
 This boundary is deliberately synchronous and standard-library-only. It does
 not dispatch tools, publish effects, persist evidence, reconnect, or retry.
 Callers that need a different continuation create a new turn and reconcile any
@@ -142,6 +195,7 @@ Run the focused checks with:
 python -m pytest tests/test_streaming_turn.py tests/test_event_output.py tests/test_formatting.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_responses.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_streaming.py tests/test_event_output.py tests/test_telemetry.py -q -o pythonpath=src
+python -m pytest tests/test_streaming_turn.py tests/test_cancellation.py tests/test_streaming.py tests/test_event_output.py -q -o pythonpath=src
 python -m pytest tests/test_package.py -q -o pythonpath=src
 ```
 
@@ -162,3 +216,18 @@ completion, parser/provider failure, cancellation and budget rejection. A wheel
 is installed into a temporary target and exercised outside the checkout with
 site packages disabled. These are offline provider simulations, not live
 provider conformance or billing evidence.
+
+Cancellation admission fixtures count clocks, eager stream construction, pulls
+and closes separately, including immediate close and deferred partial/callable
+forms and descriptor-bound callable implementations. Synchronous binding controls
+retain complete terminal evidence. Runtime fixtures distinguish wrapper execution
+from deferred body entry, retain exact earlier previews and telemetry, and guard
+following event pulls.
+They inspect formatted errors, output/logs and warnings after garbage collection.
+Started generator/coroutine fixtures retain caller ownership and verify that
+neither normal nor failing finalizers execute during rejection, including when
+the provider stream's independent cleanup also fails.
+A loopback HTTP composition supplies valid earlier evidence and a later terminal,
+then observes one POST and peer socket release after a hidden deferred return,
+using the real client, parser, adapter and telemetry. This establishes local
+cleanup, not provider remote stop.
