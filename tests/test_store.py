@@ -1071,3 +1071,442 @@ print("decoder exhaustion reproduced; stored read rejected; database unchanged")
     captured = capsys.readouterr()
     for marker in PRIVATE_MARKERS:
         assert marker not in completed.stdout + completed.stderr + captured.out + captured.err + caplog.text
+
+
+STORED_TEXT_CELLS = [
+    (table, column)
+    for table, columns in (
+        ("messages", ("role", "content")),
+        ("events", ("turn_id", "effect_id", "kind", "payload_json")),
+        ("turns", ("turn_id", "session_id", "request_json", "response_json")),
+        ("effects", ("effect_id", "call_id", "tool_call_json", "result_json")),
+    )
+    for column in columns
+]
+INVALID_UTF8 = [
+    pytest.param(raw, id=name)
+    for name, raw in (
+        ("leading-byte", b"\xff"),
+        ("continuation-byte", b"\x80"),
+        ("incomplete-sequence", b"\xf0\x9f\xa7"),
+        ("high-surrogate", b"\xed\xa0\x80"),
+        ("low-surrogate", b"\xed\xbf\xbf"),
+    )
+]
+TEXT_PRIVATE_MARKERS = (*PRIVATE_MARKERS, "fake-private-cell")
+
+
+def raw_database_snapshot(path):
+    """Independent raw byte/type/schema oracle, including sequences and FKs."""
+    with closing(sqlite3.connect(path)) as connection:
+        connection.text_factory = bytes
+        schema = connection.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
+        rows = {}
+        for (table,) in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"):
+            table = table.decode("ascii")
+            columns = [row[1].decode("ascii") for row in connection.execute(f'PRAGMA table_info("{table}")')]
+            projection = ", ".join(
+                f'"{column}", CAST("{column}" AS BLOB), typeof("{column}")' for column in columns
+            )
+            rows[table] = connection.execute(f'SELECT {projection} FROM "{table}" ORDER BY rowid').fetchall()
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    return path.read_bytes(), schema, rows
+
+
+def corrupt_stored_text(path, table, column, raw, storage):
+    """Corrupt a cell, matching referenced identities with deferred FK checks."""
+    expression = "CAST(? AS TEXT)" if storage == "text" else "?"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        # Only role/kind corruption needs to bypass their closed write CHECKs.
+        # FK enforcement remains enabled, including at the eventual commit.
+        if column in ("role", "kind"):
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+        connection.execute("BEGIN")
+        connection.execute("PRAGMA defer_foreign_keys = ON")
+        if column == "turn_id":
+            targets = [("turns", "turn_id"), ("effects", "turn_id"), ("events", "turn_id")]
+            identity = "fake-private-identity"
+        elif column == "effect_id":
+            targets = [("effects", "effect_id"), ("events", "effect_id")]
+            identity = "later-effect"
+        elif column == "session_id":
+            targets = [(name, "session_id") for name in ("sessions", "messages", "turns", "events")]
+            identity = "chat"
+        else:
+            key, identity = {
+                "messages": ("message_id", 2), "events": ("event_id", 7),
+                "turns": ("turn_id", "fake-private-identity"), "effects": ("effect_id", "later-effect"),
+            }[table]
+            cursor = connection.execute(
+                f"UPDATE {table} SET {column} = {expression} WHERE {key} = ?", (raw, identity),
+            )
+            assert cursor.rowcount == 1
+            targets = []
+        for target_table, target_column in targets:
+            cursor = connection.execute(
+                f"UPDATE {target_table} SET {target_column} = {expression} WHERE {target_column} = ?",
+                (raw, identity),
+            )
+            assert cursor.rowcount > 0
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        connection.commit()
+        # These bytes must really be SQLite TEXT (or deliberately BLOB), not a
+        # Python codec fixture that never crossed the persistence boundary.
+        assert connection.execute(
+            f"SELECT count(*) FROM {table} WHERE typeof({column}) = ? AND CAST({column} AS BLOB) = ?",
+            (storage, raw),
+        ).fetchone()[0] > 0
+
+
+def stored_text_operations(reader, table, column):
+    if table == "messages":
+        return [lambda: reader.messages("chat")]
+    operations = []
+    if table == "events" or column in ("turn_id", "effect_id"):
+        operations.append(lambda: reader.events("chat"))
+    if table != "events" or column in ("turn_id", "effect_id"):
+        if column != "session_id":
+            operations.append(lambda: reader.recover("chat"))
+        operations.append(reader.recover)
+    return operations
+
+
+def assert_private_text_failure(operation):
+    with pytest.raises(ValueError) as caught:
+        operation()
+    error = caught.value
+    assert type(error) is ValueError
+    assert str(error) == "invalid stored turn text"
+    assert repr(error) == "ValueError('invalid stored turn text')"
+    assert error.__suppress_context__
+    displayed = "".join(traceback.format_exception(type(error), error, error.__traceback__, chain=True))
+    assert displayed.rstrip().endswith("ValueError: invalid stored turn text")
+    for marker in TEXT_PRIVATE_MARKERS:
+        assert marker not in str(error) + repr(error) + displayed
+    return error
+
+
+@pytest.mark.parametrize("table,column", STORED_TEXT_CELLS)
+@pytest.mark.parametrize("invalid", INVALID_UTF8)
+@pytest.mark.parametrize("read_only", [False, True])
+def test_raw_stored_text_rejects_private_invalid_utf8_before_sqlite_decodes(
+    tmp_path, capsys, caplog, table, column, invalid, read_only,
+):
+    raw = b'{"fake-private-cell":"fake-private-body","fake-private-identity":"' + invalid
+    exercise_stored_text_rejection(tmp_path, table, column, raw, "text", read_only)
+    captured = capsys.readouterr()
+    for marker in TEXT_PRIVATE_MARKERS:
+        assert marker not in captured.out + captured.err + caplog.text
+
+
+@pytest.mark.parametrize("table,column", STORED_TEXT_CELLS)
+@pytest.mark.parametrize("raw", [
+    pytest.param(b'{"fake-private-cell":"fake-private-body"}', id="valid-utf8-and-json"),
+    pytest.param(b'{"fake-private-cell":"fake-private-body\xff"}', id="invalid-utf8"),
+])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_blob_cells_are_rejected_even_when_bytes_are_valid_json(
+    tmp_path, capsys, caplog, table, column, raw, read_only,
+):
+    exercise_stored_text_rejection(tmp_path, table, column, raw, "blob", read_only)
+    captured = capsys.readouterr()
+    for marker in TEXT_PRIVATE_MARKERS:
+        assert marker not in captured.out + captured.err + caplog.text
+
+
+def exercise_stored_text_rejection(tmp_path, table, column, raw, storage, read_only):
+    path = tmp_path / "raw-text.sqlite"
+    seed_stored_json_history(path)
+    corrupt_stored_text(path, table, column, raw, storage)
+    before = raw_database_snapshot(path)
+    for _ in range(2):
+        with TurnStore(path, read_only=read_only) as reader:
+            assert reader.messages("clean") == []
+            assert reader.events("clean") == [{
+                "id": 1, "turn_id": "safe-turn", "effect_id": None, "type": "proposal", "data": {},
+            }]
+            assert reader.recover("clean") == [{
+                "turn_id": "safe-turn", "session_id": "clean", "status": "proposed",
+                "request": {}, "response": None, "effects": [],
+            }]
+            for operation in stored_text_operations(reader, table, column):
+                assert_private_text_failure(operation)
+                assert not reader._connection.in_transaction
+                assert reader._connection.total_changes == 0
+                assert raw_database_snapshot(path) == before
+            assert reader.messages("missing") == reader.events("missing") == reader.recover("missing") == []
+        assert raw_database_snapshot(path) == before
+    # A retained cursor or owned snapshot would prevent this independent commit
+    # in the default rollback journal mode. No repair is needed for progress.
+    with closing(sqlite3.connect(path, timeout=0)) as writer:
+        writer.execute("PRAGMA foreign_keys = ON")
+        writer.execute("INSERT INTO sessions VALUES ('after-rejection')")
+        writer.commit()
+
+
+def test_raw_request_fixtures_distinguish_original_sqlite_and_blob_json_boundaries(tmp_path):
+    path = tmp_path / "pinned-boundaries.sqlite"
+    seed_stored_json_history(path)
+    raw = b'{"fake-private-cell":"fake-private-body\xff"}'
+    corrupt_stored_text(path, "turns", "request_json", raw, "text")
+    before = raw_database_snapshot(path)
+    # This is the old read boundary, independently exercised against SQLite.
+    with closing(sqlite3.connect(path)) as connection:
+        with pytest.raises(sqlite3.OperationalError, match="decode to UTF-8"):
+            connection.execute("SELECT request_json FROM turns ORDER BY rowid").fetchall()
+    with TurnStore(path, read_only=True) as reader:
+        assert_private_text_failure(reader.recover)
+    assert raw_database_snapshot(path) == before
+
+    raw = b'{"fake-private-cell":"fake-private-body"}'
+    corrupt_stored_text(path, "turns", "request_json", raw, "blob")
+    before = raw_database_snapshot(path)
+    with closing(sqlite3.connect(path)) as connection:
+        stored = connection.execute("SELECT request_json FROM turns ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+    assert type(stored) is bytes
+    assert json.loads(stored) == {"fake-private-cell": "fake-private-body"}
+    with TurnStore(path, read_only=True) as reader:
+        assert_private_text_failure(reader.recover)
+    assert raw_database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("table,column", [
+    ("messages", "content"), ("events", "payload_json"), ("turns", "request_json"), ("effects", "result_json"),
+])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_raw_text_rejection_releases_locks_with_reader_and_traceback_alive(tmp_path, table, column, read_only):
+    path = tmp_path / "raw-text-cleanup.sqlite"
+    seed_stored_json_history(path)
+    corrupt_stored_text(path, table, column, b"fake-private-body\xff", "text")
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        operation = stored_text_operations(reader, table, column)[0]
+        error = assert_private_text_failure(operation)
+        assert error.__traceback__ is not None
+        assert not reader._connection.in_transaction
+        assert reader._connection.total_changes == 0
+        assert raw_database_snapshot(path) == before
+        # Keep the exception's cursor-owning frames alive during this commit.
+        # Closing the reader or collecting its traceback cannot release locks.
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("PRAGMA foreign_keys = ON")
+            writer.execute("INSERT INTO sessions VALUES ('independent-writer')")
+            writer.commit()
+        assert error.__traceback__ is not None
+        assert reader._connection.execute(
+            "SELECT session_id FROM sessions WHERE session_id = 'independent-writer'",
+        ).fetchone()[0] == "independent-writer"
+
+
+@pytest.mark.parametrize("table,column", [
+    ("messages", "content"), ("events", "payload_json"), ("turns", "request_json"), ("effects", "result_json"),
+])
+@pytest.mark.parametrize("transaction", ["BEGIN", "SAVEPOINT plaino_recovery"])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_raw_text_rejection_leaves_caller_snapshot_and_savepoint_unchanged(
+    tmp_path, table, column, transaction, read_only,
+):
+    path = tmp_path / "caller-raw-text.sqlite"
+    seed_stored_json_history(path)
+    corrupt_stored_text(path, table, column, b"fake-private-body\xed\xa0\x80", "text")
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        connection = reader._connection
+        connection.execute(transaction)
+        if not read_only:
+            connection.execute("INSERT INTO sessions VALUES ('caller-pending')")
+        changes = connection.total_changes
+        statements = []
+        connection.set_trace_callback(statements.append)
+        try:
+            for operation in stored_text_operations(reader, table, column):
+                assert_private_text_failure(operation)
+        finally:
+            connection.set_trace_callback(None)
+        assert connection.in_transaction
+        assert connection.total_changes == changes
+        assert not any(sql.split()[0] in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+                       for sql in statements)
+        if not read_only:
+            assert connection.execute("SELECT session_id FROM sessions WHERE session_id = 'caller-pending'").fetchone()
+        assert raw_database_snapshot(path) == before
+        if transaction.startswith("SAVEPOINT"):
+            connection.execute("ROLLBACK TO plaino_recovery")
+            assert connection.in_transaction
+            assert connection.execute("SELECT session_id FROM sessions WHERE session_id = 'caller-pending'").fetchone() is None
+        # Releasing an outer write savepoint commits even after ROLLBACK TO,
+        # changing SQLite's file header. Fully roll back caller-owned work so
+        # the final byte oracle measures rejection rather than a caller commit.
+        connection.rollback()
+        assert not connection.in_transaction
+    assert raw_database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_complete_unicode_text_reads_preserve_literals_and_original_assistant_envelope(tmp_path, read_only, encoding):
+    path = tmp_path / "unicode-text.sqlite"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(f"PRAGMA encoding = '{encoding}'")
+        # Encoding becomes durable with the first schema write. TurnStore owns
+        # its schema; this independent marker only establishes the file format.
+        connection.execute("CREATE TABLE encoding_marker (value TEXT)")
+        assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
+    session = "chat-\U0001f9ea-e\u0301"
+    turn = "turn-\U0001f9ea-e\u0301"
+    effect = "effect-\U0001f9ea-e\u0301"
+    call = {"call_id": "call-\U0001f9ea-e\u0301", "name": "lookup", "arguments": r"\ud800"}
+    request = {"input": "\U0001f9ea e\u0301", "literal": r"\ud800"}
+    result = {"output": "\U0001f9ea e\u0301", "extension": [r"\udfff", ""]}
+    response = {"output": [{"text": "\U0001f9ea e\u0301"}], "literal": r"\ud800"}
+    # Independent literal oracle, including the encoder's original field order.
+    assistant = '{"output":[{"text":"\U0001f9ea e\u0301"}],"literal":"\\\\ud800"}'
+    with TurnStore(path) as store:
+        store.create_session(session)
+        store.append_user_message(session, "")
+        store.append_user_message(session, 'literal \\ud800 \U0001f9ea e\u0301 {"x":1,"x":2}')
+        store.begin_turn(session, turn, request)
+        store.record_attempt(turn, effect, call)
+        store.record_observation(turn, effect, result)
+        store.publish_turn(turn, response)
+        store.begin_turn(session, "pending", {})
+        store.record_attempt("pending", "unknown", tool_call("unknown-call"))
+    before = raw_database_snapshot(path)
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
+        assert connection.execute(
+            "SELECT CAST(content AS BLOB) FROM messages WHERE role = 'assistant'",
+        ).fetchone() == (assistant.encode(encoding),)
+    messages = [
+        {"id": 1, "role": "user", "content": ""},
+        {"id": 2, "role": "user", "content": 'literal \\ud800 \U0001f9ea e\u0301 {"x":1,"x":2}'},
+        {"id": 3, "role": "assistant", "content": assistant},
+    ]
+    events = [
+        {"id": 1, "turn_id": turn, "effect_id": None, "type": "proposal", "data": request},
+        {"id": 2, "turn_id": turn, "effect_id": effect, "type": "attempt", "data": call},
+        {"id": 3, "turn_id": turn, "effect_id": effect, "type": "observation", "data": result},
+        {"id": 4, "turn_id": turn, "effect_id": None, "type": "published", "data": response},
+        {"id": 5, "turn_id": "pending", "effect_id": None, "type": "proposal", "data": {}},
+        {"id": 6, "turn_id": "pending", "effect_id": "unknown", "type": "attempt", "data": tool_call("unknown-call")},
+    ]
+    recovery = [
+        {"turn_id": turn, "session_id": session, "status": "published", "request": request,
+         "response": response, "effects": [{"effect_id": effect, "call_id": "call-\U0001f9ea-e\u0301",
+                                             "status": "observed", "tool_call": call, "result": result}]},
+        {"turn_id": "pending", "session_id": session, "status": "needs_reconciliation", "request": {},
+         "response": None, "effects": [{"effect_id": "unknown", "call_id": "unknown-call", "status": "unknown",
+                                        "tool_call": tool_call("unknown-call"), "result": None}]},
+    ]
+    for _ in range(2):
+        with TurnStore(path, read_only=read_only) as reader:
+            assert reader.messages(session) == messages
+            assert reader.events(session) == events
+            assert reader.recover(session) == reader.recover() == recovery
+            detached = reader.recover()
+            detached[0]["effects"][0]["result"]["extension"].clear()
+            detached[0]["request"]["input"] = "changed"
+            assert reader.recover() == recovery
+            reader.events(session)[0]["data"].clear()
+            reader.messages(session)[0]["content"] = "changed"
+            assert reader.events(session) == events
+            assert reader.messages(session) == messages
+            if not read_only:
+                with pytest.raises(ValueError, match="unobserved effect"):
+                    reader.publish_turn("pending", {})
+        assert raw_database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_utf16_raw_admission_rejects_blobs_privately(tmp_path, capsys, caplog, encoding, read_only):
+    # Representative owners cover literal text, event JSON and recovery JSON.
+    for table, column in (("messages", "content"), ("events", "payload_json"), ("turns", "request_json")):
+        path = tmp_path / f"{table}.sqlite"
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(f"PRAGMA encoding = '{encoding}'")
+            connection.execute("CREATE TABLE encoding_marker (value TEXT)")
+        seed_stored_json_history(path)
+        # BLOBs remain invalid even with bytes in the file's own encoding or
+        # UTF-8 (which the JSON decoder would otherwise accept directly).
+        for raw, storage in (
+            ('{"fake-private-cell":"fake-private-body"}'.encode(encoding), "blob"),
+            (b'{"fake-private-cell":"fake-private-body"}', "blob"),
+        ):
+            corrupt_stored_text(path, table, column, raw, storage)
+            before = raw_database_snapshot(path)
+            for _ in range(2):
+                with TurnStore(path, read_only=read_only) as reader:
+                    assert reader.recover("clean") == [{
+                        "turn_id": "safe-turn", "session_id": "clean", "status": "proposed",
+                        "request": {}, "response": None, "effects": [],
+                    }]
+                    for operation in stored_text_operations(reader, table, column):
+                        error = assert_private_text_failure(operation)
+                        assert not reader._connection.in_transaction
+                        assert reader._connection.total_changes == 0
+                        assert raw_database_snapshot(path) == before
+                    with closing(sqlite3.connect(path, timeout=0)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        writer.commit()
+                    assert error.__traceback__ is not None
+                assert raw_database_snapshot(path) == before
+    captured = capsys.readouterr()
+    for marker in TEXT_PRIVATE_MARKERS:
+        assert marker not in captured.out + captured.err + caplog.text
+
+
+@pytest.mark.parametrize("table,column", [("turns", "turn_id"), ("effects", "effect_id")])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_nullable_sqlite_primary_keys_are_not_optional_evidence_identities(tmp_path, table, column, read_only):
+    path = tmp_path / "null-identity.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn", {})
+        if table == "effects":
+            store.record_attempt("turn", "effect", tool_call())
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        # Remove the optional event reference; the required parent identity must
+        # still reject NULL even though SQLite's TEXT PRIMARY KEY permits it.
+        connection.execute(f"UPDATE events SET {column} = NULL")
+        connection.execute(f"UPDATE {table} SET {column} = NULL")
+        connection.commit()
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        events = [{"id": 1, "turn_id": None if table == "turns" else "turn",
+                   "effect_id": None, "type": "proposal", "data": {}}]
+        if table == "effects":
+            events.append({"id": 2, "turn_id": "turn", "effect_id": None, "type": "attempt", "data": tool_call()})
+        assert reader.events("chat") == events
+        assert_private_text_failure(reader.recover)
+        assert not reader._connection.in_transaction
+    assert raw_database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("method,table", [("messages", "messages"), ("events", "events"), ("recover", "turns")])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_raw_text_admission_does_not_reclassify_query_or_lock_errors(tmp_path, method, table, read_only):
+    path = tmp_path / "sqlite-failure.sqlite"
+    seed_stored_json_history(path)
+    with TurnStore(path, read_only=read_only) as reader:
+        reader._connection.execute("PRAGMA busy_timeout = 0")
+        with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as locker:
+            locker.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                getattr(reader, method)("chat")
+            locker.rollback()
+        assert not reader._connection.in_transaction
+        # Read-only opening validated this schema, so mutate it independently
+        # after opening to exercise the public query's real error boundary.
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute(f"ALTER TABLE {table} RENAME TO unavailable")
+            writer.commit()
+        before = raw_database_snapshot(path)
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            getattr(reader, method)("chat")
+        assert not reader._connection.in_transaction
+        assert raw_database_snapshot(path) == before
