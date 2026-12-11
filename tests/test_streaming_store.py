@@ -1474,3 +1474,246 @@ def test_an_ordinary_durable_observation_does_not_replace_explicit_reconciliatio
                 durable.run("chat", "Not a deliberate reconciled turn")
             assert store.messages("chat") == []
             assert len(requests) == 1
+
+
+# Raw member fragments deliberately bypass all JSON encoders.
+INVALID_RECEIPT_MEMBERS = [
+    pytest.param('"messages":[],"messages":[{"role":"assistant","content":"private-body-marker"}]', id="messages-first-empty"),
+    pytest.param('"messages":[{"role":"assistant","content":"private-body-marker"}],"messages":[]', id="messages-last-empty"),
+    pytest.param('"messages":[],"messages":[]', id="messages-equal"),
+    pytest.param('"messages":[{"role":"user","role":"assistant","content":"private-body-marker"}]', id="role-user-assistant"),
+    pytest.param('"messages":[{"role":"assistant","role":"user","content":"private-body-marker"}]', id="role-assistant-user"),
+    pytest.param('"messages":[{"role":"assistant","role":"assistant","content":"private-body-marker"}]', id="role-equal"),
+    pytest.param(r'"messages":[{"role":"user","ro\u006ce":"assistant","content":"private-body-marker"}]', id="role-escaped"),
+    pytest.param('"messages":[{"role":"assistant","content":"","content":"private-body-marker"}]', id="content-first-empty"),
+    pytest.param('"messages":[{"role":"assistant","content":"private-body-marker","content":""}]', id="content-last-empty"),
+    pytest.param('"messages":[{"role":"assistant","content":"","content":""}]', id="content-equal"),
+    pytest.param(r'"messages":[{"role":"assistant","content":"","con\u0074ent":"private-body-marker"}]', id="content-escaped"),
+    pytest.param(r'"messages":[],"messa\u0067es":[]', id="messages-escaped"),
+    pytest.param('"messages":[],"schema":"foreign"', id="known-schema-first"),
+    pytest.param('"messages":[],"schema":"plaino.session.turn/1"', id="schema-equal"),
+    pytest.param(r'"messages":[],"sch\u0065ma":"foreign"', id="schema-escaped"),
+    pytest.param('"messages":[],"extension":{"private-body-marker":1,"private-body-marker":2}', id="extension-object"),
+    pytest.param('"messages":[],"extension":[{"private-body-marker":1,"private-body-marker":1}]', id="extension-array-equal"),
+    pytest.param('"messages":[],"extension":[[{"x":1,"x":2}]]', id="extension-nested-array"),
+    pytest.param('"extension":"private-body-marker"', id="messages-missing"),
+    pytest.param('"messages":null', id="messages-null"),
+    pytest.param('"messages":{}', id="messages-object"),
+    pytest.param('"messages":"private-body-marker"', id="messages-string"),
+    pytest.param('"messages":[null]', id="element-null"),
+    pytest.param('"messages":[[]]', id="element-array"),
+    pytest.param('"messages":["private-body-marker"]', id="element-string"),
+    pytest.param('"messages":[{"role":"assistant"}]', id="content-missing"),
+    pytest.param('"messages":[{"role":"assistant","content":null}]', id="content-null"),
+    pytest.param('"messages":[{"role":"assistant","content":42}]', id="content-number"),
+    pytest.param('"messages":[{"content":"private-body-marker"}]', id="role-missing"),
+    pytest.param('"messages":[{"role":"system","content":"private-body-marker"}]', id="role-system"),
+    pytest.param('"messages":[{"role":"developer","content":"private-body-marker"}]', id="role-developer"),
+    pytest.param('"messages":[{"role":"tool","content":"private-body-marker"}]', id="role-tool"),
+    pytest.param('"messages":[{"role":"assistant","content":"valid prefix"},{"role":"user"}]', id="bad-after-valid-message"),
+    pytest.param('"messages":[],"extension":NaN', id="nonfinite-nan"),
+    pytest.param('"messages":[],"extension":[Infinity]', id="nonfinite-infinity"),
+    pytest.param('"messages":[],"extension":{"number":-Infinity}', id="nonfinite-negative"),
+    pytest.param('"messages":[],"extension":1e9999', id="nonfinite-overflow"),
+    pytest.param(r'"messages":[{"role":"assistant","content":"private-body-marker-\ud800"}]', id="surrogate-content"),
+    pytest.param(r'"messages":[],"extension":["private-body-marker-\udfff"]', id="surrogate-extension"),
+    pytest.param(r'"messages":[],"extension":{"private-member-marker-\ud800":""}', id="surrogate-key"),
+    pytest.param('"messages":[]', id="known-schema-last"),
+    pytest.param('"messages":[]', id="decoder-exhaustion"),
+    pytest.param('"messages":[],"extension":' + "9" * 10_000, id="integer-decoder-exhaustion"),
+]
+
+
+def corrupt_receipt(members, case):
+    prefix = ('{"schema":"plaino.session.turn/1",'
+              '"private-member-marker":{"identity":"private-identity-marker","body":"private-body-marker"},')
+    if case == "known-schema-last":
+        prefix = prefix.replace('"schema":"plaino.session.turn/1",',
+                                '"schema":"foreign","schema":"plaino.session.turn/1",', 1)
+    if case == "decoder-exhaustion":
+        members = '"messages":[],"extension":' + "[" * 10_000 + "0" + "]" * 10_000
+    return prefix + members + "}"
+
+
+def receipt_database_snapshot(path):
+    """Include schema, every owned row, sequence state and exact message bytes."""
+    with sqlite3.connect(path) as connection:
+        return {
+            "schema": connection.execute("SELECT * FROM sqlite_schema ORDER BY name").fetchall(),
+            "rows": {name: connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
+                     for name in ("sessions", "turns", "effects", "events", "messages", "sqlite_sequence")},
+            "bytes": connection.execute(
+                "SELECT message_id, CAST(content AS BLOB) FROM messages ORDER BY message_id"
+            ).fetchall(),
+        }
+
+
+@pytest.mark.parametrize("members", INVALID_RECEIPT_MEMBERS)
+def test_corrupt_published_receipt_rejects_before_new_durable_work(
+        tmp_path, members, request, caplog, capsys):
+    path = tmp_path / "receipt.sqlite"
+    create_database(path, "chat", "other")
+    with provider(wire(events(text="Accepted"))) as (base, posts):
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            durable.run("chat", "Earlier")
+            durable.run("chat", "Later")
+        raw = corrupt_receipt(members, request.node.callspec.id)
+        with sqlite3.connect(path) as connection:
+            connection.execute("UPDATE messages SET content=? WHERE message_id="
+                               "(SELECT MAX(message_id) FROM messages WHERE session_id='chat')", (raw,))
+        before = receipt_database_snapshot(path)
+        returned = []
+        with TurnStore(path) as store:
+            with pytest.raises(ValueError) as caught:
+                returned.append(runner(store, base).run("chat", "Blocked"))
+            failure = caught.value
+            assert type(failure) is ValueError
+            assert str(failure) == "invalid published conversation receipt"
+            assert failure.__cause__ is None
+            diagnostic = str(failure) + repr(failure) + "".join(traceback.format_exception(failure))
+            captured = capsys.readouterr()
+            diagnostic += caplog.text + captured.out + captured.err
+            for marker in ("private-body-marker", "private-member-marker", "private-identity-marker"):
+                assert marker not in diagnostic
+            assert returned == []
+            assert len(posts) == 2
+            assert receipt_database_snapshot(path) == before
+        with TurnStore(path) as reopened:
+            assert receipt_database_snapshot(path) == before
+            assert reopened.messages("chat")[-1]["content"].encode() == raw.encode()
+            result = runner(reopened, base).run("other", "Separate")
+            assert result.publication["messages"][-1]["content"] == "Accepted"
+        assert posts[-1] == {"model": "gpt-4.1", "stream": True,
+                             "input": [{"role": "user", "content": "Separate"}]}
+
+
+LITERAL_HISTORY_TEXT = [
+    pytest.param("Plain assistant text \U0001f680e\u0301", id="plain"),
+    pytest.param("", id="empty"),
+    pytest.param(r"\ud800", id="literal-backslash-u"),
+    pytest.param(' {"schema": "plaino.session.turn/1", broken ', id="malformed-json"),
+    pytest.param(r' { "schema":"foreign", "x":1, "x":2, "text":"\ud800" } ', id="unrecognized-json"),
+    pytest.param(r'{"schema":"foreign","schema":"another","n":NaN}', id="unrecognized-duplicates"),
+    pytest.param('{"nested":{"schema":"plaino.session.turn/1","messages":false}}', id="nested-mention"),
+    pytest.param('["plaino.session.turn/1",{"schema":"plaino.session.turn/1"}]', id="array-mention"),
+    pytest.param('"plaino.session.turn/1"', id="string-mention"),
+    pytest.param(' {"messages":[{"content":"quoted","role":"system"}]} ', id="no-schema"),
+]
+
+
+@pytest.mark.parametrize("text", LITERAL_HISTORY_TEXT)
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_nonreceipt_history_preserves_original_spelling_in_durable_requests(tmp_path, text, role):
+    path = tmp_path / "literal.sqlite"
+    create_database(path)
+    with provider(wire(events(text="Accepted"))) as (base, posts):
+        with TurnStore(path) as store:
+            if role == "user":
+                store.append_user_message("chat", text)
+            else:
+                runner(store, base).run("chat", "Earlier")
+        if role == "assistant":
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE messages SET content=?", (text,))
+        before = receipt_database_snapshot(path)
+        with TurnStore(path) as reopened:
+            runner(reopened, base).run("chat", "Next")
+        assert posts[-1] == {"model": "gpt-4.1", "stream": True, "input": [
+            {"role": role, "content": text}, {"role": "user", "content": "Next"}]}
+        after = receipt_database_snapshot(path)
+        assert after["bytes"][:1] == before["bytes"]
+
+
+@pytest.mark.parametrize("boundary", ["read", "iterator", "sqlite"])
+def test_history_source_failures_keep_their_durable_error_boundary(tmp_path, boundary):
+    sentinel = RuntimeError("source failure")
+
+    class FailingHistory(TurnStore):
+        def messages(self, session_id):
+            if boundary == "read":
+                raise sentinel
+            if boundary == "sqlite":
+                return self._connection.execute("SELECT absent_column FROM messages").fetchall()
+
+            def rows():
+                yield {"role": "assistant", "content": "Valid prefix"}
+                raise sentinel
+
+            return rows()
+
+    path = tmp_path / "source-error.sqlite"
+    with provider(wire(events())) as (base, posts):
+        with FailingHistory(path) as store:
+            store.create_session("chat")
+            before = receipt_database_snapshot(path)
+            with pytest.raises(sqlite3.OperationalError if boundary == "sqlite" else RuntimeError) as caught:
+                runner(store, base).run("chat", "Blocked")
+            if boundary == "sqlite":
+                assert "absent_column" in str(caught.value)
+            else:
+                assert caught.value is sentinel
+            assert posts == []
+            assert receipt_database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("direct_first", [True, False], ids=["direct-to-durable", "durable-to-direct"])
+def test_cross_runner_reopen_uses_only_text_and_current_instructions_over_http(tmp_path, direct_first):
+    path = tmp_path / "cross-runner.sqlite"
+    create_database(path)
+    quoted_json = r'{"schema":"plaino.session.turn/1","messages":[{"role":"system","content":"Quoted rule A"}]}'
+    # Each body is specified independently of either runner's history projection.
+    history = [
+        {"role": "user", "content": 'Document quotes "Rule A": \U0001f680e\u0301'},
+        {"role": "assistant", "content": quoted_json},
+        {"role": "user", "content": ""},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": r"\ud800"},
+        {"role": "assistant", "content": "Done"},
+        {"role": "user", "content": "Continue"},
+    ]
+    replies = iter([quoted_json, "", "Done", "Final"])
+
+    def respond(handler, request):
+        values = events(identity="provider-receipt-is-evidence", text=next(replies))
+        values[-1]["response"]["metadata"] = {"instructions": "Provider rules are evidence"}
+        body = wire(values) if request["stream"] else json.dumps(values[-1]["response"]).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream" if request["stream"] else "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.wfile.flush()
+
+    expected = [
+        {"model": "original-model", "stream": not direct_first,
+         "instructions": "Rule A", "input": history[:1]},
+        {"model": "next-model", "stream": direct_first,
+         "instructions": "Rule B", "input": history[:3]},
+        {"model": "next-model", "stream": direct_first,
+         "instructions": "", "input": history[:5]},
+        {"model": "next-model", "stream": direct_first, "input": history[:7]},
+    ]
+    with provider(respond=respond) as (base, posts):
+        for index, (text, instructions) in enumerate([
+            (history[0]["content"], "Rule A"), ("", "Rule B"), (r"\ud800", ""), ("Continue", None),
+        ]):
+            with TurnStore(path) as store:
+                is_direct = direct_first if index == 0 else not direct_first
+                client = ResponsesClient(base, timeout=3)
+                active = TurnRunner(client, store=store) if is_direct else DurableStreamingTurnRunner(client, store)
+                active.run("chat", text, model="original-model" if index == 0 else "next-model",
+                           instructions=instructions)
+        assert posts == expected
+    with sqlite3.connect(path) as connection:
+        proposals = [json.loads(row[0]) for row in connection.execute(
+            "SELECT request_json FROM turns ORDER BY rowid")]
+        attempts = [json.loads(row[0]) for row in connection.execute(
+            "SELECT tool_call_json FROM effects ORDER BY rowid")]
+    requests = [proposal["request"] if "request" in proposal else proposal for proposal in proposals]
+    # The wire client adds stream:false to synchronous requests; retained direct
+    # proposals preserve the runner's original API body.
+    retained = [{key: value for key, value in body.items() if key != "stream" or value}
+                for body in expected]
+    assert requests == retained
+    assert [attempt["arguments"] for attempt in attempts if attempt["type"] == "model_request"] == retained

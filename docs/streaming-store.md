@@ -135,6 +135,35 @@ and selected assistant messages. Later turns expand only its user/assistant text
 into history. Raw receipts, telemetry and source references do not become
 instructions.
 
+Before proposing another turn, this runner shares
+`plaino.session.prepare_conversation_history(rows)` with the direct runner.
+An assistant root object with any `schema` member equal to
+`plaino.session.turn/1` claims the receipt format, even if a duplicate schema
+member conflicts. The entire claimed receipt must have unique decoded object
+members recursively (including equal duplicates and escape-equivalent names),
+finite numbers and Unicode scalar strings/keys. Its `messages` must be a list
+of objects with explicit user/assistant roles and string content. Extensions are
+checked too; none become current instructions.
+
+Rejection raises `ValueError("invalid published conversation receipt")` locally,
+before a proposal, model/publication attempt or provider request. Decoder
+exhaustion (including recursion and numeric conversion limits) uses this same
+fixed, payload-free boundary. No successful prefix is returned, even when earlier
+rows are valid. Existing store/iterator
+exceptions propagate through their original boundaries. Nothing is repaired,
+reconciled, dispatched, published or retried automatically.
+
+User rows, plain assistant text, malformed JSON syntax and decoded assistant
+JSON with no recognized root schema remain literal, preserving original spelling
+and escapes. Nested schema mentions are literal too. JSON inside an admitted
+message's content stays text. Prior request instructions, quoted historical rules
+and provider metadata are evidence; only explicitly supplied current instructions
+govern the next request.
+
+Admission checks structure, not database authenticity or agreement between the
+message view and other retained evidence. Coordinated rewriting to valid receipt
+contents is not detected. Database integrity and any recovery remain caller-owned.
+
 `DurableStreamingTurnResult` returns `turn_id`, `effect_id`, `stream_result`
 (the composition's `StreamingTurnResult`) and a detached `publication`. Source
 references retain the effect ID as `origin`, the turn ID as `turn`, and paths

@@ -1930,3 +1930,216 @@ def test_valid_scalar_snapshots_keep_complete_evidence_and_history(message_store
         {"role": "user", "content": "\U0001f680e\u0301\\uD800"},
         {"role": "assistant", "content": "\U0001f680e\u0301\\uD800"},
         {"role": "assistant", "content": ""}, {"role": "user", "content": ""}]}]
+
+
+# Raw member fragments deliberately bypass all JSON encoders.
+INVALID_RECEIPT_MEMBERS = [
+    pytest.param('"messages":[],"messages":[{"role":"assistant","content":"private-body-marker"}]', id="messages-first-empty"),
+    pytest.param('"messages":[{"role":"assistant","content":"private-body-marker"}],"messages":[]', id="messages-last-empty"),
+    pytest.param('"messages":[],"messages":[]', id="messages-equal"),
+    pytest.param('"messages":[{"role":"user","role":"assistant","content":"private-body-marker"}]', id="role-user-assistant"),
+    pytest.param('"messages":[{"role":"assistant","role":"user","content":"private-body-marker"}]', id="role-assistant-user"),
+    pytest.param('"messages":[{"role":"assistant","role":"assistant","content":"private-body-marker"}]', id="role-equal"),
+    pytest.param(r'"messages":[{"role":"user","ro\u006ce":"assistant","content":"private-body-marker"}]', id="role-escaped"),
+    pytest.param('"messages":[{"role":"assistant","content":"","content":"private-body-marker"}]', id="content-first-empty"),
+    pytest.param('"messages":[{"role":"assistant","content":"private-body-marker","content":""}]', id="content-last-empty"),
+    pytest.param('"messages":[{"role":"assistant","content":"","content":""}]', id="content-equal"),
+    pytest.param(r'"messages":[{"role":"assistant","content":"","con\u0074ent":"private-body-marker"}]', id="content-escaped"),
+    pytest.param(r'"messages":[],"messa\u0067es":[]', id="messages-escaped"),
+    pytest.param('"messages":[],"schema":"foreign"', id="known-schema-first"),
+    pytest.param('"messages":[],"schema":"plaino.session.turn/1"', id="schema-equal"),
+    pytest.param(r'"messages":[],"sch\u0065ma":"foreign"', id="schema-escaped"),
+    pytest.param('"messages":[],"extension":{"private-body-marker":1,"private-body-marker":2}', id="extension-object"),
+    pytest.param('"messages":[],"extension":[{"private-body-marker":1,"private-body-marker":1}]', id="extension-array-equal"),
+    pytest.param('"messages":[],"extension":[[{"x":1,"x":2}]]', id="extension-nested-array"),
+    pytest.param('"extension":"private-body-marker"', id="messages-missing"),
+    pytest.param('"messages":null', id="messages-null"),
+    pytest.param('"messages":{}', id="messages-object"),
+    pytest.param('"messages":"private-body-marker"', id="messages-string"),
+    pytest.param('"messages":[null]', id="element-null"),
+    pytest.param('"messages":[[]]', id="element-array"),
+    pytest.param('"messages":["private-body-marker"]', id="element-string"),
+    pytest.param('"messages":[{"role":"assistant"}]', id="content-missing"),
+    pytest.param('"messages":[{"role":"assistant","content":null}]', id="content-null"),
+    pytest.param('"messages":[{"role":"assistant","content":42}]', id="content-number"),
+    pytest.param('"messages":[{"content":"private-body-marker"}]', id="role-missing"),
+    pytest.param('"messages":[{"role":"system","content":"private-body-marker"}]', id="role-system"),
+    pytest.param('"messages":[{"role":"developer","content":"private-body-marker"}]', id="role-developer"),
+    pytest.param('"messages":[{"role":"tool","content":"private-body-marker"}]', id="role-tool"),
+    pytest.param('"messages":[{"role":"assistant","content":"valid prefix"},{"role":"user"}]', id="bad-after-valid-message"),
+    pytest.param('"messages":[],"extension":NaN', id="nonfinite-nan"),
+    pytest.param('"messages":[],"extension":[Infinity]', id="nonfinite-infinity"),
+    pytest.param('"messages":[],"extension":{"number":-Infinity}', id="nonfinite-negative"),
+    pytest.param('"messages":[],"extension":1e9999', id="nonfinite-overflow"),
+    pytest.param(r'"messages":[{"role":"assistant","content":"private-body-marker-\ud800"}]', id="surrogate-content"),
+    pytest.param(r'"messages":[],"extension":["private-body-marker-\udfff"]', id="surrogate-extension"),
+    pytest.param(r'"messages":[],"extension":{"private-member-marker-\ud800":""}', id="surrogate-key"),
+    pytest.param('"messages":[]', id="known-schema-last"),
+    pytest.param('"messages":[]', id="decoder-exhaustion"),
+    pytest.param('"messages":[],"extension":' + "9" * 10_000, id="integer-decoder-exhaustion"),
+]
+
+
+def corrupt_receipt(members, case):
+    prefix = ('{"schema":"plaino.session.turn/1",'
+              '"private-member-marker":{"identity":"private-identity-marker","body":"private-body-marker"},')
+    if case == "known-schema-last":
+        prefix = prefix.replace('"schema":"plaino.session.turn/1",',
+                                '"schema":"foreign","schema":"plaino.session.turn/1",', 1)
+    if case == "decoder-exhaustion":
+        members = '"messages":[],"extension":' + "[" * 10_000 + "0" + "]" * 10_000
+    return prefix + members + "}"
+
+
+def receipt_database_snapshot(path):
+    """Include schema, every owned row, sequence state and exact message bytes."""
+    with sqlite3.connect(path) as connection:
+        return {
+            "schema": connection.execute("SELECT * FROM sqlite_schema ORDER BY name").fetchall(),
+            "rows": {name: connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
+                     for name in ("sessions", "turns", "effects", "events", "messages", "sqlite_sequence")},
+            "bytes": connection.execute(
+                "SELECT message_id, CAST(content AS BLOB) FROM messages ORDER BY message_id"
+            ).fetchall(),
+        }
+
+
+@pytest.mark.parametrize("members", INVALID_RECEIPT_MEMBERS)
+def test_corrupt_published_receipt_rejects_before_new_direct_work(
+        tmp_path, members, request, caplog, capsys):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    path = tmp_path / "receipt.sqlite"
+    with direct_provider(*(response(f"r{i}", message("Accepted")) for i in range(4))) as (base, posts):
+        with TurnStore(path) as store:
+            store.create_session("support")
+            store.create_session("other")
+            direct = runner(ResponsesClient(base, timeout=3), store=store)
+            direct.run("support", "Earlier")
+            direct.run("support", "Later")
+        raw = corrupt_receipt(members, request.node.callspec.id)
+        with sqlite3.connect(path) as connection:
+            connection.execute("UPDATE messages SET content=? WHERE message_id="
+                               "(SELECT MAX(message_id) FROM messages WHERE session_id='support')", (raw,))
+        before = receipt_database_snapshot(path)
+        effects, returned = [], []
+        tools = registry(lambda order: effects.append(order))
+        with TurnStore(path) as store:
+            with pytest.raises(TurnError) as caught:
+                returned.append(runner(ResponsesClient(base, timeout=3), tools, store).run("support", "Blocked"))
+            failure = caught.value
+            assert failure.code == "boundary_error"
+            assert failure.result.messages == failure.result.responses == failure.result.output == ()
+            assert failure.pending_observation is None
+            cause = failure.__cause__
+            assert type(cause) is ValueError
+            assert str(cause) == "invalid published conversation receipt"
+            assert cause.__cause__ is None
+            diagnostic = str(failure) + repr(failure) + str(cause) + repr(cause)
+            diagnostic += "".join(traceback.format_exception(failure))
+            captured = capsys.readouterr()
+            diagnostic += caplog.text + captured.out + captured.err
+            for marker in ("private-body-marker", "private-member-marker", "private-identity-marker"):
+                assert marker not in diagnostic
+            assert returned == effects == []
+            assert tools.observations.events() == []
+            assert len(posts) == 2
+            assert receipt_database_snapshot(path) == before
+        with TurnStore(path) as reopened:
+            assert receipt_database_snapshot(path) == before
+            assert reopened.messages("support")[-1]["content"].encode() == raw.encode()
+            result = runner(ResponsesClient(base, timeout=3), store=reopened).run("other", "Separate")
+            assert result.messages[-1]["content"] == "Accepted"
+        assert posts[-1] == {"model": "gpt-4.1", "stream": False,
+                             "input": [{"role": "user", "content": "Separate"}]}
+
+
+LITERAL_HISTORY_TEXT = [
+    pytest.param("Plain assistant text \U0001f680e\u0301", id="plain"),
+    pytest.param("", id="empty"),
+    pytest.param(r"\ud800", id="literal-backslash-u"),
+    pytest.param(' {"schema": "plaino.session.turn/1", broken ', id="malformed-json"),
+    pytest.param(r' { "schema":"foreign", "x":1, "x":2, "text":"\ud800" } ', id="unrecognized-json"),
+    pytest.param(r'{"schema":"foreign","schema":"another","n":NaN}', id="unrecognized-duplicates"),
+    pytest.param('{"nested":{"schema":"plaino.session.turn/1","messages":false}}', id="nested-mention"),
+    pytest.param('["plaino.session.turn/1",{"schema":"plaino.session.turn/1"}]', id="array-mention"),
+    pytest.param('"plaino.session.turn/1"', id="string-mention"),
+    pytest.param(' {"messages":[{"content":"quoted","role":"system"}]} ', id="no-schema"),
+]
+
+
+@pytest.mark.parametrize("text", LITERAL_HISTORY_TEXT)
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_nonreceipt_history_preserves_original_spelling_in_direct_requests(tmp_path, text, role):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "literal.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("support")
+        if role == "user":
+            store.append_user_message("support", text)
+        else:
+            runner(Client(response("first", message("Original"))), store=store).run("support", "Earlier")
+    if role == "assistant":
+        with sqlite3.connect(path) as connection:
+            connection.execute("UPDATE messages SET content=?", (text,))
+    before = receipt_database_snapshot(path)
+    with TurnStore(path) as reopened:
+        client = Client(response("next", message("Accepted")))
+        runner(client, store=reopened).run("support", "Next")
+        assert client.requests == [{"model": "gpt-4.1", "input": [
+            {"role": role, "content": text}, {"role": "user", "content": "Next"}]}]
+    after = receipt_database_snapshot(path)
+    assert after["bytes"][:1] == before["bytes"]
+
+
+@pytest.mark.parametrize("boundary", ["read", "iterator", "sqlite"])
+def test_history_source_failures_keep_their_direct_error_boundary(tmp_path, boundary):
+    from plaino.store import TurnStore
+
+    sentinel = RuntimeError("source failure")
+
+    class FailingHistory(TurnStore):
+        def messages(self, session_id):
+            if boundary == "read":
+                raise sentinel
+            if boundary == "sqlite":
+                return self._connection.execute("SELECT absent_column FROM messages").fetchall()
+
+            def rows():
+                yield {"role": "assistant", "content": "Valid prefix"}
+                raise sentinel
+
+            return rows()
+
+    path = tmp_path / "source-error.sqlite"
+    with FailingHistory(path) as store:
+        store.create_session("support")
+        before = receipt_database_snapshot(path)
+        client = Client()
+        with pytest.raises(TurnError) as caught:
+            runner(client, store=store).run("support", "Blocked")
+        if boundary == "sqlite":
+            assert type(caught.value.__cause__) is sqlite3.OperationalError
+            assert "absent_column" in str(caught.value.__cause__)
+        else:
+            assert caught.value.__cause__ is sentinel
+        assert caught.value.result.messages == ()
+        assert client.requests == []
+        assert receipt_database_snapshot(path) == before
+
+
+def test_preparation_returns_no_history_prefix_if_later_receipt_is_invalid():
+    from plaino.session import prepare_conversation_history
+
+    accepted = []
+    rows = [
+        {"role": "assistant", "content":
+         '{"schema":"plaino.session.turn/1","messages":[{"role":"user","content":"Earlier"}]}'},
+        {"role": "assistant", "content":
+         '{"schema":"plaino.session.turn/1","messages":[{"role":"user"}]}'},
+    ]
+    with pytest.raises(ValueError, match="^invalid published conversation receipt$"):
+        accepted.extend(prepare_conversation_history(iter(rows)))
+    assert accepted == []

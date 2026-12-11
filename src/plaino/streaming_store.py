@@ -9,6 +9,7 @@ import time
 import uuid
 
 from .cancellation import CancellationRequested
+from .session import prepare_conversation_history
 from .store import TurnStore
 from .streaming_turn import StreamingTurn, StreamingTurnLimits, StreamingTurnResult
 
@@ -235,23 +236,7 @@ class DurableStreamingTurnRunner:
             raise
 
     def _history(self, session_id):
-        history = []
-        for row in self.store.messages(session_id):
-            receipt = None
-            if row["role"] == "assistant":
-                try:
-                    receipt = json.loads(row["content"])
-                except ValueError:
-                    pass
-            if isinstance(receipt, dict) and receipt.get("schema") == _PUBLICATION:
-                messages = receipt["messages"]
-            else:
-                messages = [row]
-            for message in messages:
-                if message.get("role") not in ("user", "assistant") or not isinstance(message.get("content"), str):
-                    raise ValueError("invalid published conversation message")
-                history.append({"role": message["role"], "content": message["content"]})
-        return history
+        return prepare_conversation_history(self.store.messages(session_id))
 
     def _observation(self, result):
         return _snapshot({
