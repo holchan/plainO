@@ -78,6 +78,30 @@ the selection or presentation. Names, descriptions, parameter schemas and
 `strict: False` retain the registry's meaning; no aliases or wrapper operations
 are introduced.
 
+Configuration is validated before consuming the active-name iterable. Selection
+checks each name against a finite registry snapshot and rejects the first
+duplicate, non-string or unregistered name with a payload-free `ValueError`,
+without requesting another name. Iterator failures propagate without retries.
+
+The optional keyword `max_call_bytes` admits only native envelopes whose compact
+`ensure_ascii=True` JSON snapshot fits that allowance. For example,
+`ToolView(registry, ["inspect_file"], presentation="responses", max_call_bytes=4096)`
+limits each retained call snapshot to 4096 ASCII bytes. The count matches
+`json.dumps(envelope, ensure_ascii=True, separators=(",", ":"))` and includes
+all keys, identity fields (including Responses item `id` and optional `status`),
+argument text, escaping, quotes and object framing. Original argument whitespace
+counts too; this is neither an argument UTF-8 limit nor a provider request limit.
+
+`max_call_bytes` must be a nonnegative integer, excluding `bool`, or `None`.
+Omitting it or passing `None` preserves unbounded snapshot admission. Zero rejects
+every complete envelope; an exact fit succeeds. After envelope validation and
+before allocating its full serialized snapshot, a bounded view counts bytes
+without parsing or rewriting arguments. Over-budget calls raise the fixed,
+payload-free `ValueError("native call exceeds byte allowance")`; rejection
+dispatches nothing, notifies no registry observer and consumes no call ID. A
+later fitting call with the same ID can still be normalized and explicitly
+dispatched, subject to the registry's existing validation and consumed-ID rules.
+
 `normalize(envelope)` accepts one decoded complete call dictionary, not an entire
 response, assistant message, textual command or stream delta. For Responses,
 optional `id` must be a nonempty scalar string; optional `status` must be
@@ -141,8 +165,11 @@ The tests exercise both formats over the same registered deterministic
 search/edit **fixtures**, real temporary file readback, real scoped file tools,
 permission decisions, consumed identities, and SQLite reopen with an unknown
 effect. A loopback HTTP fixture exercises the public Responses client without a
-live model. These tests establish adapter protocol behavior, not real-model
-competence. Production search/edit operations and a Chat Completions transport
+live model. Literal serialized envelopes test exact-fit byte admission in both
+formats, and an isolated `tracemalloc` regression checks rejection of an existing
+4 MiB argument with less than 256 KiB of admission scratch. These tests establish
+adapter protocol behavior, not real-model competence. Production search/edit
+operations and a Chat Completions transport
 are absent from this snapshot; their combined conformance remains a prerequisite
 integration check. This module supplies presentation only and invents no hooks
 for those independently owned implementations.

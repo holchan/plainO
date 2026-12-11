@@ -21,6 +21,45 @@ def _fields(value: object, required: set[str], optional: set[str] | frozenset[st
     return type(value) is dict and required <= value.keys() <= required | optional
 
 
+def _call_bytes(envelope: dict, allowance: int) -> None:
+    """Count compact ensure_ascii JSON for a validated native envelope.
+
+    Its only containers are the envelope and optional function object; every
+    leaf and key is a string. Count without encoding, slicing or parsing leaves.
+    """
+    used = 0
+
+    def consume(count: int) -> None:
+        nonlocal used
+        used += count
+        if used > allowance:
+            raise ValueError("native call exceeds byte allowance")
+
+    def visit(value: dict | str) -> None:
+        if type(value) is dict:
+            # Braces, one colon per member and commas between members.
+            consume(2 + len(value) + max(0, len(value) - 1))
+            for key, child in value.items():
+                visit(key)
+                visit(child)
+            return
+        consume(2)  # String quotes.
+        if len(value) > allowance - used:
+            raise ValueError("native call exceeds byte allowance")
+        for char in value:
+            scalar = ord(char)
+            if char in '\"\\\b\f\n\r\t':
+                consume(2)
+            elif scalar < 0x20 or 0x7F <= scalar <= 0xFFFF:
+                consume(6)
+            elif scalar > 0xFFFF:
+                consume(12)  # Two escaped UTF-16 surrogate code units.
+            else:
+                consume(1)
+
+    visit(envelope)
+
+
 @dataclass(frozen=True, slots=True)
 class NormalizedToolCall:
     """A proposal, never authority. Original provider fields remain inspectable.
@@ -53,19 +92,25 @@ class ToolView:
     Construct another view over the same registry to change presentation.
     """
 
-    def __init__(self, registry: ToolRegistry, names: Iterable[str], *, presentation: Presentation):
+    def __init__(self, registry: ToolRegistry, names: Iterable[str], *, presentation: Presentation,
+                 max_call_bytes: int | None = None):
         if presentation not in ("responses", "chat_completions"):
             raise ValueError("unsupported tool presentation")
+        if max_call_bytes is not None and (type(max_call_bytes) is not int or max_call_bytes < 0):
+            raise ValueError("max_call_bytes must be a nonnegative integer or None")
         if isinstance(names, (str, bytes)):
             raise ValueError("active names must be an explicit iterable of distinct tool names")
-        selected = tuple(names)
-        if any(type(name) is not str for name in selected) or len(set(selected)) != len(selected):
-            raise ValueError("active names must be distinct tool names")
         available = {spec["name"]: spec for spec in registry.specifications()}
-        if any(name not in available for name in selected):
-            raise ValueError("active tool is not registered")
+        selected = {}
+        for name in names:
+            if type(name) is not str or name in selected:
+                raise ValueError("active names must be distinct tool names")
+            if name not in available:
+                raise ValueError("active tool is not registered")
+            selected[name] = available[name]
         self._presentation = presentation
-        self._specifications = {name: available[name] for name in selected}
+        self._specifications = selected
+        self._max_call_bytes = max_call_bytes
 
     @property
     def presentation(self) -> Presentation:
@@ -105,6 +150,8 @@ class ToolView:
             raise ValueError("call identity, name and argument text must be scalar strings")
         if name not in self._specifications:
             raise ValueError("proposed tool is outside the active selection")
+        if self._max_call_bytes is not None:
+            _call_bytes(envelope, self._max_call_bytes)
         return NormalizedToolCall(
             self.presentation, call_id, name, arguments,
             json.dumps(envelope, ensure_ascii=True, separators=(",", ":")),
