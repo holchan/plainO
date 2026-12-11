@@ -87,6 +87,62 @@ def invoke(tmp_path, provider, request):
     return call
 
 
+@pytest.mark.parametrize("registered", [False, True], ids=["direct", "registry"])
+def test_exact_one_entry_completes_with_pinned_evidence(tmp_path, provider, registered, monkeypatch):
+    file = tmp_path / "only.txt"
+    file.write_bytes(b"hit")
+    before = file.stat()
+    root = tmp_path.stat()
+    pin = "sha256:63d04dee7c50f6fb120287649c32b5e32d4e8e4fc90a9083adc98f9baac63691"
+    registry = ToolRegistry()
+
+    def forbidden(*args):
+        pytest.fail("idle registration or discovery accessed source contents")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", forbidden)
+        patch.setattr(os, "read", forbidden)
+        search = register_search_tools(registry, allowed_root=tmp_path, provider=provider, max_entries=1)
+        assert [spec["name"] for spec in registry.specifications()] == ["discover_files", "search_text"]
+
+    sequence = 0
+
+    def call(name, **arguments):
+        nonlocal sequence
+        sequence += 1
+        limits = {"max_files": 1, "max_bytes": 3, "max_results": 1}
+        if registered:
+            return dispatch(registry, name, str(sequence), **limits, **arguments)
+        return getattr(search, name)(**limits, **arguments)
+
+    expected = {
+        "kind": "text_search", "status": "complete", "limits_reached": [], "issues": [],
+        "files_considered": 1, "bytes_read": 3, "entries_considered": 1,
+        "results": [{"source": {
+            "path": "only.txt", "scope": f"{root.st_dev}:{root.st_ino}",
+            "identity": f"{before.st_dev}:{before.st_ino}", "revision": pin,
+            "encoding": "utf-8", "bytes": 3, "characters": 3,
+        }, "start": 0, "end": 3, "text": "hit"}],
+    }
+    assert call("search_text", query="hit", expected_revisions={"only.txt": pin}) == expected
+    assert call("search_text", query="hit", expected_revisions={"only.txt": pin}) == expected
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        discovered = call("discover_files", query="only")
+    assert discovered == {
+        "kind": "file_discovery", "status": "complete", "limits_reached": [], "issues": [],
+        "files_considered": 1, "bytes_read": 0, "entries_considered": 1,
+        "results": [{"path": "only.txt", "scope": f"{root.st_dev}:{root.st_ino}",
+                     "identity": f"{before.st_dev}:{before.st_ino}", "bytes": 3,
+                     "revision": None, "content_inspected": False}],
+    }
+    after = file.stat()
+    assert file.read_bytes() == b"hit"
+    assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+    )
+
+
 def test_literal_unicode_ranges_order_revisions_and_file_selection(tmp_path, invoke):
     # Deliberately create sources in a different order from lexical path order.
     (tmp_path / "z.txt").write_bytes(b"not selected")
@@ -557,10 +613,243 @@ def test_unavailable_tree_does_not_claim_unseen_pins_are_stale(tmp_path, invoke,
     assert result["issues"] == [{"path": "", "code": "source_unavailable"}]
 
 
+@pytest.fixture
+def record_scandir(monkeypatch):
+    """Record real iterator pulls/cleanup; inject only a requested enumeration error."""
+    real_scandir, real_stat = os.scandir, os.stat
+    scans, metadata = [], []
+
+    class Entry:
+        def __init__(self, entry):
+            self.original = entry
+            self.stat_calls = 0
+
+        @property
+        def name(self):
+            return self.original.name
+
+        def stat(self, **kwargs):
+            self.stat_calls += 1
+            return self.original.stat(**kwargs)
+
+    class Scan:
+        def __init__(self, path, failure):
+            self.original = real_scandir(path)
+            self.index = len(scans)
+            self.failure = failure
+            self.entries = []
+            self.pulls = self.closes = 0
+            scans.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closes += 1
+            self.original.close()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.pulls += 1
+            if self.failure == (self.index, len(self.entries)):
+                raise PermissionError("private enumeration failure")
+            entry = Entry(next(self.original))
+            self.entries.append(entry)
+            return entry
+
+    def observed_stat(path, *args, **kwargs):
+        metadata.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    def observe(failure=None):
+        monkeypatch.setattr(os, "scandir", lambda path: Scan(path, failure))
+        monkeypatch.setattr(os, "stat", observed_stat)
+        return scans, metadata
+
+    return observe
+
+
+@pytest.mark.parametrize("tree, capacity, paths, pulls", [
+    ([], 1, [], [1]),
+    (["empty/"], 1, [], [2, 1]),
+    (["z/", "a/b/", "a/only.txt"], 4, ["a/only.txt"], [3, 3, 1, 1]),
+    (["z/last.txt", "a/first.txt"], 4, ["a/first.txt", "z/last.txt"], [3, 2, 2]),
+])
+@pytest.mark.parametrize("operation", ["search_text", "discover_files"])
+def test_exact_entry_capacity_admits_empty_and_multiple_directories(
+    tmp_path, record_scandir, tree, capacity, paths, pulls, operation,
+):
+    for name in tree:
+        file = tmp_path / name
+        if name.endswith("/"):
+            file.mkdir(parents=True, exist_ok=True)
+        else:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"hit")
+    scans, _ = record_scandir()
+    result = getattr(ScopedSearch(tmp_path, max_entries=capacity), operation)(
+        "hit" if operation == "search_text" else ".txt", **LIMITS,
+    )
+    assert result["status"] == "complete"
+    assert result["issues"] == result["limits_reached"] == []
+    assert result["entries_considered"] == sum(len(scan.entries) for scan in scans)
+    assert result["entries_considered"] == (0 if not tree else capacity)
+    assert result["files_considered"] == len(paths)
+    assert result["bytes_read"] == (3 * len(paths) if operation == "search_text" else 0)
+    assert [item["source"]["path"] if operation == "search_text" else item["path"]
+            for item in result["results"]] == paths
+    assert [scan.pulls for scan in scans] == pulls
+    assert all(scan.closes == 1 for scan in scans)
+
+
+@pytest.mark.parametrize("directories", [False, True], ids=["files", "directories"])
+def test_entry_overflow_probes_once_without_metadata_or_content(
+    tmp_path, record_scandir, monkeypatch, directories,
+):
+    for name in ("z", "a", "m", "b"):
+        if directories:
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "only.txt").write_bytes(b"hit")
+        else:
+            (tmp_path / name).write_bytes(b"hit")
+    scans, metadata = record_scandir()
+
+    def forbidden(*args):
+        pytest.fail("overflowing directory read source content")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        result = ScopedSearch(tmp_path, max_entries=1).search_text("hit", **LIMITS)
+    assert result == {
+        "kind": "text_search", "status": "truncated", "results": [], "issues": [],
+        "limits_reached": ["max_entries"], "files_considered": 0, "bytes_read": 0,
+        "entries_considered": 1,
+    }
+    scan, = scans
+    assert scan.pulls == 2 and len(scan.entries) == 2 and scan.closes == 1
+    excess = scan.entries[1]
+    assert excess.stat_calls == 0
+    assert tmp_path / excess.name not in metadata
+    # The overflow closes the directory handle, including on Windows.
+    renamed = tmp_path.rename(tmp_path.with_name(tmp_path.name + "-closed"))
+    renamed.rename(tmp_path)
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty-child", "excess-child"])
+def test_child_with_no_remaining_entries_probes_exhaustion_or_first_excess(
+    tmp_path, record_scandir, populated,
+):
+    child = tmp_path / "child"
+    child.mkdir()
+    if populated:
+        (child / "only.txt").write_bytes(b"hit")
+    scans, metadata = record_scandir()
+    result = ScopedSearch(tmp_path, max_entries=1).search_text("hit", **LIMITS)
+    assert result["status"] == ("truncated" if populated else "complete")
+    assert result["limits_reached"] == (["max_entries"] if populated else [])
+    assert result["entries_considered"] == 1
+    assert result["results"] == result["issues"] == []
+    assert result["files_considered"] == result["bytes_read"] == 0
+    assert [scan.pulls for scan in scans] == [2, 1]
+    assert all(scan.closes == 1 for scan in scans)
+    if populated:
+        excess, = scans[1].entries
+        assert excess.stat_calls == 0
+        assert child / excess.name not in metadata
+
+
+def test_excess_after_completed_directories_preserves_only_admitted_results(tmp_path, record_scandir):
+    for name in ("c/never.txt", "b/z.txt", "b/a.txt", "a/only.txt"):
+        file = tmp_path / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(b"hit")
+    scans, metadata = record_scandir()
+    result = ScopedSearch(tmp_path, max_entries=5).search_text("hit", **LIMITS)
+    assert result["status"] == "truncated"
+    assert result["limits_reached"] == ["max_entries"] and result["issues"] == []
+    assert result["entries_considered"] == 5
+    assert result["files_considered"] == 1 and result["bytes_read"] == 3
+    assert [(m["source"]["path"], m["source"]["revision"], m["start"], m["end"], m["text"])
+            for m in result["results"]] == [("a/only.txt", revision(b"hit"), 0, 3, "hit")]
+    assert [scan.pulls for scan in scans] == [4, 2, 2]
+    assert sum(len(scan.entries) for scan in scans) == 6
+    assert all(scan.closes == 1 for scan in scans)
+    excess = scans[-1].entries[-1]
+    assert excess.stat_calls == 0 and tmp_path / "b" / excess.name not in metadata
+
+    # A separate, deliberate request can enumerate the previously truncated tree.
+    scans.clear()
+    larger = ScopedSearch(tmp_path, max_entries=7).search_text("hit", **LIMITS)
+    assert larger["status"] == "complete" and larger["limits_reached"] == larger["issues"] == []
+    assert [m["source"]["path"] for m in larger["results"]] == [
+        "a/only.txt", "b/a.txt", "b/z.txt", "c/never.txt",
+    ]
+    assert larger["entries_considered"] == 7 and larger["bytes_read"] == 12
+    assert all(scan.closes == 1 for scan in scans)
+
+
+@pytest.mark.parametrize("failure_after", [0, 1])
+def test_enumeration_failure_at_capacity_is_unavailable_without_retry(
+    tmp_path, record_scandir, failure_after,
+):
+    (tmp_path / "only.txt").write_bytes(b"hit")
+    scans, _ = record_scandir(failure=(0, failure_after))
+    result = ScopedSearch(tmp_path, max_entries=1).search_text("hit", **LIMITS)
+    assert result == {
+        "kind": "text_search", "status": "unavailable", "results": [],
+        "issues": [{"path": "", "code": "source_unavailable"}], "limits_reached": [],
+        "files_considered": 0, "bytes_read": 0, "entries_considered": failure_after,
+    }
+    scan, = scans
+    assert scan.pulls == failure_after + 1 and scan.closes == 1
+    assert len(scan.entries) == failure_after
+    renamed = tmp_path.rename(tmp_path.with_name(tmp_path.name + "-closed"))
+    renamed.rename(tmp_path)
+
+
+@pytest.mark.parametrize("stale_pin", [False, True])
+def test_entry_truncation_retains_failure_and_stale_precedence(tmp_path, record_scandir, stale_pin):
+    for name in ("a", "b", "c"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "only.txt").write_bytes(b"hit")
+    scans, metadata = record_scandir(failure=(2, 1))
+    pins = {"a/only.txt": revision(b"old")} if stale_pin else {}
+    result = ScopedSearch(tmp_path, max_entries=5).search_text("hit", **LIMITS, expected_revisions=pins)
+    assert result["status"] == ("stale" if stale_pin else "unavailable")
+    assert result["limits_reached"] == ["max_entries"]
+    assert result["issues"] == (
+        [{"path": "a/only.txt", "code": "stale_revision"}] if stale_pin else []
+    ) + [{"path": "b", "code": "source_unavailable"}]
+    assert [m["source"]["path"] for m in result["results"]] == ([] if stale_pin else ["a/only.txt"])
+    assert result["entries_considered"] == 5 and result["files_considered"] == 1
+    assert result["bytes_read"] == 3
+    assert [scan.pulls for scan in scans] == [4, 2, 2, 1]
+    assert sum(len(scan.entries) for scan in scans) == 6
+    assert all(scan.closes == 1 for scan in scans)
+    excess, = scans[-1].entries
+    assert excess.stat_calls == 0 and tmp_path / "c" / excess.name not in metadata
+
+
+@pytest.mark.parametrize("limit, files, bytes_read", [
+    ("max_files", 1, 3), ("max_bytes", 2, 3), ("max_results", 2, 6),
+])
+def test_exact_entry_admission_preserves_independent_request_ceilings(tmp_path, limit, files, bytes_read):
+    (tmp_path / "b.txt").write_bytes(b"hit")
+    (tmp_path / "a.txt").write_bytes(b"hit")
+    limits = {**LIMITS, limit: 3 if limit == "max_bytes" else 1}
+    result = ScopedSearch(tmp_path, max_entries=2).search_text("hit", **limits)
+    assert result["status"] == "truncated" and result["limits_reached"] == [limit]
+    assert result["issues"] == [] and result["entries_considered"] == 2
+    assert result["files_considered"] == files and result["bytes_read"] == bytes_read
+    assert [m["source"]["path"] for m in result["results"]] == ["a.txt"]
+
+
 def test_directory_and_depth_limits_bound_discovery(tmp_path):
     (tmp_path / "nested" / "deeper").mkdir(parents=True)
     (tmp_path / "nested" / "deeper" / "notes.txt").write_bytes(b"hit")
-    result = ScopedSearch(tmp_path, max_depth=1).search_text("hit", **LIMITS)
+    result = ScopedSearch(tmp_path, max_depth=1, max_entries=2).search_text("hit", **LIMITS)
     assert result["status"] == "truncated" and result["limits_reached"] == ["max_depth"]
     for index in range(10):
         (tmp_path / f"file-{index}").write_bytes(b"hit")
