@@ -1102,7 +1102,10 @@ def test_chunked_stream_stops_without_consuming_unused_separator(status, unfinis
             release.set()
 
 
-def test_direct_chunk_extensions_preserve_unicode_result():
+@pytest.mark.parametrize("trailers", [b"\r\n", b"X: y\r\nOther: value\r\n\r\n"])
+@pytest.mark.parametrize("zero", [b"0\r\n", b"0;last=yes\r\n"])
+def test_direct_chunk_extensions_preserve_unicode_result(trailers, zero):
+    disconnected = threading.Event()
     expected = {"id": "resp_test", "status": "completed", "output": [], "detail": "caf\u00e9 \U0001f680"}
     body = '{"id":"resp_test","status":"completed","output":[],"detail":"caf\u00e9 \U0001f680"}'.encode("utf-8")
     split = body.index("\U0001f680".encode("utf-8")) + 1
@@ -1111,11 +1114,13 @@ def test_direct_chunk_extensions_preserve_unicode_result():
         direct_headers(handler, "chunked", 0)
         for part in (body[:split], body[split:]):
             handler.wfile.write(f'{len(part):x};name="valid extension"\r\n'.encode("ascii") + part + b"\r\n")
-        handler.wfile.write(b"0;last=yes\r\n\r\n")
+        handler.wfile.write(zero + trailers)
         handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
 
     with provider(respond) as (base, requests):
         assert ResponsesClient(base).create(PAYLOAD) == expected
+        assert disconnected.wait(3)
         assert len(requests) == 1
 
 
@@ -1559,6 +1564,219 @@ def test_chunk_size_line_truncation_and_acquisition_bound_remain_transport_failu
                     else:
                         client.create(PAYLOAD)
                 assert len(requests) == 1
+
+
+def assert_trailer_diagnostic(error, capsys, caplog):
+    if type(error) is ResponsesProtocolError:
+        assert error.args == ("Invalid HTTP trailer line ending",)
+    else:
+        assert type(error) is ResponsesTransportError
+        assert error.args == ("Responses connection interrupted; remote outcome may be unknown",)
+    diagnostic = str(error) + repr(error) + "".join(traceback.format_exception(error))
+    stdout, stderr = capsys.readouterr()
+    for marker in ("fake-credential-marker", "fake-body-marker", "fake-trailer-marker"):
+        assert marker not in diagnostic + stdout + stderr + caplog.text
+    assert (stdout, stderr, caplog.text) == ("", "", "")
+
+
+@pytest.mark.parametrize("trailers", [
+    b"", b"X: y\r\n", b"X: fake-trailer-marker", b"X: fake-trailer-marker\r",
+])
+@pytest.mark.parametrize("operation,status", CHUNK_READ_PATHS)
+def test_unfinished_trailers_never_return_completed_direct_response(
+    trailers, operation, status, capsys, caplog,
+):
+    disconnected = threading.Event()
+    first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    body = (frame(first) if operation == "stream" and status == 200 else
+            b'{"id":"resp_test","status":"completed","output":[],"detail":"fake-body-marker"}')
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/event-stream" if operation == "stream" and status == 200 else "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        write_direct_body(handler, "chunked", body, terminal=False)
+        handler.wfile.write(b"0\r\n" + trailers)
+        handler.wfile.flush()
+        # EOF in the response direction, while keeping the read direction open
+        # to independently observe the client's socket release.
+        handler.connection.shutdown(socket.SHUT_WR)
+        observe_disconnect(handler, disconnected)
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base, api_key="fake-credential-marker")
+        with pytest.raises(ResponsesTransportError) as caught:
+            if operation == "stream":
+                events = client.stream(PAYLOAD)
+                for event in events:
+                    yielded.append(event)
+            else:
+                client.create(PAYLOAD)
+        assert yielded == ([first] if operation == "stream" and status == 200 else [])
+        if operation == "stream" and status == 200:
+            assert list(events) == []
+        assert disconnected.wait(3)
+        assert len(requests) == 1
+    assert_trailer_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("trailers", [
+    b"\n", b"X: fake-trailer-marker\n", b"X: y\r\n\n",
+    b"X: fake-trailer-marker\n\r\n",
+    pytest.param(b"X: " + b"a" * 65534, id="overlong"),
+])
+@pytest.mark.parametrize("operation,status", CHUNK_READ_PATHS)
+def test_invalid_trailers_reject_before_subsequent_framing_or_eof(
+    trailers, operation, status, capsys, caplog,
+):
+    disconnected = threading.Event()
+    release = threading.Event()
+    first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    body = (frame(first) if operation == "stream" and status == 200 else
+            b'{"id":"resp_test","status":"completed","output":[],"detail":"fake-body-marker"}')
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/event-stream" if operation == "stream" and status == 200 else "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        write_direct_body(handler, "chunked", body, terminal=False)
+        handler.wfile.write(b"0;private=fake-trailer-marker\r\n" + trailers)
+        handler.wfile.flush()
+        # Keep the peer open until rejection and independent socket release.
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    yielded = []
+    expected_error = ResponsesTransportError if len(trailers) > 65536 else ResponsesProtocolError
+    with provider(respond) as (base, requests):
+        try:
+            client = ResponsesClient(base, api_key="fake-credential-marker", timeout=0.75)
+            with pytest.raises(expected_error) as caught:
+                if operation == "stream":
+                    events = client.stream(PAYLOAD)
+                    for event in events:
+                        yielded.append(event)
+                else:
+                    client.create(PAYLOAD)
+            assert yielded == ([first] if operation == "stream" and status == 200 else [])
+            if operation == "stream" and status == 200:
+                assert list(events) == []
+            if expected_error is ResponsesTransportError:
+                # A timeout also maps to TransportError; it would not prove the
+                # acquisition bound rejected the line while the peer stayed open.
+                assert isinstance(caught.value.__context__, http.client.LineTooLong)
+            assert disconnected.wait(3), "Reject trailers without waiting for EOF"
+            assert not release.is_set()
+            assert len(requests) == 1
+        finally:
+            release.set()
+    assert_trailer_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("trailers", [b"\r\n", b"X: y\r\n\r\n"])
+@pytest.mark.parametrize("operation", ["create", "stream"])
+def test_complete_http_error_trailers_preserve_status_and_body(trailers, operation):
+    disconnected = threading.Event()
+    body = "provider evidence: caf\u00e9 \U0001f680".encode("utf-8")
+
+    def respond(handler):
+        handler.send_response(429)
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        write_direct_body(handler, "chunked", body, terminal=False)
+        handler.wfile.write(b"0;last=yes\r\n" + trailers)
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base)
+        with pytest.raises(ResponsesHTTPError) as caught:
+            if operation == "stream":
+                list(client.stream(PAYLOAD))
+            else:
+                client.create(PAYLOAD)
+        assert caught.value.status_code == 429
+        assert caught.value.body == body
+        assert disconnected.wait(3)
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("trailers", [b"", b"X: fake-trailer-marker\n"])
+@pytest.mark.parametrize("size", [65536, 65537])
+@pytest.mark.parametrize("operation", ["create", "stream"])
+def test_http_error_evidence_cap_leaves_unused_trailers_unexamined(trailers, size, operation):
+    disconnected = threading.Event()
+    release = threading.Event()
+    body = b"x" * size
+
+    def respond(handler):
+        handler.send_response(429)
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n" + trailers)
+        handler.wfile.flush()
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    with provider(respond) as (base, requests):
+        try:
+            client = ResponsesClient(base, timeout=0.75)
+            with pytest.raises(ResponsesHTTPError) as caught:
+                if operation == "stream":
+                    list(client.stream(PAYLOAD))
+                else:
+                    client.create(PAYLOAD)
+            assert caught.value.status_code == 429
+            assert caught.value.body == b"x" * 65536
+            assert disconnected.wait(3)
+            assert not release.is_set()
+            assert len(requests) == 1
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("trailers", [b"", b"X: y\r\n", b"\n", b"X: y\n\r\n"])
+@pytest.mark.parametrize("status", ["completed", "incomplete", "close"])
+def test_stream_stops_before_unused_trailers(status, trailers):
+    disconnected = threading.Event()
+    release = threading.Event()
+    first = {"type": "future.provider.telemetry", "response_id": "resp_test", "observed": 7}
+    terminal = {"type": "response." + status, "response": {"id": "resp_test", "status": status, "output": []}}
+    body = frame(first) + (frame(terminal) if status != "close" else b"")
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n" + trailers)
+        handler.wfile.flush()
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    with provider(respond) as (base, requests):
+        try:
+            events = ResponsesClient(base, timeout=0.75).stream(PAYLOAD)
+            assert next(events) == first
+            if status == "close":
+                events.close()
+            else:
+                assert next(events) == terminal
+            assert list(events) == []
+            assert disconnected.wait(3)
+            assert not release.is_set()
+            assert len(requests) == 1
+        finally:
+            release.set()
 
 
 def assert_negative_chunk_diagnostic(error, capsys, caplog):

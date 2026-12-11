@@ -151,6 +151,25 @@ the transport without retry or waiting for the next size line or EOF. EOF or
 truncation while obtaining the two bytes remains a `ResponsesTransportError`.
 Valid positive chunk extensions remain supported.
 
+Consuming a zero chunk requires a complete trailer section before HTTP body
+completion. Each encountered trailer line, including the final empty line, must
+end in CRLF. EOF before that empty CRLF line raises `ResponsesTransportError`,
+even after a complete JSON value or CRLF-terminated nonempty trailer lines.
+A bare-LF trailer line or terminator raises
+`ResponsesProtocolError("Invalid HTTP trailer line ending")` immediately,
+without waiting for subsequent framing or EOF. Trailer values are discarded;
+diagnostics omit them, body contents and credentials. The existing finite
+64 KiB per-line acquisition boundary remains in force; an overlong trailer line
+is a transport error. Zero-chunk extensions and complete empty or nonempty CRLF
+trailer sections remain supported.
+
+These checks apply to encountered framing in direct reads, streaming reads and
+HTTP-error evidence reads. A bounded HTTP-error read that reaches complete
+framing preserves its status and body; encountered truncated or malformed
+trailers fail visibly instead. The client does not read past the 64 KiB
+HTTP-error evidence cap to inspect unused trailers. Framing errors close the
+transport without retry and do not establish a remote provider failure.
+
 Direct JSON decoding rejects duplicate object members at every nesting level,
 including names equal after JSON escape decoding. It also rejects `NaN`,
 `Infinity`, `-Infinity` and numeric literals such as `1e400` that overflow to a
@@ -186,7 +205,7 @@ All client errors inherit from `ResponsesError`:
 | --- | --- |
 | `ResponsesHTTPError` | Non-success status, including redirects. `status_code` and up to 64 KiB of raw `body` bytes are retained. |
 | `ResponsesTransportError` | Connection failure, timeout or interrupted HTTP message. The remote turn may already have been accepted. |
-| `ResponsesProtocolError` | Invalid HTTP transfer-chunk size-line ending, token or separator, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
+| `ResponsesProtocolError` | Invalid HTTP transfer-chunk size-line ending, token, separator or trailer line ending, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
 | `ResponsesProviderError` | Provider-declared failure or cancellation. Original `response` and/or `event` are retained. |
 
 Invalid local configuration/payloads raise `ValueError` or `TypeError` before
@@ -221,6 +240,13 @@ close also leaves unused framing unexamined. A bare-LF zero line after a
 nonterminal prefix raises the size-line protocol error, rather than a
 missing-terminal error. HTTP size-line admission does not change SSE line
 syntax: LF, CRLF and lone CR remain supported inside valid HTTP chunks.
+
+If a nonterminal stream prefix is followed by an unfinished trailer section,
+iteration raises `ResponsesTransportError`; an encountered bare-LF trailer line
+raises the fixed trailer-line `ResponsesProtocolError`. Earlier events remain
+delivered once, and neither failure manufactures completion. Accepted completed
+or incomplete terminals and explicit early close stop without inspecting unused
+trailers, even if those trailers are malformed or unfinished.
 
 `response.completed` and `response.incomplete` must contain a valid `response`
 with the matching status. Their events are yielded and then iteration ends.
@@ -258,6 +284,12 @@ loopback HTTP, IDNA/IPv6 construction compatibility and local diagnostic secrecy
 decoded scalar validation before envelope interpretation, exact Unicode and
 provider-error evidence preservation, excessive nesting, incremental delivery,
 interruption and socket release.
+Trailer regressions cover EOF after the zero line and after nonempty trailers,
+bare-LF lines and terminators with the peer held open, per-line acquisition
+bounds, complete CRLF trailers with exact Unicode results, bounded HTTP-error
+evidence and real SSE prefix retention and early stopping. Each independently
+asserts socket release and one POST. This deterministic loopback evidence makes
+no live-provider claim.
 Streaming tests for bare-LF transfer size lines, invalid chunk tokens, corrupt
 chunk-data separators and valid chunked Unicode events use the real SSE parser,
 including success/error
