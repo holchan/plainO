@@ -1,6 +1,9 @@
 from copy import deepcopy
 from dataclasses import asdict
 import json
+from pathlib import Path
+import subprocess
+import sys
 import traceback
 
 import pytest
@@ -42,6 +45,107 @@ def guarded_items(items, visited):
         visited.append(index)
         yield occurrence
     raise RuntimeError("unreachable source tail")
+
+
+# Each process imports and builds all caller-owned inputs before tracing. These
+# are public-boundary allocation checks, not measurements of fixture construction.
+ALLOCATION_CASE = r'''
+import json
+import sys
+import tracemalloc
+
+sys.path.insert(0, sys.argv[2])
+from plaino.context import ContextItem, Passage, Source
+from plaino.context_request import prepare_context_request
+
+case = sys.argv[1]
+supplementary = "\U0001f642" * 2_000_000
+escaped = ('x\x00\x01\x1f\b\f\n\r\t"\\/' * 170_000)
+model, key, text = "m", "key", ""
+kind, limit = "evidence", 1024
+if case == "supplementary-label":
+    key = supplementary
+elif case == "escaped-label":
+    key = escaped
+elif case == "padded-label":
+    key = " " + supplementary + " "
+elif case.endswith("model"):
+    model = supplementary if case.startswith("supplementary") else escaped
+elif case.endswith("instruction"):
+    kind = "instruction"
+    text = supplementary if case.startswith("supplementary") else escaped
+    limit = len(text) + 1024  # Pass the existing obvious character precheck.
+else:
+    raise AssertionError(case)
+
+source = Source("chat", key, "1", "user")
+passage = Passage(source, 7, 7 + len(text), text)
+occurrence = ContextItem(kind, passage)
+occurrences = (occurrence,)
+original = (source.scope, source.key, source.revision, source.role,
+            passage.start, passage.end, passage.text, occurrence.kind)
+opened, visited, published = [], [], []
+sentinel = RuntimeError("unreachable later occurrence")
+
+class Guarded:
+    def __iter__(self):
+        opened.append(True)
+        if case.endswith("model"):
+            raise AssertionError("oversized empty request opened items")
+        return self.occurrences()
+
+    def occurrences(self):
+        visited.append(0)
+        yield occurrences[0]
+        raise sentinel
+
+items = Guarded()
+expected_error = ("request exceeds max_bytes" if kind == "instruction" or
+                  case.endswith("model") else "text exceeds 262144 UTF-8 bytes")
+if expected_error == "request exceeds max_bytes":
+    # Independent stdlib oracle, allocated and released before tracing.
+    assert len(json.dumps({"model": model, "instructions": text, "input": []},
+                          ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8")) > limit
+
+tracemalloc.start()
+try:
+    published.append(prepare_context_request(
+        "chat", items, model=model, max_items=10, max_bytes=limit))
+except ValueError as error:
+    assert type(error) is ValueError
+    assert str(error) == expected_error, str(error)
+else:
+    raise AssertionError("oversized request returned a value")
+current, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+
+assert published == []
+assert opened == ([] if case.endswith("model") else [True])
+assert visited == ([] if case.endswith("model") else [0])
+assert occurrences == (occurrence,)
+assert (source.scope, source.key, source.revision, source.role,
+        passage.start, passage.end, passage.text, occurrence.kind) == original
+assert occurrence.passage is passage and passage.source is source
+print(json.dumps({"case": case, "peak": peak}))
+'''
+
+
+@pytest.mark.parametrize("case", [
+    "supplementary-label", "escaped-label", "padded-label",
+    "supplementary-model", "escaped-model",
+    "supplementary-instruction", "escaped-instruction",
+])
+def test_rejected_serialization_has_bounded_additional_allocation(case):
+    child = subprocess.run(
+        [sys.executable, "-c", ALLOCATION_CASE, case,
+         str(Path(__file__).resolve().parents[1] / "src")],
+        capture_output=True, text=True, check=False,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+    report = json.loads(child.stdout)
+    # The pinned 20,004,943-byte supplementary-label regression cannot pass.
+    assert report["peak"] < 512 * 1024, report
 
 
 def test_authority_correction_selected_archive_and_history_prepare_exact_request():
@@ -371,6 +475,107 @@ def test_cumulative_wire_overflow_stops_at_the_first_impossible_occurrence(occur
     assert visited == list(range(len(occurrences)))
 
 
+def test_all_escape_classes_mixed_groups_have_exact_payload_provenance_and_wire_fit():
+    # Include every C0 escape, unescaped slash/DEL, Unicode separators,
+    # supplementary and combining text. Repetition crosses escaping chunks.
+    text = ''.join(chr(code) for code in range(32)) + '"\\/\x7f\u0085\u2028\u2029é e\u0301\U0001f642'
+    rule = text * 9
+    rule_source = Source("chat", "rule", "2", "user")
+    evidence_source = Source("archive" + text, text * 9, "r" + text, "tool" + text)
+    user_source = Source("chat", "question", "1", "user")
+    assistant_source = Source("chat", "reply", "1", "assistant")
+    instruction = ContextItem("instruction", Passage(rule_source, 13, 13 + len(rule), rule))
+    empty_instruction = ContextItem("instruction", Passage(rule_source, 19, 19, ""))
+    evidence = ContextItem("evidence", Passage(evidence_source, 17, 17 + len(text), text))
+    empty_evidence = ContextItem("evidence", Passage(evidence_source, 23, 23, ""))
+    user = ContextItem("message", Passage(user_source, 5, 5 + len(text), text))
+    assistant = ContextItem("message", Passage(assistant_source, 7, 7, ""))
+    occurrences = (instruction, empty_instruction, instruction, evidence, evidence,
+                   empty_evidence, user, assistant, user)
+    before = deepcopy(occurrences)
+
+    # An independent stdlib encoding specifies envelopes, then the complete
+    # payload. No expected size or range comes from the production counter.
+    envelope = json.dumps({
+        "kind": "evidence",
+        "source": {"scope": "archive" + text, "key": text * 9,
+                   "revision": "r" + text, "role": "tool" + text},
+        "start": 17, "end": 17 + len(text), "text": text,
+    }, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    empty_envelope = json.dumps({
+        "kind": "evidence",
+        "source": {"scope": "archive" + text, "key": text * 9,
+                   "revision": "r" + text, "role": "tool" + text},
+        "start": 23, "end": 23, "text": "",
+    }, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    expected = {"model": "m" + text, "instructions": rule + "\n\n\n\n" + rule, "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": empty_envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+        {"role": "user", "content": [{"type": "input_text", "text": text}]},
+    ]}
+    expected_provenance = (
+        RequestProvenance(0, "instruction", rule_source, 13, 13 + len(rule),
+                          ("instructions",), 0, len(rule)),
+        RequestProvenance(1, "instruction", rule_source, 19, 19,
+                          ("instructions",), len(rule) + 2, len(rule) + 2),
+        RequestProvenance(2, "instruction", rule_source, 13, 13 + len(rule),
+                          ("instructions",), len(rule) + 4, 2 * len(rule) + 4),
+        RequestProvenance(3, "evidence", evidence_source, 17, 17 + len(text),
+                          ("input", 0, "content", 0, "text"), 0, len(envelope)),
+        RequestProvenance(4, "evidence", evidence_source, 17, 17 + len(text),
+                          ("input", 1, "content", 0, "text"), 0, len(envelope)),
+        RequestProvenance(5, "evidence", evidence_source, 23, 23,
+                          ("input", 2, "content", 0, "text"), 0, len(empty_envelope)),
+        RequestProvenance(6, "message", user_source, 5, 5 + len(text),
+                          ("input", 3, "content", 0, "text"), 0, len(text)),
+        RequestProvenance(7, "message", assistant_source, 7, 7,
+                          ("input", 4, "content", 0, "text"), 0, 0),
+        RequestProvenance(8, "message", user_source, 5, 5 + len(text),
+                          ("input", 5, "content", 0, "text"), 0, len(text)),
+    )
+    wire = json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8")
+    result = prepare(occurrences, model="m" + text, max_bytes=len(wire))
+    assert result.payload == expected
+    assert result.provenance == expected_provenance
+    visited, published = [], []
+    with pytest.raises(ValueError) as caught:
+        published.append(prepare(guarded_items(occurrences, visited), model="m" + text,
+                                 max_bytes=len(wire) - 1))
+    assert str(caught.value) == "request exceeds max_bytes"
+    assert published == [] and visited == list(range(9))
+    assert occurrences == before
+    assert result.payload == expected and result.provenance == expected_provenance
+    assert prepare(occurrences, model="m" + text, max_bytes=len(wire)) == result
+
+
+@pytest.mark.parametrize("kind, field, category", [
+    ("instruction", "text", "passage text"),
+    ("evidence", "key", "source key"),
+    ("message", "revision", "source revision"),
+])
+def test_full_unicode_validation_precedes_nonobvious_byte_overflow(
+    kind, field, category, capsys, caplog,
+):
+    caplog.set_level("DEBUG")
+    # A prefix already exceeds the relevant byte budget, but retained invalid
+    # Unicode at the end must still win. The instruction passes len precheck.
+    large = "\U0001f642" * 100_000 + PRIVATE_MARKERS[0] + "\ud800"
+    labels = {"scope": "chat", "key": "key", "revision": "1", "role": "user"}
+    text = large if field == "text" else ""
+    if field != "text":
+        labels[field] = large
+    bad = ContextItem(kind, Passage(Source(**labels), 0, len(text), text))
+    visited, published = [], []
+    with pytest.raises(ValueError) as caught:
+        published.append(prepare(guarded_items((bad,), visited), max_bytes=len(large) + 100))
+    assert_private_diagnostic(caught.value, category, capsys, caplog)
+    assert visited == [0] and published == []
+
+
 @pytest.mark.parametrize("kind", ["instruction", "message"])
 def test_foreign_governing_passages_and_messages_fail(kind):
     with pytest.raises(ValueError, match="scope must match"):
@@ -609,29 +814,39 @@ def test_ambiguous_collections_and_non_context_items_fail(items):
         prepare(items)
 
 
-@pytest.mark.parametrize("occurrence", [
-    item("message", "x" * (MAX_TEXT_BYTES + 1)),
-    item("evidence", key="k" * (MAX_TEXT_BYTES + 1)),
+@pytest.mark.parametrize("occurrence, max_bytes", [
+    (item("message", "x" * (MAX_TEXT_BYTES + 1)), 2_000_000),
+    (item("evidence", key="k" * (MAX_TEXT_BYTES + 1)), 2_000_000),
+    (item("evidence", key="k" * (MAX_TEXT_BYTES + 1)), 1024),
+    # The character precheck passes, then text bytes win over request bytes.
+    (item("message", "\U0001f642" * 100_000), 300_000),
 ])
-def test_messages_text_limit_stops_before_failing_source_tail(occurrence):
+def test_messages_text_limit_stops_before_failing_source_tail(occurrence, max_bytes):
     visited = []
-    with pytest.raises(ValueError, match="text exceeds"):
-        prepare(guarded_items((occurrence,), visited), max_bytes=2_000_000)
+    with pytest.raises(ValueError) as caught:
+        prepare(guarded_items((occurrence,), visited), max_bytes=max_bytes)
+    assert str(caught.value) == "text exceeds 262144 UTF-8 bytes"
     assert visited == [0]
 
 
-def test_messages_count_limit_stops_before_failing_source_tail():
+@pytest.mark.parametrize("request_also_overflows", [False, True])
+def test_messages_count_limit_stops_before_failing_source_tail(request_also_overflows):
     occurrences = (item("message"),) * (MAX_MESSAGES + 1)
     admitted = prepare(occurrences[:-1], max_items=MAX_MESSAGES, max_bytes=2_000_000)
     assert len(admitted.payload["input"]) == MAX_MESSAGES
     assert len(admitted.provenance) == MAX_MESSAGES
+    limit = (len(json.dumps(admitted.payload, ensure_ascii=False, allow_nan=False,
+                           separators=(",", ":")).encode("utf-8"))
+             if request_also_overflows else 2_000_000)
     visited = []
-    with pytest.raises(ValueError, match="input exceeds max_messages"):
-        prepare(guarded_items(occurrences, visited), max_items=MAX_MESSAGES + 1, max_bytes=2_000_000)
+    with pytest.raises(ValueError) as caught:
+        prepare(guarded_items(occurrences, visited), max_items=MAX_MESSAGES + 1, max_bytes=limit)
+    assert str(caught.value) == "input exceeds max_messages"
     assert visited == list(range(MAX_MESSAGES + 1))
 
 
-def test_messages_input_array_limit_stops_before_failing_source_tail():
+@pytest.mark.parametrize("max_bytes", [2_000_000, 900_000])
+def test_messages_input_array_limit_stops_before_failing_source_tail(max_bytes):
     text = "x" * 250_000
     message = {"role": "user", "content": [{"type": "input_text", "text": text}]}
     # Every text fits independently; the fourth message exceeds the array cap.
@@ -639,11 +854,46 @@ def test_messages_input_array_limit_stops_before_failing_source_tail():
     assert len(json.dumps([message] * 3, separators=(",", ":")).encode("utf-8")) < MAX_INPUT_BYTES
     assert len(json.dumps([message] * 4, separators=(",", ":")).encode("utf-8")) > MAX_INPUT_BYTES
     occurrences = (item("message", text),) * 4
-    assert prepare(occurrences[:3], max_bytes=2_000_000).payload["input"] == [message] * 3
+    assert prepare(occurrences[:3], max_bytes=max_bytes).payload["input"] == [message] * 3
     visited = []
-    with pytest.raises(ValueError, match="input exceeds max_bytes"):
-        prepare(guarded_items(occurrences, visited), max_bytes=2_000_000)
+    with pytest.raises(ValueError) as caught:
+        prepare(guarded_items(occurrences, visited), max_bytes=max_bytes)
+    assert str(caught.value) == "input exceeds max_bytes"
     assert visited == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("kind", ["evidence", "message"])
+def test_text_part_exact_byte_boundary_and_request_fit(kind):
+    source = Source("chat", "key", "1", "user")
+    # Independent envelope framing and stdlib UTF-8 oracle specify the largest
+    # admitted text part, including supplementary rather than just ASCII bytes.
+    body = "\U0001f642" * 65_000
+    envelope = {"kind": "evidence", "source": {
+        "scope": "chat", "key": "key", "revision": "1", "role": "user",
+    }, "start": 5, "end": 5 + len(body), "text": body}
+    if kind == "evidence":
+        # Use key padding so the source offsets do not change the framing size.
+        size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False,
+                              separators=(",", ":")).encode("utf-8"))
+        key = "key" + "x" * (MAX_TEXT_BYTES - size)
+        source = Source("chat", key, "1", "user")
+        envelope["source"]["key"] = key
+        expected_text = json.dumps(envelope, ensure_ascii=False, allow_nan=False,
+                                   separators=(",", ":"))
+    else:
+        body += "x" * (MAX_TEXT_BYTES - len(body.encode("utf-8")))
+        expected_text = body
+    assert len(expected_text.encode("utf-8")) == MAX_TEXT_BYTES
+    occurrence = ContextItem(kind, Passage(source, 5, 5 + len(body), body))
+    expected = {"model": "m", "instructions": "", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": expected_text}]},
+    ]}
+    wire_size = len(json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                               separators=(",", ":")).encode("utf-8"))
+    assert prepare((occurrence,), model="m", max_bytes=wire_size).payload == expected
+    with pytest.raises(ValueError) as caught:
+        prepare((occurrence,), model="m", max_bytes=wire_size - 1)
+    assert str(caught.value) == "request exceeds max_bytes"
 
 
 def test_source_keys_remain_opaque_and_do_not_trigger_filesystem_reads(tmp_path):

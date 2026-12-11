@@ -64,8 +64,8 @@ assert prepared.provenance[1].request_path == ("input", 0, "content", 0, "text")
 model is the supplied nonempty string, not a provider catalogue lookup.
 Instructions are joined in supplied order with two LF characters (`"\n\n"`)
 between passages, including empty passages; absent instructions produce `""`.
-Evidence and conversation passages pass through the existing
-[messages converter](messages.md), one text message per occurrence. Conversation
+Evidence and conversation passages use the [messages](messages.md) schema and
+public safety limits, one text message per occurrence. Conversation
 origin roles must be `user` or `assistant` and remain those provider roles.
 `system`, `developer`, `tool`, and other conversation roles fail explicitly;
 these passages cannot represent correlated tool calls/results.
@@ -179,7 +179,11 @@ compact wire contribution, including escaped joining LFs, message framing and
 commas, and evidence metadata and double escaping. The first accumulated
 overrun raises the same request-byte error before another occurrence is pulled.
 Counting never serializes the entire growing prefix, and instructions are joined
-only after every occurrence fits.
+only after every occurrence fits. Evidence is counted both as UTF-8 envelope
+text and as a JSON-escaped string inside the outer request. An envelope is
+materialized only after that occurrence passes its text, input-array and request
+limits. Rejected models and instructions likewise need no complete encoded or
+escaped copy.
 
 The messages value layer's additional limits remain enforced: at most 1,000
 evidence/conversation messages, 262,144 UTF-8 bytes per text part (including an
@@ -191,13 +195,16 @@ byte check on the same occurrence. The item bound and structural/Unicode
 validation precede serialization of that occurrence; the existing obvious text
 length rejection may detect request overflow before message validation.
 
-This is a compact wire capacity, not a bound on all memory use or execution
-time. The caller owns existing strings, metadata and collections. Preparation
-validates and encodes the current occurrence (including its evidence envelope),
-which can allocate temporary representations larger than the remaining wire
-capacity. Iterator execution can perform arbitrary work before yielding; this
-API neither limits that work nor interrupts a blocked iterator. Preparation
-does not choose which passages to drop or take ownership of
+Preparation uses at most 64 KiB of live encoding, escaping and counting scratch,
+independent of individual model, instruction, selected body or source-label
+length. It validates retained Unicode in full and counts character-local JSON
+escapes and strict UTF-8 in bounded chunks, including both layers of evidence
+escaping. This scratch bound excludes caller-owned inputs, actual admitted
+payload strings, final joined instructions, local provenance and per-item
+bookkeeping. It is not a bound on total memory or execution time. Iterator
+execution can perform arbitrary work before yielding; this API neither limits
+that work nor interrupts a blocked iterator. Preparation does not choose which
+passages to drop or take ownership of
 [context budget policy](context-budget.md).
 
 From the checkout root, verify with:

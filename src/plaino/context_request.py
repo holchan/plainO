@@ -1,14 +1,13 @@
 """Pure Responses request preparation from explicitly assembled context."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from io import StringIO
 import json
 from typing import Literal
 
 from .context import ContextItem, Passage, Source
-from .messages import (
-    MAX_INPUT_BYTES, MAX_MESSAGES, Message, TextPart, to_responses_input,
-)
+from .messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +42,7 @@ def _bound(name: str, value: int) -> None:
 
 
 def _name(name: str, value: str) -> None:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not any(not char.isspace() for char in value):
         raise ValueError(f"{name} must be a nonempty string")
     _scalar_text(name, value)
 
@@ -54,8 +53,65 @@ def _scalar_text(name: str, value: str) -> None:
         raise ValueError(f"{name} must contain only Unicode scalar values") from None
 
 
-def _encoded_size(encoder: json.JSONEncoder, value: object) -> int:
-    return sum(len(chunk.encode("utf-8", errors="strict")) for chunk in encoder.iterencode(value))
+def _json_string_chunks(value: str) -> Iterator[str]:
+    """Yield exactly one ensure_ascii=False JSON string in bounded chunks."""
+    yield '"'
+    # Escaping is character-local, including for supplementary scalar values.
+    # Even six-character control escapes and four-byte Python string storage
+    # leave ample room below 64 KiB for simultaneously live inner/outer chunks,
+    # slices, UTF-8 encodings and the stdlib encoder's temporary storage.
+    for start in range(0, len(value), 256):
+        yield json.dumps(
+            value[start:start + 256], ensure_ascii=False, allow_nan=False,
+        )[1:-1]
+    yield '"'
+
+
+def _json_string_size(value: str) -> int:
+    return sum(len(chunk.encode("utf-8")) for chunk in _json_string_chunks(value))
+
+
+def _utf8_size(value: str) -> int:
+    return sum(len(value[start:start + 256].encode("utf-8"))
+               for start in range(0, len(value), 256))
+
+
+def _evidence_chunks(source: Source, passage: Passage) -> Iterator[str]:
+    """Yield the compact envelope without constructing its complete text."""
+    yield '{"kind":"evidence","source":{"scope":'
+    yield from _json_string_chunks(source.scope)
+    for name in ("key", "revision", "role"):
+        yield f',"{name}":'
+        yield from _json_string_chunks(getattr(source, name))
+    yield '},"start":'
+    yield str(passage.start)
+    yield ',"end":'
+    yield str(passage.end)
+    yield ',"text":'
+    yield from _json_string_chunks(passage.text)
+    yield '}'
+
+
+def _evidence_sizes(source: Source, passage: Passage) -> tuple[int, int]:
+    """Count both text-part UTF-8 and the outer JSON string, without an envelope."""
+    text_bytes, json_bytes = 0, 2  # Outer string quotes.
+    for chunk in _evidence_chunks(source, passage):
+        text_bytes += len(chunk.encode("utf-8"))
+        json_bytes += _json_string_size(chunk) - 2
+    return text_bytes, json_bytes
+
+
+def _evidence_envelope(source: Source, passage: Passage) -> str:
+    """Materialize only an admitted payload string; escaping scratch stays bounded."""
+    with StringIO() as output:
+        output.writelines(_evidence_chunks(source, passage))
+        return output.getvalue()
+
+
+def _text_message_size(role: str, text_json_size: int) -> int:
+    return (len('{"role":') + _json_string_size(role)
+            + len(',"content":[{"type":"input_text","text":')
+            + text_json_size + len('}]}'))
 
 
 def prepare_context_request(
@@ -83,8 +139,8 @@ def prepare_context_request(
     if isinstance(items, (str, bytes, bytearray, Mapping, set, frozenset)):
         raise TypeError("items must be an ordered iterable of ContextItem values")
 
-    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    used_bytes = _encoded_size(encoder, {"model": model, "instructions": "", "input": []})
+    used_bytes = (len('{"model":') + _json_string_size(model)
+                  + len(',"instructions":"","input":[]}'))
     if used_bytes > max_bytes:
         raise ValueError("request exceeds max_bytes")
     instructions: list[str] = []
@@ -125,7 +181,7 @@ def prepare_context_request(
             instruction_chars = start + len(passage.text)
             # Quotes already belong to the empty instructions string. Each LF
             # in the joining separator becomes two bytes in JSON (backslash+n).
-            used_bytes += _encoded_size(encoder, passage.text) - 2 + 2 * separator
+            used_bytes += _json_string_size(passage.text) - 2 + 2 * separator
             if used_bytes > max_bytes:
                 raise ValueError("request exceeds max_bytes")
             instructions.append(passage.text)
@@ -133,36 +189,36 @@ def prepare_context_request(
             end = instruction_chars
         else:
             if item.kind == "evidence":
-                text = encoder.encode({
-                    "kind": "evidence",
-                    "source": {
-                        "scope": source.scope, "key": source.key,
-                        "revision": source.revision, "role": source.role,
-                    },
-                    "start": passage.start, "end": passage.end,
-                    "text": passage.text,
-                })
                 role = "user"
             else:
                 if source.role not in ("user", "assistant"):
                     raise ValueError("conversation role must be 'user' or 'assistant'")
-                text = passage.text
                 role = source.role
-            path = ("input", len(messages), "content", 0, "text")
-            start, end = 0, len(text)
             if len(messages) >= MAX_MESSAGES:
                 raise ValueError("input exceeds max_messages")
-            # Keep value validation and provider framing owned by messages.
-            # Only user/assistant text messages occur here, so each conversion
-            # is independent; count the combined array limits separately.
-            message = to_responses_input((Message(role, (TextPart(text),)),))[0]
-            contribution = _encoded_size(encoder, message) + int(bool(messages))
+            # This builder only emits one user/assistant text part per message.
+            # Enforce the messages layer's public limits before materializing
+            # an envelope. Calling its converter here would re-encode whole
+            # text strings and allocate scratch proportional to their length.
+            if item.kind == "evidence":
+                text_bytes, text_json_size = _evidence_sizes(source, passage)
+            else:
+                text_bytes = _utf8_size(passage.text)
+                text_json_size = _json_string_size(passage.text)
+            if text_bytes > MAX_TEXT_BYTES:
+                raise ValueError(f"text exceeds {MAX_TEXT_BYTES} UTF-8 bytes")
+            contribution = _text_message_size(role, text_json_size) + int(bool(messages))
             input_bytes += contribution
             if input_bytes > MAX_INPUT_BYTES:
                 raise ValueError("input exceeds max_bytes")
             used_bytes += contribution
             if used_bytes > max_bytes:
                 raise ValueError("request exceeds max_bytes")
+            text = (_evidence_envelope(source, passage) if item.kind == "evidence"
+                    else passage.text)
+            message = {"role": role, "content": [{"type": "input_text", "text": text}]}
+            path = ("input", len(messages), "content", 0, "text")
+            start, end = 0, len(text)
             messages.append(message)
 
         provenance.append(RequestProvenance(
