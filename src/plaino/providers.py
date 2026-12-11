@@ -371,8 +371,11 @@ class FixtureProvider(_CapabilityBoundary):
                             "id": _identifier(raw.get("turn")), "status": "in_progress"},
                             "provider_evidence": raw}
                     elif kind == "text" and isinstance(raw.get("value"), str):
+                        output_index = raw.get("output_index", 0)
+                        if type(output_index) is not int or output_index < 0:
+                            raise ResponsesProtocolError("Invalid fixture output index")
                         yield {"type": "response.output_text.delta", "response_id": _identifier(raw.get("turn")),
-                               "item_id": _identifier(raw.get("key")), "output_index": 0, "content_index": 0,
+                               "item_id": _identifier(raw.get("key")), "output_index": output_index, "content_index": 0,
                                "delta": raw["value"], "provider_evidence": raw}
                     elif kind == "ended":
                         result = self._decode(raw.get("result"))

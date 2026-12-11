@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sqlite3
 import threading
+import traceback
 
 import pytest
 
@@ -85,6 +86,48 @@ class FixtureService:
     def inspect(self, turn):
         self.operations.append(("inspect", turn))
         return deepcopy(next(self.replies))
+
+
+class CountedFixtureEvents:
+    """Count actual native pulls and close calls, including duplicate closes."""
+
+    def __init__(self, events, *, stop_before=None):
+        self.events = events
+        self.stop_before = stop_before
+        self.pulls = 0
+        self.closes = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        index = self.pulls
+        self.pulls += 1
+        if self.stop_before is not None and index >= self.stop_before:
+            raise AssertionError("Native stream pulled past rejected event")
+        if index == len(self.events):
+            raise StopIteration
+        # Deliberately return caller-owned dictionaries to detect mutation.
+        return self.events[index]
+
+    def close(self):
+        self.closes += 1
+
+
+class CountedFixtureService(FixtureService):
+    def __init__(self, events, *, stop_before=None):
+        super().__init__()
+        self.native = CountedFixtureEvents(events, stop_before=stop_before)
+        self.submissions = 0
+
+    def submit(self, request):
+        self.submissions += 1
+        raise AssertionError("Streaming must not submit or continue a model turn")
+
+    def events(self, request):
+        self.opened += 1
+        self.requests.append(deepcopy(request))
+        return self.native
 
 
 @contextmanager
@@ -295,6 +338,211 @@ def test_adapters_use_existing_durable_stream_publication_without_a_second_owner
         assert requests[0]["instructions" if shape == "responses" else "governing"] == INSTRUCTIONS
     assert result.stream_result.response_id == "durable-1"
     assert result.stream_result.status == "completed"
+
+
+@pytest.mark.parametrize("deltas,state", [
+    ([("a", 0, "First"), ("b", 1, "Second")], "done"),
+    ([("b", 1, "Sec"), ("a", 0, "Fi"), ("b", 1, ""),
+      ("b", 1, "ond"), ("a", 0, "rst")], "done"),
+    ([("b", 1, "Second"), ("a", 0, "First")], "limited"),
+    ([], "done"),
+    ([("a", None, "First"), ("b", 1, "Second")], "done"),
+], ids=["two-items", "interleaved-reversed", "incomplete", "terminal-only", "omitted-first"])
+def test_fixture_multi_item_stream_preserves_explicit_positions(deltas, state):
+    events = [{"event": "opened", "turn": " t\U0001f680e\u0301 ", "detail": {"native": True}}]
+    expected = [{"type": "response.created", "response": {
+        "id": " t\U0001f680e\u0301 ", "status": "in_progress"}, "provider_evidence": events[0]}]
+    for key, position, text in deltas:
+        native = {"event": "text", "turn": " t\U0001f680e\u0301 ", "key": key,
+                  "value": text, "detail": ["native", {"keep": None}]}
+        if position is not None:
+            native["output_index"] = position
+        events.append(native)
+        expected.append({"type": "response.output_text.delta", "response_id": " t\U0001f680e\u0301 ",
+                         "item_id": key, "output_index": 0 if position is None else position,
+                         "content_index": 0, "delta": text, "provider_evidence": native})
+    terminal = {"turn": " t\U0001f680e\u0301 ", "state": state, "segments": [
+        {"kind": "text", "key": "a", "value": "First"},
+        {"kind": "text", "key": "b", "value": "Second"}]}
+    events.append({"event": "ended", "result": terminal, "detail": "retained"})
+    status = "completed" if state == "done" else "incomplete"
+    expected_output = [
+        {"id": "a", "type": "message", "role": "assistant", "status": status,
+         "content": [{"type": "output_text", "text": "First"}]},
+        {"id": "b", "type": "message", "role": "assistant", "status": status,
+         "content": [{"type": "output_text", "text": "Second"}]},
+    ]
+    expected.append({"type": "response." + status, "response": {
+        "id": " t\U0001f680e\u0301 ", "status": status, "output": expected_output,
+        "provider_evidence": terminal}, "provider_evidence": events[-1]})
+    payload = {"model": "any-id", "input": "Question"}
+    original = deepcopy((payload, events))
+    service = CountedFixtureService(events, stop_before=len(events))
+    result = compose_streamed_turn(FixtureProvider(service, capabilities=CAPABILITIES), payload)
+    assert result.status == result.terminal_status == status, result.error
+    assert result.response_id == " t\U0001f680e\u0301 "
+    assert result.error is None
+    assert result.raw_evidence == tuple(expected)
+    assert result.raw_evidence[-1]["response"]["output"] == expected_output
+    previews = [o for o in result.output_events if o.event_type == "response.output_text.delta"]
+    assert [(o.item_id, o.output_index, o.content_index, o.event.text) for o in previews] == [
+        (key, 0 if position is None else position, 0, text) for key, position, text in deltas]
+    snapshots = [o for o in result.output_events
+                 if o.event_type == "response." + status and o.event.kind == "assistant"]
+    assert [(o.item_id, o.output_index, o.content_index, o.event.text, o.event.complete)
+            for o in snapshots] == [("a", 0, 0, "First", state == "done"),
+                                   ("b", 1, 0, "Second", state == "done")]
+    assert [json.loads(o.event.raw) for o in result.output_events if o.event.raw] == expected
+    assert service.opened == service.native.closes == 1
+    assert service.native.pulls == len(events)
+    assert service.submissions == 0 and service.operations == []
+    assert service.requests == [{"model": "any-id", "dialogue": [{"speaker": "user", "parts": "Question"}]}]
+    assert (payload, events) == original
+
+
+def test_fixture_text_after_function_proposal_preserves_native_identity_without_dispatch():
+    text = "e\u0301 \U0001f680"
+    arguments = ' { "order" : 42 }\n'
+    events = [
+        {"event": "opened", "turn": "t"},
+        {"event": "text", "turn": "t", "key": "b", "output_index": 1, "value": ""},
+        {"event": "text", "turn": "t", "key": "b", "output_index": 1, "value": text},
+        {"event": "ended", "result": {"turn": "t", "state": "done", "segments": [
+            {"kind": "call", "key": "a", "correlation": "c", "function": "lookup", "json": arguments},
+            {"kind": "text", "key": "b", "value": text}]}},
+    ]
+    original = deepcopy(events)
+    service = CountedFixtureService(events, stop_before=4)
+    tools, effects = ToolRegistry(), []
+    tools.register("lookup", "Look up an order", FUNCTIONS[0]["parameters"],
+                   lambda order: effects.append(order) or {"order": order})
+    payload = {"model": "any-id", "input": "Question", "tools": tools.specifications()}
+    result = compose_streamed_turn(FixtureProvider(service, capabilities=CAPABILITIES), payload)
+    assert result.status == result.terminal_status == "completed"
+    assert result.raw_evidence[-1]["response"]["output"] == [
+        {"id": "a", "type": "function_call", "call_id": "c", "name": "lookup", "arguments": arguments},
+        {"id": "b", "type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": text}]},
+    ]
+    assert result.raw_evidence[1:3] == tuple({
+        "type": "response.output_text.delta", "response_id": "t", "item_id": "b",
+        "output_index": 1, "content_index": 0, "delta": value, "provider_evidence": native,
+    } for value, native in zip(["", text], events[1:3]))
+    assert [e["provider_evidence"] for e in result.raw_evidence] == events
+    assert [(o.item_id, o.call_id, o.output_index, o.event.kind) for o in result.output_events
+            if o.event.kind == "tool_proposal"] == [("a", "c", 0, "tool_proposal")]
+    assert [(o.item_id, o.output_index, o.event.text) for o in result.output_events
+            if o.event.complete] == [("b", 1, text)]
+    assert effects == []
+    assert service.opened == service.native.closes == 1
+    assert service.native.pulls == 4
+    assert service.submissions == 0 and service.operations == []
+    assert service.requests == [{"model": "any-id", "dialogue": [{"speaker": "user", "parts": "Question"}],
+                                 "functions": FUNCTIONS}]
+    assert events == original
+
+
+@pytest.mark.parametrize("bad", [-1, True, None, 0.5, "1"])
+def test_fixture_public_stream_rejects_invalid_output_index_without_payload(bad, capsys, caplog):
+    events = [{"event": "text", "turn": "t", "key": "fake-private-item-marker",
+               "value": "fake-private-body-marker", "output_index": bad}]
+    original = deepcopy(events)
+    service = CountedFixtureService(events, stop_before=1)
+    stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "any-id", "input": "Question"})
+    with pytest.raises(ResponsesProtocolError) as caught:
+        next(stream)
+    assert str(caught.value) == "Invalid fixture output index"
+    diagnostics = str(caught.value) + repr(caught.value) + "".join(traceback.format_exception(caught.value))
+    assert "fake-private-item-marker" not in diagnostics
+    assert "fake-private-body-marker" not in diagnostics
+    assert service.opened == service.native.closes == service.native.pulls == 1
+    stream.close()
+    assert service.native.closes == 1
+    assert events == original
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
+
+
+@pytest.mark.parametrize("position", [0, 1, 7, 10**30])
+def test_fixture_public_stream_preserves_exact_native_index_without_guessing(position):
+    native = {"event": "text", "turn": " t\U0001f680 ", "key": " b e\u0301 ",
+              "output_index": position, "value": "e\u0301 \U0001f680"}
+    original = deepcopy(native)
+    service = CountedFixtureService([native], stop_before=1)
+    stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "any-id", "input": "Question"})
+    try:
+        assert next(stream) == {
+            "type": "response.output_text.delta", "response_id": " t\U0001f680 ", "item_id": " b e\u0301 ",
+            "output_index": position, "content_index": 0, "delta": "e\u0301 \U0001f680",
+            "provider_evidence": original,
+        }
+    finally:
+        stream.close()
+    assert native == original
+    assert service.opened == service.native.closes == service.native.pulls == 1
+
+
+@pytest.mark.parametrize("conflict,diagnostic", [
+    (-1, "Invalid fixture output index"), (True, "Invalid fixture output index"),
+    (None, "Invalid fixture output index"), (0.5, "Invalid fixture output index"),
+    ("1", "Invalid fixture output index"),
+    ("index-reused", "output index claimed by another item"),
+    ("item-moved", "item output index changed"),
+    ("terminal-reordered", "terminal item identity does not match stream"),
+])
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_fixture_position_failure_retains_admitted_evidence_and_stops(
+    conflict, diagnostic, raise_errors, capsys, caplog,
+):
+    item_marker, body_marker = "fake-private-item-marker", "fake-private-body-marker"
+    opened = {"event": "opened", "turn": "t"}
+    admitted = {"event": "text", "turn": "t", "key": "a", "output_index": 0, "value": "First"}
+    rejected = {"event": "text", "turn": "t", "key": item_marker,
+                "output_index": conflict, "value": body_marker}
+    if conflict == "index-reused":
+        rejected["output_index"] = 0
+    elif conflict == "item-moved":
+        admitted["key"] = rejected["key"]
+        rejected["output_index"] = 1
+    elif conflict == "terminal-reordered":
+        rejected = {"event": "ended", "result": {"turn": "t", "state": "done", "segments": [
+            {"kind": "text", "key": item_marker, "value": body_marker},
+            {"kind": "text", "key": "a", "value": "First"}]}}
+    events = [opened, admitted, rejected, {"event": "ended", "result": fixture_reply("t")}]
+    payload = {"model": "any-id", "input": "Question"}
+    original = deepcopy((payload, events))
+    service = CountedFixtureService(events, stop_before=3)
+    turn = StreamingTurn(FixtureProvider(service, capabilities=CAPABILITIES), payload)
+    assert service.opened == 0
+    if raise_errors:
+        error_type = ValueError if isinstance(conflict, str) and conflict != "1" else ResponsesProtocolError
+        with pytest.raises(error_type) as caught:
+            turn.run(raise_errors=True)
+        assert str(caught.value) == diagnostic
+        diagnostics = str(caught.value) + repr(caught.value) + "".join(traceback.format_exception(caught.value))
+        assert item_marker not in diagnostics and body_marker not in diagnostics
+    else:
+        turn.run()
+    result = turn.result
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "malformed_event"
+    assert result.terminal_status is None
+    assert result.raw_evidence == (
+        {"type": "response.created", "response": {"id": "t", "status": "in_progress"},
+         "provider_evidence": opened},
+        {"type": "response.output_text.delta", "response_id": "t", "item_id": admitted["key"],
+         "output_index": 0, "content_index": 0, "delta": "First", "provider_evidence": admitted},
+    )
+    assert [o.event.text for o in result.output_events] == [None, "First"]
+    assert not any(o.event.complete for o in result.output_events)
+    assert result.telemetry["event_count"] == 2
+    assert body_marker not in repr(result)
+    assert turn.run() is turn.close() is result
+    assert service.opened == service.native.closes == 1
+    assert service.native.pulls == 3
+    assert service.submissions == 0 and service.operations == []
+    assert service.requests == [{"model": "any-id", "dialogue": [{"speaker": "user", "parts": "Question"}]}]
+    assert (payload, events) == original
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
 
 
 @pytest.mark.parametrize("capability,payload,streaming", [
