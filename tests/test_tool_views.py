@@ -8,6 +8,9 @@ from copy import deepcopy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import subprocess
+import sys
 from threading import Thread
 import traceback
 
@@ -82,14 +85,14 @@ def test_explicit_selection_definitions_and_normalization_do_not_execute(present
 
 def test_selection_order_empty_selection_and_detached_schema_snapshots():
     registry, entries, events = simple_registry()
-    view = ToolView(registry, ["hidden", "search"], presentation="responses")
+    view = ToolView(registry, iter(["hidden", "search"]), presentation="responses")
     assert [spec["name"] for spec in view.specifications()] == ["hidden", "search"]
     specs = view.specifications()
     specs[1]["parameters"]["properties"]["path"]["type"] = "integer"
     assert view.specifications()[1]["parameters"]["properties"]["path"] == {"type": "string"}
     registry.register("later", "Later operation", schema(), lambda: entries.append("later"))
     assert len(view.specifications()) == 2
-    empty = ToolView(registry, [], presentation="chat_completions")
+    empty = ToolView(registry, iter(()), presentation="chat_completions")
     assert empty.specifications() == []
     with pytest.raises(ValueError, match="active selection"):
         empty.normalize(native("chat_completions"))
@@ -105,6 +108,188 @@ def test_invalid_selections_or_formats_fail_without_execution(names, presentatio
     with pytest.raises(ValueError):
         ToolView(registry, names, presentation=presentation)
     assert entries == events == []
+
+
+@pytest.mark.parametrize("allowance", [True, False, -1, 1.5, float("inf"), "100"])
+def test_invalid_call_allowance_fails_before_consuming_selection(allowance):
+    registry, entries, events = simple_registry()
+
+    def names():
+        pytest.fail("invalid configuration consumed the active-name iterator")
+        yield "search"
+
+    with pytest.raises(ValueError, match="max_call_bytes"):
+        ToolView(registry, names(), presentation="responses", max_call_bytes=allowance)
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("invalid", ["search", [], "unregistered"])
+def test_selection_stops_at_first_invalid_name_without_entering_iterator_tail(invalid):
+    registry, entries, events = simple_registry()
+    pulls = []
+
+    def names():
+        pulls.append(1)
+        yield "search"
+        pulls.append(2)
+        yield invalid
+        pytest.fail("selection advanced beyond a provably invalid name")
+
+    with pytest.raises(ValueError, match="distinct tool names|not registered"):
+        ToolView(registry, names(), presentation="responses")
+    assert pulls == [1, 2]
+    assert entries == events == []
+
+
+def test_selection_propagates_iterator_failure_without_retry():
+    registry, entries, events = simple_registry()
+    attempts = []
+    failure = RuntimeError("selection unavailable")
+
+    def names():
+        attempts.append("start")
+        yield "search"
+        attempts.append("tail")
+        raise failure
+
+    with pytest.raises(RuntimeError) as error:
+        ToolView(registry, names(), presentation="responses")
+    assert error.value is failure
+    assert attempts == ["start", "tail"]
+    assert entries == events == []
+
+
+def test_selection_uses_registry_snapshot_from_before_iteration():
+    registry, entries, events = simple_registry()
+
+    def names():
+        yield "search"
+        registry.register("later", "Registered during selection", schema(), lambda: entries.append("later"))
+        yield "later"
+        pytest.fail("selection advanced beyond a name absent from its snapshot")
+
+    with pytest.raises(ValueError, match="not registered"):
+        ToolView(registry, names(), presentation="responses")
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("presentation,expected", [
+    ("responses", b'{"type":"function_call","id":"item-\\u00e9","status":"completed",'
+     b'"call_id":"native-\\u03b1","name":"search",'
+     b'"arguments":" \\n{ \\"path\\": \\"notes.txt\\", \\"query\\": \\"caf\\u00e9 '
+     b'\\ud83d\\ude00\\" }\\t\\r "}'),
+    ("chat_completions", b'{"type":"function","id":"native-\\u03b1","function":{"name":"search",'
+     b'"arguments":" \\n{ \\"path\\": \\"notes.txt\\", \\"query\\": \\"caf\\u00e9 '
+     b'\\ud83d\\ude00\\" }\\t\\r "}}'),
+])
+def test_call_allowance_counts_complete_literal_native_snapshot(presentation, expected):
+    registry, entries, events = simple_registry()
+    arguments = ' \n{ "path": "notes.txt", "query": "caf\u00e9 \U0001f600" }\t\r '
+    envelope = native(presentation, call_id="native-\u03b1", arguments=arguments)
+    if presentation == "responses":
+        envelope["id"] = "item-\u00e9"
+    original = deepcopy(envelope)
+    exact = ToolView(registry, ["search"], presentation=presentation, max_call_bytes=len(expected))
+    proposal = exact.normalize(envelope)
+    too_small = ToolView(registry, ["search"], presentation=presentation, max_call_bytes=len(expected) - 1)
+    with pytest.raises(ValueError) as error:
+        too_small.normalize(envelope)
+    assert str(error.value) == "native call exceeds byte allowance"
+    # Literal bytes are an independent size oracle, including framing and escapes.
+    assert json.dumps(proposal.source, ensure_ascii=True, separators=(",", ":")).encode("ascii") == expected
+    envelope.clear()
+    proposal.source.clear()
+    proposal.call.clear()
+    assert proposal.source == original
+    assert proposal.call == {"call_id": "native-\u03b1", "name": "search", "arguments": arguments}
+    assert entries == events == []
+
+
+def test_call_allowance_counts_controls_without_parsing_argument_json():
+    registry, entries, events = simple_registry()
+    arguments = '\x00\b\f\x1f\x7f\u0080"\\/'
+    envelope = {"type": "function_call", "call_id": "c", "name": "search", "arguments": arguments}
+    expected = (b'{"type":"function_call","call_id":"c","name":"search",'
+                b'"arguments":"\\u0000\\b\\f\\u001f\\u007f\\u0080\\"\\\\/"}')
+    exact = ToolView(registry, ["search"], presentation="responses", max_call_bytes=len(expected))
+    proposal = exact.normalize(envelope)
+    assert proposal.arguments == arguments
+    assert proposal.source == envelope
+    assert json.dumps(proposal.source, ensure_ascii=True, separators=(",", ":")).encode("ascii") == expected
+    with pytest.raises(ValueError, match="native call exceeds byte allowance"):
+        ToolView(registry, ["search"], presentation="responses", max_call_bytes=len(expected) - 1).normalize(envelope)
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("presentation", FORMATS)
+def test_rejected_call_does_not_consume_identity_or_dispatch(presentation):
+    registry, entries, events = simple_registry()
+    view = ToolView(registry, ["search"], presentation=presentation, max_call_bytes=256)
+    oversized = native(presentation, arguments="FAKE_PRIVATE" * 100)
+    with pytest.raises(ValueError) as error:
+        view.normalize(oversized)
+    assert str(error.value) == "native call exceeds byte allowance"
+    assert "FAKE_PRIVATE" not in "".join(traceback.format_exception(error.value))
+    proposal = view.normalize(native(presentation))
+    assert proposal.call_id == "call-1"
+    assert entries == events == []
+    assert json.loads(registry.dispatch(proposal.call)["output"]) == {"matches": ["blue"]}
+    duplicate = registry.dispatch(proposal.call)
+    assert json.loads(duplicate["output"])["error"]["code"] == "duplicate_call"
+    assert entries == [("notes.txt", "blue")]
+    assert [event["phase"] for event in events] == ["attempted", "completed"]
+
+
+def test_zero_call_allowance_rejects_even_empty_argument_text_and_none_is_unbounded():
+    registry, entries, events = simple_registry()
+    envelope = native("responses", arguments="")
+    with pytest.raises(ValueError, match="native call exceeds byte allowance"):
+        ToolView(registry, ["search"], presentation="responses", max_call_bytes=0).normalize(envelope)
+    for options in ({}, {"max_call_bytes": None}):
+        proposal = ToolView(registry, ["search"], presentation="responses", **options).normalize(envelope)
+        assert proposal.arguments == "" and proposal.source == envelope
+    assert entries == events == []
+
+
+def test_over_budget_call_admission_has_bounded_scratch_in_isolated_process():
+    script = r'''
+import json
+import tracemalloc
+from plaino.tools import ToolRegistry
+from plaino.tool_views import ToolView
+
+registry = ToolRegistry()
+registry.register("search", "Search", {"type": "object"}, lambda **kwargs: None)
+arguments = '{"query":"' + 'x' * (4 * 1024 * 1024) + '"}'
+envelopes = {
+    "responses": {"type": "function_call", "id": "item", "status": "completed",
+                  "call_id": "c", "name": "search", "arguments": arguments},
+    "chat_completions": {"type": "function", "id": "c",
+                         "function": {"name": "search", "arguments": arguments}},
+}
+peaks = {}
+for presentation, envelope in envelopes.items():
+    view = ToolView(registry, ["search"], presentation=presentation, max_call_bytes=256)
+    tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        view.normalize(envelope)
+    except ValueError as error:
+        assert str(error) == "native call exceeds byte allowance"
+    else:
+        raise AssertionError("oversized native call was accepted")
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    peaks[presentation] = peak - baseline
+print(json.dumps(peaks))
+'''
+    result = subprocess.run([sys.executable, "-B", "-c", script],
+                            cwd=Path(__file__).resolve().parents[1] / "src",
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    peaks = json.loads(result.stdout)
+    assert set(peaks) == set(FORMATS)
+    assert all(peak < 256 * 1024 for peak in peaks.values()), peaks
 
 
 @pytest.mark.parametrize("presentation", FORMATS)
