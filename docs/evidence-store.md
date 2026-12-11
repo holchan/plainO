@@ -32,7 +32,7 @@ with TemporaryDirectory() as directory:
     reader = EvidenceStore(path, allowed_scopes=["earlier-chat"])
     assert reader.get(source) == original
     assert reader.revisions("earlier-chat", "storage-notes") == (source,)
-    quote = reader.select(source, start=5, end=20)
+    quote = reader.select(source, start=5, end=20, max_selected_bytes=15)
     context = assemble("current-chat", selected=[quote], max_items=1, max_bytes=15)
     assert context[0].kind == "evidence"
     assert context[0].passage.source.role == "assistant"
@@ -121,11 +121,27 @@ another canonical store. The derived index can be discarded and rebuilt.
   revision and role. It never substitutes a different revision or reads a source
   key as a path. Editing or deleting an external source file cannot alter an
   archived original.
-- `select(source, *, start, end) -> Passage` reads the pinned original and copies
+- `select(source, *, start, end, max_selected_bytes=None) -> Passage` reads the pinned original and copies
   a zero-based, half-open range of Python Unicode character indices. Supplementary
   characters count as one character; combining characters retain their separate
   offsets. Empty ranges are valid. Negative, reversed, noninteger or out-of-range
   bounds raise `ValueError`; ranges are never clamped or text truncated.
+  Omitting the allowance (or passing `None`) preserves the full-original read.
+  A finite `max_selected_bytes` must be a nonnegative integer excluding `bool`,
+  validated before database access. It counts only the selected text's strict
+  UTF-8 bytes, independently of SQLite's file encoding. An exact fit succeeds;
+  overflow raises `ValueError("selection exceeds max_selected_bytes")` without
+  returning a partial passage. An explicit empty range with allowance zero
+  succeeds, including at the end of the original.
+  This mode reads the exact identity, role and body through one SQLite snapshot,
+  decoding and validating the entire stored original in fixed-size chunks while
+  retaining only admitted selected text. Invalid stored evidence outside the
+  range still fails, including after selected-byte overflow. Lookup, provenance
+  and range errors remain failures; no revision is substituted. The allowance
+  bounds retained body bytes, not source metadata, Python object overhead,
+  SQLite's native page cache, total scan I/O or time. Large originals still
+  require a complete validation scan. With small metadata and allowance, tiny
+  selection and oversized-range rejection avoid full-body Python allocation.
 - `revisions(scope, key) -> tuple[Source, ...]` lists all archived revision pins
   for that allowed source without loading original text. An unseen source
   returns `()`. Binary revision ordering provides deterministic output, not
@@ -159,7 +175,11 @@ NUL, line endings and distinct composed and decomposed spellings round trip
 exactly. Caller iterables are consumed and validated before acquiring a write
 lock; encoding compatibility is checked within the transaction before inserts.
 Callers must bound batches and original
-sizes; `get` and `select` load the full original. Iterator exceptions propagate
+sizes; `get` and `select` without a finite allowance load the full original.
+Bounded selection remains original evidence; use `assemble(selected=[quote], ...)`
+and `prepare_context_request` to preserve its literal envelope and provenance.
+The selected-text allowance does not budget the complete serialized request;
+apply that boundary's own limits separately. Iterator exceptions propagate
 without committing pending records; independently performed caller effects are
 outside the batch transaction.
 
@@ -188,7 +208,7 @@ payload-free archive diagnostics.
 | `MissingSourceError` (`LookupError`) | No archived record has this allowed scope and key. Archive an original explicitly or correct the reference. |
 | `StaleSourceError` (`LookupError`) | The source exists, but the requested revision is unavailable. Inspect `revisions` and deliberately select a pin; nothing automatically advances it. |
 | `SourceConflictError` (`ValueError`) | A pinned identity has different original text or role, or lookup requests a mismatched role. Preserve the existing original and use the correct identity or a distinct revision. |
-| `ValueError` | Invalid labels, Unicode, ranges, enumeration limits, stored cells or unsupported schema version. An enumeration excess names `max_records` or `max_archive_bytes`; deliberately choose larger finite limits if appropriate. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
+| `ValueError` | Invalid labels, Unicode, ranges, limits, stored cells or unsupported schema version. An excess names `max_selected_bytes`, `max_records` or `max_archive_bytes`; deliberately choose larger finite limits if appropriate. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
 | `sqlite3.Error` | SQLite rejected the operation, for example because of locking, storage failure or an incompatible schema. The batch rolls back; resolve the underlying cause before retrying. |
 
 Missing and stale errors are the existing classes from
@@ -253,3 +273,13 @@ Large-original and metadata regressions measure Python allocations during
 rejected reads with zero and small budgets in all three supported file encodings;
 they exclude fixture construction and SQLite's native page cache. Unicode split
 across incremental read boundaries retains exact metadata-inclusive byte limits.
+Bounded passage regressions reopen originals of at least 8 MiB and measure tiny
+selection and oversized-range rejection below 512 KiB of Python peak allocation
+with `tracemalloc`. Measurements exclude caller-owned fixture construction and
+SQLite's native page cache; they establish no scan-time bound. All three file
+encodings exercise supplementary and combining characters at decoder boundaries,
+exact and insufficient allowances, empty ranges, malformed unselected tails,
+and unchanged archive rows and shared owners. A coordinated real WAL commit
+between provenance read and body validation verifies a single read snapshot.
+Composition checks assert the literal evidence envelope and original provenance
+through `assemble` and `prepare_context_request`.
