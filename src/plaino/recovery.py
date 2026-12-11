@@ -241,7 +241,7 @@ class EffectObservation:
             raise TypeError("observation evidence must be a JSON-compatible mapping")
         evidence = _json_value(self.evidence, path="observation evidence")
         object.__setattr__(self, "evidence", deepcopy(dict(evidence)))
-        if self.observation_id:
+        if not isinstance(self.observation_id, str) or self.observation_id:
             _text(self.observation_id, name="observation_id")
 
     @classmethod
@@ -282,7 +282,7 @@ class PublishedOutcome:
         if self.outcome not in ("success", "failure"):
             raise ValueError("published outcome must be 'success' or 'failure'")
         for name, value in (("publication_id", self.publication_id), ("observation_id", self.observation_id)):
-            if value:
+            if not isinstance(value, str) or value:
                 _text(value, name=name)
 
     @classmethod
@@ -435,7 +435,7 @@ class ReadbackEvidence:
             _text(self.turn_revision, name="readback turn_revision")
         if self.attempt_sequence is not None:
             _positive_int(self.attempt_sequence, name="readback attempt_sequence")
-        if self.readback_id:
+        if not isinstance(self.readback_id, str) or self.readback_id:
             _text(self.readback_id, name="readback_id")
 
     @classmethod
