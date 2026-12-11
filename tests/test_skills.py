@@ -239,6 +239,344 @@ def test_catalogue_stops_at_first_excess_entry_and_never_reads_content():
     assert list_skills(FixtureProvider(), scope="reports", max_skills=0, max_metadata_bytes=0) == ()
 
 
+class FileCatalogue:
+    """Retained iterator: only explicit close releases its real file handle."""
+
+    def __init__(self, provider, path):
+        self.provider = provider
+        self.handle = path.open(encoding="utf-8")
+        self.pulls = self.closes = self.iter_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        self.provider.iter_calls += 1
+        return self
+
+    def __next__(self):
+        self.pulls += 1
+        line = self.handle.readline()
+        if not line:
+            raise StopIteration
+        entry = self.provider.entries[int(line)]
+        if entry is GUARDED_ENTRY:
+            pytest.fail("listing consumed a guarded later entry")
+        if isinstance(entry, BaseException):
+            raise entry
+        return entry
+
+    def close(self):
+        self.closes += 1
+        self.handle.close()
+        if self.provider.close_error is not None:
+            raise self.provider.close_error
+
+
+GUARDED_ENTRY = object()
+
+
+class CatalogueWrapper:
+    """The iterable wrapper is distinct from the iterator owned by inspection."""
+
+    def __init__(self, provider, catalogue):
+        self.provider, self.catalogue = provider, catalogue
+        self.closes = 0
+
+    def __iter__(self):
+        self.provider.iter_calls += 1
+        if self.provider.iter_error is not None:
+            raise self.provider.iter_error
+        return self.catalogue
+
+    def close(self):
+        self.closes += 1
+
+
+class FileCatalogueProvider:
+    identity = "handbook"
+
+    def __init__(self, path, entries, *, wrapped=False, close_error=None, iter_error=None, list_error=None):
+        self.path, self.entries = path, entries
+        self.wrapped, self.close_error, self.iter_error = wrapped, close_error, iter_error
+        self.list_error = list_error
+        self.list_calls = self.iter_calls = self.closes = 0
+        self.reads, self.scopes = [], []
+        # Strong references prevent garbage collection from satisfying cleanup.
+        self.catalogues, self.wrappers = [], []
+        path.write_text("".join(f"{i}\n" for i in range(len(entries))), encoding="utf-8")
+
+    def list(self, scope):
+        self.list_calls += 1
+        self.scopes.append(scope)
+        if self.list_error is not None:
+            raise self.list_error
+        catalogue = FileCatalogue(self, self.path)
+        self.catalogues.append(catalogue)
+        if self.wrapped:
+            wrapper = CatalogueWrapper(self, catalogue)
+            self.wrappers.append(wrapper)
+            return wrapper
+        return catalogue
+
+    def read(self, source):
+        self.reads.append(source)
+        return skill(source.revision)
+
+    def close(self):
+        self.closes += 1
+
+
+@pytest.fixture
+def file_catalogue_provider(tmp_path):
+    providers = []
+
+    def create(entries, **kwargs):
+        provider = FileCatalogueProvider(tmp_path / f"catalogue-{len(providers)}.txt", entries, **kwargs)
+        providers.append(provider)
+        return provider
+
+    yield create
+    # Test hygiene also on the broken implementation; never the cleanup oracle.
+    for provider in providers:
+        for catalogue in provider.catalogues:
+            catalogue.handle.close()
+
+
+def test_retained_file_catalogue_releases_on_first_excess(file_catalogue_provider):
+    entries = (skill().descriptor, skill("2").descriptor)
+    provider = file_catalogue_provider(entries)
+    inputs = {"scope": "reports", "max_skills": 1}
+    before = deepcopy((entries, inputs))
+    with pytest.raises(ValueError) as caught:
+        list_skills(provider, **inputs)
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == "catalogue exceeds max_skills"
+    catalogue, = provider.catalogues
+    assert catalogue.handle.closed
+    assert (catalogue.pulls, catalogue.closes, provider.list_calls, provider.iter_calls) == (2, 1, 1, 1)
+    assert provider.reads == [] and provider.closes == 0
+    assert (entries, inputs) == before  # Pins, roles, tags and caller limits survive rejection.
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_file_catalogue_success_releases_only_obtained_iterator(file_catalogue_provider, wrapped, empty):
+    entries = () if empty else (
+        SkillDescriptor("handbook", Source("reports", "totals", "old", "system"), ("csv-total",)),
+        SkillDescriptor("handbook", Source("reports", "totals", "corrected", "document"),
+                        ("csv-total", "review-\U0001f642-e\u0301")),
+    )
+    provider = file_catalogue_provider(entries, wrapped=wrapped)
+    inputs = {"scope": "reports", "max_skills": len(entries), "max_metadata_bytes": 4096}
+    before = deepcopy((entries, inputs))
+    assert list_skills(provider, **inputs) == entries
+    catalogue, = provider.catalogues
+    assert catalogue.handle.closed and catalogue.closes == 1
+    assert catalogue.pulls == len(entries) + 1
+    assert provider.list_calls == provider.iter_calls == 1
+    assert catalogue.iter_calls == (0 if wrapped else 1)
+    assert all(wrapper.closes == 0 for wrapper in provider.wrappers)
+    assert provider.closes == 0 and provider.reads == [] and provider.scopes == ["reports"]
+    assert (entries, inputs) == before
+
+
+@pytest.mark.parametrize("rejection", ["zero", "excess", "metadata", "type", "duplicate", "provider", "scope", "iterator"])
+def test_file_catalogue_rejection_releases_before_guarded_entry(file_catalogue_provider, rejection):
+    first = SkillDescriptor("handbook", Source("reports", "totals", "1", "document"), ("csv-total",))
+    second = SkillDescriptor("handbook", Source("reports", "totals", "2", "system"), ("review",))
+    inputs = {"scope": "reports", "max_skills": 10, "max_metadata_bytes": 4096}
+    error, message = ValueError, None
+    if rejection == "zero":
+        inputs["max_skills"] = 0
+        entries = (first, GUARDED_ENTRY)
+        message = "catalogue exceeds max_skills"
+    else:
+        if rejection == "excess":
+            inputs["max_skills"] = 1
+            message = "catalogue exceeds max_skills"
+        elif rejection == "metadata":
+            # Exactly the first descriptor's 39 UTF-8 metadata bytes fit.
+            inputs["max_metadata_bytes"] = 39
+            message = "skill metadata exceeds byte allowance"
+        elif rejection == "type":
+            second, error, message = "invalid descriptor", TypeError, "catalogue must contain SkillDescriptor values"
+        elif rejection == "duplicate":
+            second = SkillDescriptor("handbook", Source("reports", "totals", "1", "system"), ("review",))
+            message = "duplicate skill source pin"
+        elif rejection == "provider":
+            second = SkillDescriptor("other", second.source, second.applicability)
+            message = "catalogue provider or scope mismatch"
+        elif rejection == "scope":
+            second = SkillDescriptor("handbook", Source("other", "totals", "2", "system"), ("review",))
+            message = "catalogue provider or scope mismatch"
+        elif rejection == "iterator":
+            second, error, message = OSError("catalogue read failed"), OSError, "catalogue read failed"
+        entries = (first, second, GUARDED_ENTRY)
+    provider = file_catalogue_provider(entries, wrapped=True)
+    before = deepcopy((tuple(e for e in entries if isinstance(e, SkillDescriptor)), inputs))
+    result = None
+    with pytest.raises(error) as caught:
+        result = list_skills(provider, **inputs)
+    assert result is None  # No partial tuple is published.
+    assert str(caught.value) == message
+    if rejection == "iterator":
+        assert caught.value is second
+    catalogue, = provider.catalogues
+    assert catalogue.handle.closed and catalogue.closes == 1
+    assert catalogue.pulls == (1 if rejection == "zero" else 2)
+    assert provider.list_calls == provider.iter_calls == 1
+    assert provider.reads == [] and provider.closes == provider.wrappers[0].closes == 0
+    assert (tuple(e for e in entries if isinstance(e, SkillDescriptor)), inputs) == before
+
+
+@pytest.mark.parametrize("overrides,identity", [
+    ({"max_skills": -1}, "handbook"), ({"max_skills": True}, "handbook"),
+    ({"max_skills": 1.5}, "handbook"), ({"max_metadata_bytes": -1}, "handbook"),
+    ({"max_metadata_bytes": False}, "handbook"), ({"max_metadata_bytes": "1"}, "handbook"),
+    ({"scope": ""}, "handbook"), ({"scope": "\ud800"}, "handbook"),
+    ({"scope": None}, "handbook"), ({}, ""), ({}, "\udfff"), ({}, None),
+])
+def test_invalid_listing_configuration_never_obtains_catalogue(file_catalogue_provider, overrides, identity):
+    provider = file_catalogue_provider((skill().descriptor,))
+    provider.identity = identity
+    with pytest.raises(ValueError):
+        list_skills(provider, **({"scope": "reports"} | overrides))
+    assert provider.list_calls == provider.iter_calls == provider.closes == 0
+    assert provider.catalogues == provider.wrappers == provider.reads == []
+
+
+def test_catalogue_iterator_acquisition_failure_preserves_identity(file_catalogue_provider):
+    failure = RuntimeError("cannot obtain iterator")
+    provider = file_catalogue_provider((skill().descriptor,), wrapped=True, iter_error=failure)
+    with pytest.raises(RuntimeError) as caught:
+        list_skills(provider, scope="reports")
+    assert caught.value is failure and caught.value.__cause__ is None
+    catalogue, = provider.catalogues
+    assert catalogue.pulls == catalogue.closes == 0
+    assert provider.list_calls == provider.iter_calls == 1
+    assert provider.wrappers[0].closes == provider.closes == 0 and provider.reads == []
+
+
+def test_catalogue_list_failure_preserves_identity_without_retry(file_catalogue_provider):
+    failure = OSError("cannot obtain catalogue")
+    provider = file_catalogue_provider((), list_error=failure)
+    with pytest.raises(OSError) as caught:
+        list_skills(provider, scope="reports")
+    assert caught.value is failure
+    assert provider.list_calls == 1 and provider.iter_calls == provider.closes == 0
+    assert provider.catalogues == provider.reads == []
+
+
+@pytest.mark.parametrize("inspection_failure", [None, OSError("read failed"), KeyboardInterrupt("interrupted")])
+def test_catalogue_close_failure_is_visible_with_inspection_primary(file_catalogue_provider, inspection_failure):
+    cleanup_failure = OSError("local release failed")
+    entries = (skill().descriptor,) if inspection_failure is None else (skill().descriptor, inspection_failure, GUARDED_ENTRY)
+    provider = file_catalogue_provider(entries, close_error=cleanup_failure)
+    primary = cleanup_failure if inspection_failure is None else inspection_failure
+    with pytest.raises(type(primary)) as caught:
+        list_skills(provider, scope="reports")
+    assert caught.value is primary
+    if inspection_failure is not None:
+        assert caught.value.__cause__ is cleanup_failure
+        assert caught.value.__suppress_context__ is True
+    catalogue, = provider.catalogues
+    assert catalogue.handle.closed and catalogue.closes == 1 and catalogue.pulls == 2
+    assert provider.list_calls == provider.iter_calls == 1 and provider.reads == []
+
+
+def test_excess_rejection_remains_primary_when_close_also_fails(file_catalogue_provider):
+    cleanup_failure = OSError("local release failed")
+    provider = file_catalogue_provider((skill().descriptor, skill("2").descriptor, GUARDED_ENTRY),
+                                       close_error=cleanup_failure)
+    with pytest.raises(ValueError, match="^catalogue exceeds max_skills$") as caught:
+        list_skills(provider, scope="reports", max_skills=1)
+    assert caught.value.__cause__ is cleanup_failure
+    catalogue, = provider.catalogues
+    assert catalogue.handle.closed and catalogue.closes == 1 and catalogue.pulls == 2
+    assert provider.list_calls == provider.iter_calls == 1 and provider.reads == []
+
+
+def test_deliberate_listing_after_rejection_can_be_explicitly_acquired(file_catalogue_provider):
+    entries = (skill().descriptor, skill("2").descriptor)
+    provider = file_catalogue_provider(entries)
+    with pytest.raises(ValueError, match="^catalogue exceeds max_skills$"):
+        list_skills(provider, scope="reports", max_skills=1)
+    assert provider.list_calls == 1 and provider.reads == []
+    assert list_skills(provider, scope="reports", max_skills=2) == entries
+    assert provider.list_calls == 2 and provider.reads == []
+    assert all(catalogue.handle.closed and catalogue.closes == 1 for catalogue in provider.catalogues)
+    assert acquire_skill(provider, entries[0], applicability="csv-total") == skill()
+    assert provider.reads == [Source("reports", "totals", "1", "document")]
+
+
+@pytest.mark.parametrize("kind", ["memory", "reopened-transcript"])
+def test_complete_catalogue_compatibility_preserves_inputs_without_activation(tmp_path, monkeypatch, kind):
+    old_source = Source("reports", "totals-\U0001f642-e\u0301", "old", "system")
+    corrected_source = Source("reports", "totals-\U0001f642-e\u0301", "corrected", "document")
+    originals = (
+        Skill(SkillDescriptor("handbook", old_source, ("csv-total", "review-e\u0301")),
+              Record(old_source, "Use the first row.\r\n\U0001f642 e\u0301")),
+        Skill(SkillDescriptor("handbook", corrected_source, ("csv-total",)),
+              Record(corrected_source, "Sum every row.\n\U0001f642 e\u0301")),
+        skill(key="images", applicability=("image-resize",)),
+        skill(scope="private", key="hidden"),
+    )
+    expected = (
+        SkillDescriptor("handbook", Source("reports", "totals-\U0001f642-e\u0301", "old", "system"),
+                        ("csv-total", "review-e\u0301")),
+        SkillDescriptor("handbook", Source("reports", "totals-\U0001f642-e\u0301", "corrected", "document"),
+                        ("csv-total",)),
+        SkillDescriptor("handbook", Source("reports", "images", "1", "document"), ("image-resize",)),
+    )
+    path = tmp_path / "skills.jsonl"
+    archive_before = None
+    if kind == "memory":
+        provider = MemorySkillProvider("handbook", originals)
+    else:
+        export_jsonl((skill_evidence(value, identity=f"entry-{i}", order=i) for i, value in enumerate(originals)),
+                     path, limits=ARCHIVE_LIMITS, include_hashes=True)
+        first_open = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+        assert acquire_skill(first_open, expected[0], applicability="csv-total") == originals[0]
+        provider = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+        archive_before = path.read_bytes()
+    inputs = {"scope": "reports", "max_skills": 3, "max_metadata_bytes": 4096}
+    before = deepcopy((originals, inputs))
+    authority, tools = Authority("chat"), ToolRegistry()
+    effects = []
+    tools.register("effect", "Effect sentinel", {"type": "object"}, lambda: effects.append("called"))
+    specifications = tools.specifications()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("catalogue inspection crossed acquisition or activation boundary")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(provider, "read", forbidden)
+        for target in (
+            "plaino.context.assemble", "plaino.context_request.prepare_context_request",
+            "plaino.authority.adopt", "plaino.authority.propose", "plaino.authority.revoke",
+            "plaino.tool_permissions.grant_permission", "plaino.tool_permissions.authorize",
+            "plaino.responses.ResponsesClient.create", "plaino.responses.ResponsesClient.stream",
+            "plaino.session.TurnRunner.run", "plaino.tools.ToolRegistry.dispatch", "subprocess.Popen",
+        ):
+            guard.setattr(target, forbidden)
+        assert list_skills(provider, **inputs) == expected
+        assert list_skills(provider, scope="absent", max_skills=0, max_metadata_bytes=0) == ()
+    assert (originals, inputs) == before
+    assert authority.current == authority.history == () and authority.revision == 0
+    assert tools.specifications() == specifications and effects == []
+    if archive_before is not None:
+        assert path.read_bytes() == archive_before
+    # Contents remain available solely at the separate, deliberate read boundary.
+    assert acquire_skill(provider, expected[1], applicability="csv-total") == originals[1]
+
+
+def test_catalogue_iterator_without_close_remains_compatible():
+    entries = (skill().descriptor, skill("2").descriptor)
+    provider = FixtureProvider(entries)
+    assert not hasattr(iter(entries), "close")
+    assert list_skills(provider, scope="reports", max_skills=2) == entries
+    assert provider.reads == []
+
+
 @pytest.mark.parametrize("descriptors", [
     (skill().descriptor, skill().descriptor),
     (skill(provider="other").descriptor,), (skill(scope="other").descriptor,), ("not a descriptor",),

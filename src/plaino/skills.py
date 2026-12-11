@@ -112,6 +112,7 @@ def list_skills(
 
     Different revisions remain separate entries. Duplicate pins are ambiguous.
     Limits count all returned descriptors and their UTF-8 string fields.
+    Release the obtained iterator synchronously before returning or raising.
     """
     _bound("max_skills", max_skills)
     _bound("max_metadata_bytes", max_metadata_bytes)
@@ -120,21 +121,42 @@ def list_skills(
     descriptors: list[SkillDescriptor] = []
     seen: set[tuple[str, str, str]] = set()
     remaining = max_metadata_bytes
-    for descriptor in provider.list(scope):
-        if len(descriptors) >= max_skills:
-            raise ValueError("catalogue exceeds max_skills")
-        if not isinstance(descriptor, SkillDescriptor):
-            raise TypeError("catalogue must contain SkillDescriptor values")
-        if descriptor.provider != provider.identity or descriptor.source.scope != scope:
-            raise ValueError("catalogue provider or scope mismatch")
-        source = descriptor.source
-        pin = (source.scope, source.key, source.revision)
-        if pin in seen:
-            raise ValueError("duplicate skill source pin")
-        remaining = _charge(_descriptor_strings(descriptor), remaining)
-        seen.add(pin)
-        descriptors.append(descriptor)
-    return tuple(descriptors)
+    catalogue = provider.list(scope)
+    iterator = iter(catalogue)
+    inspection_error: BaseException | None = None
+    try:
+        while True:
+            try:
+                descriptor = next(iterator)
+            except StopIteration:
+                break
+            if len(descriptors) >= max_skills:
+                raise ValueError("catalogue exceeds max_skills")
+            if not isinstance(descriptor, SkillDescriptor):
+                raise TypeError("catalogue must contain SkillDescriptor values")
+            if descriptor.provider != provider.identity or descriptor.source.scope != scope:
+                raise ValueError("catalogue provider or scope mismatch")
+            source = descriptor.source
+            pin = (source.scope, source.key, source.revision)
+            if pin in seen:
+                raise ValueError("duplicate skill source pin")
+            remaining = _charge(_descriptor_strings(descriptor), remaining)
+            seen.add(pin)
+            descriptors.append(descriptor)
+        return tuple(descriptors)
+    except BaseException as error:
+        inspection_error = error
+        raise
+    finally:
+        try:
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                close()
+        except BaseException as cleanup_error:
+            if inspection_error is not None:
+                # Keep inspection primary while exposing a failed local release.
+                raise inspection_error from cleanup_error
+            raise
 
 
 def acquire_skill(

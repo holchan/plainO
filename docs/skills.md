@@ -90,9 +90,29 @@ and checked for consistency, not cryptographically attested.
 ## Bounds and failures
 
 All limits accept nonnegative integers, excluding booleans. Invalid limits fail
-before adapter calls. Listing counts descriptors and the strict UTF-8 bytes of
+before adapter calls; listing also validates scope and provider identity before
+requesting a catalogue. Listing counts descriptors and the strict UTF-8 bytes of
 their provider, source fields and applicability tags, including repetitions. It
-consumes at most one excess descriptor and returns no partial catalogue.
+performs at most `max_skills + 1` iterator pulls, consumes at most one excess
+descriptor and returns no partial catalogue. It never calls `read`.
+
+Listing calls `provider.list(scope)` once and obtains its iterator once. Once
+obtained, that iterator belongs to the inspection: its optional synchronous
+`close()` is called exactly once after exhaustion or any inspection failure,
+before `list_skills` returns or raises. Iterators without `close` remain supported.
+Only the obtained iterator is closed; a separate iterable wrapper and the
+caller-owned provider are not closed. If listing or iterator acquisition fails,
+the original failure propagates without inventing an acquired iterator or
+retrying. The provider remains responsible for resources not transferred through
+a successfully obtained iterator.
+
+A close failure after otherwise successful inspection propagates instead of a
+catalogue. If inspection and close both fail, the original inspection exception
+remains primary and the cleanup exception is available as its explicit
+`__cause__`. Cleanup runs immediately without deferred work or retries. Closing
+is local resource release, not remote cancellation, content acquisition or skill
+activation. A caller may deliberately list again after rejection, then explicitly
+acquire a selected descriptor through the separate API.
 
 Acquisition counts the procedural record and every supporting record.
 `max_bytes` charges the descriptor string fields once, each supporting record's
@@ -142,13 +162,23 @@ leaves current instructions unchanged.
 From the repository root run:
 
 ```text
-python -B -m pytest tests/test_skills.py -q -o pythonpath=src
+python -B -m pytest tests/test_skills.py tests/test_retrieval.py -q -o pythonpath=src
 ```
 
 Tests exercise the memory and real JSONL providers with applicable, inapplicable,
 old, corrected and missing pins; independent archive fixtures, reopen and changed
 archives; bounded Unicode contents; hostile authority claims; explicit evidence
 admission; and the executable example above.
+
+Deterministic custom-provider tests retain file-backed catalogue iterators and
+count listing, iteration, pulls, close and content reads independently. They
+check immediate file-handle release on success, empty catalogues and bounded or
+invalid-entry rejection, including two valid pins with `max_skills=1`; distinct
+wrapper ownership; iterator acquisition and cleanup failures; and deliberate
+reuse after rejection. Separate compatibility tests exercise complete memory
+catalogues and reopened real transcript archives with old/corrected pins and
+supplementary/combining Unicode. These are local lifecycle and adapter checks,
+not evidence of live remote-provider cancellation or compatibility.
 
 The deterministic comparison uses the same CSV task and real registry/file read
 with a scripted Responses fixture: provider alone, provider plus selected skill,
