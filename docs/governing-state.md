@@ -105,6 +105,19 @@ Mismatches and invalid ranges raise `ValueError` with the fixed message
 original text. Rejection does not repair evidence, publish changes or advance
 revisions. Inconsistent evidence in another scope does not block a valid scope.
 
+Syntactically valid proposal passage and original-record JSON must reconstruct
+their `Passage`, `Record` and `Source` values. Malformed shapes use the same fixed
+`ValueError('proposal passage must match the original record')` boundary as
+inconsistent evidence. This includes scalar roots (`null`, booleans, integers,
+finite floats and strings), array roots, missing required members, non-object
+sources, unexpected Source/Passage members, and invalid field types or ranges.
+Displayed payload-bearing constructor context is suppressed, including when
+readback is invoked while handling a caller exception. Original-record extension
+fields remain uninterpreted and are not subject to a closed extension schema.
+No evidence, partial proposal list or authority is returned on rejection.
+Corrupt accepted history is rejected before mutation revision checks; a stale
+expected revision still precedes reconstruction of an unaccepted adoption target.
+
 Before SQLite can implicitly decode stored payloads, readback fetches raw bytes
 and admits their storage class and strict UTF-8 encoding locally. Returned
 instruction keys, returned or referenced proposal IDs, and serialized passages,
@@ -119,6 +132,10 @@ is coerced, normalized, replaced, omitted or repaired.
 
 This storage admission precedes the decoded JSON and semantic checks below;
 successfully admitted text still receives their established diagnostics.
+Malformed proposal shapes are distinct from the stored-TEXT and JSON categories
+and from malformed accepted-decision passages described below. Genuine SQLite
+failures and validly reconstructed authority semantic failures keep their
+existing exceptions; public caller exceptions are not broadly recategorized.
 `proposal` and `proposals` admit the evidence they return; `load`, `adopt` and
 `revoke` admit accepted history, including superseded and revoked instructions.
 Adoption admits its unaccepted target after the revision check. No evidence,
@@ -279,7 +296,20 @@ revoked history. Tests inspect full formatted exception chains and captured
 output for fake private keys/text and independently snapshot every owned table's
 exact stored text before and after rejected operations and reopen.
 Malformed decision shapes cover active, superseded and revoked history after a
-valid earlier change. Isolated subprocesses establish standard-decoder
+valid earlier change. Hand-authored malformed proposal passage and original-record
+shapes cover unaccepted targets and those same accepted histories, with a valid
+earlier archive to detect partial lists. Scalar `null` passage coverage detects
+the former `AttributeError`. Each history is built through public APIs once and
+copied with SQLite backup into a separate real file for every malformed-shape
+case. Independent raw snapshots verify the complete copy and unchanged template;
+reconstruction, transactions and reopen run against each case's own database.
+Tests compare raw rows, storage classes and schema
+after every rejected operation and reopen, including stale mutation revisions,
+and inspect diagnostics, tracebacks, captured output and logs while handling a
+caller exception. Valid extension fields and full adoption, correction,
+revocation and reopen lifecycles retain exact Unicode and selected-versus-original
+ownership, followed by loaded instructions composed into exact request payloads
+and provenance. Isolated subprocesses establish standard-decoder
 `RecursionError` as a required prerequisite with nested array and object fixtures
 below 256 KB at unchanged recursion settings, then check real SQLite readback
 and mutation failures. A missing decoder-exhaustion prerequisite fails the test

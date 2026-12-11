@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -530,6 +531,21 @@ def test_consistent_partial_evidence_supports_the_full_lifecycle_after_reopen(tm
     assert [evidence.original_record for evidence in reopened.proposals("catalogue")] == [
         retained, replacement, replacement,
     ]
+    loaded = reopened.load("catalogue")
+    assembled = assemble("catalogue", instructions=loaded.instructions, max_items=1, max_bytes=100)
+    prepared = prepare_context_request("catalogue", assembled, model="example-model",
+                                       max_items=1, max_bytes=4000)
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "Send caf\u00e9 labels offline. \U0001f5c3", "input": [],
+    }
+    assert [asdict(entry) for entry in prepared.provenance] == [{
+        "item_index": 0, "kind": "instruction", "source": {
+            "scope": "catalogue", "key": "source-key-marker",
+            "revision": "source-revision-marker", "role": "assistant",
+        },
+        "start": 22, "end": 49, "request_path": ("instructions",),
+        "request_start": 0, "request_end": 27,
+    }]
 
 
 def test_proposal_is_only_evidence_and_survives_reopen_with_full_original(tmp_path):
@@ -1148,6 +1164,16 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
     assert GoverningStore(path).proposal(scope, proposal_id) == saved
     accepted = store.adopt(scope, proposal_id, expected_revision=0,
                            decision=approval, current_record=original)
+    with sqlite3.connect(path) as connection:
+        encoded, = connection.execute("SELECT original_record FROM plaino_governing_proposals").fetchone()
+        # Record extensions remain uninterpreted even when their names or
+        # nested shapes would be invalid constructor fields on a Passage/Source.
+        extended = encoded[:-1] + (
+            ',"start":null,"end":"uninterpreted",'
+            '"private-source-member-marker":[null,true,42,1.5,"extension",'
+            '{"source":null,"text":[],"private-passage-member-marker":false}]}'
+        )
+        connection.execute("UPDATE plaino_governing_proposals SET original_record = ?", (extended,))
     if raw_json:
         # Exercise actual stored supplementary UTF-8 as well as JSON escapes.
         with sqlite3.connect(path) as connection:
@@ -1160,6 +1186,7 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
                     rewritten = json.dumps(json.loads(encoded), ensure_ascii=False)
                     assert b"\xf0\x9f\x97\x83" in rewritten.encode("utf-8")
                     connection.execute(f"UPDATE plaino_governing_{table} SET {column} = ?", (rewritten,))
+    before = database_snapshot(path)
     loaded = GoverningStore(path).load(scope)
     assert loaded == accepted
     assembled = assemble(scope, instructions=loaded.instructions, max_items=1, max_bytes=1000)
@@ -1174,6 +1201,7 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
         "request_start": 0, "request_end": len(text),
     }]
     json.dumps(prepared.payload, ensure_ascii=False).encode("utf-8", errors="strict")
+    assert database_snapshot(path) == before
 
     replacement = replace(original, text=original.text.replace("Keep", "Send"))
     second = propose(loaded, key, select(replacement, start=7, end=7 + len(text)))
@@ -1347,9 +1375,10 @@ def test_validly_shaped_stored_decisions_keep_authority_diagnostics(
 
 
 @pytest.mark.parametrize("operation", ["adopt", "revoke"])
-def test_caller_owned_source_exceptions_are_not_stored_readback_failures(tmp_path, operation):
+@pytest.mark.parametrize("error_type", [ValueError, AttributeError])
+def test_caller_owned_source_exceptions_are_not_stored_readback_failures(tmp_path, operation, error_type):
     path, original, authority, _ = later_decision_history(tmp_path, "active")
-    caller_error = ValueError("caller-owned-source-error")
+    caller_error = error_type("caller-owned-source-error")
 
     class CallerIdentity(str):
         def __iter__(self):
@@ -1358,7 +1387,7 @@ def test_caller_owned_source_exceptions_are_not_stored_readback_failures(tmp_pat
     approval = replace(decision(), source=replace(decision().source, key=CallerIdentity("decision")))
     before = database_snapshot(path)
     reopened = GoverningStore(path)
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(error_type) as error:
         if operation == "adopt":
             reopened.adopt("catalogue", "next", expected_revision=authority.revision,
                            decision=approval, current_record=original)
@@ -1482,6 +1511,130 @@ def stored_text_snapshot(path):
             "typeof(decision), typeof(proposal_id) FROM plaino_governing_changes ORDER BY rowid",
             "SELECT rowid, *, typeof(value) FROM unrelated ORDER BY rowid",
         ))
+
+
+# Hand-authored valid JSON isolates reconstruction from decoder failures.
+_PRIVATE_EVIDENCE_SOURCE = ('"source":{"scope":"catalogue","key":"private-identity-marker",'
+                            '"revision":"original-1","role":"assistant"}')
+_PRIVATE_EVIDENCE_RECORD = ('{' + _PRIVATE_EVIDENCE_SOURCE + ',"text":"private-body-marker"}')
+_PRIVATE_EVIDENCE_PASSAGE = _PRIVATE_EVIDENCE_RECORD[:-1] + ',"start":0,"end":19}'
+_MALFORMED_EVIDENCE = [
+    pytest.param(column, encoded, id=column + "-" + name)
+    for column in ("passage", "original_record")
+    for name, encoded in (
+        ("null-root", "null"), ("true-root", "true"), ("false-root", "false"),
+        ("integer-root", "42"), ("float-root", "1.5"),
+        ("string-root", '"private-body-marker"'), ("array-root", "[]"), ("empty-object", "{}"),
+    )
+] + [
+    pytest.param(column, encoded.replace(member, replacement), id=column + "-" + name)
+    for column, encoded in (("passage", _PRIVATE_EVIDENCE_PASSAGE),
+                            ("original_record", _PRIVATE_EVIDENCE_RECORD))
+    for name, member, replacement in [
+        ("missing-source", _PRIVATE_EVIDENCE_SOURCE + ",", ""),
+        ("missing-text", ',"text":"private-body-marker"', ""),
+        ("source-null", _PRIVATE_EVIDENCE_SOURCE, '"source":null'),
+        ("source-array", _PRIVATE_EVIDENCE_SOURCE, '"source":[]'),
+        ("source-string", _PRIVATE_EVIDENCE_SOURCE, '"source":"private-body-marker"'),
+        ("source-number", _PRIVATE_EVIDENCE_SOURCE, '"source":1.5'),
+        ("source-boolean", _PRIVATE_EVIDENCE_SOURCE, '"source":true'),
+        ("source-member", '"role":"assistant"',
+         '"role":"assistant","private-source-member-marker":"private-body-marker"'),
+        ("text-null", '"text":"private-body-marker"', '"text":null'),
+        ("text-object", '"text":"private-body-marker"', '"text":{}'),
+        ("text-array", '"text":"private-body-marker"', '"text":[]'),
+        ("text-number", '"text":"private-body-marker"', '"text":1.5'),
+        ("text-boolean", '"text":"private-body-marker"', '"text":true'),
+    ]
+] + [
+    pytest.param(column, encoded.replace(member, replacement), id=column + "-source-" + field + "-" + kind)
+    for column, encoded in (("passage", _PRIVATE_EVIDENCE_PASSAGE),
+                            ("original_record", _PRIVATE_EVIDENCE_RECORD))
+    for field, member, old in (("scope", '"scope":"catalogue",', '"catalogue"'),
+                               ("key", '"key":"private-identity-marker",', '"private-identity-marker"'),
+                               ("revision", '"revision":"original-1",', '"original-1"'),
+                               ("role", ',"role":"assistant"', '"assistant"'))
+    for kind, replacement in (
+        ("missing", ""), ("null", member.replace(old, "null")), ("blank", member.replace(old, '""')),
+    )
+] + [
+    pytest.param("passage", _PRIVATE_EVIDENCE_PASSAGE.replace(member, replacement), id="passage-" + name)
+    for name, member, replacement in [
+        ("missing-start", ',"start":0', ""), ("missing-end", ',"end":19', ""),
+        ("member", '"end":19', '"end":19,"private-passage-member-marker":1'),
+        ("negative-start", '"start":0', '"start":-1'),
+        ("reversed-range", '"start":0', '"start":20'),
+        ("wrong-length", '"end":19', '"end":18'),
+    ]
+] + [
+    pytest.param("passage", _PRIVATE_EVIDENCE_PASSAGE.replace(member, '"' + field + '":' + value),
+                 id="passage-" + field + "-" + kind)
+    for field, member in (("start", '"start":0'), ("end", '"end":19'))
+    for kind, value in (("null", "null"), ("boolean", "true"), ("float", "1.5"),
+                        ("string", '"private-body-marker"'), ("object", "{}"), ("array", "[]"))
+]
+
+
+@pytest.fixture(scope="module")
+def proposal_shape_histories(tmp_path_factory):
+    # Build each valid history through public APIs once. Every corruption case
+    # receives its own on-disk SQLite backup, with real reads and transactions.
+    return {
+        status: stored_text_history(tmp_path_factory.mktemp("proposal-shapes-" + status), status)
+        for status in ("unaccepted", "active", "superseded", "revoked")
+    }
+
+
+@pytest.mark.parametrize("column,encoded", _MALFORMED_EVIDENCE)
+@pytest.mark.parametrize("status", ["unaccepted", "active", "superseded", "revoked"])
+def test_malformed_proposal_shapes_cannot_return_evidence_or_extend_history(
+    tmp_path, capsys, caplog, proposal_shape_histories, column, encoded, status,
+):
+    caplog.set_level("DEBUG")
+    json.loads(encoded)  # Shape failures must reach reconstruction, not JSON rejection.
+    template, original, authority, unrelated = proposal_shape_histories[status]
+    path = tmp_path / "proposal-shapes.sqlite"
+    with closing(sqlite3.connect(template)) as source, closing(sqlite3.connect(path)) as destination:
+        source.backup(destination)
+    pristine = stored_text_snapshot(template)
+    assert stored_text_snapshot(path) == pristine
+    replace_stored_json(path, column, encoded)
+    before = stored_text_snapshot(path)
+    for _ in range(2):
+        store = GoverningStore(path)
+        assert stored_text_snapshot(path) == before
+        assert store.proposal("catalogue", "earlier").original_record == original
+        operations = [lambda: store.proposal("catalogue", "candidate"),
+                      lambda: store.proposals("catalogue")]
+        if status == "unaccepted":
+            assert store.load("catalogue") == authority
+            # Opposite ordering: CAS precedes reconstruction of an unaccepted target.
+            with pytest.raises(RevisionConflict) as caught:
+                store.adopt("catalogue", "candidate", expected_revision=0,
+                            decision=decision(), current_record=original)
+            assert (caught.value.expected, caught.value.actual) == (0, 1)
+            assert stored_text_snapshot(path) == before
+            operations.append(lambda: store.adopt(
+                "catalogue", "candidate", expected_revision=1,
+                decision=decision(), current_record=original,
+            ))
+        else:
+            for revision in (authority.revision, 0):
+                operations.extend(history_operations(store, original, revision))
+        for operation in operations:
+            # Suppression must also hide an unrelated caller's active exception.
+            try:
+                raise RuntimeError("private-body-marker private-identity-marker")
+            except RuntimeError:
+                assert_private_stored_failure(operation, "proposal passage must match the original record")
+            captured = capsys.readouterr()
+            assert all(marker not in captured.out + captured.err + caplog.text
+                       for marker in _PRIVATE_READBACK_MARKERS)
+            assert stored_text_snapshot(path) == before
+        assert store.load("other") == unrelated
+        assert store.proposals("other")[0].original_record.text == "Keep unrelated scope usable."
+        assert stored_text_snapshot(path) == before
+    assert stored_text_snapshot(template) == pristine
 
 
 def replace_stored_cell(path, table, column, storage, suffix, *, revision=2):

@@ -137,9 +137,9 @@ def _evidence(
         selected, retained = _passage(passage_value), _record(original_value)
         _retained(selected)
         _validate_original(selected, retained)
-    except (KeyError, TypeError, ValueError):
-        # Stored offsets can fail Passage construction before selection. Keep
-        # the diagnostic fixed and omit payload-bearing deserialization errors.
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # Stored shapes can fail reconstruction before selection, including
+        # scalar passage roots. Omit payload-bearing constructor diagnostics.
         raise ValueError(_INVALID_EVIDENCE) from None
     return ProposalEvidence(proposal_id, Proposal(scope, revision, key, selected), retained)
 
