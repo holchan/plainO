@@ -148,6 +148,42 @@ deterministic protocol tests, not support for a commercial service. Supply a
 `inspect(turn)` when their capabilities are declared. `events` returns an
 iterator; its optional `close()` is called by conversion cleanup.
 
+The caller owns the converted iterator returned by `FixtureProvider.stream`.
+Its existing conversion generator acquires the native iterator on the first
+pull, then calls its optional synchronous `close()` at most once on terminal
+stop, exhaustion, conversion/iteration failure, or explicit close after
+iteration starts. Construction and closing an unstarted converted iterator
+neither call `events` nor pull native events. After a terminal is yielded,
+close or finish consuming the converted iterator to run cleanup; `StreamingTurn`
+already closes it. Native iterators without `close` remain supported.
+
+If native `close()` returns a coroutine, generator, async generator or other
+awaitable, conversion raises
+`TypeError('fixture stream cleanup must be synchronous')` with displayed context
+suppressed. Ordinary synchronous wrapper side effects have already occurred;
+the adapter does not await, iterate, schedule or retry the returned work.
+Fresh native coroutines and generators are closed without entering their
+bodies, avoiding unawaited-coroutine warnings. Started work, custom awaitables
+and async generators remain unscheduled and owned by the protocol/caller,
+including any resources still awaiting release.
+
+When conversion or native iteration already failed, that same exception remains
+primary if cleanup also raises an ordinary exception; the cleanup exception is
+available as `error.__cause__`. Native exception details remain caller-owned.
+Process-control exceptions propagate; `GeneratorExit` injected by explicit local
+close does not hide cleanup failure. No retry follows either failure.
+
+An accepted terminal is provider evidence, separate from local cleanup success.
+For example, deferred native cleanup after `response.completed` makes
+`StreamingTurn.result.status` `failed`, with `error` and `cleanup_error` both
+`stream_close_failure`, while retaining `terminal_status='completed'`, raw and
+output evidence, and provider-reported usage. Existing terminal telemetry is
+retained. `run(raise_errors=True)` raises the cleanup error after recording the
+result; later run/close calls return that result without repeating cleanup.
+A wrapper returning is no proof of local resource release or remote quiescence.
+Local close never requests remote cancellation or inspection. Responses adapter
+delegation and HTTP ownership are unchanged.
+
 A request has `model` and `dialogue`. Each ordinary input message becomes
 `{"speaker": "user", "parts": CONTENT}` (using its exact role). `CONTENT` is
 either the original string or the original ordered list of `input_text` or

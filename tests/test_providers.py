@@ -1,20 +1,26 @@
 """Offline protocol conformance through public runners and real persistence."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gc
+import inspect
 import json
 import sqlite3
+import sys
 import threading
 import traceback
+import warnings
 
 import pytest
 
 from plaino.providers import (
     FixtureProvider, ProviderCapabilities, ProviderOutcomeUnknown, ResponsesProvider, UnsupportedCapability,
 )
-from plaino.responses import ResponsesClient, ResponsesProtocolError, ResponsesTransportError
+from plaino.responses import (
+    ResponsesClient, ResponsesProtocolError, ResponsesProviderError, ResponsesTransportError,
+)
 from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnRunner
@@ -128,6 +134,447 @@ class CountedFixtureService(FixtureService):
         self.opened += 1
         self.requests.append(deepcopy(request))
         return self.native
+
+
+def cleanup_script(state="done"):
+    native = [
+        {"event": "opened", "turn": "stream-1"},
+        {"event": "text", "turn": "stream-1", "key": "answer-2", "value": "Answer"},
+        {"event": "ended", "result": fixture_reply("stream-1", state=state, text="Answer")},
+    ]
+    normalized = [
+        {"type": "response.created", "response": {"id": "stream-1", "status": "in_progress"},
+         "provider_evidence": native[0]},
+        {"type": "response.output_text.delta", "response_id": "stream-1", "item_id": "answer-2",
+         "output_index": 0, "content_index": 0, "delta": "Answer", "provider_evidence": native[1]},
+        {"type": "response." + ("completed" if state == "done" else "incomplete"),
+         "response": {**responses_reply("stream-1", state="completed" if state == "done" else "incomplete",
+                                        text="Answer"), "provider_evidence": native[2]["result"]},
+         "provider_evidence": native[2]},
+    ]
+    return native, normalized
+
+
+def deferred_cleanup(kind, entries):
+    async def coroutine():
+        entries.append("fake-private-body-marker")
+
+    def generator():
+        entries.append("fake-private-body-marker")
+        yield
+
+    async def async_generator():
+        entries.append("fake-private-body-marker")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            entries.append("fake-private-body-marker")
+            yield
+
+        def close(self):
+            raise AssertionError("Custom awaitables remain caller-owned")
+
+    return {"coroutine": coroutine, "generator": generator,
+            "async-generator": async_generator, "awaitable": Awaitable}[kind]
+
+
+def fixture_cleanup_boundary(events, cleanup):
+    service = CountedFixtureService(events, stop_before=len(events) if events else None)
+
+    def close():
+        service.native.closes += 1
+        return cleanup()
+
+    service.native.close = close
+    return service, FixtureProvider(service, capabilities=CAPABILITIES)
+
+
+def assert_cleanup_diagnostic(error):
+    assert type(error) is TypeError
+    assert str(error) == "fixture stream cleanup must be synchronous"
+    assert error.__suppress_context__
+    diagnostic = "".join(traceback.format_exception(error))
+    for marker in ("fake-private-stream-marker", "fake-private-body-marker", "fake-private-identity-marker"):
+        assert marker not in diagnostic
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_fixture_deferred_cleanup_prevents_false_completion(kind, raise_errors, capsys, caplog):
+    events, expected = cleanup_script()
+    original = deepcopy(events)
+    entries, owned = [], []
+    factory = deferred_cleanup(kind, entries)
+
+    def cleanup():
+        value = factory()
+        owned.append(value)
+        return value
+
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    # Drain earlier tests' unreachable resources before attributing warnings to
+    # this stream. Keep the collection after cleanup inside the capture below.
+    gc.collect()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        turn = StreamingTurn(provider, {"model": "m", "input": "Question"})
+        assert service.opened == service.native.pulls == service.native.closes == 0
+        if raise_errors:
+            with pytest.raises(TypeError) as caught:
+                turn.run(raise_errors=True)
+            assert_cleanup_diagnostic(caught.value)
+        else:
+            turn.run()
+        result = turn.result
+        assert result.status == "failed"
+        assert result.telemetry["status"] == "completed"  # Accepted provider terminal.
+        assert result.error == result.cleanup_error == "stream_close_failure"
+        assert result.terminal_status == "completed"
+        assert result.raw_evidence == tuple(expected)
+        assert [json.loads(o.event.raw) for o in result.output_events if o.event.raw] == expected
+        assert [o.event.text for o in result.output_events] == [None, "Answer", None, None, "Answer"]
+        assert [o.event.reference.source for o in result.output_events] == [
+            "events/0", "events/1", "events/2", "events/2/response/output/0",
+            "events/2/response/output/0/content/0",
+        ]
+        assert result.output_events[-1].event.complete
+        assert result.usage == {"input_tokens": 11, "output_tokens": 4, "cached_tokens": 3}
+        assert result.telemetry["event_count"] == 3
+        assert turn.run(raise_errors=True) is turn.close() is result
+        assert len(owned) == service.opened == service.native.closes == 1 and service.native.pulls == 3
+        assert service.requests == [{"model": "m", "dialogue": [{"speaker": "user", "parts": "Question"}]}]
+        assert service.submissions == 0 and service.operations == []
+        assert events == original and entries == []
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(owned[0]) == inspect.CORO_CLOSED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(owned[0]) == inspect.GEN_CLOSED
+        elif kind == "async-generator":
+            assert owned[0].ag_frame is not None
+        # Leave async generators/custom awaitables unentered; fresh async
+        # generators have acquired no body resources and need no async teardown.
+        owned.clear()
+        gc.collect()
+    assert recorded == [], [(w.category.__name__, str(w.message)) for w in recorded]
+    assert capsys.readouterr() == ("", "") and caplog.text == ""
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("path", ["terminal", "empty", "explicit", "malformed"])
+def test_fixture_public_stream_rejects_deferred_cleanup(kind, wrapped, path):
+    events, expected = cleanup_script()
+    if path == "empty":
+        events = []
+    elif path == "malformed":
+        events[1] = {"event": "fake-private-stream-marker", "turn": "fake-private-identity-marker"}
+    original = deepcopy(events)
+    entries = []
+    factory = deferred_cleanup(kind, entries)
+    service, provider = fixture_cleanup_boundary(events, factory)
+    if not wrapped:
+        service.native.close = factory
+    stream = provider.stream({"model": "m", "input": "Question"})
+    # Collection is process-wide; warnings from older resources belong outside
+    # this stream's capture, while its own cleanup remains checked below.
+    gc.collect()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        if path != "empty":
+            assert next(stream) == expected[0]
+        if path == "terminal":
+            assert next(stream) == expected[1]
+            assert next(stream) == expected[2]
+        with pytest.raises(ResponsesProtocolError if path == "malformed" else TypeError) as caught:
+            stream.close() if path == "explicit" else next(stream)
+        if path == "malformed":
+            assert str(caught.value) == "Unsupported fixture event"
+            assert_cleanup_diagnostic(caught.value.__cause__)
+        else:
+            assert_cleanup_diagnostic(caught.value)
+        stream.close()
+        gc.collect()
+    assert recorded == [], [(w.category.__name__, str(w.message)) for w in recorded]
+    assert entries == []
+    assert service.opened == 1
+    assert service.native.pulls == {"empty": 1, "explicit": 1, "terminal": 3, "malformed": 2}[path]
+    assert service.native.closes == (1 if wrapped else 0)
+    assert events == original
+
+
+@pytest.mark.parametrize("primary", [ResponsesProtocolError("original protocol failure"),
+                                    KeyboardInterrupt(), SystemExit(3)])
+def test_fixture_public_stream_preserves_iteration_exception_identity(primary):
+    cleanup_error = OSError("caller-owned cleanup detail")
+
+    def cleanup():
+        raise cleanup_error
+
+    events, expected = cleanup_script()
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    class FailingEvents(CountedFixtureEvents):
+        def __next__(self):
+            if self.pulls == 2:
+                self.pulls += 1
+                raise primary
+            return super().__next__()
+
+    service.native = FailingEvents(events)
+
+    def close():
+        service.native.closes += 1
+        return cleanup()
+
+    service.native.close = close
+    stream = provider.stream({"model": "m", "input": "Question"})
+    assert next(stream) == expected[0] and next(stream) == expected[1]
+    with pytest.raises(type(primary)) as caught:
+        next(stream)
+    assert caught.value is primary and caught.value.__cause__ is cleanup_error
+    stream.close()
+    assert service.opened == service.native.closes == 1 and service.native.pulls == 3
+
+
+def test_fixture_public_stream_preserves_conversion_exception_identity():
+    events, expected = cleanup_script()
+    events[1] = {"event": "unsupported"}
+    primaries = []
+    cleanup_error = OSError("caller-owned cleanup diagnostic")
+
+    def cleanup():
+        primaries.append(sys.exception())
+        raise cleanup_error
+
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    stream = provider.stream({"model": "m", "input": "Question"})
+    assert next(stream) == expected[0]
+    with pytest.raises(ResponsesProtocolError) as caught:
+        next(stream)
+    assert primaries == [caught.value]
+    assert caught.value.__cause__ is cleanup_error
+    stream.close()
+    assert service.opened == service.native.closes == 1 and service.native.pulls == 2
+
+
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_fixture_protocol_failure_with_failed_cleanup_retains_admitted_prefix(raise_errors):
+    events, expected = cleanup_script()
+    events.insert(2, {"event": "unsupported", "body": "fake-private-body-marker"})
+    original = deepcopy(events)
+    cleanup_error = OSError("genuine native diagnostic remains caller-owned")
+
+    def cleanup():
+        raise cleanup_error
+
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    turn = StreamingTurn(provider, {"model": "m", "input": "Question"})
+    if raise_errors:
+        with pytest.raises(ResponsesProtocolError) as caught:
+            turn.run(raise_errors=True)
+        assert caught.value.__cause__ is cleanup_error
+    else:
+        turn.run()
+    result = turn.result
+    assert result.status == "failed" and result.error == "malformed_event"
+    assert result.terminal_status is None
+    assert result.raw_evidence == tuple(expected[:2])
+    assert [json.loads(o.event.raw) for o in result.output_events] == expected[:2]
+    assert [o.event.text for o in result.output_events] == [None, "Answer"]
+    assert not any(o.event.complete for o in result.output_events)
+    assert result.usage == {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+    assert turn.run() is turn.close() is result
+    assert service.opened == service.native.closes == 1 and service.native.pulls == 3
+    assert service.submissions == 0 and service.operations == [] and events == original
+
+
+@pytest.mark.parametrize("path", ["unstarted", "completed", "incomplete", "empty",
+                                  "explicit", "conversion", "iteration"])
+def test_fixture_synchronous_cleanup_releases_real_file(path, tmp_path):
+    events, expected = cleanup_script("limited" if path == "incomplete" else "done")
+    if path == "empty":
+        events = []
+    elif path == "conversion":
+        events[1] = {"event": "text", "turn": "stream-1", "key": "answer-2", "value": float("nan")}
+    original = deepcopy(events)
+    file_path = tmp_path / "native.jsonl"
+    file_path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    iteration_error = OSError("native iteration failure")
+
+    class FileEvents:
+        def __init__(self):
+            self.handle = None
+            self.pulls = self.closes = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.pulls += 1
+            if path == "iteration" and self.pulls == 2:
+                raise iteration_error
+            line = self.handle.readline()
+            if not line:
+                raise StopIteration
+            return json.loads(line)
+
+        def close(self):
+            self.closes += 1
+            self.handle.close()
+            return "ordinary synchronous return values are allowed"
+
+    native = FileEvents()  # Strongly retained independently of conversion.
+    service = CountedFixtureService(events)
+
+    def acquire(request):
+        service.opened += 1
+        service.requests.append(deepcopy(request))
+        native.handle = file_path.open(encoding="utf-8")
+        return native
+
+    service.events = acquire
+    stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "m", "input": "Question"})
+    try:
+        assert service.opened == native.pulls == native.closes == 0 and native.handle is None
+        if path == "unstarted":
+            stream.close()
+            assert service.opened == native.pulls == native.closes == 0 and native.handle is None
+            return
+        if path == "empty":
+            assert list(stream) == []
+        else:
+            assert next(stream) == expected[0]
+            assert not native.handle.closed
+            if path in ("conversion", "iteration"):
+                with pytest.raises(ResponsesProtocolError if path == "conversion" else OSError) as caught:
+                    next(stream)
+                if path == "iteration":
+                    assert caught.value is iteration_error
+            elif path == "explicit":
+                stream.close()
+            else:
+                assert list(stream) == expected[1:]
+        assert native.handle.closed
+        assert service.opened == native.closes == 1
+        assert native.pulls == {"completed": 3, "incomplete": 3, "empty": 1,
+                                "explicit": 1, "conversion": 2, "iteration": 2}[path]
+        stream.close()
+        assert native.closes == 1
+        assert service.submissions == 0 and service.operations == []
+        assert events == original
+    finally:
+        stream.close()
+        if native.handle is not None:
+            native.handle.close()
+
+
+def test_fixture_stream_accepts_native_iterator_without_optional_close():
+    events, expected = cleanup_script()
+    service = CountedFixtureService(events)
+    service.native = iter(events)  # Plain list iterator has no close method.
+    stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "m", "input": "Question"})
+    assert list(stream) == expected
+    stream.close()
+    assert service.opened == 1 and service.submissions == 0 and service.operations == []
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator"])
+def test_fixture_started_deferred_cleanup_remains_caller_owned(kind, tmp_path):
+    events, expected = cleanup_script()
+    entries, releases = [], []
+    handle = (tmp_path / "unfinished.txt").open("w", encoding="utf-8")
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        entries.append("entered")
+        try:
+            await Pause()
+        finally:
+            releases.append("release")
+            handle.close()
+
+    def generator():
+        entries.append("entered")
+        try:
+            yield
+        finally:
+            releases.append("release")
+            handle.close()
+
+    owned = coroutine() if kind == "coroutine" else generator()
+    owned.send(None)  # Caller started and owns this work before returning it.
+    wrappers = []
+
+    def cleanup():
+        wrappers.append("ordinary synchronous side effect")
+        return owned
+
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    stream = provider.stream({"model": "m", "input": "Question"})
+    try:
+        assert next(stream) == expected[0]
+        with pytest.raises(TypeError) as caught:
+            stream.close()
+        assert_cleanup_diagnostic(caught.value)
+        assert entries == ["entered"] and releases == [] and not handle.closed
+        assert wrappers == ["ordinary synchronous side effect"]
+        assert service.opened == service.native.closes == service.native.pulls == 1
+        stream.close()
+        assert service.native.closes == 1
+    finally:
+        owned.close()
+        handle.close()
+    assert releases == ["release"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_fixture_native_cleanup_process_control_propagates(explicit):
+    events, expected = cleanup_script()
+    events[1] = {"event": "unsupported"}
+    interrupt = KeyboardInterrupt()
+
+    def cleanup():
+        raise interrupt
+
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    stream = provider.stream({"model": "m", "input": "Question"})
+    assert next(stream) == expected[0]
+    with pytest.raises(KeyboardInterrupt) as caught:
+        stream.close() if explicit else next(stream)
+    assert caught.value is interrupt
+    stream.close()
+    assert service.native.closes == 1
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "unknown", "working", "waiting"])
+def test_fixture_native_outcome_evidence_survives_cleanup_failure(state):
+    events, expected = cleanup_script()
+    events[2]["result"]["state"] = state
+    original = deepcopy(events)
+    cleanup_error = OSError("caller-owned native finalizer diagnostic")
+
+    def cleanup():
+        raise cleanup_error
+
+    service, provider = fixture_cleanup_boundary(events, cleanup)
+    turn = StreamingTurn(provider, {"model": "m", "input": "Question"})
+    with pytest.raises(ResponsesProviderError if state in ("failed", "cancelled")
+                       else ResponsesProtocolError) as caught:
+        turn.run(raise_errors=True)
+    assert caught.value.__cause__ is cleanup_error
+    result = turn.result
+    assert result.status == "failed" and result.terminal_status is None
+    assert result.error == ("provider_error" if state in ("failed", "cancelled") else "malformed_event")
+    assert result.raw_evidence[:2] == tuple(expected[:2])
+    assert result.raw_evidence[-1]["provider_evidence"] == events[-1]
+    assert result.raw_evidence[-1]["response"]["provider_evidence"] == events[-1]["result"]
+    assert not any(o.event.complete for o in result.output_events)
+    assert turn.run() is turn.close() is result
+    assert service.opened == service.native.closes == 1 and service.native.pulls == 3
+    assert service.submissions == 0 and service.operations == [] and events == original
 
 
 @contextmanager
@@ -257,10 +704,14 @@ def test_complete_tool_workflow_retains_roles_identity_usage_and_reopened_histor
     assert followup.response_ids == ("turn-3",)
     assert result.output[0] == {"id": "item-1", "type": "function_call", "call_id": "lookup-42",
                                 "name": "lookup", "arguments": ' {"order": 42} '}
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         effects = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [call["call_id"] for call in effects if call["type"] == "function_call"] == ["lookup-42"]
         assert len(list(connection.execute("SELECT * FROM messages"))) == 2
+    # Transaction context management alone leaves SQLite handles open. Retain
+    # this handle to prove release without relying on later garbage collection.
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")
 
 
 @pytest.mark.parametrize("shape", ["responses", "fixture"])
