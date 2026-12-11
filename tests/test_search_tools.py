@@ -1,4 +1,6 @@
+import gc
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import venv
+import warnings
 
 import pytest
 
@@ -410,6 +413,9 @@ def test_construction_registration_and_specs_are_idle_and_atomic(tmp_path, monke
     {"status": "unavailable", "provider": "fixture", "reason": "offline"},
     {"status": "stale", "results": [], "revision": "provider-revision:17"},
     {"status": "truncated", "results": [{"revision": "opaque:4", "start": 0, "end": 2}], "cursor": "page:2"},
+    {"status": "complete", "results": [{"source": {"path": "résumé.txt", "revision": "opaque:8"},
+                                          "start": 2, "end": 5, "text": "\U0001f642e\u0301"}],
+     "extension": {"labels": ["café", "\u0301"], "cursor": None}},
 ])
 def test_provider_outcomes_and_revision_pins_pass_through_without_retry(tmp_path, outcome):
     class FixtureProvider:
@@ -430,6 +436,221 @@ def test_provider_outcomes_and_revision_pins_pass_through_without_retry(tmp_path
     assert len(provider.calls) == 2
     assert all(request.expected_revisions == tuple(pins.items()) for request in provider.calls)
     assert all(request.query == "needle" for request in provider.calls)
+    assert search.discover_files("needle", **LIMITS) is outcome
+    assert dispatch(registry, "discover_files", call_id="discovery", query="needle", **LIMITS) == outcome
+    assert len(provider.calls) == 4
+    assert all(request.expected_revisions == () for request in provider.calls[2:])
+
+
+def test_generator_execute_is_rejected_without_entering_its_body(tmp_path, monkeypatch):
+    (tmp_path / "private-source.txt").write_text("private-query", encoding="utf-8")
+    bodies = []
+    reads = []
+    real_read = os.read
+
+    def counted_read(*arguments):
+        reads.append(arguments)
+        return real_read(*arguments)
+
+    class GeneratorProvider:
+        def execute(self, sources, request):
+            bodies.append(request)
+            for candidate in sources.paths():
+                sources.read(candidate["path"])
+            yield sources.outcome([])
+
+    monkeypatch.setattr(os, "read", counted_read)
+    search = ScopedSearch(tmp_path, provider=GeneratorProvider())
+    with pytest.raises(TypeError) as failure:
+        search.search_text("private-query", **LIMITS)
+    assert failure.value.args == ("Search provider must return a synchronous dictionary.",)
+    assert bodies == [] and reads == []
+
+
+@pytest.mark.parametrize("result_kind", [
+    "coroutine", "generator", "async-generator", "awaitable", "awaitable-dictionary",
+])
+def test_deferred_return_values_fail_locally_without_execution_or_retry(tmp_path, monkeypatch, result_kind):
+    raw = "A\U0001f642 private-query\r\n".encode("utf-8")
+    (tmp_path / "private-source.txt").write_bytes(raw)
+    calls, bodies, hooks, reads, returned, events = [], [], [], [], [], []
+    real_read = os.read
+
+    def counted_read(*arguments):
+        reads.append(arguments)
+        return real_read(*arguments)
+
+    def deferred_body(sources):
+        bodies.append("private-deferred-body")
+        for candidate in sources.paths():
+            sources.read(candidate["path"])
+        return sources.outcome([])
+
+    async def coroutine(sources):
+        return deferred_body(sources)
+
+    def generator(sources):
+        yield deferred_body(sources)
+
+    async def async_generator(sources):
+        yield deferred_body(sources)
+
+    class Awaitable:
+        def __await__(self):
+            yield deferred_body(self.sources)
+
+        def close(self):
+            hooks.append("close")
+
+        def aclose(self):
+            hooks.append("aclose")
+
+        def __repr__(self):
+            hooks.append("repr")
+            return "private-provider-payload"
+
+    class AwaitableDictionary(dict, Awaitable):
+        pass
+
+    class WrapperProvider:
+        deferred = True
+
+        def execute(self, sources, request):
+            calls.append(request.operation)
+            if not self.deferred:
+                return StandardSearchProvider().execute(sources, request)
+            if result_kind == "coroutine":
+                result = coroutine(sources)
+            elif result_kind == "generator":
+                result = generator(sources)
+            elif result_kind == "async-generator":
+                result = async_generator(sources)
+            else:
+                result = Awaitable() if result_kind == "awaitable" else AwaitableDictionary()
+                result.sources = sources
+            returned.append(result)
+            return result
+
+    provider = WrapperProvider()
+    registry = ToolRegistry(observe=events.append)
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=provider)
+    monkeypatch.setattr(os, "read", counted_read)
+    with warnings.catch_warnings(record=True) as observed:
+        warnings.simplefilter("always", RuntimeWarning)
+        for name in ("discover_files", "search_text"):
+            with pytest.raises(TypeError) as failure:
+                getattr(search, name)("private-query", **LIMITS)
+            assert failure.value.args == ("Search provider must return a synchronous dictionary.",)
+            receipt = dispatch(registry, name, call_id=name, query="private-query", **LIMITS)
+            assert receipt == {"error": {
+                "code": "handler_error", "exception_type": "TypeError",
+                "message": "Handler raised an exception; effects may have occurred.",
+            }}
+        assert calls == ["file_discovery", "file_discovery", "text_search", "text_search"]
+        assert bodies == [] and hooks == [] and reads == []
+        assert [event["phase"] for event in events] == ["attempted", "failed", "attempted", "failed"]
+        if result_kind == "coroutine":
+            assert all(inspect.getcoroutinestate(value) == inspect.CORO_CLOSED for value in returned)
+        returned.clear()
+        del failure  # Release the exception traceback's reference to the result.
+        gc.collect()
+    assert not [warning for warning in observed if issubclass(warning.category, RuntimeWarning)]
+
+    # A fresh explicit request through the same registered owner can use a
+    # synchronous provider and must preserve the exact inspected UTF-8 evidence.
+    provider.deferred = False
+    result = dispatch(registry, "search_text", call_id="synchronous", query="private-query", **LIMITS)
+    assert calls[-1] == "text_search" and len(calls) == 5
+    assert result["status"] == "complete" and result["bytes_read"] == len(raw)
+    match, = result["results"]
+    assert (match["start"], match["end"], match["text"]) == (3, 16, "private-query")
+    assert match["source"]["revision"] == revision(raw)
+    assert bodies == [] and hooks == []
+
+
+@pytest.mark.parametrize("name,registered", [("search_text", False), ("discover_files", True)])
+def test_suspended_coroutine_rejection_leaves_finalization_to_provider(tmp_path, monkeypatch, name, registered):
+    marker = tmp_path / "private-cleanup.txt"
+    calls, bodies, reads, returned, events = [], [], [], [], []
+    real_read = os.read
+
+    def counted_read(*arguments):
+        reads.append(arguments)
+        return real_read(*arguments)
+
+    class Pause:
+        def __await__(self):
+            yield "private-suspension"
+
+    async def coroutine():
+        bodies.append("entered")
+        try:
+            await Pause()
+            bodies.append("resumed")
+        finally:
+            marker.write_text("private-finalizer", encoding="utf-8")
+            raise ValueError("private-provider-cleanup")
+
+    class Provider:
+        def execute(self, sources, request):
+            calls.append(request.operation)
+            result = coroutine()
+            returned.append(result)  # The provider owns this already-started work.
+            assert result.send(None) == "private-suspension"
+            assert inspect.getcoroutinestate(result) == inspect.CORO_SUSPENDED
+            assert not marker.exists()
+            return result
+
+    registry = ToolRegistry(observe=events.append)
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=Provider())
+    monkeypatch.setattr(os, "read", counted_read)
+    try:
+        if registered:
+            receipt = dispatch(registry, name, query="private-query", **LIMITS)
+            assert receipt == {"error": {
+                "code": "handler_error", "exception_type": "TypeError",
+                "message": "Handler raised an exception; effects may have occurred.",
+            }}
+            assert [event["phase"] for event in events] == ["attempted", "failed"]
+        else:
+            with pytest.raises(TypeError) as failure:
+                getattr(search, name)("private-query", **LIMITS)
+            assert failure.value.args == ("Search provider must return a synchronous dictionary.",)
+            assert events == []
+        assert calls == ["file_discovery" if name == "discover_files" else "text_search"]
+        assert bodies == ["entered"] and reads == []
+        assert not marker.exists()
+        assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_SUSPENDED
+    finally:
+        # Explicit provider cleanup also proves the finalizer was observable and
+        # would replace the boundary diagnostic if rejection closed the result.
+        for result in returned:
+            if inspect.getcoroutinestate(result) == inspect.CORO_SUSPENDED:
+                with pytest.raises(ValueError, match="^private-provider-cleanup$"):
+                    result.close()
+    assert marker.read_text(encoding="utf-8") == "private-finalizer"
+
+
+@pytest.mark.parametrize("value", [None, 7, "private-provider-payload", ["private-provider-payload"]])
+def test_non_dictionary_provider_results_are_contract_failures(tmp_path, value):
+    calls = []
+
+    class Provider:
+        def execute(self, sources, request):
+            calls.append(request.operation)
+            return value
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=Provider())
+    for name in ("discover_files", "search_text"):
+        with pytest.raises(TypeError) as failure:
+            getattr(search, name)("private-query", **LIMITS)
+        assert failure.value.args == ("Search provider must return a synchronous dictionary.",)
+        result = dispatch(registry, name, call_id=name, query="private-query", **LIMITS)
+        assert result["error"]["code"] == "handler_error"
+        assert result["error"]["exception_type"] == "TypeError"
+        assert "private" not in json.dumps(result)
+    assert calls == ["file_discovery", "file_discovery", "text_search", "text_search"]
 
 
 def test_provider_unavailability_is_explicit_and_unexpected_failures_stay_visible(tmp_path):
