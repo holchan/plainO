@@ -193,10 +193,27 @@ remain unknown. Failed/cancelled creates raise the existing
 `ResponsesProviderError` with normalized response and original native evidence.
 
 Stream events are `{"event":"opened","turn":"ID"}`, then optional
-`{"event":"text","turn":"ID","key":"ITEM_ID","value":"DELTA"}`, and
-`{"event":"ended","result":REPLY}`. Text deltas describe the first text item
-and its single content part (output/content index zero); full terminal segments
-remain the authoritative output. `opened` is optional if a terminal supplies
+`{"event":"text","turn":"ID","key":"ITEM_ID","value":"DELTA","output_index":1}`,
+and `{"event":"ended","result":REPLY}`. The optional native `output_index` must
+be an exact nonnegative integer; booleans, null, fractions and strings are
+protocol errors. It identifies the item's position in the terminal `segments`
+array, including any preceding call segments. Omission retains output index
+zero, so existing unpositioned deltas describe only the first output item.
+Positions are never inferred from arrival order, keys or terminal contents.
+Each text segment has one content part, so normalized `content_index` is always
+zero. Multiple items can stream in any arrival order with interleaved deltas
+when they declare their positions. For example, text at position one can follow
+a function-call proposal at position zero without dispatching the call or
+submitting a continuation.
+
+The existing Responses event adapter rejects conflicting item/index identities
+and terminal segment order that contradicts earlier positions. Invalid supplied
+positions raise a payload-free `ResponsesProtocolError` before their normalized
+event is yielded; the streaming composition retains earlier admitted evidence
+and fails without accepting a terminal. Complete native events remain under
+`provider_evidence`, including extra fields and omitted positions without
+filling them in. Full terminal segments remain the authoritative output;
+terminal-only multi-item streams also work. `opened` is optional if a terminal supplies
 identity. `done` and `limited` become the corresponding Responses terminal
 events. Failed/cancelled events retain native evidence through the existing
 provider-error path. An ended event with an active/unknown state is retained as
@@ -223,6 +240,9 @@ runners, the real tool registry, reopened SQLite and independently specified
 wire expectations. They verify instruction/evidence separation, continuation,
 IDs, usage, terminal mapping, early rejection, failures, unknown outcomes and
 resource cleanup. No credentials, live service or model competence is tested.
+Multi-item fixture streaming establishes deterministic protocol conformance,
+not real-provider support or a model's ability to produce correct tool calls
+and answers.
 
 For an explicitly configured real Responses provider, first confirm its actual
 instruction, tool, continuation, streaming and usage support. The following is
