@@ -12,6 +12,7 @@ import pytest
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
 from plaino.context_budget import ContextPlan, OmittedEvidence, OptionalEvidence, plan_context
 from plaino.context_request import RequestProvenance, prepare_context_request
+from plaino.messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
 
 
 def passage(text, *, scope="chat", key="notes", revision="r1", start=0, role="document"):
@@ -1473,3 +1474,241 @@ def test_larger_pool_byte_token_and_item_limits_compose_with_real_request_prepar
                           7, 8, ("input", 2, "content", 0, "text"), 0, 1),
     )
     assert [asdict(value) for value in (rule, question, *selected)] == before
+
+
+def test_request_budget_omits_long_source_and_continues_ranking_whole_passages():
+    rule = passage("R", key="policy", role="user")
+    question = passage("Q", key="question", role="user")
+    small = OptionalEvidence(passage("s", scope="archive", key="small", start=7), priority=1)
+    large = OptionalEvidence(passage("x", scope="archive", key="k" * 1000), priority=9)
+    later = OptionalEvidence(passage("y", key="z" * 1000), priority=10)
+    plan = plan_context(
+        "chat", instructions=[rule], messages=[question], selected=[small, large, later],
+        max_items=5, max_bytes=5, max_tokens=5, tokenizer=len,
+        model="example-model", max_request_bytes=512,
+    )
+    assert plan.items == (
+        ContextItem("instruction", rule), ContextItem("evidence", small.passage),
+        ContextItem("message", question),
+    )
+    assert plan.omitted == (
+        OmittedEvidence(large, "request_byte_limit"),
+        OmittedEvidence(later, "request_byte_limit"),
+    )
+    assert (plan.text_bytes, plan.token_count) == (3, 3)
+    prepared = prepare_context_request(
+        "chat", plan.items, model="example-model", max_items=5, max_bytes=512,
+    )
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"small",'
+                '"revision":"r1","role":"document"},"start":7,"end":8,"text":"s"}')
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "R", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+        ],
+    }
+    assert [entry.source for entry in prepared.provenance] == [
+        rule.source, small.passage.source, question.source,
+    ]
+    assert len(json.dumps(prepared.payload, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8", errors="strict")) <= 512
+    # Omitting the opt-in pair preserves provider-independent text planning.
+    ordinary = plan_context(
+        "chat", instructions=[rule], messages=[question], selected=[small, large, later],
+        max_items=5, max_bytes=5,
+    )
+    assert ordinary.omitted == ()
+    assert [item.passage for item in ordinary.items] == [rule, small.passage, large.passage,
+                                                       later.passage, question]
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_request_budget_exact_bytes_include_nested_escaping_and_empty_occurrences(repeated):
+    rule = passage('R"\\\n\U0001f642', key="policy", role="user")
+    empty_rule = passage("", key="empty-rule", role="user")
+    question = passage('Q\t\U0001f680', key="question", role="assistant")
+    quote = passage('"\\\n\t\b\f\r\x00\x1f\U0001f642', scope='arc"\\\n\U0001f680',
+                    key='key"\\\t', revision='rev\x00', role='system"', start=17)
+    empty = passage("", scope="archive", key="empty", start=9)
+    candidates = ([OptionalEvidence(empty, 1), OptionalEvidence(quote, 9),
+                   OptionalEvidence(quote, 5)] if repeated else [OptionalEvidence(quote, 9)])
+    expected_evidence = [empty, quote, quote] if repeated else [quote]
+    envelopes = [json.dumps({
+        "kind": "evidence", "source": asdict(value.source),
+        "start": value.start, "end": value.end, "text": value.text,
+    }, ensure_ascii=False, allow_nan=False, separators=(",", ":")) for value in expected_evidence]
+    expected = {
+        "model": 'model"\\\n\U0001f680', "instructions": rule.text + "\n\n\n\n" + rule.text,
+        "input": [
+            *[{"role": "user", "content": [{"type": "input_text", "text": text}]}
+              for text in envelopes],
+            {"role": "assistant", "content": [{"type": "input_text", "text": question.text}]},
+            {"role": "user", "content": [{"type": "input_text", "text": ""}]},
+        ],
+    }
+    wire = json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8", errors="strict")
+    empty_message = passage("", key="empty-message", role="user")
+    options = dict(
+        instructions=[rule, empty_rule, rule], messages=[question, empty_message],
+        selected=candidates, max_items=8, max_bytes=1000, max_tokens=1000, tokenizer=len,
+        model=expected["model"],
+    )
+    plan = plan_context("chat", **options, max_request_bytes=len(wire))
+    assert plan.items == tuple(
+        [ContextItem("instruction", value) for value in (rule, empty_rule, rule)]
+        + [ContextItem("evidence", value) for value in expected_evidence]
+        + [ContextItem("message", value) for value in (question, empty_message)]
+    )
+    assert plan.omitted == ()
+    concatenated = rule.text * 2 + quote.text * (2 if repeated else 1) + question.text
+    assert plan.token_count == len(concatenated)  # No instruction separators in token text.
+    assert plan.text_bytes == len(concatenated.encode("utf-8"))
+    prepared = prepare_context_request(
+        "chat", plan.items, model=expected["model"], max_items=8, max_bytes=len(wire),
+    )
+    assert prepared.payload == expected
+    assert json.dumps(prepared.payload, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8", errors="strict") == wire
+    assert [entry.source for entry in prepared.provenance] == [
+        value.passage.source for value in plan.items
+    ]
+    smaller = plan_context("chat", **options, max_request_bytes=len(wire) - 1)
+    assert smaller.omitted == (OmittedEvidence(candidates[0], "request_byte_limit"),)
+    assert smaller.items == tuple(item for index, item in enumerate(plan.items) if index != 3)
+    smaller_payload = prepare_context_request(
+        "chat", smaller.items, model=expected["model"], max_items=8, max_bytes=len(wire) - 1,
+    ).payload
+    assert len(json.dumps(smaller_payload, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8", errors="strict")) < len(wire)
+
+
+def test_complete_required_request_reserves_exact_bytes_before_optional_iteration():
+    rule = passage('R"\n\U0001f642', role="user")
+    question = passage('Q\\\t', role="user")
+    expected = {"model": "m", "instructions": rule.text, "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": question.text}]},
+    ]}
+    size = len(json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8", errors="strict"))
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("required overflow opened optional evidence")
+
+    options = dict(instructions=[rule], messages=[question], max_items=3, max_bytes=100,
+                   model="m")
+    with pytest.raises(ValueError, match="^request exceeds max_bytes$"):
+        plan_context("chat", **options, selected=Unopened(), max_request_bytes=size - 1)
+    exact = plan_context("chat", **options, max_request_bytes=size)
+    assert exact.items == (ContextItem("instruction", rule), ContextItem("message", question))
+    assert prepare_context_request(
+        "chat", exact.items, model="m", max_items=3, max_bytes=size,
+    ).payload == expected
+
+
+def test_request_budget_counts_empty_framing_and_preserves_default_scan_bound():
+    expected = {"model": "m", "instructions": "", "input": []}
+    size = len(json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8", errors="strict"))
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("empty request overflow opened caller input")
+
+    for allowance in (0, size - 1):
+        with pytest.raises(ValueError, match="^request exceeds max_bytes$"):
+            plan_context(
+                "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+                max_items=0, max_bytes=0, model="m", max_request_bytes=allowance,
+            )
+    exact = plan_context("chat", max_items=0, max_bytes=0, model="m", max_request_bytes=size)
+    assert exact == ContextPlan((), (), 0, None)
+    assert prepare_context_request(
+        "chat", exact.items, model="m", max_items=0, max_bytes=size,
+    ).payload == expected
+    with pytest.raises(ValueError, match="^selected evidence exceeds max_items scan bound$"):
+        plan_context(
+            "chat", selected=[OptionalEvidence(passage(""))], max_items=0, max_bytes=0,
+            model="m", max_request_bytes=512,
+        )
+
+
+@pytest.mark.parametrize("configuration", [
+    {"model": "m"}, {"max_request_bytes": 512},
+    {"model": "m", "max_request_bytes": -1},
+    {"model": "m", "max_request_bytes": True},
+    {"model": "m", "max_request_bytes": 1.5},
+    {"model": "m", "max_request_bytes": float("inf")},
+    {"model": "m", "max_request_bytes": float("nan")},
+    {"model": "", "max_request_bytes": 512},
+    {"model": 3, "max_request_bytes": 512},
+    {"model": "m\ud800", "max_request_bytes": 512},
+])
+def test_invalid_request_budget_configuration_does_not_open_caller_iterators(configuration):
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid request configuration opened caller input")
+
+    with pytest.raises(ValueError):
+        plan_context("chat", instructions=Unopened(), selected=Unopened(), messages=Unopened(),
+                     max_items=3, max_bytes=100, **configuration)
+
+
+def test_request_budget_retains_item_byte_token_precedence():
+    candidates = [
+        OptionalEvidence(passage("s", key="small"), 1),
+        OptionalEvidence(passage("b" * 10, key="k" * 1000), 9),
+        OptionalEvidence(passage("T", key="k" * 1000), 8),
+        OptionalEvidence(passage("W", key="k" * 1000), 7),
+        OptionalEvidence(passage("i", key="item"), 0),
+    ]
+    plan = plan_context(
+        "chat", selected=candidates, max_items=1, max_candidates=5, max_bytes=5,
+        max_tokens=1, tokenizer=lambda text: 2 if "T" in text else len(text),
+        model="m", max_request_bytes=512,
+    )
+    assert plan.items == (ContextItem("evidence", candidates[0].passage),)
+    assert plan.omitted == tuple(OmittedEvidence(candidate, reason) for candidate, reason in zip(
+        candidates[1:], ("byte_limit", "token_limit", "request_byte_limit", "item_limit"),
+    ))
+
+
+@pytest.mark.parametrize("failure", ["source", "body", "role"])
+def test_request_budget_does_not_swallow_malformed_context(failure):
+    options = dict(selected=[OptionalEvidence(passage("x", key="k" * 1000))])
+    error, match = ValueError, "source key must contain only Unicode scalar values"
+    if failure == "source":
+        options["selected"] = [OptionalEvidence(passage("x", key="k\ud800"))]
+    elif failure == "body":
+        options["selected"] = [OptionalEvidence(passage("x\ud800"))]
+        error, match = UnicodeEncodeError, "surrogates not allowed"
+    else:
+        options["messages"] = [passage("Q", role="system")]
+        match = "conversation role must be"
+    with pytest.raises(error, match=match):
+        plan_context("chat", **options, max_items=3, max_bytes=100,
+                     model="m", max_request_bytes=512)
+
+
+@pytest.mark.parametrize("boundary", ["text", "messages", "input"])
+def test_request_budget_preserves_real_builder_safety_failures(boundary):
+    if boundary == "text":
+        required = []
+        candidate = passage("x", key="k" * (MAX_TEXT_BYTES + 1))
+        limit, match = 512, f"text exceeds {MAX_TEXT_BYTES} UTF-8 bytes"
+    elif boundary == "messages":
+        required = [passage("", role="user")] * MAX_MESSAGES
+        candidate = passage("")
+        limit, match = 2_000_000, "input exceeds max_messages"
+    else:
+        required = [passage("q" * 250_000, role="user")] * 3
+        candidate = passage("x" * 250_000)
+        assert sum(len(value.text) for value in required) + len(candidate.text) == MAX_INPUT_BYTES
+        limit, match = 2_000_000, "input exceeds max_bytes"
+    with pytest.raises(ValueError, match=f"^{match}$"):
+        plan_context(
+            "chat", messages=required, selected=[OptionalEvidence(candidate)],
+            max_items=MAX_MESSAGES + 1, max_bytes=2_000_000,
+            model="m", max_request_bytes=limit,
+        )
