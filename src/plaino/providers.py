@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+import inspect
 import json
 from typing import Protocol
 
@@ -357,6 +358,7 @@ class FixtureProvider(_CapabilityBoundary):
 
         def converted():
             stream = self._protocol.events(request)
+            primary = None
             try:
                 for raw in stream:
                     try:
@@ -393,10 +395,33 @@ class FixtureProvider(_CapabilityBoundary):
                         return
                     else:
                         raise ResponsesProtocolError("Unsupported fixture event")
+            except BaseException as error:
+                primary = error
+                raise
             finally:
-                close = getattr(stream, "close", None)
-                if callable(close):
-                    close()
+                try:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        work = close()
+                        if (inspect.isawaitable(work) or inspect.isgenerator(work)
+                                or inspect.isasyncgen(work)):
+                            # Dispose only fresh native work whose body cannot
+                            # have acquired resources. Other work remains owned
+                            # by the protocol; never enter or schedule it here.
+                            if ((inspect.iscoroutine(work)
+                                 and inspect.getcoroutinestate(work) == inspect.CORO_CREATED)
+                                    or (inspect.isgenerator(work)
+                                        and inspect.getgeneratorstate(work) == inspect.GEN_CREATED)):
+                                work.close()
+                            raise TypeError("fixture stream cleanup must be synchronous") from None
+                except BaseException as cleanup_error:
+                    # Local close injects GeneratorExit; it must not hide a
+                    # failed finalizer. Process-control failures still escape.
+                    if (primary is not None and not isinstance(primary, GeneratorExit)
+                            and (isinstance(cleanup_error, Exception)
+                                 or not isinstance(primary, Exception))):
+                        raise primary from cleanup_error
+                    raise
 
         return converted()
 
