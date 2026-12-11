@@ -1,6 +1,7 @@
 """Public skill contracts, real archive boundaries, and fixture-only comparisons."""
 
 from copy import deepcopy
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -377,6 +378,246 @@ def test_file_catalogue_success_releases_only_obtained_iterator(file_catalogue_p
     assert all(wrapper.closes == 0 for wrapper in provider.wrappers)
     assert provider.closes == 0 and provider.reads == [] and provider.scopes == ["reports"]
     assert (entries, inputs) == before
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_catalogue_rejects_generator_returned_by_synchronous_close(
+    file_catalogue_provider, monkeypatch, empty,
+):
+    entries = () if empty else (skill().descriptor,)
+    provider = file_catalogue_provider(entries, wrapped=True)
+    entered = []
+
+    def release_later(catalogue):
+        entered.append("cleanup body")
+        catalogue.handle.close()
+        yield "private-cleanup-payload"
+
+    def close(catalogue):
+        catalogue.closes += 1
+        return release_later(catalogue)
+
+    monkeypatch.setattr(FileCatalogue, "close", close)
+    result = failure = None
+    try:
+        result = list_skills(provider, scope="reports")
+    except TypeError as error:
+        failure = error
+    catalogue, = provider.catalogues
+    assert catalogue.closes == 1 and catalogue.pulls == len(entries) + 1
+    assert entered == [] and not catalogue.handle.closed
+    assert provider.closes == provider.wrappers[0].closes == 0 and provider.reads == []
+    assert result is None  # A tuple would falsely publish completed finalization.
+    assert type(failure) is TypeError
+    assert str(failure) == "skill catalogue cleanup must be synchronous"
+
+
+@pytest.fixture
+def deferred_catalogue_close(monkeypatch):
+    state = {"entered": 0, "awaited": 0, "rendered": 0, "inspection_error": None}
+    retained = []
+
+    def release(catalogue):
+        state["entered"] += 1
+        catalogue.handle.close()
+        return "private-cleanup-payload"
+
+    def generator(catalogue):
+        yield release(catalogue)
+
+    async def coroutine(catalogue):
+        return release(catalogue)
+
+    async def async_generator(catalogue):
+        yield release(catalogue)
+
+    class Awaitable:
+        def __init__(self, catalogue):
+            self.catalogue = catalogue
+
+        def __await__(self):
+            state["awaited"] += 1
+            return generator(self.catalogue)
+
+        def __repr__(self):
+            state["rendered"] += 1
+            return "private-cleanup-payload " + self.catalogue.provider.private_value
+
+        def close(self):
+            pytest.fail("returned custom awaitable must not be closed")
+
+    factories = {"generator": generator, "coroutine": coroutine,
+                 "async-generator": async_generator, "awaitable": Awaitable}
+
+    def install(kind, *, release_in_wrapper=False):
+        def close(catalogue):
+            catalogue.closes += 1
+            state["inspection_error"] = sys.exception()
+            if release_in_wrapper:
+                catalogue.handle.close()
+            returned = factories[kind](catalogue)
+            retained.append(returned)
+            return returned
+
+        monkeypatch.setattr(FileCatalogue, "close", close)
+
+    yield install, state, retained
+    # Dispose of native coroutines even when testing a broken implementation.
+    for returned in retained:
+        if inspect.iscoroutine(returned):
+            returned.close()
+
+
+@pytest.mark.parametrize("kind", ["generator", "coroutine", "async-generator", "awaitable"])
+@pytest.mark.parametrize("scenario", ["empty", "valid", "count", "metadata", "invalid", "iteration", "interrupt"])
+def test_deferred_catalogue_cleanup_preserves_inspection_and_resources(
+    file_catalogue_provider, deferred_catalogue_close, recwarn, kind, scenario,
+):
+    install, state, retained = deferred_catalogue_close
+    install(kind)
+    first = SkillDescriptor("handbook", Source("reports", "totals", "old", "system"), ("csv-total",))
+    second = SkillDescriptor("handbook", Source("reports", "totals", "corrected", "document"),
+                             ("csv-total", "review-\U0001f642-e\u0301"))
+    inputs = {"scope": "reports", "max_skills": 2, "max_metadata_bytes": 4096}
+    expected_error = expected_message = original_failure = None
+    if scenario == "empty":
+        entries, pulls = (), 1
+    elif scenario == "valid":
+        entries, pulls = (first, second), 3
+    else:
+        expected_error, pulls = ValueError, 2
+        if scenario == "count":
+            inputs["max_skills"] = 1
+            expected_message = "catalogue exceeds max_skills"
+        elif scenario == "metadata":
+            # The first descriptor's 39 UTF-8 metadata bytes fit exactly.
+            inputs["max_metadata_bytes"] = 39
+            expected_message = "skill metadata exceeds byte allowance"
+        elif scenario == "invalid":
+            second, expected_error = "invalid descriptor", TypeError
+            expected_message = "catalogue must contain SkillDescriptor values"
+        else:
+            expected_error = OSError if scenario == "iteration" else KeyboardInterrupt
+            expected_message = "catalogue interrupted"
+            second = original_failure = expected_error(expected_message)
+        entries = (first, second, GUARDED_ENTRY)
+    provider = file_catalogue_provider(entries, wrapped=True)
+    provider.private_value = "private-provider-value"
+    before = deepcopy((tuple(e for e in entries if isinstance(e, SkillDescriptor)), inputs))
+    result = failure = None
+    try:
+        result = list_skills(provider, **inputs)
+    except BaseException as error:
+        failure = error
+    assert result is None
+    if expected_error is None:
+        cleanup = failure
+        assert state["inspection_error"] is None
+    else:
+        assert type(failure) is expected_error and str(failure) == expected_message
+        assert failure is state["inspection_error"]
+        if original_failure is not None:
+            assert failure is original_failure
+        assert failure.__suppress_context__ is True
+        cleanup = failure.__cause__
+    assert type(cleanup) is TypeError
+    assert str(cleanup) == "skill catalogue cleanup must be synchronous"
+    displayed = "".join(traceback.format_exception(failure))
+    assert "private-cleanup-payload" not in displayed and provider.private_value not in displayed
+    catalogue, = provider.catalogues
+    assert catalogue.closes == 1 and catalogue.pulls == pulls and not catalogue.handle.closed
+    assert provider.list_calls == provider.iter_calls == 1 and catalogue.iter_calls == 0
+    assert provider.closes == provider.wrappers[0].closes == 0 and provider.reads == []
+    assert provider.scopes == ["reports"]
+    assert (tuple(e for e in entries if isinstance(e, SkillDescriptor)), inputs) == before
+    assert state["entered"] == state["awaited"] == state["rendered"] == 0
+    returned, = retained
+    if kind == "coroutine":
+        assert inspect.getcoroutinestate(returned) == inspect.CORO_CLOSED
+    elif kind == "generator":
+        assert inspect.getgeneratorstate(returned) == inspect.GEN_CREATED
+    assert not recwarn.list
+
+
+@pytest.mark.parametrize("kind", ["generator", "coroutine", "async-generator", "awaitable"])
+def test_deferred_cleanup_rejection_retains_synchronous_wrapper_effects(
+    file_catalogue_provider, deferred_catalogue_close, kind,
+):
+    install, state, retained = deferred_catalogue_close
+    install(kind, release_in_wrapper=True)
+    provider = file_catalogue_provider((skill().descriptor,))
+    with pytest.raises(TypeError, match="^skill catalogue cleanup must be synchronous$"):
+        list_skills(provider, scope="reports")
+    catalogue, = provider.catalogues
+    assert catalogue.closes == 1 and catalogue.handle.closed
+    assert state["entered"] == state["awaited"] == state["rendered"] == 0
+    assert len(retained) == 1 and provider.list_calls == provider.iter_calls == 1
+    assert provider.reads == [] and provider.closes == 0
+
+
+@pytest.mark.parametrize("inspection_failure", [False, True])
+@pytest.mark.parametrize("finalizer_failure", [False, True])
+def test_catalogue_rejects_suspended_coroutine_without_running_finalizer(
+    file_catalogue_provider, monkeypatch, inspection_failure, finalizer_failure,
+):
+    inspection_error = OSError("catalogue read failed")
+    entries = (skill().descriptor, inspection_error) if inspection_failure else (skill().descriptor,)
+    provider = file_catalogue_provider(entries, wrapped=True)
+    deferred_events, retained = [], []
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def release_later(catalogue):
+        try:
+            await Pause()
+        finally:
+            deferred_events.append("finalizer entered")
+            catalogue.handle.close()
+            if finalizer_failure:
+                raise ValueError("private-provider-value")
+
+    def close(catalogue):
+        catalogue.closes += 1
+        # The adapter retains work it already started. Inspection owns only the
+        # iterator's close call, not execution or cancellation of returned work.
+        pending = release_later(catalogue)
+        retained.append(pending)
+        assert pending.send(None) is None
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_SUSPENDED
+        return pending
+
+    monkeypatch.setattr(FileCatalogue, "close", close)
+    try:
+        with pytest.raises(Exception) as caught:
+            list_skills(provider, scope="reports")
+        failure = caught.value
+        if inspection_failure:
+            assert failure is inspection_error
+            assert failure.__suppress_context__ is True
+            cleanup = failure.__cause__
+        else:
+            cleanup = failure
+        assert type(cleanup) is TypeError
+        assert str(cleanup) == "skill catalogue cleanup must be synchronous"
+        displayed = "".join(traceback.format_exception(failure))
+        assert "private-provider-value" not in displayed
+        catalogue, = provider.catalogues
+        pending, = retained
+        assert catalogue.closes == 1 and catalogue.pulls == 2
+        assert deferred_events == [] and not catalogue.handle.closed
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_SUSPENDED
+        assert provider.list_calls == provider.iter_calls == 1 and catalogue.iter_calls == 0
+        assert provider.closes == provider.wrappers[0].closes == 0 and provider.reads == []
+    finally:
+        # Explicit adapter/test hygiene after observing the API boundary, also
+        # when exercising the broken implementation with a throwing finalizer.
+        for pending in retained:
+            try:
+                pending.close()
+            except ValueError as error:
+                assert finalizer_failure and str(error) == "private-provider-value"
 
 
 @pytest.mark.parametrize("rejection", ["zero", "excess", "metadata", "type", "duplicate", "provider", "scope", "iterator"])

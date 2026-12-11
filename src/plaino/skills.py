@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
 from typing import Protocol
 
@@ -151,7 +152,14 @@ def list_skills(
         try:
             close = getattr(iterator, "close", None)
             if close is not None:
-                close()
+                returned = close()
+                if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+                        or inspect.isasyncgen(returned)):
+                    if (inspect.iscoroutine(returned)
+                            and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
+                        # Closing suspended work could execute a deferred finalizer.
+                        returned.close()
+                    raise TypeError("skill catalogue cleanup must be synchronous")
         except BaseException as cleanup_error:
             if inspection_error is not None:
                 # Keep inspection primary while exposing a failed local release.
