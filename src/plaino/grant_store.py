@@ -231,6 +231,9 @@ class GrantStore:
                                       # REAL affinity converts integer timestamps to binary64.
                                       or float(grant.consumed_at) != row[2])):
             raise ValueError("inconsistent grant store record")
+        # Reusable snapshots lack exact consumption evidence. Keep rounded endpoints.
+        if not grant.one_use and not float(grant.granted_at) <= row[2] <= float(grant.expires_at):
+            raise ValueError("inconsistent grant store record") from None
         return ConsumptionReceipt(attempt_id, call_id, grant, row[1], row[2])
 
     def create(self, grant: PermissionGrant) -> StoredGrant:

@@ -196,6 +196,22 @@ the caller's timestamp. Readback compares one-use consumption with `claimed_at`
 using `float(consumed_at) == claimed_at` solely for receipt metadata consistency,
 without rounding to a new precision. The original consumption interval is judged
 from exact JSON values, independently of REAL rounding.
+
+Reusable receipts have no exact `consumed_at` evidence. After metadata and
+snapshot admission, readback requires their saved timestamp to satisfy the closed
+binary64 envelope `float(granted_at) <= claimed_at <= float(expires_at)` using
+that receipt's original snapshot. A timestamp strictly outside either rounded
+bound raises the same fixed consistency error through `get_receipt` and applicable
+duplicate-claim lookup, without writes or displayed payload-bearing context.
+Equality at either rounded endpoint remains admitted: for example, a legitimate
+integer admission at `9007199254740995`, below expiry `9007199254740996`, saves
+`claimed_at` as `9007199254740996.0`. This conservative check retains precision
+ambiguity, including a REAL value at expiry or outside the exact JSON interval
+when it equals a rounded endpoint. It does not establish timestamp authenticity
+or exact original validity, change stored values, consult current grant state,
+or sample a wall clock. The exact one-use consumption interval and its REAL
+metadata comparison remain unchanged.
+
 For example, an admitted integer timestamp `9007199254740993` remains exact in
 the JSON snapshot but reads back as `9007199254740992.0` in `claimed_at`. Exactly
 representable fractional timestamps such as `110.125` remain exact. This is the
@@ -256,6 +272,15 @@ unchanged raw rows and schema through reopen, private diagnostics, denial orderi
 and deliberate valid admission. Valid lifecycles include the inclusive start,
 the immediately preceding float below expiry, and positive/negative integer
 consumptions whose REAL receipt timestamps round to expiry.
+Reusable receipt fixtures copy public admission snapshots and change only the
+claimed timestamp under a distinct pair, testing strict violations of both bounds
+in integer and positive/negative fractional windows. Raw rows, storage types,
+schema, revisions and receipt bytes remain unchanged through rejection and reopen.
+Both lookup paths also reject while a caller handles a private exception, without
+displaying that exception's context in the consistency error's traceback.
+Public reusable lifecycles cover fractional and large positive/negative integers
+rounding up or down, including rounded expiry equality; separate fixtures retain
+the intentional ambiguity at both rounded endpoints.
 Indexed-identity fixtures alter only conversation/event columns using bound raw
 bytes cast to TEXT, with otherwise valid payloads and existing public histories.
 Receipt fixtures prepare a distinct malformed parent identity before inserting
