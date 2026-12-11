@@ -56,6 +56,22 @@ def _reject_stored_constant(value: str) -> Any:
     raise ValueError("invalid stored turn JSON")
 
 
+def _stored_text(row: sqlite3.Row, column: str, encoding: str, *, nullable: bool = False) -> str | None:
+    """Admit raw bytes with their original SQLite storage class, before JSON."""
+    kind = row[column + "_type"]
+    if nullable and kind == "null":
+        return None
+    if kind != "text":
+        raise ValueError("invalid stored turn text") from None
+    try:
+        # CAST(TEXT AS BLOB) preserves the database encoding, including UTF-16
+        # byte order. Decode strictly here, before SQLite can replace malformed
+        # text or expose payload-bearing Python decoding errors.
+        return row[column].decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        raise ValueError("invalid stored turn text") from None
+
+
 def _stored_json(encoded: str) -> dict[str, Any]:
     """Admit stored evidence without losing members or returning unusable text."""
     try:
@@ -105,12 +121,17 @@ class TurnStore:
             database, uri=read_only, timeout=5.0, isolation_level=None,
         )
         self._connection.row_factory = sqlite3.Row
-        if read_only:
-            try:
+        # SQLite fixes this encoding once the schema exists. New stores use
+        # SQLite's default UTF-8; existing stores may use either UTF-16 order.
+        try:
+            with closing(self._connection.execute("PRAGMA encoding")) as encoding:
+                self._text_encoding = encoding.fetchone()[0]
+            if read_only:
                 self._validate_schema()
-            except BaseException:
-                self._connection.close()
-                raise
+        except BaseException:
+            self._connection.close()
+            raise
+        if read_only:
             return
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA busy_timeout = 5000")
@@ -212,24 +233,35 @@ class TurnStore:
 
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         session_id = _identifier("session_id", session_id)
-        rows = self._connection.execute(
-            "SELECT message_id, role, content FROM messages WHERE session_id = ? ORDER BY message_id",
+        with closing(self._connection.execute(
+            "SELECT message_id, CAST(role AS BLOB) AS role, typeof(role) AS role_type, "
+            "CAST(content AS BLOB) AS content, typeof(content) AS content_type "
+            "FROM messages WHERE session_id = ? ORDER BY message_id",
             (session_id,),
-        )
-        return [{"id": row["message_id"], "role": row["role"], "content": row["content"]} for row in rows]
+        )) as rows:
+            return [
+                {"id": row["message_id"], "role": _stored_text(row, "role", self._text_encoding),
+                 "content": _stored_text(row, "content", self._text_encoding)}
+                for row in rows
+            ]
 
     def events(self, session_id: str) -> list[dict[str, Any]]:
         """Return the append-only proposal, effect, and publication event log."""
         session_id = _identifier("session_id", session_id)
         with closing(self._connection.execute(
-            "SELECT event_id, turn_id, effect_id, kind, payload_json FROM events "
+            "SELECT event_id, CAST(turn_id AS BLOB) AS turn_id, typeof(turn_id) AS turn_id_type, "
+            "CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
+            "CAST(kind AS BLOB) AS kind, typeof(kind) AS kind_type, "
+            "CAST(payload_json AS BLOB) AS payload_json, typeof(payload_json) AS payload_json_type FROM events "
             "WHERE session_id = ? ORDER BY event_id",
             (session_id,),
         )) as rows:
             return [
                 {
-                    "id": row["event_id"], "turn_id": row["turn_id"], "effect_id": row["effect_id"],
-                    "type": row["kind"], "data": _stored_json(row["payload_json"]),
+                    "id": row["event_id"], "turn_id": _stored_text(row, "turn_id", self._text_encoding, nullable=True),
+                    "effect_id": _stored_text(row, "effect_id", self._text_encoding, nullable=True),
+                    "type": _stored_text(row, "kind", self._text_encoding),
+                    "data": _stored_json(_stored_text(row, "payload_json", self._text_encoding)),
                 }
                 for row in rows
             ]
@@ -367,30 +399,45 @@ class TurnStore:
         try:
             with closing(self._connection.cursor()) as turns, closing(self._connection.cursor()) as effects:
                 turns.execute(
-                    "SELECT t.turn_id, t.session_id, t.request_json, t.response_json FROM turns t"
+                    "SELECT CAST(t.turn_id AS BLOB) AS turn_id, typeof(t.turn_id) AS turn_id_type, "
+                    "CAST(t.session_id AS BLOB) AS session_id, typeof(t.session_id) AS session_id_type, "
+                    "CAST(t.request_json AS BLOB) AS request_json, typeof(t.request_json) AS request_json_type, "
+                    "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
+                    "FROM turns t"
                     + where + " ORDER BY t.rowid", parameters,
                 )
                 recovered = []
                 for turn in turns:
+                    turn_id = _stored_text(turn, "turn_id", self._text_encoding)
+                    stored_session_id = _stored_text(turn, "session_id", self._text_encoding)
+                    request = _stored_json(_stored_text(turn, "request_json", self._text_encoding))
+                    response_text = _stored_text(turn, "response_json", self._text_encoding, nullable=True)
+                    response = _stored_json(response_text) if response_text is not None else None
                     effects.execute(
-                        "SELECT effect_id, call_id, tool_call_json, result_json FROM effects "
-                        "WHERE turn_id = ? ORDER BY rowid", (turn["turn_id"],),
+                        "SELECT CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
+                        "CAST(call_id AS BLOB) AS call_id, typeof(call_id) AS call_id_type, "
+                        "CAST(tool_call_json AS BLOB) AS tool_call_json, typeof(tool_call_json) AS tool_call_json_type, "
+                        "CAST(result_json AS BLOB) AS result_json, typeof(result_json) AS result_json_type "
+                        "FROM effects WHERE turn_id = ? ORDER BY rowid", (turn_id,),
                     )
                     effect_values = []
                     for effect in effects:
+                        effect_id = _stored_text(effect, "effect_id", self._text_encoding)
+                        call_id = _stored_text(effect, "call_id", self._text_encoding)
+                        call = _stored_json(_stored_text(effect, "tool_call_json", self._text_encoding))
+                        result_text = _stored_text(effect, "result_json", self._text_encoding, nullable=True)
                         effect_values.append({
-                            "effect_id": effect["effect_id"], "call_id": effect["call_id"],
-                            "status": "observed" if effect["result_json"] is not None else "unknown",
-                            "tool_call": _stored_json(effect["tool_call_json"]),
-                            "result": _stored_json(effect["result_json"]) if effect["result_json"] is not None else None,
+                            "effect_id": effect_id, "call_id": call_id,
+                            "status": "observed" if result_text is not None else "unknown",
+                            "tool_call": call,
+                            "result": _stored_json(result_text) if result_text is not None else None,
                         })
-                    status = "published" if turn["response_json"] is not None else "proposed"
+                    status = "published" if response is not None else "proposed"
                     if any(effect["status"] == "unknown" for effect in effect_values):
                         status = "needs_reconciliation"
                     recovered.append({
-                        "turn_id": turn["turn_id"], "session_id": turn["session_id"], "status": status,
-                        "request": _stored_json(turn["request_json"]),
-                        "response": _stored_json(turn["response_json"]) if turn["response_json"] is not None else None,
+                        "turn_id": turn_id, "session_id": stored_session_id, "status": status,
+                        "request": request, "response": response,
                         "effects": effect_values,
                     })
                 return recovered

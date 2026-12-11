@@ -30,8 +30,22 @@ All object keys must be strings, including objects nested inside arrays or tool 
 
 `events(session_id)` reads the append-only event stream in commit order. Each event includes its ID, type, turn/effect identity, and JSON data. User messages are available from `messages(session_id)`; turn events cover the proposal and effect/publication lifecycle.
 
-Both `events` and `recover` admit stored JSON before returning evidence. Every
-event payload, turn request, non-NULL response, tool call and non-NULL result must
+`messages`, `events` and `recover` obtain returned text cells as raw bytes with
+their SQLite storage class before SQLite can implicitly decode them. Message
+roles/content, event identities/kinds/payloads, turn identities/requests/responses
+and effect identities/call IDs/tool calls/results must be SQLite TEXT containing
+Unicode scalar strings, strictly decoded in the database's declared encoding
+(UTF-8, UTF-16le or UTF-16be). Raw BLOB casts retain that encoding; admission
+does not transcode through SQLite. BLOB cells are rejected even when their
+bytes contain valid Unicode or JSON. Invalid encoded text, lone surrogates and other
+storage classes raise exactly `ValueError('invalid stored turn text')`, with
+payload-bearing decoding context suppressed from displayed tracebacks. SQL NULL
+remains absence only for optional event identities, turn responses and effect
+results. Admission neither coerces nor repairs stored values and does not add
+an extension-field schema or change write admission.
+
+After text admission, `events` and `recover` admit stored JSON before returning
+evidence. Every event payload, turn request, non-NULL response, tool call and non-NULL result must
 decode to a JSON object, matching the structural write boundary. Duplicate
 members are rejected recursively, even when their values are equal or their
 names match only after escape decoding. Malformed JSON, other root shapes,
@@ -40,7 +54,7 @@ decoded lone surrogates in keys or values are rejected too. Standard decoder
 recursion exhaustion receives the same category, without changing runtime
 recursion settings or adding a lower nesting limit.
 
-A rejected read raises exactly `ValueError('invalid stored turn JSON')`, with
+A rejected JSON read raises exactly `ValueError('invalid stored turn JSON')`, with
 payload-bearing decoder exception context suppressed from displayed tracebacks.
 It returns no accepted prefix, observed result or published turn projection.
 SQLite query, schema and I/O errors retain their SQLite exception boundaries.
@@ -74,8 +88,8 @@ its read snapshot. The first query establishes that snapshot; recovery closes
 its cursors and releases the savepoint before returning or propagating a query
 or decoding failure. This inspection does not issue `BEGIN`, reserve the writer
 or change journal mode, including when called during request admission.
-Event reads also close their cursor on decoding failure. Rejection releases
-only recovery's owned snapshot, so another writer can continue normally.
+Message and event reads also close their cursors on text or JSON admission
+failure. Rejection releases only recovery's owned snapshot, so another writer can continue normally.
 If the caller already owns a transaction, recovery uses that transaction's
 snapshot (including its local changes) and leaves its lifetime to the caller,
 without committing, rolling back or releasing a caller savepoint. Separate
