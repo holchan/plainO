@@ -25,14 +25,34 @@ values. Admitted plans can be serialized with
 `json.dumps(plan.to_mapping(), ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")`.
 
 Public record constructors and `from_mapping` validate their inputs.
-Classification and planning also revalidate and copy typed records: freezing a
-record does not freeze its nested evidence dictionaries. Later caller edits do
-not change an admitted plan, and each `to_mapping()` result is detached.
+Classification and planning also revalidate and copy typed records. They detach
+the plan from its source inputs, but the plan's nested evidence dictionaries
+remain mutable even though the dataclasses are frozen. Direct attribute reads
+and mutations of those dictionaries remain caller-owned.
 
-Validation diagnostics use fixed boundary categories and declared schema fields.
+Every record's `to_mapping()` re-admits the evidence it currently retains
+before returning a fresh detached mapping. Export applies the same JSON,
+identity, history and structural-limit checks used at construction. A recovery
+plan also rechecks its complete disposition and, when reconciled, that the
+readback and proposed observation still match exactly, including JSON scalar
+types. Invalid edits raise the existing fixed boundary error and return no
+partial mapping; export does not repair a record or change its action list. If
+both sides are deliberately edited to the same valid evidence, export accepts
+that coherent snapshot without authenticating where the evidence came from.
+The plan's `as_mapping()` and `to_record()` aliases apply the same checks.
+Separate successful exports are detached from the retained plan, source inputs
+and one another.
+
+Export validation applies when producing a mapping. It does not make arbitrary
+direct use of caller-edited attributes safe and does not protect against
+concurrent mutation during export.
+
+Recovery's own validation diagnostics use fixed boundary categories and declared schema fields.
 They do not include arbitrary evidence keys, values or identities, including in
 formatted exception chains. Locate invalid payload contents in the caller-owned
 original snapshot rather than relying on a diagnostic path through private keys.
+Exceptions raised by caller-defined mappings or iterators remain caller-owned
+and propagate unchanged.
 
 ### Structural admission limits
 
@@ -62,7 +82,7 @@ attempt unknown; supply valid explicit readback in a separate call to reconcile.
 `from_mapping` traverses the entire supplied record, including uninterpreted
 extension fields, before interpreting it. Constructors also admit their JSON
 proposal/request/evidence fields, and re-admit typed children. Classification,
-planning and plan construction recheck caller-mutated typed evidence. Each
+planning, plan construction and mapping export recheck caller-mutated typed evidence. Each
 admission traversal starts its own budget; these are structural limits per
 traversal, not a cumulative quota for an API call or its returned plan.
 
@@ -241,3 +261,8 @@ valid mappings, reject dispositions that contradict retained evidence, and check
 readback/observation identities, exact evidence and action order. They inspect
 formatted diagnostics and captured output for fake private markers and preserve
 the unknown-attempt fence after rejection.
+Export tests mutate retained proposal, attempt, observation and readback evidence
+after construction. They check all plan export aliases reject contradictions
+and invalid JSON structure without changing the plan, its actions, earlier
+exports or original unknown attempt, while identical valid edits on both sides
+remain exportable as a detached mapping.

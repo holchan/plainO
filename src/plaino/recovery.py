@@ -182,7 +182,8 @@ class TurnRecord:
         )
 
     def to_mapping(self) -> JSONMapping:
-        return {"turn_id": self.turn_id, "revision": self.revision}
+        admitted = replace(self)
+        return {"turn_id": admitted.turn_id, "revision": admitted.revision}
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,11 +215,12 @@ class EffectAttempt:
         )
 
     def to_mapping(self) -> JSONMapping:
+        admitted = replace(self)
         return {
-            "attempt_id": self.attempt_id,
-            "sequence": self.sequence,
-            "revision": self.revision,
-            "request": deepcopy(self.request),
+            "attempt_id": admitted.attempt_id,
+            "sequence": admitted.sequence,
+            "revision": admitted.revision,
+            "request": admitted.request,
         }
 
 
@@ -255,13 +257,14 @@ class EffectObservation:
         )
 
     def to_mapping(self) -> JSONMapping:
+        admitted = replace(self)
         result: JSONMapping = {
-            "attempt_id": self.attempt_id,
-            "outcome": self.outcome,
-            "evidence": deepcopy(self.evidence),
+            "attempt_id": admitted.attempt_id,
+            "outcome": admitted.outcome,
+            "evidence": admitted.evidence,
         }
-        if self.observation_id:
-            result["observation_id"] = self.observation_id
+        if admitted.observation_id:
+            result["observation_id"] = admitted.observation_id
         return result
 
 
@@ -293,17 +296,18 @@ class PublishedOutcome:
         )
 
     def to_mapping(self) -> JSONMapping:
-        result: JSONMapping = {"attempt_id": self.attempt_id, "outcome": self.outcome}
-        if self.publication_id:
-            result["publication_id"] = self.publication_id
-        if self.observation_id:
-            result["observation_id"] = self.observation_id
+        admitted = replace(self)
+        result: JSONMapping = {"attempt_id": admitted.attempt_id, "outcome": admitted.outcome}
+        if admitted.publication_id:
+            result["publication_id"] = admitted.publication_id
+        if admitted.observation_id:
+            result["observation_id"] = admitted.observation_id
         return result
 
 
 @dataclass(frozen=True, slots=True)
 class EffectRecord:
-    """An immutable snapshot of one proposed effect and its original evidence."""
+    """A detached effect snapshot whose nested evidence remains mutable."""
 
     effect_id: str
     turn_id: str
@@ -357,13 +361,14 @@ class EffectRecord:
         )
 
     def to_mapping(self) -> JSONMapping:
+        admitted = replace(self)
         return {
-            "effect_id": self.effect_id,
-            "turn_id": self.turn_id,
-            "proposal": deepcopy(self.proposal),
-            "attempts": [attempt.to_mapping() for attempt in self.attempts],
-            "observations": [observation.to_mapping() for observation in self.observations],
-            "published": self.published.to_mapping() if self.published else None,
+            "effect_id": admitted.effect_id,
+            "turn_id": admitted.turn_id,
+            "proposal": admitted.proposal,
+            "attempts": [attempt.to_mapping() for attempt in admitted.attempts],
+            "observations": [observation.to_mapping() for observation in admitted.observations],
+            "published": admitted.published.to_mapping() if admitted.published else None,
         }
 
 
@@ -452,19 +457,20 @@ class ReadbackEvidence:
         )
 
     def to_mapping(self) -> JSONMapping:
+        admitted = replace(self)
         result: JSONMapping = {
-            "effect_id": self.effect_id,
-            "turn_id": self.turn_id,
-            "attempt_id": self.attempt_id,
-            "outcome": self.outcome,
-            "evidence": deepcopy(self.evidence),
+            "effect_id": admitted.effect_id,
+            "turn_id": admitted.turn_id,
+            "attempt_id": admitted.attempt_id,
+            "outcome": admitted.outcome,
+            "evidence": admitted.evidence,
         }
-        if self.turn_revision is not None:
-            result["turn_revision"] = self.turn_revision
-        if self.attempt_sequence is not None:
-            result["attempt_sequence"] = self.attempt_sequence
-        if self.readback_id:
-            result["readback_id"] = self.readback_id
+        if admitted.turn_revision is not None:
+            result["turn_revision"] = admitted.turn_revision
+        if admitted.attempt_sequence is not None:
+            result["attempt_sequence"] = admitted.attempt_sequence
+        if admitted.readback_id:
+            result["readback_id"] = admitted.readback_id
         return result
 
 
@@ -537,15 +543,18 @@ class RecoveryPlan:
         return self.classification
 
     def to_mapping(self) -> JSONMapping:
+        # Reuse admission on a detached snapshot, including the disposition and
+        # exact readback/observation match. Never repair the retained plan.
+        admitted = replace(self)
         result: JSONMapping = {
-            "turn": self.turn.to_mapping(),
-            "effect": self.effect.to_mapping(),
-            "classification": self.classification.value,
-            "decision": self.decision.value,
-            "actions": [action.value for action in self.actions],
-            "readback": self.readback.to_mapping() if self.readback else None,
+            "turn": admitted.turn.to_mapping(),
+            "effect": admitted.effect.to_mapping(),
+            "classification": admitted.classification.value,
+            "decision": admitted.decision.value,
+            "actions": [action.value for action in admitted.actions],
+            "readback": admitted.readback.to_mapping() if admitted.readback else None,
             "reconciled_observation": (
-                self.reconciled_observation.to_mapping() if self.reconciled_observation else None
+                admitted.reconciled_observation.to_mapping() if admitted.reconciled_observation else None
             ),
         }
         return result
