@@ -213,6 +213,9 @@ def test_fixture_deferred_cleanup_prevents_false_completion(kind, raise_errors, 
         return value
 
     service, provider = fixture_cleanup_boundary(events, cleanup)
+    # Drain earlier tests' unreachable resources before attributing warnings to
+    # this stream. Keep the collection after cleanup inside the capture below.
+    gc.collect()
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
         turn = StreamingTurn(provider, {"model": "m", "input": "Question"})
@@ -253,7 +256,7 @@ def test_fixture_deferred_cleanup_prevents_false_completion(kind, raise_errors, 
         # generators have acquired no body resources and need no async teardown.
         owned.clear()
         gc.collect()
-    assert recorded == []
+    assert recorded == [], [(w.category.__name__, str(w.message)) for w in recorded]
     assert capsys.readouterr() == ("", "") and caplog.text == ""
 
 
@@ -273,6 +276,9 @@ def test_fixture_public_stream_rejects_deferred_cleanup(kind, wrapped, path):
     if not wrapped:
         service.native.close = factory
     stream = provider.stream({"model": "m", "input": "Question"})
+    # Collection is process-wide; warnings from older resources belong outside
+    # this stream's capture, while its own cleanup remains checked below.
+    gc.collect()
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
         if path != "empty":
@@ -289,7 +295,8 @@ def test_fixture_public_stream_rejects_deferred_cleanup(kind, wrapped, path):
             assert_cleanup_diagnostic(caught.value)
         stream.close()
         gc.collect()
-    assert recorded == [] and entries == []
+    assert recorded == [], [(w.category.__name__, str(w.message)) for w in recorded]
+    assert entries == []
     assert service.opened == 1
     assert service.native.pulls == {"empty": 1, "explicit": 1, "terminal": 3, "malformed": 2}[path]
     assert service.native.closes == (1 if wrapped else 0)
