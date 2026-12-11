@@ -100,6 +100,34 @@ Provider scores are provider-specific, not comparable calibrated probabilities.
 Custom providers own their I/O, scan/time limits and iterator behavior; the
 protocol is an extension boundary, not a sandbox for hostile Python code.
 
+Candidate consumption and finalization are synchronous. Retrieval obtains search
+and its iterator once, then calls that iterator's optional `close()` exactly once
+on exhaustion, candidate-budget cutoff, invalid candidate or iteration failure.
+An iterator without `close`, or synchronous cleanup returning an ordinary value,
+remains supported. Zero candidate capacity opens no search or iterator and calls
+no cleanup. Failed iterator acquisition creates no acquired resource to close.
+
+If `close()` returns a coroutine, generator, async generator or other awaitable,
+retrieval raises `TypeError('candidate iterator cleanup must be synchronous')`
+with displayed context suppressed. No result or accepted prefix is returned.
+Retrieval does not await, advance, schedule or retry that work. A fresh native
+coroutine or generator is synchronously closed without entering its body, avoiding
+an unawaited-coroutine warning. Already started native objects, arbitrary awaitables
+and async generators remain unscheduled and caller-owned. Even disposal of a fresh
+object does not finish the intended cleanup or release resources held outside its
+body. A synchronous wrapper may already have performed work once before returning
+the deferred object; rejection does not undo that work. Providers/callers must own
+any remaining resources. This local failure makes no remote cancellation claim.
+
+When consumption/inspection and cleanup both fail, the original consumption
+exception object remains primary and cleanup is retained as its explicit
+`__cause__`. When only cleanup fails, its original exception propagates, except
+for the fixed diagnostic above for a deferred return. Archive, search and iterator
+acquisition failures retain their existing ownership; caller exception payloads
+are not sanitized. Cleanup failure triggers no retry, later candidate pull,
+implicit index rebuild, authority adoption or model submission. A later retrieval
+requires a separate caller decision.
+
 The built-in `LexicalIndex` stores paragraph ranges, original text digests and
 distinct word sets. It splits on blank LF or CRLF lines, preserves each selected
 paragraph exactly and does not normalize, summarize or clip its text. Search uses
@@ -208,6 +236,13 @@ additional traced allocation below 512 KiB. This fixture threshold does not boun
 total memory or admitted output. Other tests cover exact-fit Unicode ranges,
 aggregate and overlapping budgets, counted provider closure, ranked fallthrough
 to `Falcon staging only.`, and a separate later retrieval of the omitted range.
+Strongly retained iterators separately count search, iterator acquisition, pulls,
+close calls and deferred-body entry. Lifecycle checks cover all deferred kinds,
+synchronous wrappers, dual failures, collection without unawaited warnings and
+temporary-file handles actually released by synchronous cleanup. Deliberately
+unfinished resources are explicitly released by test teardown. Historical pinned
+retrieval after rejection preserves exact provenance and remains evidence through
+context assembly and request preparation; it does not adopt a historical rule.
 
 The second provider is a deterministic fixture establishing replacement protocol
 behavior, not search quality. No real model, embedding service, FTS, relation or
