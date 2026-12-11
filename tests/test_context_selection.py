@@ -27,6 +27,13 @@ def pin(source, start, end):
     return RecordSelection(source.scope, source.key, source.revision, start, end)
 
 
+def test_selected_invalid_role_is_rejected_before_returning_a_passage():
+    original = Record(Source("archive", "note", "r1", "document" + chr(0xD800)), "Quote")
+    criterion = RecordSelection("archive", "note", "r1", 0, 5)
+    with pytest.raises(ValueError, match="^source role must contain only Unicode scalar values$"):
+        select_records((original,), (criterion,))
+
+
 def test_allowlist_pins_revision_range_and_order_independent_of_records():
     first = record("chat", "policy", "r1", "old policy")
     current = record("chat", "policy", "r2", "CURRENT policy", "user")
@@ -104,7 +111,9 @@ def test_missing_source_and_stale_revision_are_distinct_errors(
         "PRIVATE_ABSENT_KEY" if failure_kind == "missing_key" else key,
         "PRIVATE_REQUESTED_REVISION", 0, 1,
     )
-    criteria = [pin(records[0].source, 0, 1), rejected]
+    valid = record(scope, "PRIVATE_VALID_KEY", "r1", "ok", role)
+    records.insert(0, valid)
+    criteria = [pin(valid.source, 0, 1), rejected]
     before = ([asdict(r) for r in records], [asdict(s) for s in criteria])
     yielded = []
 
@@ -134,12 +143,12 @@ def test_missing_source_and_stale_revision_are_distinct_errors(
     assert published == []
     assert ([asdict(r) for r in records], [asdict(s) for s in criteria]) == before
 
-    # Fresh iterators deliberately select an available pin, even when its label
-    # contains a surrogate. Metadata admission belongs to the caller.
-    passages = select_records(iter(records), iter((pin(records[0].source, 0, len(text)),)))
+    # Fresh iterators can recover with an available scalar pin; invalid labels
+    # on other archive records do not change the missing/stale distinctions.
+    passages = select_records(iter(records), iter((pin(valid.source, 0, 2),)))
     assert [asdict(p) for p in passages] == [{
-        "source": {"scope": scope, "key": key, "revision": revisions[0], "role": role},
-        "start": 0, "end": len(text), "text": "PRIVATE_SOURCE_TEXT\U0001f642",
+        "source": {"scope": scope, "key": "PRIVATE_VALID_KEY", "revision": "r1", "role": role},
+        "start": 0, "end": 2, "text": "ok",
     }]
 
 
@@ -355,6 +364,90 @@ class UnmaterializableText(str):
         raise AssertionError("text must not be encoded")
 
 
+@pytest.mark.parametrize("field, invalid", [
+    ("scope", "\ud800"), ("key", "\udfff"), ("revision", "\ud800\udc00"),
+])
+def test_pin_labels_reject_surrogates_without_displaying_private_context(field, invalid, capsys, caplog):
+    caplog.set_level("DEBUG")
+    labels = {"scope": "archive", "key": "note", "revision": "r1"}
+    labels[field] = "PRIVATE_LABEL" + invalid + "PRIVATE_TAIL"
+    before = labels.copy()
+    published = []
+    try:
+        raise RuntimeError("PRIVATE_ACTIVE_HANDLER")
+    except RuntimeError:
+        with pytest.raises(ValueError) as caught:
+            published.append(RecordSelection(**labels, start=0, end=0))
+    assert_payload_free_diagnostics(
+        caught.value, f"{field} must contain only Unicode scalar values",
+        ("PRIVATE_LABEL", "PRIVATE_TAIL", "PRIVATE_ACTIVE_HANDLER"), capsys, caplog,
+    )
+    assert type(caught.value) is ValueError
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert labels == before and published == []
+
+
+@pytest.mark.parametrize("field, invalid, end", [
+    ("scope", "\ud800", 5), ("key", "\udfff", 5),
+    ("revision", "\ud800\udc00", 5), ("role", "\ud800", 5),
+    ("scope", "\udfff", 0), ("key", "\ud800\udc00", 0),
+    ("revision", "\ud800", 0), ("role", "\udfff", 0),
+])
+def test_selected_provenance_rejects_surrogates_before_body_or_later_selection(
+    field, invalid, end, capsys, caplog,
+):
+    caplog.set_level("DEBUG")
+
+    # Source accepts str subclasses. A matching identity does not guarantee
+    # that the actual retained source label contains usable Unicode.
+    class LabelAlias(str):
+        def __eq__(self, other):
+            return str.__eq__("pin", other)
+
+        def __hash__(self):
+            return hash("pin")
+
+    labels = {"scope": "archive", "key": "note", "revision": "r1", "role": "document"}
+    pin_labels = {name: labels[name] for name in ("scope", "key", "revision")}
+    bad_label = "PRIVATE_LABEL" + invalid + "PRIVATE_TAIL"
+    labels[field] = bad_label if field == "role" else LabelAlias(bad_label)
+    if field != "role":
+        pin_labels[field] = "pin"
+    bad = Record(Source(**labels), UnmaterializableText("PRIVATE_BODY"))
+    valid = record("chat", "valid", "r1", "ok")
+    records = (valid, bad)
+    criteria = (pin(valid.source, 0, 2), RecordSelection(**pin_labels, start=0, end=end))
+    before = repr((records, criteria))
+    original_source, original_text = bad.source, bad.text
+    previous = select_records((valid,), criteria[:1])
+    yielded = []
+
+    def selections():
+        for criterion in criteria:
+            yielded.append(criterion)
+            yield criterion
+        raise IteratorOverconsumed("selection after invalid provenance requested")
+
+    published = []
+    try:
+        raise RuntimeError("PRIVATE_ACTIVE_HANDLER")
+    except RuntimeError:
+        with pytest.raises(ValueError) as caught:
+            published.append(select_records(iter(records), selections(), max_selected_bytes=2 + end))
+    assert_payload_free_diagnostics(
+        caught.value, f"source {field} must contain only Unicode scalar values",
+        ("PRIVATE_LABEL", "PRIVATE_TAIL", "PRIVATE_BODY", "PRIVATE_ACTIVE_HANDLER"), capsys, caplog,
+    )
+    assert type(caught.value) is ValueError
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert "UnicodeEncodeError" not in "".join(traceback.format_exception(caught.value))
+    assert published == [] and yielded == list(criteria)
+    assert repr((records, criteria)) == before
+    assert bad.text is original_text and bad.source is original_source
+    assert previous == (Passage(valid.source, 0, 2, "ok"),)
+    assert select_records(iter(records), criteria[:1]) == previous
+
+
 def test_first_excess_selection_is_not_materialized():
     admitted = record("chat", "admitted", "1", "abc")
     excess = record("chat", "excess", "1", UnmaterializableText("abc"))
@@ -393,7 +486,7 @@ def test_default_selected_byte_limit_is_finite_and_can_be_raised():
 
 @pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud800\udc00"])
 @pytest.mark.parametrize("valid_prefix", [False, True])
-@pytest.mark.parametrize("revision", ["PRIVATE_REVISION\U0001f642", "PRIVATE_REVISION\udfff"])
+@pytest.mark.parametrize("revision", ["PRIVATE_REVISION\U0001f642", r"PRIVATE_REVISION\udfff"])
 def test_invalid_selected_unicode_has_payload_free_diagnostics_and_no_partial_passages(
     invalid, valid_prefix, revision, capsys, caplog,
 ):
@@ -468,6 +561,20 @@ def test_large_unselected_text_and_unselected_invalid_unicode_are_not_copied_or_
         (unused, chosen), (pin(chosen.source, 1, 3),), max_selected_bytes=2,
     )
     assert [(p.start, p.end, p.text) for p in passages] == [(1, 3, "ok")]
+
+
+def test_unselected_invalid_source_labels_and_bodies_remain_caller_owned():
+    unused = Record(
+        Source("archive\ud800", "note\udfff", "r1\ud800\udc00", "document\udfff"),
+        UnmaterializableText("PRIVATE_UNUSED_BODY\ud800"),
+    )
+    chosen = record("chat", "chosen", "r1", "ok")
+    before = asdict(unused)
+    assert select_records((unused,), (), max_selected_bytes=0) == ()
+    assert select_records((unused, chosen), (pin(chosen.source, 0, 2),), max_selected_bytes=2) == (
+        Passage(chosen.source, 0, 2, "ok"),
+    )
+    assert asdict(unused) == before
 
 
 @pytest.mark.parametrize("failing_input", ["records", "selections"])
@@ -659,7 +766,7 @@ def test_rejected_interior_range_is_not_copied(with_earlier):
 def test_selected_byte_totals_and_complete_passages(
     text, start, end, selected, byte_total, overlap, overlap_bytes,
 ):
-    source = Source("archive", "quote", "caller revision\udfff", "assistant")
+    source = Source("archive", "quote", r"caller revision\udfff", "assistant")
     original = Record(source, text)
     criteria = (
         pin(source, start, end), pin(source, end, end),
@@ -694,7 +801,7 @@ def test_overflow_keeps_strict_tail_validation_and_stops_before_later_selection(
     # The valid prefix alone exceeds the byte budget. Invalid tails beyond
     # multiple counting chunks must still win unless the character precheck fails.
     text = "ok|" + "\U0001f642" * 20_000 + "PRIVATE_SELECTED_BODY" + invalid_tail
-    source = Source("PRIVATE_SCOPE", "PRIVATE_KEY", "PRIVATE_REVISION\udfff", "PRIVATE_ROLE")
+    source = Source("PRIVATE_SCOPE", "PRIVATE_KEY", "PRIVATE_REVISION\U0001f642", "PRIVATE_ROLE")
     original = Record(source, text)
     criteria = (pin(source, 0, 2), pin(source, 3, len(text)))
     records = (original,)
@@ -732,6 +839,37 @@ def test_overflow_keeps_strict_tail_validation_and_stops_before_later_selection(
     assert select_records(records, (pin(source, 3, 4),), max_selected_bytes=4) == (
         Passage(source, 3, 4, "\U0001f642"),
     )
+
+
+def test_scalar_labels_and_literal_escape_text_compose_without_normalization():
+    original = record(
+        "archive\U0001f642", r"draft\uD800", "v9e\u0301",
+        "omit|\U0001f642e\u0301\\uD800|tail", "document\U0001f33f",
+    )
+    criterion = RecordSelection("archive\U0001f642", r"draft\uD800", "v9e\u0301", 5, 14)
+    before = asdict(original)
+    source = Source("archive\U0001f642", r"draft\uD800", "v9e\u0301", "document\U0001f33f")
+    passages = select_records((original,), (criterion,), max_selected_bytes=13)
+    assert passages == (Passage(source, 5, 14, "\U0001f642e\u0301\\uD800"),)
+    assert passages[0].source is original.source
+    items = assemble("chat", selected=passages, max_items=1, max_bytes=13)
+    assert items[0].kind == "evidence" and items[0].passage == passages[0]
+    prepared = prepare_context_request("chat", items, model="m", max_items=1, max_bytes=1000)
+    envelope = (
+        '{"kind":"evidence","source":{"scope":"archive\U0001f642","key":"draft\\\\uD800",'
+        '"revision":"v9e\u0301","role":"document\U0001f33f"},"start":5,"end":14,'
+        '"text":"\U0001f642e\u0301\\\\uD800"}'
+    )
+    assert prepared.payload == {
+        "model": "m", "instructions": "", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        ],
+    }
+    assert prepared.provenance == (
+        RequestProvenance(0, "evidence", source, 5, 14,
+                          ("input", 0, "content", 0, "text"), 0, len(envelope)),
+    )
+    assert asdict(original) == before
 
 
 def test_mixed_unicode_partial_quote_keeps_full_evidence_envelope_and_provenance():
