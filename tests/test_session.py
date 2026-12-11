@@ -9,7 +9,7 @@ import sys
 import threading
 import traceback
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -280,7 +280,7 @@ def test_explicit_instructions_survive_real_lookup_continuations_and_sqlite(tmp_
                                    {"role": "assistant", "content": "Both shipped."})
         terminal = [event for event in tools.observations.events() if event["phase"] == "completed"]
         assert [event["call"]["call_id"] for event in terminal] == ["lookup-42", "lookup-43"]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns")] == [initial]
         calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [entry["arguments"] for entry in calls if entry["type"] == "model_request"] == [initial, second, third]
@@ -327,7 +327,7 @@ def test_instruction_replacement_omission_and_session_isolation_over_http_reopen
             with TurnStore(path) as store:
                 runner(ResponsesClient(base, timeout=3), store=store).run(session, text, **kwargs)
         assert requests == [{**payload, "stream": False} for payload in expected]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")] == expected
         calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [entry["arguments"] for entry in calls] == expected
@@ -405,7 +405,7 @@ def test_ambiguous_instruction_request_fences_changed_rule_until_explicit_reconc
             assert result.messages == ({"role": "user", "content": "Deliberate later turn"},
                                        {"role": "assistant", "content": "New answer"})
         assert requests == [{**original, "stream": False}, {**later, "stream": False}]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")] == [original, later]
 
 
@@ -554,7 +554,7 @@ def test_prepared_direct_publication_failure_is_fenced_across_runners_and_reconc
     prepared, authority = prepared_drafts()
     with TurnStore(path) as store:
         store.create_session("support")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("""CREATE TRIGGER reject_publication BEFORE INSERT ON events
             WHEN NEW.kind = 'published' BEGIN SELECT RAISE(ABORT, 'disk failure'); END""")
     client = Client(response("r1", message("Unpublished.")), response("r2", message("Later.")))
@@ -562,7 +562,7 @@ def test_prepared_direct_publication_failure_is_fenced_across_runners_and_reconc
         with pytest.raises(TurnError):
             runner(client, store=store).run("support", "Where do drafts go?", model="example-model",
                                            prepared_context=prepared, authority=authority)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("DROP TRIGGER reject_publication")
     with TurnStore(path) as store:
         turn = store.recover("support")[0]
@@ -606,7 +606,7 @@ def test_prepared_direct_reconciliation_write_failure_keeps_durable_fence(tmp_pa
         with pytest.raises(TurnError):
             runner(client, store=store).run("support", "Where do drafts go?", model="example-model",
                                            prepared_context=prepared, authority=authority)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("""CREATE TRIGGER reject_reconciliation BEFORE INSERT ON events
             WHEN NEW.kind = 'observation' AND json_extract(NEW.payload_json, '$.complete') = 1
             BEGIN SELECT RAISE(ABORT, 'reconciliation write failed'); END""")
@@ -622,7 +622,7 @@ def test_prepared_direct_reconciliation_write_failure_keeps_durable_fence(tmp_pa
         with pytest.raises(TurnError, match="reconciliation"):
             runner(client, store=store).run("support", "Blocked")
         assert store.messages("support") == [] and client.requests == [expected_drafts()]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("DROP TRIGGER reject_reconciliation")
     with TurnStore(path) as store:
         direct = runner(client, store=store)
@@ -2027,7 +2027,7 @@ def test_sqlite_reopen_after_request_rejection_has_no_turn_rows(
     assert_private_diagnostics(caught.value, caplog, capsys)
     assert client.requests == effects == []
     # Inspect the database independently of session/store-derived views.
-    with sqlite3.connect(path) as database:
+    with closing(sqlite3.connect(path)) as database, database:
         assert database.execute("SELECT session_id FROM sessions").fetchall() == [("support",)]
         assert database.execute("SELECT * FROM turns").fetchall() == []
         assert database.execute("SELECT * FROM effects").fetchall() == []
@@ -2058,7 +2058,7 @@ def test_sqlite_reopen_after_unusable_response_retains_only_unknown_model_attemp
     assert len(client.requests) == 1
     assert effects == []
     turn_id = caught.value.result.turn_id
-    with sqlite3.connect(path) as database:
+    with closing(sqlite3.connect(path)) as database, database:
         turn, = database.execute("SELECT turn_id, request_json, response_json FROM turns").fetchall()
         assert turn[0] == turn_id
         assert turn[2] is None
@@ -2245,7 +2245,7 @@ def corrupt_receipt(members, case):
 
 def receipt_database_snapshot(path):
     """Include schema, every owned row, sequence state and exact message bytes."""
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return {
             "schema": connection.execute("SELECT * FROM sqlite_schema ORDER BY name").fetchall(),
             "rows": {name: connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
@@ -2271,7 +2271,7 @@ def test_corrupt_published_receipt_rejects_before_new_direct_work(
             direct.run("support", "Earlier")
             direct.run("support", "Later")
         raw = corrupt_receipt(members, request.node.callspec.id)
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE messages SET content=? WHERE message_id="
                                "(SELECT MAX(message_id) FROM messages WHERE session_id='support')", (raw,))
         before = receipt_database_snapshot(path)
@@ -2334,7 +2334,7 @@ def test_nonreceipt_history_preserves_original_spelling_in_direct_requests(tmp_p
         else:
             runner(Client(response("first", message("Original"))), store=store).run("support", "Earlier")
     if role == "assistant":
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE messages SET content=?", (text,))
     before = receipt_database_snapshot(path)
     with TurnStore(path) as reopened:

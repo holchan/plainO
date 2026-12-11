@@ -343,6 +343,10 @@ reopen. It also checks concurrent session isolation, bounded evidence, source pa
 reconciliation, ordinary continuation after successful publication or explicit
 reconciliation, and absence of automatic replay, tool dispatch or publication.
 These are deterministic provider simulations, not live-provider conformance.
+Readback and fault-injection connections close explicitly after their
+transactions. An isolated cross-runner check disables automatic garbage
+collection, then collects after both directions of conversation continuation
+and rejects resource warnings from leaked database handles.
 Instruction tests additionally compare complete captured POST bodies with
 independently reopened proposal/attempt JSON, ordinary canonical history,
 deliberate correction and omission, explicit empty text, session isolation,
