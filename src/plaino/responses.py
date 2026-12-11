@@ -64,7 +64,9 @@ class _ResponsesHTTPResponse(http.client.HTTPResponse):
             raise http.client.LineTooLong("chunk size")
         if not line.endswith(b"\n"):
             raise http.client.IncompleteRead(b"")
-        token = line.removesuffix(b"\n").removesuffix(b"\r").split(b";", 1)[0]
+        if not line.endswith(b"\r\n"):
+            raise ResponsesProtocolError("Invalid HTTP chunk-size line ending")
+        token = line[:-2].split(b";", 1)[0]
         digits = token.removeprefix(b"-")
         if not digits or any(byte not in b"0123456789abcdefABCDEF" for byte in digits):
             raise ResponsesProtocolError("Invalid HTTP chunk size token")
