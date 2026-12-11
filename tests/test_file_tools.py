@@ -350,6 +350,10 @@ import tracemalloc
 sys.path.insert(0, sys.argv[1])
 from plaino.file_tools import ScopedFiles
 
+# Preserve the parent's product boundary, including installed-wheel runs.
+assert Path(sys.modules[ScopedFiles.__module__].__file__).resolve() == (
+    Path(sys.argv[1]) / "plaino" / "file_tools.py"
+).resolve()
 root = Path(sys.argv[2])
 raw = ("A" + chr(int(sys.argv[3])) * 2_000_000 + "Z").encode("utf-8")
 file = root / "large.txt"
@@ -398,6 +402,32 @@ moved.unlink()
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     print(completed.stdout.strip())
+
+
+def test_large_mixed_selection_preserves_exact_bytes_and_offsets(tmp_path, registry):
+    tools, _ = registry
+    selected = "a" * 4095 + "\u00e9\u20ac\U0001f642e\u0301\x00\t\r\n" + "a" * 4096 + "\U0010ffff"
+    raw = b"before" + selected.encode("utf-8") + b"after"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 8222, "characters": 8212}
+    expected = {"kind": "evidence", "source": source, "start": 6, "end": 8207,
+                "text": selected, "selected_bytes": 8211}
+    files = register_file_tools(tools, allowed_root=tmp_path)
+    arguments = {"path": "notes.txt", "revision": revision(raw),
+                 "start": 6, "end": 8207, "max_bytes": 8211}
+    assert files.inspect_file("notes.txt") == {"kind": "file_metadata", "source": source}
+    for index in range(2):
+        assert files.read_file(**arguments) == expected
+        assert dispatch(tools, "read_file", f"exact-{index}", **arguments) == expected
+    short = {**arguments, "max_bytes": 8210}
+    error = {"error": {"code": "read_too_large",
+                       "message": "Selected UTF-8 text exceeds max_bytes; select less text."}}
+    assert files.read_file(**short) == error
+    assert dispatch(tools, "read_file", "short", **short) == error
+    assert files.read_file(**arguments) == expected
+    assert file.read_bytes() == raw
 
 
 @pytest.mark.parametrize("start,end,selected,charge", [
@@ -486,6 +516,26 @@ def test_utf8_scalar_width_boundaries(tmp_path, scalar, charge):
     assert files.read_file("notes.txt", revision(raw), 1, 2, charge - 1) == {
         "error": {"code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text."},
     }
+
+
+@pytest.mark.parametrize("count", [4095, 4096, 4097])
+def test_selection_admission_at_counting_boundary(tmp_path, count):
+    # Literal UTF-8 bytes independently specify the charge of four-byte scalars.
+    raw = b"L" + b"\xf0\x9f\x99\x82" * count + b"R"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 4 * count + 2, "characters": count + 2}
+    expected = {"kind": "evidence", "source": source, "start": 1, "end": count + 1,
+                "text": "\U0001f642" * count, "selected_bytes": 4 * count}
+    for allowance in (4 * count, 4 * count - 1, 4 * count):
+        result = expected if allowance == 4 * count else {"error": {
+            "code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text.",
+        }}
+        assert files.read_file("notes.txt", revision(raw), 1, count + 1, allowance) == result
+    assert files.inspect_file("notes.txt") == {"kind": "file_metadata", "source": source}
+    assert file.read_bytes() == raw
 
 
 def test_multichunk_selection_charges_every_byte_before_admission(tmp_path, registry):
