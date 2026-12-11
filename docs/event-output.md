@@ -105,18 +105,41 @@ including function and custom tool calls. An event without an item ID may retain
 a supplied call ID as evidence, but neither invents an item nor reserves call
 ownership. Separate adapters may use the same call ID.
 
+Each identified item's semantic type is also correlated within the adapter.
+Explicit string `item.type` declarations in `response.output_item.added` / `.done`
+and item `type` declarations in the first accepted terminal `response.output`
+snapshot establish that type. Recognized text/refusal delta and done events imply
+`message`; function-call argument events imply `function_call`; custom-tool input
+events imply `custom_tool_call`. Recognized `response.reasoning.*`,
+`response.reasoning_text.*` and `response.reasoning_summary_*` families imply
+`reasoning` when an item identity is available. These families establish their
+implied type if none is known, and otherwise require the established type to agree.
+For example, a `function_call` item cannot later become a completed assistant
+`message` under the same ID. A different explicit or implied type raises the
+fixed, payload-free `ValueError("item type changed")`, with exception context suppressed.
+
+Missing type declarations remain compatible and never clear an established type.
+Unknown explicit string types stay opaque but must remain stable. Unknown event
+families do not infer semantic types from arbitrary extension fields, including
+nested `item.type`. No omitted type is filled into raw evidence, and an omitted
+terminal type does not select assistant content. These correlations check item
+kinds, not answer correctness, tool effects or authority; preview text is not
+compared with the provider's terminal answer.
+
 The first accepted terminal snapshot validates every output item against both
 earlier evidence and the other items in that snapshot, including items without
 assistant content.
 Duplicate IDs within its output list are rejected even when their contents
 match. Distinct items sharing a call ID reject the entire snapshot even when
-their output positions are otherwise valid. Item, index and call ownership
-correlations are staged together and committed only after the whole event
-validates.
-An identity conflict raises `ValueError` before returning any source or derived
-occurrence; it consumes no occurrence number, character budget, item identity,
-output index, call ownership or terminal status. Valid subsequent events may
-reuse the rejected event's staged identities and exact remaining budget.
+their output positions are otherwise valid. Item, index, call ownership and
+semantic type correlations are staged together and committed only after the
+whole event validates.
+An identity or semantic-type conflict raises `ValueError` before returning any
+source or derived occurrence; it consumes no occurrence number, character budget,
+item identity, output index, call ownership, semantic type or terminal status.
+This includes a conflict after valid items and assistant content in the same
+terminal array: no prefix escapes. Valid subsequent events may reuse the rejected event's staged
+identities and exact remaining budget.
 Previously returned output stays valid. Late and duplicate terminals still
 follow the first-terminal policy below and derive no snapshots.
 
@@ -145,7 +168,7 @@ terminal dictionaries (ignoring `sequence_number` and object-key order) are
 cannot change governing status. Thus a late completion after an error cannot
 upgrade partial output, and a repeated completion cannot repeat the final answer.
 Callers can inspect late errors without treating them as a state transition.
-Validated late source occurrences still establish item/index/call correlations
+Validated late source occurrences still establish item/index/call/type correlations
 from top-level identities or nested added/done items. A call ID first observed
 after termination therefore stays owned by that item, and later omission carries
 it forward without changing raw evidence. Rejected late occurrences commit no
@@ -153,6 +176,9 @@ correlations or budgets. Output arrays in late or duplicate terminals are not
 revalidated for item/content semantics or used to establish correlations; they
 remain raw evidence only. Recursive JSON, Unicode and budget validation still
 applies to the entire event, including those arrays.
+Late recognized nonterminal item and payload events must still agree with an
+established semantic type; they cannot change the accepted terminal or publish
+another assistant snapshot.
 
 ## Evidence and limits
 
@@ -279,10 +305,24 @@ intact. Configured structural exact limits and their first excess remain distinc
 from runtime exhaustion. Allocation, iteration and effects still belong to the
 caller.
 A closeable fixture stream through the real `StreamingTurn` verifies that a call
-ownership conflict or invalid Unicode fails local composition, retains only
-earlier admitted evidence, publishes no completion and closes the one constructed
-stream exactly once. Diagnostics omit provider content and call/argument values;
-no retry, handler dispatch or effect settlement occurs.
+ownership conflict, semantic-kind conflict or invalid Unicode fails local
+composition, retains only earlier admitted evidence, publishes no completion and
+closes the one constructed stream exactly once. Diagnostics omit provider
+content and call/argument values; no retry, handler dispatch or effect settlement
+occurs.
+Semantic-kind regressions cover explicit added/done/terminal declarations,
+implied text/refusal/argument/input/reasoning types, omitted and unknown types,
+types first learned late, distinct items and separate adapters. A rejected terminal
+with a valid prefix leaves exact event/character budgets and staged types/identities
+available for deliberate valid reuse. Counted dictionary streams check exact
+prior raw/output evidence and deterministic telemetry, stop before a later
+terminal, and retain failure and cleanup when `raise_errors=True` rethrows the
+fixed error. Repeated run/close calls do not consume or retry the stream.
+Reasoning-family regressions reject a later assistant delta or terminal message
+under the same item identity, including after valid terminal items. They also
+reject reasoning evidence for established message items before and after a
+terminal. Unknown extension fields do not override the family's implied type;
+reasoning metadata without an item identity establishes no item correlation.
 
 Verify the durable consumer separately:
 
