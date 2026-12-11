@@ -118,8 +118,11 @@ No evidence, partial proposal list or authority is returned on rejection.
 Corrupt accepted history is rejected before mutation revision checks; a stale
 expected revision still precedes reconstruction of an unaccepted adoption target.
 
-Before SQLite can implicitly decode stored payloads, readback fetches raw bytes
-and admits their storage class and strict UTF-8 encoding locally. Returned
+Readback obtains TEXT bytes through SQLite's UTF-8 conversion interface, then
+admits their storage class and decodes strict UTF-8 locally. Files independently
+initialized as UTF-8, UTF-16le or UTF-16be remain in their selected encoding;
+the store neither migrates nor re-encodes them. A cast to BLOB would expose the
+file encoding instead and is not used for TEXT acquisition. Returned
 instruction keys, returned or referenced proposal IDs, and serialized passages,
 original records and decisions must be SQLite `TEXT`. `BLOB` values fail even
 when their bytes are valid UTF-8; other storage classes fail too. SQL `NULL`
@@ -195,6 +198,22 @@ Lone surrogates are rejected with the fixed `ValueError` message
 formatted exception chains omit the rejected payload. No normalization,
 replacement or dropping of characters occurs. Supplementary characters,
 combining sequences and literal backslash-u text retain their exact values.
+
+SQLite converts U+FFFE and U+FFFF to U+FFFD when binding UTF-8 strings into a
+UTF-16 database, which can silently alias indexed names. In UTF-16le and
+UTF-16be files, supplied scope, proposal ID and instruction key values containing
+either character are rejected before any identity lookup or row mutation, with
+the fixed, payload-free `ValueError` message
+`U+FFFE and U+FFFF are unsupported in UTF-16 governing identities; use UTF-8`.
+This applies to reads and writes, including revocation keys. UTF-8 files retain
+these identities exactly. The limit does not apply to strings inside the store's
+JSON-escaped proposal passages, original records or decisions: their serialized
+ASCII escapes preserve these noncharacters in every supported file encoding.
+Source labels inside those bodies follow the same rule; a source scope also
+used as the governing scope must satisfy the identity limit. Independently
+written literal noncharacters in UTF-16 TEXT can already have been converted by
+SQLite; readback cannot recover their original values. No heuristic repair is
+performed. Other scalar noncharacters are not prohibited by this identity rule.
 
 Readback also rejects escaped surrogates in stored JSON, even when a passage and
 its original contain exactly matching invalid text. Invalid proposal evidence
@@ -329,3 +348,9 @@ backslash-u text, including complete prepared payload and provenance checks.
 Namespace isolation is tested
 against an independent SQLite table; combined TurnStore integration must also be
 qualified when that implementation is available.
+Encoding fixtures initialize real files before store construction and check
+immediate ASCII readback, correction and revocation histories, reopen, prepared
+current instructions and historical evidence provenance. Independent SQL alias
+fixtures and tracing of real connections verify UTF-16 identity rejection before
+table access. Raw BLOB snapshots retain file-encoding bytes solely as test
+oracles, alongside schema, storage classes and unrelated-owner rows.

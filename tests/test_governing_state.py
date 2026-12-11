@@ -11,10 +11,10 @@ import traceback
 
 import pytest
 
-from plaino.authority import Authority, Proposal, adopt, propose, revoke
+from plaino.authority import Authority, Change, Proposal, adopt, propose, revoke
 from plaino.context import Record, Source, assemble, select
 from plaino.context_request import prepare_context_request
-from plaino.governing_state import GoverningStore, RevisionConflict
+from plaino.governing_state import GoverningStore, ProposalEvidence, RevisionConflict
 
 
 def record(text, *, scope="catalogue", key="suggestion", revision="original-1", role="assistant"):
@@ -23,6 +23,32 @@ def record(text, *, scope="catalogue", key="suggestion", revision="original-1", 
 
 def whole(original):
     return select(original, start=0, end=len(original.text))
+
+
+def encoded_database(tmp_path, encoding):
+    path = tmp_path / "encoded.sqlite"
+    # Establish the file encoding independently, before the store owns tables.
+    with sqlite3.connect(path) as connection:
+        connection.execute(f"PRAGMA encoding = '{encoding}'")
+        connection.execute("PRAGMA user_version = 73")
+        connection.execute("CREATE TABLE unrelated (value BLOB)")
+        connection.execute("INSERT INTO unrelated VALUES (?)", (b"other-owner\x00\xff",))
+        assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
+    return path
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_selected_database_encoding_allows_immediate_public_readback(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    original = record("Use Python 3.13.")
+    candidate = propose(Authority("catalogue"), "python", whole(original))
+    store.record_proposal("python-313", candidate, original_record=original)
+    assert store.proposal("catalogue", "python-313").proposal == candidate
+    assert store.proposals("catalogue")[0].original_record == original
+    store.adopt("catalogue", "python-313", expected_revision=0,
+                decision=decision(), current_record=original)
+    assert GoverningStore(path).load("catalogue").instructions == (whole(original),)
 
 
 def decision(text="Adopt this instruction.", *, scope="catalogue", role="user"):
@@ -1843,3 +1869,207 @@ def test_genuine_sqlite_locking_and_file_failures_remain_visible(tmp_path):
     with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
         GoverningStore(malformed)
     assert malformed.read_bytes() == b"This file is not a SQLite database."
+
+
+def encoded_snapshot(path):
+    with sqlite3.connect(path) as connection:
+        raw = tuple(connection.execute(query).fetchall() for query in (
+            "PRAGMA encoding", "PRAGMA user_version",
+            "SELECT CAST(scope AS BLOB), CAST(proposal_id AS BLOB), "
+            "CAST(instruction_key AS BLOB), CAST(passage AS BLOB), "
+            "CAST(original_record AS BLOB) FROM plaino_governing_proposals ORDER BY rowid",
+            "SELECT CAST(scope AS BLOB), CAST(instruction_key AS BLOB), "
+            "CAST(decision AS BLOB), CAST(proposal_id AS BLOB) "
+            "FROM plaino_governing_changes ORDER BY rowid",
+        ))
+    return raw, stored_text_snapshot(path)
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+@pytest.mark.parametrize("raw_json", [False, True], ids=["escaped-json", "literal-json"])
+def test_encoded_governing_history_reopens_and_prepares_only_current_rule(tmp_path, encoding, raw_json):
+    path = encoded_database(tmp_path, encoding)
+    suffix = "\U0001f5c3 e\u0301 literal \\ud800"
+    scope, key, other_key = (label + suffix for label in ("scope-", "python-", "temporary-"))
+    ids = tuple(label + suffix for label in ("python313-", "python314-", "temporary-"))
+    originals = tuple(
+        Record(Source(scope, "source-" + suffix, revision + suffix, role), "prefix|" + text + "|tail")
+        for revision, role, text in (
+            ("original-", "assistant", "Use Python 3.13."),
+            ("corrected-", "document", "Use Python 3.14."),
+            ("temporary-", "tool", "Use temporary settings."),
+        )
+    )
+    candidates = tuple(
+        Proposal(scope, revision, instruction_key,
+                 select(original, start=7, end=len(original.text) - 5))
+        for revision, instruction_key, original in zip((0, 1, 2), (key, key, other_key), originals)
+    )
+    approvals = tuple(
+        whole(Record(Source(scope, "decision-" + suffix, str(revision) + suffix, "user"), text + suffix))
+        for revision, text in enumerate(("Adopt ", "Correct ", "Temporarily adopt ", "Revoke "))
+    )
+    expected_history = tuple(Change(index + 1, candidate.key, approval, candidate)
+                             for index, (candidate, approval) in enumerate(zip(candidates, approvals)))
+    expected_history += (Change(4, other_key, approvals[3]),)
+    store = GoverningStore(path)
+    for index, (proposal_id, candidate, original) in enumerate(zip(ids, candidates, originals)):
+        assert store.record_proposal(proposal_id, candidate, original_record=original) == ProposalEvidence(
+            proposal_id, candidate, original,
+        )
+        assert store.adopt(scope, proposal_id, expected_revision=index,
+                           decision=approvals[index], current_record=original).history == expected_history[:index + 1]
+    assert store.revoke(scope, other_key, expected_revision=3, decision=approvals[3]).history == expected_history
+    if raw_json:
+        with sqlite3.connect(path) as connection:
+            for table, columns in (("proposals", ("passage", "original_record")), ("changes", ("decision",))):
+                for column in columns:
+                    for rowid, encoded in connection.execute(f"SELECT rowid, {column} FROM plaino_governing_{table}"):
+                        connection.execute(f"UPDATE plaino_governing_{table} SET {column} = ? WHERE rowid = ?",
+                                           (json.dumps(json.loads(encoded), ensure_ascii=False), rowid))
+    before = encoded_snapshot(path)
+    reopened = GoverningStore(path)
+    expected_evidence = tuple(ProposalEvidence(*values) for values in zip(ids, candidates, originals))
+    assert reopened.proposals(scope) == expected_evidence
+    for proposal_id, expected in zip(ids, expected_evidence):
+        assert reopened.proposal(scope, proposal_id) == expected
+    loaded = reopened.load(scope)
+    assert loaded == Authority(scope, expected_history)
+    assert loaded.revision == 4
+    assert loaded.instructions == (candidates[1].passage,)
+    for operation in (
+        lambda: reopened.adopt(scope, ids[0], expected_revision=3,
+                               decision=approvals[0], current_record=originals[0]),
+        lambda: reopened.revoke(scope, key, expected_revision=3, decision=approvals[3]),
+    ):
+        with pytest.raises(RevisionConflict) as error:
+            operation()
+        assert (error.value.expected, error.value.actual) == (3, 4)
+        assert encoded_snapshot(path) == before
+    old = reopened.proposal(scope, ids[0]).proposal.passage
+    prepared = prepare_context_request(scope, assemble(
+        scope, instructions=loaded.instructions, selected=(old,), max_items=2, max_bytes=1000,
+    ), model="example-model", max_items=2, max_bytes=4000)
+    assert prepared.payload["instructions"] == "Use Python 3.14."
+    assert prepared.payload["model"] == "example-model"
+    evidence_messages = prepared.payload["input"]
+    assert len(evidence_messages) == 1
+    assert evidence_messages[0]["role"] == "user"
+    assert json.loads(evidence_messages[0]["content"][0]["text"]) == {
+        "kind": "evidence", "source": asdict(originals[0].source),
+        "start": 7, "end": 23, "text": "Use Python 3.13.",
+    }
+    assert [(entry.kind, entry.source, entry.start, entry.end) for entry in prepared.provenance] == [
+        ("instruction", originals[1].source, 7, 23), ("evidence", originals[0].source, 7, 23),
+    ]
+    assert reopened.load(scope) == loaded
+    assert encoded_snapshot(path) == before
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (73,)
+        assert connection.execute("SELECT * FROM plaino_governing_meta").fetchall() == [(1, 1)]
+        assert connection.execute("SELECT * FROM unrelated").fetchall() == [(b"other-owner\x00\xff",)]
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("""
+            SELECT c.proposal_id, p.proposal_id, c.instruction_key, p.instruction_key
+            FROM plaino_governing_changes c JOIN plaino_governing_proposals p
+              ON c.scope = p.scope AND c.proposal_id = p.proposal_id ORDER BY c.revision
+        """).fetchall() == [(proposal_id, proposal_id, candidate.key, candidate.key)
+                            for proposal_id, candidate in zip(ids, candidates)]
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+@pytest.mark.parametrize("scalar", ["\ufffe", "\uffff"])
+def test_utf16_noncharacter_identities_reject_before_alias_queries_or_writes(tmp_path, monkeypatch, encoding, scalar):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    scope, key, pending_id = "scope-\ufffd", "key-\ufffd", "proposal-\ufffd"
+    original = record("Keep the replacement identity.", scope=scope)
+    approval = decision(scope=scope)
+    first = Proposal(scope, 0, key, whole(original))
+    pending = Proposal(scope, 1, key, whole(original))
+    # Independent SQL fixtures, including matching FK identities, establish the
+    # alias target without going through the writer whose admission is tested.
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        for proposal_id, candidate in (("accepted", first), (pending_id, pending)):
+            connection.execute("INSERT INTO plaino_governing_proposals VALUES (?, ?, ?, ?, ?, ?)",
+                               (scope, proposal_id, candidate.revision, key,
+                                json.dumps(asdict(candidate.passage)), json.dumps(asdict(original))))
+        connection.execute("INSERT INTO plaino_governing_changes VALUES (?, 1, ?, ?, 'accepted')",
+                           (scope, key, json.dumps(asdict(approval))))
+        # The raw SQL predicate really aliases U+FFFE/U+FFFF to U+FFFD here.
+        assert connection.execute("SELECT proposal_id FROM plaino_governing_proposals WHERE proposal_id = ?",
+                                  ("proposal-" + scalar,)).fetchall() == [(pending_id,)]
+    before = encoded_snapshot(path)
+    bad_scope, bad_key, bad_id = "scope-" + scalar, "key-" + scalar, "proposal-" + scalar
+    bad_original = record("Keep the replacement identity.", scope=bad_scope)
+    bad_candidate = Proposal(bad_scope, 1, key, whole(bad_original))
+    connect = sqlite3.connect
+    queries = []
+
+    def traced_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(queries.append)
+        return connection
+
+    for target in (store, GoverningStore(path)):
+        operations = (
+            lambda: target.load(bad_scope),
+            lambda: target.proposals(bad_scope),
+            lambda: target.proposal(bad_scope, "accepted"),
+            lambda: target.proposal(scope, bad_id),
+            lambda: target.adopt(bad_scope, pending_id, expected_revision=1,
+                                 decision=decision(scope=bad_scope), current_record=bad_original),
+            lambda: target.adopt(scope, bad_id, expected_revision=1, decision=approval, current_record=original),
+            lambda: target.revoke(bad_scope, key, expected_revision=1, decision=decision(scope=bad_scope)),
+            lambda: target.revoke(scope, bad_key, expected_revision=1, decision=approval),
+            lambda: target.record_proposal("new", bad_candidate, original_record=bad_original),
+            lambda: target.record_proposal(bad_id, pending, original_record=original),
+            lambda: target.record_proposal("new", replace(pending, key=bad_key), original_record=original),
+        )
+        for operation in operations:
+            queries.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(sqlite3, "connect", traced_connect)
+                assert_payload_free_rejection(operation,
+                    "U+FFFE and U+FFFF are unsupported in UTF-16 governing identities; use UTF-8")
+            assert not any("plaino_governing_" in query for query in queries)
+            assert "PRAGMA foreign_keys = ON" in queries
+            assert encoded_snapshot(path) == before
+        assert target.load(scope) == Authority(scope, (Change(1, key, approval, first),))
+        assert target.proposal(scope, pending_id) == ProposalEvidence(pending_id, pending, original)
+    # Valid identities remain usable for a real mutation after all rejections.
+    corrected = GoverningStore(path).adopt(scope, pending_id, expected_revision=1,
+                                         decision=approval, current_record=original)
+    assert GoverningStore(path).load(scope) == corrected
+    assert corrected.revision == 2
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_noncharacters_remain_exact_in_serialized_bodies_and_utf8_identities(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    suffix = "\ufffe\uffff"
+    scope, key, proposal_id = (label + (suffix if encoding == "UTF-8" else "")
+                               for label in ("scope-", "key-", "proposal-"))
+    original = record("Use " + suffix, scope=scope, key="source-" + suffix,
+                      revision="revision-" + suffix, role="assistant-" + suffix)
+    approval = whole(record("Adopt " + suffix, scope=scope, key="approval-" + suffix,
+                            revision="revision-" + suffix, role="user"))
+    candidate = Proposal(scope, 0, key, whole(original))
+    store = GoverningStore(path)
+    store.record_proposal(proposal_id, candidate, original_record=original)
+    store.adopt(scope, proposal_id, expected_revision=0, decision=approval, current_record=original)
+    before = encoded_snapshot(path)
+    reopened = GoverningStore(path)
+    assert reopened.proposal(scope, proposal_id) == ProposalEvidence(proposal_id, candidate, original)
+    assert reopened.proposals(scope) == (ProposalEvidence(proposal_id, candidate, original),)
+    assert reopened.load(scope) == Authority(scope, (Change(1, key, approval, candidate),))
+    assert reopened.load(scope).instructions == (whole(original),)
+    assert encoded_snapshot(path) == before
+    removed = reopened.revoke(scope, key, expected_revision=1, decision=approval)
+    assert GoverningStore(path).load(scope) == Authority(
+        scope, (Change(1, key, approval, candidate), Change(2, key, approval)),
+    )
+    assert removed.instructions == ()
