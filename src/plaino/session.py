@@ -201,23 +201,73 @@ def _reported_usage(response):
     return counters
 
 
-def _history(rows):
-    """Read the store's message envelopes without sending IDs or raw receipts."""
+class _ReceiptObject(list):
+    """Decoded object members, distinct from arrays and not yet collapsed."""
+
+
+def _published_messages(content):
+    try:
+        receipt = json.loads(content, object_pairs_hook=_ReceiptObject)
+    except json.JSONDecodeError:
+        return None  # Malformed JSON has always been ordinary assistant text.
+    except (ValueError, RecursionError):
+        # Decoder exhaustion cannot safely establish whether this is a receipt.
+        raise ValueError("invalid published conversation receipt") from None
+    if not isinstance(receipt, _ReceiptObject) or not any(
+        key == "schema" and value == _TURN_SCHEMA for key, value in receipt
+    ):
+        return None
+
+    # Validate every member, including extensions, before projecting messages.
+    # Iteration avoids adding a recursion limit below the decoder's own limit.
+    pending = [receipt]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, _ReceiptObject):
+            names = set()
+            for key, value in item:
+                if key in names:
+                    raise ValueError("invalid published conversation receipt")
+                names.add(key)
+                pending.extend((key, value))
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            if any(0xD800 <= ord(character) <= 0xDFFF for character in item):
+                raise ValueError("invalid published conversation receipt")
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("invalid published conversation receipt")
+
+    messages = dict(receipt).get("messages")
+    if type(messages) is not list:
+        raise ValueError("invalid published conversation receipt")
+    projected = []
+    for item in messages:
+        if not isinstance(item, _ReceiptObject):
+            raise ValueError("invalid published conversation receipt")
+        message = dict(item)
+        if message.get("role") not in ("user", "assistant") or not isinstance(message.get("content"), str):
+            raise ValueError("invalid published conversation receipt")
+        projected.append({"role": message["role"], "content": message["content"]})
+    return projected
+
+
+def prepare_conversation_history(rows):
+    """Admit published receipts and return detached user/assistant text history.
+
+    Only assistant root objects claiming plaino.session.turn/1 are expanded.
+    Other content keeps its original spelling. No prefix is returned if any
+    claimed receipt fails admission; store and iterator failures propagate.
+    """
     messages = []
-    for row in _snapshot(rows):
+    for row in rows:
         role, content = row["role"], row["content"]
-        receipt = None
-        if role == "assistant" and isinstance(content, str):
-            try:
-                receipt = json.loads(content)
-            except ValueError:
-                pass
-        if isinstance(receipt, dict) and receipt.get("schema") == _TURN_SCHEMA:
-            for message in receipt["messages"]:
-                if message.get("role") not in ("user", "assistant"):
-                    raise ValueError("invalid published message role")
-                messages.append({"role": message["role"], "content": message["content"]})
+        published = _published_messages(content) if role == "assistant" and isinstance(content, str) else None
+        if published is not None:
+            messages.extend(published)
         else:
+            if role not in ("user", "assistant") or not isinstance(content, str):
+                raise ValueError("invalid published conversation message")
             messages.append({"role": role, "content": content})
     return messages
 
@@ -387,8 +437,8 @@ class TurnRunner:
             definitions = _snapshot(self.tools.specifications()) if self.tools is not None else []
             if not isinstance(definitions, list) or any(type(item) is not dict for item in definitions):
                 raise ValueError("specifications must return an array of definitions")
-            request = {"model": model, "input": [*_history(self.store.messages(session_id)),
-                                                   {"role": "user", "content": user_input}]}
+            history = prepare_conversation_history(self.store.messages(session_id))
+            request = {"model": model, "input": [*history, {"role": "user", "content": user_input}]}
             if instructions is not None:
                 request["instructions"] = instructions
             if definitions:

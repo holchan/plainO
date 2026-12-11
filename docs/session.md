@@ -104,6 +104,40 @@ earlier outcome; it never resends the old request, publishes an unaccepted answe
 or settles tool effects automatically. Only a deliberate later `run` submits its
 newly supplied instructions.
 
+## Published history admission
+
+Both direct and durable streamed runners use
+`plaino.session.prepare_conversation_history(rows)` before proposing another
+turn. It returns detached user/assistant text in stored order, stripping local
+IDs. An assistant row whose decoded root object has **any** `schema` member
+equal to `plaino.session.turn/1` claims that receipt format, including when
+another `schema` member conflicts. Before expanding its `messages`, admission
+rejects duplicate decoded object members anywhere in the receipt (even equal
+values or escape-equivalent names), nonfinite numbers and strings/keys containing
+non-scalar Unicode. `messages` must be a list of objects, each with explicit
+`role="user"` or `role="assistant"` and string `content`. Unknown extension
+fields are structurally checked but do not enter the request.
+
+Invalid claimed receipts raise the fixed, payload-free
+`ValueError("invalid published conversation receipt")`. Decoder exhaustion,
+including recursion and numeric conversion limits, has the same private boundary.
+Direct `run` retains this cause in its usual `TurnError`; no accepted history
+prefix, proposal, model/tool attempt or
+publication is returned or written. Store and iterator failures retain their
+existing error boundaries. Rejection never repairs storage, reconciles or retries.
+
+Ordinary user rows always remain literal. Plain assistant text, malformed JSON
+syntax and decoded JSON without a recognized root schema retain their exact
+original spelling, including whitespace and escapes. Nested mentions of the tag
+are not claims. Assistant content inside an admitted receipt is text, even when
+that content itself contains JSON; it is not recursively expanded. Neither
+historical instructions nor metadata/provider receipts become current rules.
+
+This validates decoded structure, not authenticity. A coordinated rewrite to
+structurally valid database contents can change admitted history without being
+detected. Callers own database integrity and recovery; admission does not verify
+agreement among messages, proposals, effects and published evidence.
+
 ## Public boundaries
 
 The client implements `create(payload: dict) -> dict`, matching
