@@ -66,11 +66,21 @@ exact file/byte/result limits when no further work is needed.
 
 Directory enumeration has separate entry and depth ceilings so sparse trees and
 huge directories cannot evade the file limit. A directory listing is accumulated
-within the remaining entry budget before it is sorted. Reaching that budget
-discards the unfinished directory listing and conservatively reports truncation,
-even if the last entry happened to exhaust the directory. Already returned results
-remain valid. Paths are visited in Unicode lexical order, followed by increasing
-match offsets. No filesystem snapshot across the whole tree is claimed.
+within the remaining entry budget before it is sorted. An exact fit is admitted
+after one further iterator pull confirms exhaustion. At zero remaining capacity,
+an empty child directory can still be exhausted successfully. A first actual
+excess entry establishes `max_entries` truncation: it is not inspected for metadata,
+descended into, read or returned. None of that overflowing directory's buffered
+candidates are published as an arbitrary OS-order prefix. Results from earlier
+fully admitted directories remain valid.
+
+Across a request, at most `max_entries` entries are admitted for validation plus
+one actual excess entry is observed. Exhaustion probes return no entry and occur
+only in visited directories; there is no retry or second scan. An enumeration
+error, including on the exhaustion probe, remains `source_unavailable` rather
+than establishing exhaustion or overflow. Paths are visited in Unicode lexical
+order, followed by increasing match offsets. No filesystem snapshot across the
+whole tree is claimed.
 
 ## Results and revisions
 
@@ -85,8 +95,17 @@ and `entries_considered`. Status means:
 | `stale` | A source/root changed, disappeared or disagreed with a supplied revision. Inspect again before selecting fresh evidence. |
 | `unavailable` | A source/provider could not be accessed safely. Check permissions, links or provider availability. |
 
-Stale and unavailable statuses take precedence over truncation; `limits_reached`
-and `issues` retain all observed conditions. Issues are sorted by path and code.
+`entries_considered` counts entries admitted for path/metadata validation across
+all visited directories, including directories, filtered or unsupported entries,
+and buffered entries later discarded from an overflowing or failed listing.
+It never exceeds `max_entries`; neither an exhaustion probe nor the first excess
+entry increments it. The selected root itself is not a directory entry.
+`files_considered` counts regular files reached in fully admitted sorted listings,
+including filtered files; `bytes_read` counts actual source bytes read.
+
+Status precedence is `stale`, then `unavailable`, then `truncated`, otherwise
+`complete`; `limits_reached` and `issues` retain all observed conditions.
+Issues are sorted by path and code.
 No automatic retry or provider fallback occurs. Unexpected provider exceptions
 propagate directly, or become the registry's `handler_error`. Expected operation
 failures are returned data, so registry `completed` means dispatch completed;

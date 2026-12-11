@@ -188,11 +188,16 @@ class SearchSources:
             with self._open(parts, directory=True) as (fd, _, current):
                 children = []
                 with os.scandir(current if os.name == "nt" else fd) as entries:
-                    while self.entries < self._max_entries:
+                    while True:
                         try:
                             entry = next(entries)
                         except StopIteration:
                             break
+                        if self.entries == self._max_entries:
+                            # One excess observation proves overflow without
+                            # inspecting it or publishing an OS-order prefix.
+                            self.reasons.add("max_entries")
+                            return
                         self.entries += 1
                         child_path = "/".join((*parts, entry.name))
                         try:
@@ -212,10 +217,6 @@ class SearchSources:
                             continue
                         children.append((entry.name + ("/" if is_directory else ""),
                                          entry.name, info, is_directory))
-                    else:
-                        # Do not publish an arbitrary OS-order prefix as sorted discovery.
-                        self.reasons.add("max_entries")
-                        return
             # Reopen each later access safely rather than retaining one full
             # ancestor-handle chain per recursion level or suspended iterator.
             for _, name, info, is_directory in sorted(children):
