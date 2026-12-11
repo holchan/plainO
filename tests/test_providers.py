@@ -1,6 +1,6 @@
 """Offline protocol conformance through public runners and real persistence."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -704,10 +704,14 @@ def test_complete_tool_workflow_retains_roles_identity_usage_and_reopened_histor
     assert followup.response_ids == ("turn-3",)
     assert result.output[0] == {"id": "item-1", "type": "function_call", "call_id": "lookup-42",
                                 "name": "lookup", "arguments": ' {"order": 42} '}
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         effects = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [call["call_id"] for call in effects if call["type"] == "function_call"] == ["lookup-42"]
         assert len(list(connection.execute("SELECT * FROM messages"))) == 2
+    # Transaction context management alone leaves SQLite handles open. Retain
+    # this handle to prove release without relying on later garbage collection.
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")
 
 
 @pytest.mark.parametrize("shape", ["responses", "fixture"])
