@@ -1716,3 +1716,127 @@ def test_export_preserves_caller_mapping_and_iterator_exception_ownership(bounda
     with pytest.raises(RuntimeError) as error:
         export()
     assert error.value is failure
+
+
+OPTIONAL_RECEIPT_FIELDS = [
+    ("observation", "observation_id"),
+    ("publication", "publication_id"),
+    ("publication", "observation_id"),
+    ("readback", "readback_id"),
+]
+
+
+@pytest.mark.parametrize("kind,field", OPTIONAL_RECEIPT_FIELDS)
+@pytest.mark.parametrize("invalid", [0, False, None, [], 78173, {"private-key": "private-value"}])
+def test_optional_receipt_ids_reject_nonstrings_at_admission_and_export(kind, field, invalid, capsys, caplog):
+    _, raw = recovery_snapshot(kind)
+    record = admit_record(kind, raw, constructor=True)
+    earlier = record.to_mapping()
+    earlier_before = deepcopy(earlier)
+    supplied = {**raw, field: invalid}
+    message = f"{field} must be a nonempty string"
+    assert_export_rejected(
+        lambda: admit_record(kind, supplied, constructor=True), supplied, ValueError, message, capsys, caplog,
+    )
+    assert_export_rejected(
+        lambda: replace(record, **{field: invalid}), record, ValueError, message, capsys, caplog,
+    )
+    # Mapping admission keeps its null compatibility, but must not coerce other
+    # supplied nonstrings to the empty-string sentinel, under either spelling.
+    if invalid is not None:
+        spellings = (field,) if kind == "publication" and field == "observation_id" else (field, "id")
+        for spelling in spellings:
+            mapped = {key: value for key, value in raw.items() if key != field}
+            mapped[spelling] = invalid
+            assert_export_rejected(
+                lambda: admit_record(kind, mapped, constructor=False), mapped, ValueError, message, capsys, caplog,
+            )
+    object.__setattr__(record, field, invalid)
+    assert_export_rejected(record.to_mapping, record, ValueError, message, capsys, caplog)
+    assert earlier == earlier_before
+
+
+def test_invalid_retained_readback_id_cannot_reconcile_or_export_a_plan(capsys, caplog):
+    original = proposal(attempt=deepcopy(ATTEMPT))
+    before = deepcopy(original)
+    readback = ReadbackEvidence(
+        "effect-write-8", "turn-17", "attempt-1", "success",
+        {"private-key": "private-value"}, readback_id="check-1",
+    )
+    plan = plan_recovery(turn(), original, readback=readback)
+    earlier = plan.to_mapping()
+    earlier_before = deepcopy(earlier)
+    object.__setattr__(readback, "readback_id", 0)
+    assert_export_rejected(
+        lambda: plan_recovery(turn(), original, readback=readback), original,
+        ValueError, "readback_id must be a nonempty string", capsys, caplog,
+    )
+    object.__setattr__(plan.readback, "readback_id", False)
+    for alias in EXPORT_ALIASES:
+        assert_export_rejected(
+            getattr(plan, alias), plan, ValueError, "readback_id must be a nonempty string", capsys, caplog,
+        )
+    assert earlier == earlier_before
+    assert original == before
+    safe = plan_recovery(turn(), original)
+    assert safe.classification is EffectClassification.ATTEMPTED_OUTCOME_UNKNOWN
+    assert safe.actions == (RecoveryAction.AWAIT_READBACK,)
+    assert plan.actions == (RecoveryAction.RECORD_READBACK, RecoveryAction.PUBLISH_SUCCESS)
+
+
+@pytest.mark.parametrize("outcome,actions", [
+    ("success", ["record_readback", "publish_success"]),
+    ("failure", ["record_readback", "publish_failure"]),
+])
+def test_unicode_receipt_ids_are_exported_exactly_and_reconcile_only_the_unknown_attempt(outcome, actions):
+    observed = EffectObservation("a", "success", {}, observation_id="obs-\U0001f680e\u0301")
+    published = PublishedOutcome("a", "success", publication_id="pub-\U0001d11ea\u0301", observation_id="obs-\U0001f680e\u0301")
+    assert replace(observed).to_mapping() == {
+        "attempt_id": "a", "outcome": "success", "evidence": {}, "observation_id": "obs-\U0001f680e\u0301",
+    }
+    assert replace(published).to_mapping() == {
+        "attempt_id": "a", "outcome": "success",
+        "publication_id": "pub-\U0001d11ea\u0301", "observation_id": "obs-\U0001f680e\u0301",
+    }
+    original = proposal(attempt=deepcopy(ATTEMPT))
+    before = deepcopy(original)
+    readback = ReadbackEvidence(
+        "effect-write-8", "turn-17", "attempt-1", outcome, {"verified": True},
+        readback_id="read-\U0001f6f0o\u0301",
+    )
+    expected_readback = {
+        "effect_id": "effect-write-8", "turn_id": "turn-17", "attempt_id": "attempt-1",
+        "outcome": outcome, "evidence": {"verified": True}, "readback_id": "read-\U0001f6f0o\u0301",
+    }
+    assert replace(readback).to_mapping() == expected_readback
+    plan = plan_recovery(turn(), original, readback=readback)
+    exported = plan.to_mapping()
+    assert exported["readback"] == expected_readback
+    assert exported["reconciled_observation"] == {
+        "attempt_id": "attempt-1", "outcome": outcome, "evidence": {"verified": True},
+        "observation_id": "read-\U0001f6f0o\u0301",
+    }
+    assert exported["actions"] == actions
+    assert plan.reconciled_observation.observation_id == "read-\U0001f6f0o\u0301"
+    assert exported["effect"] == original == before
+
+
+def test_empty_typed_receipt_ids_and_absent_or_null_mapping_ids_are_omitted():
+    records = [
+        (EffectObservation("a", "success", {}, observation_id=""),
+         {"attempt_id": "a", "outcome": "success", "evidence": {}}),
+        (PublishedOutcome("a", "success", publication_id="", observation_id=""),
+         {"attempt_id": "a", "outcome": "success"}),
+        (ReadbackEvidence("e", "t", "a", "success", {"verified": True}, readback_id=""),
+         {"effect_id": "e", "turn_id": "t", "attempt_id": "a", "outcome": "success", "evidence": {"verified": True}}),
+    ]
+    for record, expected in records:
+        assert replace(record).to_mapping() == expected
+        assert type(record).from_mapping(expected).to_mapping() == expected
+        fields = [field for kind, field in OPTIONAL_RECEIPT_FIELDS if RECORD_TYPES[kind] is type(record)]
+        for spelling in ("canonical", "alias"):
+            supplied = dict(expected)
+            for field in fields:
+                key = "id" if spelling == "alias" and field == fields[0] else field
+                supplied[key] = None
+            assert type(record).from_mapping(supplied).to_mapping() == expected

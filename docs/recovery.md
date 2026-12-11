@@ -30,6 +30,18 @@ the plan from its source inputs, but the plan's nested evidence dictionaries
 remain mutable even though the dataclasses are frozen. Direct attribute reads
 and mutations of those dictionaries remain caller-owned.
 
+Typed optional receipt identities (`EffectObservation.observation_id`,
+`PublishedOutcome.publication_id` and `.observation_id`, and
+`ReadbackEvidence.readback_id`) require strings. The empty string is the absent-ID
+sentinel and its field is omitted from exported mappings. Nonempty IDs must be
+nonblank Unicode scalar text and are retained exactly, without normalization.
+Nonstrings, including `0`, `False`, `None` and empty containers, raise a fixed
+field-category `ValueError` at construction, dataclass replacement or export,
+before a usable record or recovery plan is returned. For compatibility,
+`from_mapping` accepts absent or null optional IDs as the empty-string sentinel,
+under canonical names or supported aliases; supplied numbers and containers
+are rejected rather than coerced to missing IDs.
+
 Every record's `to_mapping()` re-admits the evidence it currently retains
 before returning a fresh detached mapping. Export applies the same JSON,
 identity, history and structural-limit checks used at construction. A recovery
