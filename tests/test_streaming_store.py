@@ -1,7 +1,7 @@
 """Real SQLite and loopback HTTP evidence, with explicit local fault injection."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -108,13 +108,13 @@ def create_database(path, *sessions):
 
 
 def fail_write(path, condition):
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(f"""CREATE TRIGGER reject_write BEFORE INSERT ON events
             WHEN {condition} BEGIN SELECT RAISE(ABORT, 'injected disk write failure'); END""")
 
 
 def remove_write_failure(path):
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("DROP TRIGGER reject_write")
 
 
@@ -161,7 +161,7 @@ def test_explicit_instruction_replacement_omission_and_isolation_survive_streame
                                                            {"role": "assistant", "content": answer}]
         assert requests == expected
     # Independent JSON readback after closing all runner-owned connections.
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         proposals = [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
         assert [proposal["request"] for proposal in proposals] == expected
         calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
@@ -257,7 +257,7 @@ def test_instruction_evidence_and_recovery_fences_survive_stream_failure(tmp_pat
                                                        {"role": "assistant", "content": "Fresh answer"}]
             assert store.recover("chat")[0]["response"] is None
         assert requests == [later]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         proposals = [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
         assert [proposal["request"] for proposal in proposals] == [original, later]
         calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
@@ -275,9 +275,44 @@ def stream_diagnostics(turn):
 
 def durable_rows(path):
     """Read canonical rows independently of TurnStore's recovery projections."""
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return {table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                 for table in ("turns", "effects", "messages", "events")}
+
+
+def test_sqlite_fixture_helpers_close_connections_after_success_and_sql_error(tmp_path, monkeypatch):
+    path = tmp_path / "fixture-connections.sqlite"
+    create_database(path)
+    real_connect = sqlite3.connect
+    connections = []
+
+    def observe_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", observe_connect)
+    try:
+        assert durable_rows(path) == {"turns": [], "effects": [], "messages": [], "events": []}
+        fail_write(path, "1")
+        statement = "INSERT INTO events(session_id, kind, payload_json) VALUES ('chat', 'proposal', '{}')"
+        # A separate real connection observes committed trigger setup/removal.
+        with closing(real_connect(path)) as verification:
+            with pytest.raises(sqlite3.IntegrityError, match="injected disk write failure"), verification:
+                verification.execute(statement)
+            remove_write_failure(path)
+            with verification:
+                verification.execute(statement)
+        assert durable_rows(path)["events"] == [(1, "chat", None, None, "proposal", "{}")]
+        with pytest.raises(sqlite3.OperationalError, match="no such trigger"):
+            remove_write_failure(path)
+        # Retain real connections so GC cannot hide a missing deterministic close.
+        for connection in connections:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                connection.execute("SELECT 1")
+    finally:
+        for connection in connections:
+            connection.close()
 
 
 INVALID_TEXT = ["private-high-\ud800", "private-low-\udfff", "private-pair-\ud83d\ude80"]
@@ -1285,7 +1320,7 @@ def test_failed_stream_publication_blocks_ordinary_runner_after_reopen(tmp_path)
 def test_publication_transaction_rolls_back_every_record_and_keeps_generic_fence(tmp_path, statement):
     path = tmp_path / "atomic-publication.sqlite"
     create_database(path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(statement)
     with provider(wire(events())) as (base, requests):
         with TurnStore(path) as store:
