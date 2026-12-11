@@ -1128,6 +1128,234 @@ INVALID_CHUNK_TOKENS = PERMISSIVE_CHUNK_TOKENS + [b"0x2", b"", b"g", b"\xa02"]
 CHUNK_READ_PATHS = [("create", 200), ("create", 429), ("stream", 200), ("stream", 429)]
 
 
+def assert_chunk_line_ending_diagnostic(error, capsys, caplog):
+    assert type(error) is ResponsesProtocolError
+    assert str(error) == "Invalid HTTP chunk-size line ending"
+    assert error.args == ("Invalid HTTP chunk-size line ending",)
+    diagnostic = str(error) + repr(error) + "".join(traceback.format_exception(error))
+    stdout, stderr = capsys.readouterr()
+    for marker in ("fake-credential-marker", "fake-body-marker", "fake-extension-marker"):
+        assert marker not in diagnostic + stdout + stderr + caplog.text
+    assert (stdout, stderr) == ("", "")
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("zero", [False, True], ids=["positive", "zero"])
+@pytest.mark.parametrize("extension", [b"", b";private=fake-extension-marker"])
+def test_bare_lf_chunk_size_never_returns_otherwise_valid_direct_completion(
+    zero, extension, capsys, caplog,
+):
+    disconnected = threading.Event()
+    body = b'{"id":"r","status":"completed","output":[]}'
+    payload = copy.deepcopy(PAYLOAD)
+    original = copy.deepcopy(payload)
+
+    def respond(handler):
+        direct_headers(handler, "chunked", 0)
+        if zero:
+            wire = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n"
+            wire += b"0" + extension + b"\n\r\n"
+        else:
+            wire = f"{len(body):x}".encode("ascii") + extension + b"\n"
+            wire += body + b"\r\n0\r\n\r\n"
+        handler.wfile.write(wire)
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    published = []
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base, api_key="fake-credential-marker")
+        with pytest.raises(ResponsesProtocolError) as caught:
+            published.append(client.create(payload))
+        assert published == []
+        assert disconnected.wait(3), "Malformed size lines must release the HTTP socket"
+        assert len(requests) == 1
+        assert json.loads(requests[0]["body"]) == {**original, "stream": False}
+        assert payload == original
+    assert_chunk_line_ending_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("operation,status", CHUNK_READ_PATHS)
+@pytest.mark.parametrize("token", [b"2", b"0", b"+2", b"-1", b"nothex"])
+@pytest.mark.parametrize("extension", [b"", b";private=fake-extension-marker"])
+def test_bare_lf_size_rejects_before_data_trailers_or_eof(
+    operation, status, token, extension, capsys, caplog,
+):
+    disconnected = threading.Event()
+    release = threading.Event()
+    payload = copy.deepcopy(PAYLOAD)
+    original = copy.deepcopy(payload)
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/event-stream" if operation == "stream" and status == 200 else "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        # A complete JSON/error body stays below both read budgets, so reads
+        # must encounter the bad line even when the preceding data is valid.
+        if operation != "stream" or status != 200:
+            write_direct_body(handler, "chunked", b'{"id":"r","status":"completed","output":[],"detail":"fake-body-marker"}', terminal=False)
+        handler.wfile.write(token + extension + b"\n")
+        handler.wfile.flush()
+        # Withhold data, trailers (including the zero-line blank line) and EOF
+        # until the caller observes the fixed failure AND the peer sees release.
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    published = []
+    with provider(respond) as (base, requests):
+        try:
+            client = ResponsesClient(base, api_key="fake-credential-marker", timeout=0.75)
+            with pytest.raises(ResponsesProtocolError) as caught:
+                if operation == "stream":
+                    for event in client.stream(payload):
+                        published.append(event)
+                else:
+                    published.append(client.create(payload))
+            assert disconnected.wait(3), "Reject and release before data, trailers or EOF"
+            assert not release.is_set()
+            assert published == []
+            assert len(requests) == 1
+            assert json.loads(requests[0]["body"]) == {**original, "stream": operation == "stream"}
+            assert payload == original
+        finally:
+            release.set()
+    assert_chunk_line_ending_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("zero", [False, True], ids=["positive", "zero"])
+@pytest.mark.parametrize("withhold_body", [False, True], ids=["available", "withheld"])
+@pytest.mark.parametrize("extension", [b"", b";private=fake-extension-marker"])
+def test_stream_bare_lf_size_retains_prefix_and_rejects_chunk_data(
+    zero, withhold_body, extension, capsys, caplog,
+):
+    disconnected = threading.Event()
+    release = threading.Event()
+    # Specify wire and expected evidence independently; use the real iter_sse.
+    created_wire = b'data: {"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}\n\n'
+    delta_wire = 'data: {"type":"response.output_text.delta","delta":"caf\u00e9 \U0001f680"}\n\n'.encode("utf-8")
+    prefix = [
+        {"type": "response.created", "response": {"id": "r", "status": "in_progress", "output": []}},
+        {"type": "response.output_text.delta", "delta": "caf\u00e9 \U0001f680"},
+    ]
+    original_prefix = copy.deepcopy(prefix)
+    rejected_wire = (
+        b'data: {"type":"response.output_text.delta","delta":"fake-body-marker"}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}\n\n'
+    )
+    payload = copy.deepcopy(PAYLOAD)
+    original = copy.deepcopy(payload)
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        wire = b""
+        for part in (created_wire, delta_wire):
+            wire += f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n"
+        wire += (b"0" if zero else f"{len(rejected_wire):x}".encode("ascii")) + extension + b"\n"
+        if not withhold_body:
+            wire += b"\r\n" if zero else rejected_wire + b"\r\n0\r\n\r\n"
+        handler.wfile.write(wire)
+        handler.wfile.flush()
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    yielded = []
+    with provider(respond) as (base, requests):
+        try:
+            events = ResponsesClient(base, api_key="fake-credential-marker", timeout=0.75).stream(payload)
+            # Caller-owned earlier events remain available after the failure.
+            yielded.extend((next(events), next(events)))
+            assert yielded == prefix
+            earlier = tuple(yielded)
+            with pytest.raises(ResponsesProtocolError) as caught:
+                for event in events:
+                    yielded.append(event)
+            assert yielded == original_prefix
+            assert all(actual is retained for actual, retained in zip(yielded, earlier))
+            assert list(events) == []
+            assert disconnected.wait(3)
+            assert not release.is_set()
+            assert len(requests) == 1
+            assert json.loads(requests[0]["body"]) == {**original, "stream": True}
+            assert payload == original
+        finally:
+            release.set()
+    assert_chunk_line_ending_diagnostic(caught.value, capsys, caplog)
+
+
+@pytest.mark.parametrize("stop", ["completed", "incomplete", "close"])
+@pytest.mark.parametrize("zero", [False, True], ids=["positive", "zero"])
+def test_stream_stops_before_unused_bare_lf_size_line(stop, zero):
+    disconnected = threading.Event()
+    release = threading.Event()
+    first = {"type": "response.output_text.delta", "delta": "earlier evidence"}
+    terminal = {"type": "response." + stop, "response": {"id": "r", "status": stop, "output": []}}
+    body = frame(first) + (frame(terminal) if stop != "close" else b"")
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        wire = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n"
+        handler.wfile.write(wire + (b"0\n" if zero else b"2\n"))
+        handler.wfile.flush()
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    with provider(respond) as (base, requests):
+        try:
+            events = ResponsesClient(base, timeout=0.75).stream(PAYLOAD)
+            assert next(events) == first
+            if stop == "close":
+                events.close()
+            else:
+                assert next(events) == terminal
+            assert list(events) == []
+            assert disconnected.wait(3)
+            assert not release.is_set()
+            assert len(requests) == 1
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+def test_valid_http_chunks_keep_sse_line_endings_and_unicode(ending):
+    disconnected = threading.Event()
+    delta = 'data: {"type":"response.output_text.delta","delta":"caf\u00e9 \U0001f680"}'.encode("utf-8")
+    terminal = b'data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}'
+    # The comment also resolves the last lone CR without requiring HTTP EOF.
+    body = delta + ending * 2 + terminal + ending * 2 + b":unused" + ending
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        # Send the finite fixture in one write: accepting the terminal can close
+        # the socket before a later write of the HTTP terminator completes.
+        handler.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n")
+        handler.wfile.flush()
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        assert list(ResponsesClient(base).stream(PAYLOAD)) == [
+            {"type": "response.output_text.delta", "delta": "caf\u00e9 \U0001f680"},
+            {"type": "response.completed", "response": {"id": "r", "status": "completed", "output": []}},
+        ]
+        assert disconnected.wait(3)
+        assert len(requests) == 1
+
+
 def assert_chunk_token_diagnostic(error, capsys, caplog):
     assert type(error) is ResponsesProtocolError
     assert str(error) == "Invalid HTTP chunk size token"
@@ -1280,8 +1508,11 @@ def test_mixed_case_chunk_tokens_leading_zeroes_and_extensions_remain_valid(subt
                 handler.send_header("Content-Type", "text/event-stream" if operation == "stream" and status == 200 else "application/json")
                 handler.send_header("Transfer-Encoding", "chunked")
                 handler.end_headers()
+                # CRLF remains valid when its bytes span socket writes.
+                handler.wfile.write(b'000aB;name="valid extension"\r')
+                handler.wfile.flush()
                 handler.wfile.write(
-                    b'000aB;name="valid extension"\r\n' + body[:0xAB] + b"\r\n"
+                    b'\n' + body[:0xAB] + b"\r\n"
                     + f"000{len(body) - 0xAB:X};rest=yes\r\n".encode("ascii") + body[0xAB:]
                     + b"\r\n0000;last=yes\r\n\r\n"
                 )
