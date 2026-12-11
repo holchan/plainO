@@ -50,6 +50,10 @@ against replacement of the file or changes to symlinks or their targets.
 
 Each operation opens and closes a connection, so instances can be shared across
 threads and separate processes can use the same path.
+An explicitly selected existing SQLite file may use UTF-8, UTF-16le or UTF-16be.
+TEXT readback uses SQLite's UTF-8 conversion interface and strict local decoding,
+independently of the file encoding. The store does not change the encoding or
+migrate the schema. Reopening preserves current grants and historical receipts.
 SQLite serializes writers with a five-second busy timeout. No tool or network
 operation runs inside a transaction. The database must reside on storage with
 working SQLite locking and durability; distributed admission is not provided.
@@ -130,7 +134,8 @@ malformed grant/proposal shapes also fail. No members are discarded and no store
 data is repaired. All these failures raise
 `ValueError("inconsistent grant store record")`; the formatted exception chain
 excludes payload text and unknown member names.
-Both queries fetch payload bytes and decode UTF-8 inside this error boundary,
+Both queries obtain TEXT as UTF-8 bytes through SQLite, rather than casting TEXT
+to the file's BLOB representation, and decode inside this error boundary,
 including malformed UTF-8 retained in SQLite TEXT by an external writer. SQLite
 I/O and transaction errors remain visible as SQLite errors.
 Numeric metadata queries check SQLite storage types before returning values to
@@ -172,6 +177,21 @@ not establish these types. Any such inconsistency raises
 payload values. Rejection does not change rows, revisions or receipts; the store
 does not repair inconsistent records. Existing CAS and permission-check ordering
 is preserved.
+
+In UTF-16le and UTF-16be files, SQLite converts the two BMP noncharacters U+FFFE
+and U+FFFF to U+FFFD. Before any identity lookup or mutation, the store rejects
+caller strings containing either character in indexed identities: `grant_id`,
+`conversation_id`, granting/revocation `user_event_id`, `attempt_id` and `call_id`
+at their applicable create/get/claim/revoke/receipt boundaries. The fixed diagnostic
+is `ValueError("grant store identities must round-trip exactly in the database encoding")`.
+These spellings cannot read or mutate existing U+FFFD identities. U+FFFD itself,
+other noncharacters retained exactly by SQLite, combining sequences and literal
+backslash-u strings remain supported. UTF-8 files retain U+FFFE and U+FFFF exactly
+and continue to admit them as distinct indexed identities. This restriction does
+not apply globally to source evidence: unindexed tool names can contain these
+characters because grant JSON escapes them before storage and restores them
+exactly on readback. Authority and receipt ownership, schema version, SQL NULLs,
+permission-denial ordering and historical snapshot semantics remain unchanged.
 
 Receipts retain historical admission snapshots. Their own decoded grant must be
 unrevoked. A one-use snapshot must contain `consumed_at` agreeing with its own
@@ -265,6 +285,15 @@ verify unchanged rows after rejection, check complete formatted exception chains
 and captured output for private fixture markers, and retain usable unrelated
 authority. Fractional and large integer lifecycles verify the REAL timestamp
 representation through later claims, expiry, revocation and reopen.
+Encoding tests independently initialize real shared files in UTF-8, UTF-16le and
+UTF-16be before constructing the store, then exercise public one-use and reusable
+lifecycles through reopen, consumption, duplicate denial and revocation. Independent
+SQL checks retain original snapshots, revisions, admission times, immutable
+receipts and foreign keys. Rejected alias spellings preserve owned rows, storage
+types, schema, encoding and unrelated owner data through reopen; a deliberate
+valid claim remains usable. Separate SQL probes establish the two noncharacters'
+conversion behavior. Strict JSON/privacy and timestamp-window fixtures also run
+against all three file encodings.
 Consumption-window fixtures alter only current JSON consumption or insert
 otherwise consistent historical receipts at and after original expiry. They
 verify rejection through current read/claim/revoke and receipt/duplicate paths,

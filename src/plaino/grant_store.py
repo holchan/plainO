@@ -54,6 +54,13 @@ def _revision(value: int) -> None:
         raise ValueError("expected_revision must be a positive integer")
 
 
+def _exact_identities(db: sqlite3.Connection, *values: str) -> None:
+    """Reject caller spellings that SQLite's UTF-16 conversion would alias."""
+    if (any("\ufffe" in value or "\uffff" in value for value in values)
+            and db.execute("PRAGMA encoding").fetchone()[0] != b"UTF-8"):
+        raise ValueError("grant store identities must round-trip exactly in the database encoding") from None
+
+
 def _validate_value(value: object) -> None:
     """Require portable JSON values before storage or authority reconstruction."""
     if (isinstance(value, str) and any(0xD800 <= ord(char) <= 0xDFFF for char in value)
@@ -84,6 +91,8 @@ def _encode(grant: PermissionGrant) -> str:
 
 
 def _decode(payload: bytes) -> PermissionGrant:
+    if not isinstance(payload, bytes):
+        raise ValueError("inconsistent grant store record") from None
     try:
         fields = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_members)
         _validate_value(fields)
@@ -157,6 +166,9 @@ class GrantStore:
     @contextmanager
     def _transaction(self, *, write: bool = False):
         db = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
+        # sqlite3_column_text supplies UTF-8 regardless of the file encoding.
+        # Keep those bytes for strict decoding inside our private error boundary.
+        db.text_factory = bytes
         try:
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("PRAGMA synchronous = FULL")
@@ -171,15 +183,15 @@ class GrantStore:
 
     @staticmethod
     def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
-        # Gate storage types and fetch identity bytes before sqlite3 TEXT decoding.
+        # Gate storage types; TEXT uses SQLite's UTF-8 interface, never a BLOB cast.
         row = db.execute(
-            """SELECT CAST(payload AS BLOB),
+            """SELECT payload,
                       CASE WHEN typeof(revision) = 'integer' THEN revision END,
-                      CAST(revocation_user_event_id AS BLOB),
-                      CASE WHEN typeof(grant_id) = 'text' THEN CAST(grant_id AS BLOB) END,
+                      revocation_user_event_id,
+                      CASE WHEN typeof(grant_id) = 'text' THEN grant_id END,
                       CASE WHEN typeof(conversation_id) = 'text'
-                           THEN CAST(conversation_id AS BLOB) END,
-                      CASE WHEN typeof(user_event_id) = 'text' THEN CAST(user_event_id AS BLOB) END,
+                           THEN conversation_id END,
+                      CASE WHEN typeof(user_event_id) = 'text' THEN user_event_id END,
                       typeof(revocation_user_event_id)
                FROM plaino_grants WHERE grant_id = ?""",
             (grant_id,),
@@ -198,7 +210,7 @@ class GrantStore:
             raise ValueError("inconsistent grant store record")
         revocation_event = None
         if row[2] is not None:
-            if row[6] != "text":
+            if row[6] != b"text":
                 raise ValueError("inconsistent grant store record")
             try:
                 # Decode here so malformed SQLite TEXT cannot escape with metadata.
@@ -210,12 +222,12 @@ class GrantStore:
 
     @staticmethod
     def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
-        # Invalid metadata must reach local validation without TEXT decoding.
+        # Invalid metadata must reach local validation without Python TEXT decoding.
         row = db.execute(
-            """SELECT CAST(payload AS BLOB),
+            """SELECT payload,
                       CASE WHEN typeof(revision) = 'integer' THEN revision END,
                       CASE WHEN typeof(claimed_at) IN ('integer', 'real') THEN claimed_at END,
-                      CASE WHEN typeof(grant_id) = 'text' THEN CAST(grant_id AS BLOB) END
+                      CASE WHEN typeof(grant_id) = 'text' THEN grant_id END
                FROM plaino_grant_receipts
                WHERE attempt_id = ? AND call_id = ?""", (attempt_id, call_id),
         ).fetchone()
@@ -242,7 +254,12 @@ class GrantStore:
             raise TypeError("grant must be a PermissionGrant")
         if grant.consumed_at is not None or grant.revoked_at is not None:
             raise ValueError("create requires a fresh grant")
+        for name, value in (("grant_id", grant.grant_id),
+                            ("conversation_id", grant.proposal.conversation_id),
+                            ("user_event_id", grant.user_event_id)):
+            _name(name, value)
         with self._transaction(write=True) as db:
+            _exact_identities(db, grant.grant_id, grant.proposal.conversation_id, grant.user_event_id)
             try:
                 db.execute("INSERT INTO plaino_grants VALUES (?, ?, ?, 1, ?, NULL)", (
                     grant.grant_id, grant.proposal.conversation_id, grant.user_event_id, _encode(grant),
@@ -254,12 +271,14 @@ class GrantStore:
     def get(self, grant_id: str) -> StoredGrant:
         _name("grant_id", grant_id)
         with self._transaction() as db:
+            _exact_identities(db, grant_id)
             return self._get(db, grant_id)
 
     def get_receipt(self, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
         _name("attempt_id", attempt_id)
         _name("call_id", call_id)
         with self._transaction() as db:
+            _exact_identities(db, attempt_id, call_id)
             return self._receipt(db, attempt_id, call_id)
 
     def revoke(
@@ -271,6 +290,7 @@ class GrantStore:
         _name("user_event_id", user_event_id)
         _revision(expected_revision)
         with self._transaction(write=True) as db:
+            _exact_identities(db, grant_id, user_event_id)
             stored = self._get(db, grant_id)
             if stored.revision != expected_revision:
                 raise GrantConflict("stale grant revision")
@@ -302,6 +322,7 @@ class GrantStore:
         if type(now) not in (int, float) or not isfinite(now):
             raise ValueError("now must be a finite timestamp")
         with self._transaction(write=True) as db:
+            _exact_identities(db, grant_id, call.conversation_id, attempt_id, call_id)
             stored = self._get(db, grant_id)
             if stored.revision != expected_revision:
                 raise GrantConflict("stale grant revision")
