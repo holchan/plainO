@@ -67,7 +67,7 @@ class NativeProcess:
         self.kernel.WaitForSingleObject.restype = w.DWORD
         self.kernel.CloseHandle.argtypes = [w.HANDLE]
         self.kernel.CloseHandle.restype = w.BOOL
-        self.handle = self.kernel.OpenProcess(0x100000, False, pid)
+        self.handle = self.kernel.OpenProcess(0x100001, False, pid)
         assert self.handle, "process must still be alive when acquiring its witness"
 
     def exited(self, timeout_ms=5000):
@@ -75,6 +75,13 @@ class NativeProcess:
 
     def close(self):
         self.kernel.CloseHandle(self.handle)
+
+    def terminate(self):
+        from ctypes import wintypes as w
+
+        self.kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
+        self.kernel.TerminateProcess.restype = w.BOOL
+        assert self.kernel.TerminateProcess(self.handle, 1)
 
 
 def test_registered_dispatch_returns_real_exit_and_exact_binary_output(tmp_path, provider):
@@ -145,6 +152,16 @@ print(json.dumps([os.getcwd(), os.getenv('PLAINO_TEST_UNSELECTED'), os.getenv('S
     inherited = world.run_process(**arguments(tmp_path, "import os; print(os.getenv('PLAINO_TEST_UNSELECTED'))",
                                                operation_id="inherit", environment_policy="inherit"))
     assert decoded(inherited) == b"unselected-environment-canary\r\n"
+
+
+@pytest.mark.parametrize("name", ["PLAINO_TEST_OVERLAY", "plaino_test_overlay"])
+def test_inherited_windows_environment_overlay_ignores_name_case(tmp_path, provider, monkeypatch, name):
+    monkeypatch.setenv("PLAINO_TEST_OVERLAY", "inherited-value")
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(**arguments(
+        tmp_path, "import os; print(os.environ['PLAINO_TEST_OVERLAY'])",
+        environment_policy="inherit", environment={name: "selected-value"}))
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    assert decoded(result) == b"selected-value\r\n"
 
 
 @pytest.mark.parametrize("stdout_budget,stderr_budget", [(0, 0), (3, 5), (65536, 65536)])
@@ -269,6 +286,44 @@ time.sleep(60)
             witness.close()
 
 
+def test_owner_crash_between_creation_and_resume_kills_suspended_child(tmp_path):
+    owner_code = """import pathlib, sys, time
+import plaino.process_tools as tools
+
+def pause_before_resume(process, *args):
+    pathlib.Path(sys.argv[1], 'suspended.pid').write_text(str(process.pid))
+    time.sleep(60)
+    raise AssertionError('startup barrier should be interrupted by owner death')
+
+tools._LocalHandle = pause_before_resume
+request = tools.ProcessRequest(sys.executable, ['-I', '-c', "print('must stay suspended')"],
+                               sys.argv[1], 'replace', {}, .5, '', 0, 64, 64)
+tools.LocalProcessProvider().launch('startup-crash', request)
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    owner = subprocess.Popen([sys.executable, "-B", "-c", owner_code, str(tmp_path)],
+                             cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+    witness = None
+    try:
+        pid_file = tmp_path / "suspended.pid"
+        wait_until(lambda: pid_file.exists() and bool(pid_file.read_text()))
+        witness = NativeProcess(int(pid_file.read_text()))
+        assert not witness.exited(0)
+        owner.kill()
+        assert owner.wait(timeout=5) != 0
+        assert witness.exited(2000), "suspended child escaped ownership before resume"
+        assert owner.communicate(timeout=5) == (b"", b"")
+    finally:
+        owner.kill()
+        if witness:
+            if not witness.exited(0):
+                witness.terminate()
+                assert witness.exited()
+            witness.close()
+        owner.communicate(timeout=5)
+
+
 class FixtureProvider:
     """Protocol evidence only, with opaque identity intentionally unlike a PID."""
 
@@ -325,6 +380,8 @@ def test_all_invalid_inputs_are_rejected_before_authority_or_launch(tmp_path, ch
 
 
 def test_import_registration_preview_invalid_dispatch_and_denial_launch_zero_children(tmp_path, monkeypatch):
+    import plaino.process_tools as tools
+
     calls = []
 
     def forbidden(*args, **kwargs):
@@ -332,6 +389,7 @@ def test_import_registration_preview_invalid_dispatch_and_denial_launch_zero_chi
         raise AssertionError("no child may launch")
 
     monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(tools, "_JobProcess", forbidden)
     importlib.import_module("plaino.process_tools")
     with LocalProcessProvider() as provider:
         registry = ToolRegistry()
@@ -347,6 +405,8 @@ def test_import_registration_preview_invalid_dispatch_and_denial_launch_zero_chi
 
 
 def test_native_preflight_rejects_missing_cwd_and_oversized_windows_command_before_launch(tmp_path, provider, monkeypatch):
+    import plaino.process_tools as tools
+
     calls = []
 
     def forbidden(*args, **kwargs):
@@ -354,10 +414,173 @@ def test_native_preflight_rejects_missing_cwd_and_oversized_windows_command_befo
         pytest.fail("invalid native request reached Popen")
 
     monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(tools, "_JobProcess", forbidden)
     world = ProcessWorld(provider, authorize=lambda request: True)
     assert world.run_process(**arguments(tmp_path, cwd=str(tmp_path / "missing")))["state"] == "launch_failed"
     assert world.run_process(**arguments(tmp_path, argv=["x" * 33000], operation_id="long"))["state"] == "launch_failed"
     assert calls == []
+
+
+def test_unavailable_atomic_job_assignment_fails_without_creating_or_retrying_child(tmp_path, provider, monkeypatch):
+    import ctypes
+    import plaino.process_tools as tools
+
+    initialize = tools._WindowsJob.__init__
+    job_updates = []
+    creations = []
+
+    def unavailable_job_list(job):
+        initialize(job)
+        update = job.kernel.UpdateProcThreadAttribute
+
+        def reject_job_list(attributes, flags, attribute, *args):
+            if attribute == 0x2000D:
+                job_updates.append(attribute)
+                ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                return False
+            return update(attributes, flags, attribute, *args)
+
+        def forbidden_creation(*args):
+            creations.append(args)
+            raise AssertionError("unsupported ownership must fail before child creation")
+
+        job.kernel.UpdateProcThreadAttribute = reject_job_list
+        job.kernel.CreateProcessW = forbidden_creation
+
+    monkeypatch.setattr(tools._WindowsJob, "__init__", unavailable_job_list)
+    result = ProcessWorld(provider, authorize=lambda request: True).run_process(**arguments(tmp_path))
+    assert result["state"] == "launch_failed" and result["exit_code"] is None
+    assert job_updates == [0x2000D] and creations == []
+
+
+def test_resume_failure_retains_owned_child_for_readback_without_execution(tmp_path, provider, monkeypatch):
+    import plaino.process_tools as tools
+
+    def failed_resume(job, process):
+        raise OSError("injected resume failure")
+
+    monkeypatch.setattr(tools._WindowsJob, "resume", failed_resume)
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    result = world.run_process(**arguments(tmp_path, "import pathlib; pathlib.Path('effect').touch()"))
+    assert result["state"] == "unknown" and result["error"] == "acceptance_unknown"
+    observations = []
+
+    def settled():
+        observations.append(world.read_process("verification"))
+        return observations[-1]["state"] == "exited"
+
+    wait_until(settled)
+    assert observations[-1]["exit_code"] != 0 and observations[-1]["descendants_quiescent"]
+    assert not (tmp_path / "effect").exists()
+
+
+@pytest.mark.parametrize("failure_type", [KeyboardInterrupt, SystemExit, OSError])
+@pytest.mark.parametrize("boundary", ["process_construction", "handle_construction", "handle_registration"])
+def test_startup_failure_before_registration_releases_child_and_resources(
+        tmp_path, monkeypatch, failure_type, boundary):
+    import plaino.process_tools as tools
+
+    captured = {}
+    failure = failure_type("injected startup interruption")
+
+    def interrupt(process, job, *args):
+        captured.update(process=process, job=job, witness=NativeProcess(process.pid))
+        assert not captured["witness"].exited(0)
+        raise failure
+
+    class InterruptedRegistration(set):
+        def add(self, handle):
+            interrupt(handle.process, handle.job)
+
+    provider = LocalProcessProvider()
+    if boundary == "process_construction":
+        execute_child = tools._JobProcess._execute_child
+
+        def interrupted_creation(process, *args):
+            execute_child(process, *args)
+            interrupt(process, process._job)
+
+        monkeypatch.setattr(tools._JobProcess, "_execute_child", interrupted_creation)
+    elif boundary == "handle_construction":
+        monkeypatch.setattr(tools, "_LocalHandle", interrupt)
+    else:
+        provider._handles = InterruptedRegistration()
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    values = arguments(tmp_path, "import pathlib, time; pathlib.Path('effect').touch(); time.sleep(60)",
+                       timeout_seconds=.05)
+    try:
+        with provider:
+            if failure_type is OSError:
+                result = world.run_process(**values)
+                assert result["state"] == "unknown" and result["error"] == "acceptance_unknown"
+            else:
+                with pytest.raises(failure_type) as caught:
+                    world.run_process(**values)
+                assert caught.value is failure
+        # The host is still alive. Provider closure or elapsed time alone is
+        # not the oracle: this independent handle must observe actual exit.
+        assert captured["witness"].exited(500), "interrupted startup left a suspended child alive"
+        assert provider._closed and not provider._handles
+        assert captured["job"].handle is None
+        process = captured["process"]
+        assert all(pipe.closed for pipe in (process.stdin, process.stdout, process.stderr))
+        assert process._handle.closed
+        assert not (tmp_path / "effect").exists()
+        assert world.read_process("verification")["state"] == "unknown"
+        assert world.run_process(**values)["error"]["code"] == "duplicate_operation"
+    finally:
+        # Clean up even when running this regression against a leaking variant.
+        if captured:
+            witness = captured["witness"]
+            if not witness.exited(0):
+                witness.terminate()
+                assert witness.exited()
+            captured["job"].close()
+            process = captured["process"]
+            process.wait(timeout=5)
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+            process._handle.Close()
+            witness.close()
+        provider.close()
+
+
+@pytest.mark.parametrize("failure_type", [KeyboardInterrupt, SystemExit])
+def test_interrupted_resume_retains_provider_ownership_until_close(tmp_path, monkeypatch, failure_type):
+    import plaino.process_tools as tools
+
+    captured = {}
+    failure = failure_type("injected resume interruption")
+
+    def interrupt(job, process):
+        captured.update(job=job, process=process, witness=NativeProcess(process.pid))
+        raise failure
+
+    monkeypatch.setattr(tools._WindowsJob, "resume", interrupt)
+    provider = LocalProcessProvider()
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    try:
+        with provider:
+            with pytest.raises(failure_type) as caught:
+                world.run_process(**arguments(tmp_path, "import time; time.sleep(60)", timeout_seconds=.05))
+            assert caught.value is failure
+            assert captured["witness"].exited(500), "interruption must request termination before propagating"
+            handle, = provider._handles
+            wait_until(lambda: provider.readback(handle).stdout.eof and provider.readback(handle).stderr.eof)
+            observation = provider.readback(handle)
+            assert observation.exit_code != 0 and observation.descendants_quiescent
+        assert handle.released and captured["job"].handle is None
+        assert captured["process"]._handle.closed
+        assert not any(thread.is_alive() for thread in (
+            handle.stdout.thread, handle.stderr.thread, handle.writer, handle.monitor))
+    finally:
+        provider.close()
+        if captured:
+            witness = captured["witness"]
+            if not witness.exited(0):
+                witness.terminate()
+                assert witness.exited()
+            witness.close()
 
 
 def test_request_is_detached_before_authorization(tmp_path):
@@ -503,6 +726,27 @@ def test_unconfirmed_termination_does_not_report_stopped(tmp_path, cancel_raises
     assert len(provider.launches) == 1 and provider.cancels == [provider.handle]
 
 
+@pytest.mark.parametrize("ambiguous_launch", [False, True])
+def test_late_cancel_reconciles_completion_without_calling_rejecting_provider(tmp_path, ambiguous_launch):
+    class RejectLateCancel(FixtureProvider):
+        def cancel(self, handle):
+            super().cancel(handle)
+            raise RuntimeError("already completed")
+
+    provider = RejectLateCancel()
+    if ambiguous_launch:
+        provider.error = AmbiguousLaunch(provider.handle)
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    initial = world.run_process(**arguments(tmp_path))
+    assert initial["state"] == ("unknown" if ambiguous_launch else "exited")
+    result = world.cancel_process("verification")
+    assert result["state"] == "exited" and result["error"] is None
+    assert result["exit_code"] == 0 and result["descendants_quiescent"] is True
+    assert result["stdout"]["complete"] and decoded(result) == b"ok"
+    assert result["cancellation_requested"]
+    assert provider.cancels == [] and len(provider.launches) == 1
+
+
 def test_regressed_provider_readback_retains_known_exit_facts(tmp_path):
     provider = FixtureProvider()
     world = ProcessWorld(provider, authorize=lambda request: True)
@@ -544,7 +788,7 @@ def test_fresh_process_import_does_not_launch_or_import_dispatcher(tmp_path):
     probe = """import subprocess, sys
 def forbidden(*args, **kwargs):
     raise AssertionError('import attempted child execution')
-subprocess.Popen = forbidden
+subprocess.Popen.__init__ = forbidden
 import plaino.process_tools
 assert 'plaino.tools' not in sys.modules
 """

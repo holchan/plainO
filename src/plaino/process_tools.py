@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from types import MappingProxyType
@@ -323,10 +324,15 @@ class ProcessWorld:
         attempt.cancel_requested.set()
         with attempt.lock:
             if attempt.handle is not None:
-                try:
-                    self.provider.cancel(attempt.handle)
-                except Exception:
-                    attempt.error = "cancellation_unknown"
+                # A late request records caller intent without cancelling an
+                # already settled effect. Reconcile ambiguous completion first.
+                if not self._settled(attempt.observation):
+                    self._observe(attempt)
+                if not self._settled(attempt.observation):
+                    try:
+                        self.provider.cancel(attempt.handle)
+                    except Exception:
+                        attempt.error = "cancellation_unknown"
         return self._result(operation_id, attempt)
 
     def _result(self, operation_id: str, attempt: _Attempt) -> dict:
@@ -381,8 +387,118 @@ class _PipeCapture:
             return CapturedOutput(bytes(self.data), self.count, self.eof)
 
 
+class _JobProcess(subprocess.Popen):
+    """Popen pipes/readback with atomic Windows job membership at creation.
+
+    CPython's Windows Popen accepts only handle-list startup attributes. Keep its
+    pipe/handle lifecycle, replacing the native creation boundary to also supply
+    PROC_THREAD_ATTRIBUTE_JOB_LIST. No post-creation assignment or fallback.
+    This private adapter is used only with LocalProcessProvider's fixed options.
+    """
+
+    def __init__(self, job, *args, **kwargs):
+        self._job = job
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            # Popen closes its pipes on interrupted construction, but no caller
+            # receives this instance to release a native process handle.
+            try:
+                job.close()
+            finally:
+                if hasattr(self, "_handle"):
+                    try:
+                        self.wait(timeout=1)
+                    finally:
+                        self._handle.Close()
+            raise
+
+    def _execute_child(self, args, executable, preexec_fn, close_fds, pass_fds,
+                       cwd, env, startupinfo, creationflags, shell,
+                       p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite, *unused):
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        class Startup(c.Structure):
+            _fields_ = [("cb", w.DWORD), ("reserved", w.LPWSTR),
+                        ("desktop", w.LPWSTR), ("title", w.LPWSTR),
+                        ("x", w.DWORD), ("y", w.DWORD), ("xsize", w.DWORD),
+                        ("ysize", w.DWORD), ("xchars", w.DWORD), ("ychars", w.DWORD),
+                        ("fill", w.DWORD), ("flags", w.DWORD), ("show", w.WORD),
+                        ("reserved_size", w.WORD), ("reserved_bytes", w.LPVOID),
+                        ("stdin", w.HANDLE), ("stdout", w.HANDLE), ("stderr", w.HANDLE)]
+
+        class StartupEx(c.Structure):
+            _fields_ = [("startup", Startup), ("attributes", w.LPVOID)]
+
+        class ProcessInfo(c.Structure):
+            _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE),
+                        ("pid", w.DWORD), ("tid", w.DWORD)]
+
+        kernel = self._job.kernel
+        signatures = {
+            "InitializeProcThreadAttributeList": ([w.LPVOID, w.DWORD, w.DWORD, c.POINTER(c.c_size_t)], w.BOOL),
+            "UpdateProcThreadAttribute": ([w.LPVOID, w.DWORD, c.c_size_t, w.LPVOID,
+                                            c.c_size_t, w.LPVOID, w.LPVOID], w.BOOL),
+            "DeleteProcThreadAttributeList": ([w.LPVOID], None),
+            "CreateProcessW": ([w.LPCWSTR, w.LPWSTR, w.LPVOID, w.LPVOID, w.BOOL,
+                                w.DWORD, w.LPVOID, w.LPCWSTR, w.LPVOID,
+                                c.POINTER(ProcessInfo)], w.BOOL),
+        }
+        for name, (arguments, result) in signatures.items():
+            function = getattr(kernel, name)
+            function.argtypes, function.restype = arguments, result
+        initialized = False
+        info = ProcessInfo()
+        try:
+            size = c.c_size_t()
+            kernel.InitializeProcThreadAttributeList(None, 2, 0, c.byref(size))
+            if not size.value:
+                raise c.WinError(c.get_last_error())
+            attributes = c.create_string_buffer(size.value)
+            if not kernel.InitializeProcThreadAttributeList(attributes, 2, 0, c.byref(size)):
+                raise c.WinError(c.get_last_error())
+            initialized = True
+            handles = (w.HANDLE * 3)(int(p2cread), int(c2pwrite), int(errwrite))
+            jobs = (w.HANDLE * 1)(self._job.handle)
+            for attribute, value in ((0x20002, handles), (0x2000D, jobs)):
+                if not kernel.UpdateProcThreadAttribute(attributes, 0, attribute, value,
+                                                        c.sizeof(value), None, None):
+                    raise c.WinError(c.get_last_error())
+            startup = StartupEx()
+            startup.startup.cb = c.sizeof(startup)
+            startup.startup.flags = 0x100  # STARTF_USESTDHANDLES
+            startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = handles
+            startup.attributes = c.cast(attributes, w.LPVOID)
+            command = c.create_unicode_buffer(subprocess.list2cmdline(args))
+            environment = c.create_unicode_buffer("\0".join(
+                f"{key}={env[key]}" for key in sorted(env, key=str.upper)) + "\0\0")
+            sys.audit("subprocess.Popen", executable, command.value, cwd, env)
+            # The kernel assigns the job as part of CreateProcessW. Owner death
+            # at any point after creation closes the sole job handle and kills
+            # even a child that has not yet been resumed or monitored.
+            self._job.creation_attempted = True
+            if not kernel.CreateProcessW(executable, command, None, None, True,
+                                         creationflags | 0x80000 | 0x400, environment,
+                                         cwd, c.byref(startup), c.byref(info)):
+                self._job.creation_attempted = False
+                raise c.WinError(c.get_last_error())
+            self._child_created = True
+            self._handle = subprocess.Handle(info.process)
+            info.process = None  # Popen now owns the process handle.
+            self.pid = info.pid
+        finally:
+            if info.thread:
+                kernel.CloseHandle(info.thread)
+            if info.process:
+                kernel.CloseHandle(info.process)
+            if initialized:
+                kernel.DeleteProcThreadAttributeList(attributes)
+            self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+
+
 class _WindowsJob:
-    """Kernel job owns descendants before the suspended child can execute."""
+    """Kernel job owns the suspended child from its creation onward."""
 
     def __init__(self):
         import ctypes
@@ -417,26 +533,28 @@ class _WindowsJob:
             "CreateJobObjectW": ([w.LPVOID, w.LPCWSTR], w.HANDLE),
             "SetInformationJobObject": ([w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD], w.BOOL),
             "QueryInformationJobObject": ([w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID], w.BOOL),
-            "AssignProcessToJobObject": ([w.HANDLE, w.HANDLE], w.BOOL),
             "TerminateJobObject": ([w.HANDLE, w.UINT], w.BOOL),
             "CloseHandle": ([w.HANDLE], w.BOOL),
         }
         for name, (args, result) in signatures.items():
             function = getattr(self.kernel, name)
             function.argtypes, function.restype = args, result
-        self.handle = self.kernel.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise OSError("cannot create process ownership job")
-        limits = Limits()
-        limits.Basic.Flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; no breakaway.
-        if not self.kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        self.handle = None
+        self.creation_attempted = False
+        try:
+            self.handle = self.kernel.CreateJobObjectW(None, None)
+            if not self.handle:
+                raise OSError("cannot create process ownership job")
+            limits = Limits()
+            limits.Basic.Flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; no breakaway.
+            if not self.kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise OSError("cannot configure process ownership job")
+        except BaseException:
             self.close()
-            raise OSError("cannot configure process ownership job")
+            raise
 
-    def attach_and_resume(self, process: subprocess.Popen) -> None:
+    def resume(self, process: subprocess.Popen) -> None:
         c = self.ctypes
-        if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
-            raise OSError("cannot own suspended child")
         # Popen closes the initial thread handle. Resume via the retained native
         # process handle, never by opening a process from a potentially reused PID.
         resume = c.WinDLL("ntdll").NtResumeProcess
@@ -531,7 +649,9 @@ class LocalProcessProvider:
         deadline = time.monotonic() + request.timeout_seconds
         # Validate native command/environment limits before creating any child.
         environment = dict(os.environ) if request.environment_policy == "inherit" else {}
-        environment.update(request.environment)
+        # Windows environment names are case insensitive; emit one entry per
+        # name so the native block preserves an overlay with different casing.
+        environment.update({key.upper(): value for key, value in request.environment.items()})
         command = [request.executable, *request.argv]
         command_units = len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
         environment_units = sum(len((key + "=" + value).encode("utf-16-le")) // 2 + 1
@@ -546,7 +666,7 @@ class LocalProcessProvider:
             handle = None
             try:
                 job = _WindowsJob()
-                process = subprocess.Popen(command, executable=request.executable, cwd=request.cwd,
+                process = _JobProcess(job, command, executable=request.executable, cwd=request.cwd,
                                            env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, bufsize=0, shell=False, close_fds=True,
                                            creationflags=subprocess.CREATE_NO_WINDOW | 0x4)  # CREATE_SUSPENDED
@@ -555,28 +675,42 @@ class LocalProcessProvider:
                 handle.stdout.thread.start()
                 handle.stderr.thread.start()
                 handle.writer.start()
-                job.attach_and_resume(process)
+                job.resume(process)
                 handle.monitor.start()
                 return handle
-            except Exception:
-                if process is not None:
-                    # Preserve a handle for explicit readback after any possible
-                    # acceptance. Cleanup requests are not exit observations.
-                    if handle is not None:
+            except BaseException as error:
+                registered = handle is not None and handle in self._handles
+                if registered:
+                    # Keep registered handles for readback/close, even when a
+                    # host interruption prevents launch from returning one.
+                    for terminate in (job.terminate, process.kill):
                         try:
-                            job.terminate()
-                            process.kill()
+                            terminate()
                         except OSError:
                             pass
-                        raise AmbiguousLaunch(handle) from None
-                    process.kill()
-                    process.wait(timeout=1)
-                    for pipe in (process.stdin, process.stdout, process.stderr):
-                        pipe.close()
-                if job is not None:
-                    job.close()
-                if process is not None:
-                    raise AmbiguousLaunch() from None
+                else:
+                    # Until registration succeeds, this frame owns every
+                    # resource. Close the job even if handle construction or
+                    # registration was interrupted before a monitor existed.
+                    try:
+                        if job is not None:
+                            job.close()
+                    finally:
+                        if process is not None:
+                            try:
+                                process.wait(timeout=1)
+                            finally:
+                                try:
+                                    for pipe in (process.stdin, process.stdout, process.stderr):
+                                        pipe.close()
+                                finally:
+                                    process._handle.Close()
+                if not isinstance(error, Exception):
+                    raise  # Host interruptions are never ordinary tool results.
+                if process is not None or (job is not None and job.creation_attempted):
+                    # Possible native acceptance remains ambiguous even if the
+                    # Popen constructor never returned. Cleanup is not readback.
+                    raise AmbiguousLaunch(handle if registered else None) from None
                 raise LaunchFailure() from None
 
     def _owned(self, handle: object) -> _LocalHandle:

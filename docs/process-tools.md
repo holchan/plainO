@@ -119,6 +119,10 @@ streams. Exit zero by itself does not establish successful verification of an
 unobserved execution. Cancellation request, direct-child exit and all descendants
 stopped remain separate facts. Cancellation does not undo external consequences.
 The local provider stops any remaining descendants when the direct child exits.
+`cancel_process` records the request and reconciles an unsettled handle before
+requesting termination. Once exit, descendant quiescence and both output EOFs are
+known, a late cancellation makes no provider cancellation call and preserves the
+settled result. A provider rejecting redundant cancellation cannot erase that exit.
 
 Invalid requests return `error.code="invalid_arguments"` before authorization or
 launch. A denied request launches no child. An unavailable executable or rejected
@@ -151,12 +155,27 @@ The world retains IDs, handles and observations only in memory. It provides no
 durable restart, PID reopening, automatic eviction, external-effect rollback or
 exactly-once guarantee across new world instances. The host owns retention and
 durable attempt/recovery records. A restarted local world cannot safely adopt an
-old PID. The Windows job handle owns descendants: the child is created suspended,
-assigned to a non-breakaway kill-on-close job and resumed through its retained
-native process handle. Job active-process readback establishes quiescence, and
+old PID. The Windows job handle owns descendants: `CreateProcessW` creates the
+suspended child inside a non-breakaway kill-on-close job using
+`PROC_THREAD_ATTRIBUTE_JOB_LIST`. There is no interval between child creation and
+job ownership. It is then resumed through its retained native process handle.
+This requires Windows 10 or later with job-list startup attributes; unsupported
+attributes or incompatible enclosing jobs fail launch without a fallback to
+post-creation assignment. The private CPython Windows `Popen` adapter retains its
+pipe and native-handle lifecycle while supplying the job-list and inherited-pipe
+attributes at the native creation boundary.
+Job active-process readback establishes quiescence, and
 kernel handle closure on owner exit kills remaining descendants. No visible console
 is requested. This does not reconcile files, remote services or other external
 effects that a process already changed.
+
+Startup cleanup also covers `BaseException`, including `KeyboardInterrupt` and
+`SystemExit` caught by an embedding host. Before handle registration, the launch
+frame closes the job, observes direct-child exit and releases its pipes and native
+handles. After registration, the provider requests termination and retains the
+handle for readback and `close()`. Host interruptions propagate to the caller;
+they do not publish success or trigger a retry. Ordinary failures after possible
+native creation remain ambiguous even when startup cleanup has run.
 
 ## Verification
 
@@ -167,9 +186,13 @@ python -B -m pytest tests/test_process_tools.py -q -o pythonpath=src
 ```
 
 Tests use real child processes and independent kernel handles for exit,
-descendant cleanup and owner-crash evidence. They exercise nonzero/unavailable
+descendant cleanup and owner-crash evidence, including owner death after suspended
+creation and before resume or monitor setup. They exercise nonzero/unavailable
 execution, exact binary output, environment policy, literal argv, bounded
-stdin/stdout/stderr, timeout and cancellation. Fixture providers establish handle
+stdin/stdout/stderr, timeout, cancellation, unsupported atomic job assignment and
+resume failure. Interrupted startup is exercised with a live host, real suspended
+children, independent kernel exit witnesses and resource cleanup assertions before
+registration and during resume. Fixture providers establish late-cancellation reconciliation, handle
 substitution, admission and ambiguous readback behavior only; they establish no
 real-model or remote-provider competence. The guide example and an installed wheel
 in an isolated temporary target are exercised by tests.
