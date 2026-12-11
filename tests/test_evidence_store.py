@@ -216,6 +216,173 @@ def test_records_count_unicode_across_streaming_boundaries(encoded_database):
     assert sqlite_snapshot(encoded_database) == before
 
 
+def test_bounded_select_reopens_large_original_with_bounded_python_allocation(encoded_database):
+    path = encoded_database
+    quote_text = "\U0001f642e\u0301\x00"
+    # The supplementary scalar straddles a 4096-byte decoder input boundary in
+    # UTF-8 and both UTF-16 byte orders. Caller-owned fixtures are not traced.
+    original = record("a" * 4095 + quote_text + "z" * 8_388_608)
+    writer = EvidenceStore(path, allowed_scopes=["archive"])
+    writer.archive([original, record("newer revision", revision="2", role="user")])
+    before = sqlite_snapshot(path)
+    del writer  # Operations close their connections; reopen the persisted file.
+    reader = EvidenceStore(path, allowed_scopes=["archive"])
+    for start, end, allowance in ((4095, 4099, 8), (0, len(original.text), 8)):
+        # Only the public bounded read is measured. SQLite's native page cache
+        # is outside tracemalloc, as are all fixture construction and snapshots.
+        tracemalloc.start()
+        try:
+            if start:
+                quote = reader.select(original.source, start=start, end=end,
+                                      max_selected_bytes=allowance)
+            else:
+                with pytest.raises(ValueError, match="^selection exceeds max_selected_bytes$"):
+                    reader.select(original.source, start=start, end=end,
+                                  max_selected_bytes=allowance)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 512 * 1024, f"bounded selection allocated {peak} Python bytes"
+    assert quote == Passage(original.source, 4095, 4099, "\U0001f642e\u0301\x00")
+    with pytest.raises(ValueError, match="^selection exceeds max_selected_bytes$"):
+        reader.select(original.source, start=4095, end=4099, max_selected_bytes=7)
+    assert reader.select(original.source, start=4097, end=4097,
+                         max_selected_bytes=0) == Passage(original.source, 4097, 4097, "")
+    assert reader.select(original.source, start=len(original.text), end=len(original.text),
+                         max_selected_bytes=0).text == ""
+    assert reader.get(original.source) == original
+    assert reader.select(original.source, start=4095, end=4099) == quote
+    assert sqlite_snapshot(path) == before
+
+
+def test_bounded_select_combining_sequences_across_chunks(encoded_database):
+    store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+    # Both a combining sequence across a UTF-16 chunk and a combining scalar
+    # split across UTF-8 chunks preserve Python character offsets and spelling.
+    for prefix in (2047, 4094):
+        original = record("a" * prefix + "e\u0301\U0001f642|tail", key=str(prefix))
+        store.archive([original])
+        assert store.select(original.source, start=prefix, end=prefix + 3,
+                            max_selected_bytes=7) == Passage(
+            original.source, prefix, prefix + 3, "e\u0301\U0001f642",
+        )
+        with pytest.raises(ValueError, match="^selection exceeds max_selected_bytes$"):
+            store.select(original.source, start=prefix, end=prefix + 3, max_selected_bytes=6)
+
+
+def test_bounded_select_validates_outside_range_even_after_overflow(encoded_database):
+    path = encoded_database
+    original = record("a" * 12288)
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([original])
+    with sqlite3.connect(path) as db:
+        encoding = db.execute("PRAGMA encoding").fetchone()[0]
+        rowid = db.execute("SELECT rowid FROM plaino_evidence_records").fetchone()[0]
+        with db.blobopen("plaino_evidence_records", "original_text", rowid) as blob:
+            blob.seek(len(blob) - 2)
+            # Invalid UTF-8 or an unpaired high surrogate in the file byte order.
+            blob.write({"UTF-8": b"\xed\xa0", "UTF-16le": b"\x00\xd8",
+                        "UTF-16be": b"\xd8\x00"}[encoding])
+    before = sqlite_snapshot(path)
+    for end in (1, 12288):
+        with pytest.raises(ValueError, match="^invalid stored evidence record$") as caught:
+            store.select(original.source, start=0, end=end, max_selected_bytes=1)
+        assert "UnicodeDecodeError" not in "".join(traceback.format_exception(caught.value))
+    assert sqlite_snapshot(path) == before
+
+
+def test_bounded_select_validates_allowance_and_denies_scope_before_database_access(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    path.unlink()
+    for allowance in (-1, True, False, 1.0, float("inf"), "1"):
+        with pytest.raises(ValueError, match="^max_selected_bytes must be a nonnegative integer$"):
+            store.select(record().source, start=0, end=1, max_selected_bytes=allowance)
+    with pytest.raises(ScopeDeniedError, match="^source scope is not allowed$"):
+        store.select(record(scope="private").source, start=0, end=1, max_selected_bytes=1)
+    assert not path.exists()
+
+
+def test_bounded_select_preserves_pinned_lookup_and_range_failures(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["archive"])
+    original = record("abc")
+    store.archive([original, record("later", revision="2", role="user")])
+    for source, error, message in (
+        (replace(original.source, key="private-missing"), MissingSourceError,
+         "no archived source matches the requested scope and key"),
+        (replace(original.source, revision="private-stale"), StaleSourceError,
+         "requested pinned revision is unavailable"),
+        (replace(original.source, role="private-role"), SourceConflictError,
+         "pinned source role conflicts with original evidence"),
+    ):
+        with pytest.raises(error) as caught:
+            store.select(source, start=0, end=1, max_selected_bytes=0)
+        assert str(caught.value) == message
+    for start, end in ((-1, 1), (0, 4), (2, 1), (True, 1), (0, 1.0), (4, 4)):
+        with pytest.raises(ValueError) as caught:
+            store.select(original.source, start=start, end=end, max_selected_bytes=0)
+        assert "max_selected_bytes" not in str(caught.value)
+    assert store.get(original.source) == original
+
+
+def test_bounded_select_snapshot_survives_concurrent_identity_role_and_body_rewrite(tmp_path, monkeypatch):
+    import plaino.evidence_store as evidence_store
+
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record("prefix|Pinned quote|" + "z" * 8192)
+    store.archive([original])
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    decode = evidence_store._record
+    committed = []
+
+    def decode_with_concurrent_commit(row):
+        value = decode(row)
+        if not committed:
+            with sqlite3.connect(path) as db:
+                db.execute("""UPDATE plaino_evidence_records SET revision = '2', role = 'system',
+                              original_text = CAST(X'FF' AS TEXT)""")
+            committed.append(True)
+        return value
+
+    # Synchronize after real SQLite metadata read, before incremental body
+    # validation/admission. A separate connection really commits in WAL mode.
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_store, "_record", decode_with_concurrent_commit)
+        assert store.select(original.source, start=7, end=19, max_selected_bytes=12) == Passage(
+            original.source, 7, 19, "Pinned quote",
+        )
+    assert committed == [True]
+    with pytest.raises(StaleSourceError):
+        store.select(original.source, start=7, end=19, max_selected_bytes=12)
+    changed = replace(original.source, revision="2", role="system")
+    with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+        store.select(changed, start=0, end=0, max_selected_bytes=0)
+
+
+def test_bounded_select_composes_literal_evidence_and_request_provenance(tmp_path):
+    from plaino.context_request import prepare_context_request
+
+    store = EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["archive"])
+    store.archive([record("omit|Publish drafts?|tail")])
+    quote = store.select(record().source, start=5, end=20, max_selected_bytes=15)
+    context = assemble("chat", selected=[quote], max_items=1, max_bytes=15)
+    request = prepare_context_request("chat", context, model="example", max_items=1, max_bytes=1000)
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"note",'
+                '"revision":"1","role":"assistant"},"start":5,"end":20,'
+                '"text":"Publish drafts?"}')
+    assert request.payload == {
+        "model": "example", "instructions": "",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": envelope}]}],
+    }
+    assert [asdict(entry) for entry in request.provenance] == [{
+        "item_index": 0, "kind": "evidence", "source": asdict(record().source),
+        "start": 5, "end": 20, "request_path": ("input", 0, "content", 0, "text"),
+        "request_start": 0, "request_end": len(envelope),
+    }]
+
+
 def test_records_preserve_malformed_row_precedence_with_small_byte_budget(tmp_path):
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
@@ -433,6 +600,8 @@ def test_noncharacter_encoding_policy_is_atomic_and_repeatable(encoded_database,
         assert reopened.get(value.source) == value
         assert value in reopened.records(value.source.scope, max_records=3, max_archive_bytes=1000)
         assert reopened.select(value.source, start=0, end=len(value.text)).text == value.text
+        assert reopened.select(value.source, start=0, end=len(value.text),
+                               max_selected_bytes=len(value.text.encode("utf-8"))).text == value.text
         assert reopened.revisions(value.source.scope, value.source.key) == (value.source,)
         source = value.source
         expected = before + [
@@ -484,6 +653,8 @@ def test_noncharacter_pins_never_alias_replacement_characters(encoded_database, 
             reader.get(source)
         with pytest.raises(ValueError, match="UTF-16"):
             reader.select(source, start=0, end=1)
+        with pytest.raises(ValueError, match="UTF-16"):
+            reader.select(source, start=0, end=1, max_selected_bytes=1)
         if field in ("scope", "key"):
             with pytest.raises(ValueError, match="UTF-16"):
                 reader.revisions(source.scope, source.key)
@@ -823,6 +994,8 @@ def test_invalid_stored_text_is_visible_without_leaking_payload(tmp_path, expres
     with pytest.raises(ValueError, match="invalid stored evidence record") as caught:
         store.get(record().source)
     assert "Original observation" not in "".join(traceback.format_exception(caught.value))
+    with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+        store.select(record().source, start=0, end=0, max_selected_bytes=0)
 
 
 def test_archive_coexists_with_other_sqlite_owners_without_changing_their_rows(tmp_path):

@@ -66,6 +66,20 @@ _RECORD_COLUMNS = """
 """
 
 
+def _stored_text_chunks(db: sqlite3.Connection, column: str, rowid: int, encoding: str):
+    """Decode a stored TEXT field strictly with fixed-size Python scratch space."""
+    decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+    with db.blobopen("plaino_evidence_records", column, rowid, readonly=True) as blob:
+        try:
+            while True:
+                chunk = blob.read(4096)
+                yield decoder.decode(chunk, final=not chunk)
+                if not chunk:
+                    break
+        except UnicodeError:
+            raise ValueError("invalid stored evidence record") from None
+
+
 def _stored_record_size(db: sqlite3.Connection, rowid: int, encoding: str) -> int:
     """Validate and measure one original without materializing its fields.
 
@@ -77,18 +91,9 @@ def _stored_record_size(db: sqlite3.Connection, rowid: int, encoding: str) -> in
     size = 0
     for column in ("scope", "source_key", "revision", "role", "original_text"):
         nonblank = False
-        decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
-        with db.blobopen("plaino_evidence_records", column, rowid, readonly=True) as blob:
-            try:
-                while True:
-                    chunk = blob.read(4096)
-                    text = decoder.decode(chunk, final=not chunk)
-                    size += len(text.encode("utf-8", errors="strict"))
-                    nonblank = nonblank or bool(text.strip())
-                    if not chunk:
-                        break
-            except UnicodeError:
-                raise ValueError("invalid stored evidence record") from None
+        for text in _stored_text_chunks(db, column, rowid, encoding):
+            size += len(text.encode("utf-8", errors="strict"))
+            nonblank = nonblank or bool(text.strip())
         if column != "original_text" and not nonblank:
             raise ValueError("invalid stored evidence record")
     return size
@@ -237,9 +242,73 @@ class EvidenceStore:
                 raise SourceConflictError("pinned source role conflicts with original evidence")
             return value
 
-    def select(self, source: Source, *, start: int, end: int) -> Passage:
-        """Retrieve a pinned original and copy an exact half-open character range."""
-        return select(self.get(source), start=start, end=end)
+    def select(
+        self, source: Source, *, start: int, end: int, max_selected_bytes: int | None = None,
+    ) -> Passage:
+        """Copy a pinned character range, optionally bounding retained UTF-8 text.
+
+        A finite allowance scans and validates the entire original incrementally
+        in one snapshot, retaining only an admitted range. It bounds Python body
+        allocation, not scan time, source metadata or SQLite's native page cache.
+        """
+        if max_selected_bytes is None:
+            return select(self.get(source), start=start, end=end)
+        if type(max_selected_bytes) is not int or max_selected_bytes < 0:
+            raise ValueError("max_selected_bytes must be a nonnegative integer")
+        _source(source)
+        self._allow(source.scope)
+        with self._transaction() as db:
+            _check_encoding(db, (source.scope, source.key, source.revision, source.role))
+            # Read provenance but never project the original body into Python.
+            row = db.execute("""
+                SELECT rowid,
+                       CASE WHEN typeof(scope) = 'text' THEN scope END,
+                       CASE WHEN typeof(source_key) = 'text' THEN source_key END,
+                       CASE WHEN typeof(revision) = 'text' THEN revision END,
+                       CASE WHEN typeof(role) = 'text' THEN role END,
+                       typeof(original_text)
+                FROM plaino_evidence_records
+                WHERE scope = ? AND source_key = ? AND revision = ?
+            """, (source.scope, source.key, source.revision)).fetchone()
+            if row is None:
+                exists = db.execute("""
+                    SELECT 1 FROM plaino_evidence_records
+                    WHERE scope = ? AND source_key = ? LIMIT 1
+                """, (source.scope, source.key)).fetchone()
+                if exists is None:
+                    raise MissingSourceError("no archived source matches the requested scope and key")
+                raise StaleSourceError("requested pinned revision is unavailable")
+            if row[5] != b"text":
+                raise ValueError("invalid stored evidence record")
+            stored_source = _record((*row[1:5], b"")).source
+            valid_bounds = (type(start) is int and type(end) is int
+                            and 0 <= start <= end)
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[db.execute("PRAGMA encoding").fetchone()[0]]
+            parts = []
+            offset = size = 0
+            for text in _stored_text_chunks(db, "original_text", row[0], encoding):
+                next_offset = offset + len(text)
+                if (valid_bounds and start < next_offset and end > offset
+                        and size <= max_selected_bytes):
+                    part = text[max(0, start - offset):end - offset]
+                    size += len(part.encode("utf-8", errors="strict"))
+                    if size <= max_selected_bytes:
+                        parts.append(part)
+                    else:
+                        parts.clear()
+                offset = next_offset
+            # Finish validating even after overflow or after the selected range.
+            if stored_source != source:
+                raise SourceConflictError("pinned source role conflicts with original evidence")
+            for name, bound in (("start", start), ("end", end)):
+                if type(bound) is not int or bound < 0:
+                    raise ValueError(f"{name} must be a nonnegative integer")
+            if not start <= end <= offset:
+                raise ValueError("selection must satisfy 0 <= start <= end <= text length")
+            if size > max_selected_bytes:
+                raise ValueError("selection exceeds max_selected_bytes")
+            return Passage(stored_source, start, end, "".join(parts))
 
     def records(
         self, scope: str, *, max_records: int, max_archive_bytes: int,
