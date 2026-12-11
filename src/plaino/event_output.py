@@ -293,6 +293,8 @@ class ResponsesEventAdapter:
             status = _status(item.get("status"))
         elif event_type.startswith(("response.reasoning.", "response.reasoning_text.",
                                     "response.reasoning_summary_")):
+            if item_id is not None:
+                correlate_type(item_id, "reasoning")
             kind = "reasoning"
         elif event_type in ("response.created", "response.in_progress", "response.queued"):
             status = "in_progress"

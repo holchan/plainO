@@ -110,11 +110,13 @@ Explicit string `item.type` declarations in `response.output_item.added` / `.don
 and item `type` declarations in the first accepted terminal `response.output`
 snapshot establish that type. Recognized text/refusal delta and done events imply
 `message`; function-call argument events imply `function_call`; custom-tool input
-events imply `custom_tool_call`. These families establish their implied type if
-none is known, and otherwise require the established type to agree. For example,
-a `function_call` item cannot later become a completed assistant `message` under
-the same ID. A different explicit or implied type raises the fixed, payload-free
-`ValueError("item type changed")`, with exception context suppressed.
+events imply `custom_tool_call`. Recognized `response.reasoning.*`,
+`response.reasoning_text.*` and `response.reasoning_summary_*` families imply
+`reasoning` when an item identity is available. These families establish their
+implied type if none is known, and otherwise require the established type to agree.
+For example, a `function_call` item cannot later become a completed assistant
+`message` under the same ID. A different explicit or implied type raises the
+fixed, payload-free `ValueError("item type changed")`, with exception context suppressed.
 
 Missing type declarations remain compatible and never clear an established type.
 Unknown explicit string types stay opaque but must remain stable. Unknown event
@@ -134,9 +136,9 @@ semantic type correlations are staged together and committed only after the
 whole event validates.
 An identity or semantic-type conflict raises `ValueError` before returning any
 source or derived occurrence; it consumes no occurrence number, character budget,
-item identity, output index, call ownership, semantic type or terminal status. This includes a
-conflict after valid items and assistant content in the same terminal array:
-no prefix escapes. Valid subsequent events may reuse the rejected event's staged
+item identity, output index, call ownership, semantic type or terminal status.
+This includes a conflict after valid items and assistant content in the same
+terminal array: no prefix escapes. Valid subsequent events may reuse the rejected event's staged
 identities and exact remaining budget.
 Previously returned output stays valid. Late and duplicate terminals still
 follow the first-terminal policy below and derive no snapshots.
@@ -309,13 +311,18 @@ closes the one constructed stream exactly once. Diagnostics omit provider
 content and call/argument values; no retry, handler dispatch or effect settlement
 occurs.
 Semantic-kind regressions cover explicit added/done/terminal declarations,
-implied text/refusal/argument/input types, omitted and unknown types, types first
-learned late, distinct items and separate adapters. A rejected terminal with a
-valid prefix leaves exact event/character budgets and staged types/identities
+implied text/refusal/argument/input/reasoning types, omitted and unknown types,
+types first learned late, distinct items and separate adapters. A rejected terminal
+with a valid prefix leaves exact event/character budgets and staged types/identities
 available for deliberate valid reuse. Counted dictionary streams check exact
 prior raw/output evidence and deterministic telemetry, stop before a later
 terminal, and retain failure and cleanup when `raise_errors=True` rethrows the
 fixed error. Repeated run/close calls do not consume or retry the stream.
+Reasoning-family regressions reject a later assistant delta or terminal message
+under the same item identity, including after valid terminal items. They also
+reject reasoning evidence for established message items before and after a
+terminal. Unknown extension fields do not override the family's implied type;
+reasoning metadata without an item identity establishes no item correlation.
 
 Verify the durable consumer separately:
 

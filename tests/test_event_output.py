@@ -65,6 +65,12 @@ _TYPED_EVENTS = [
     ("response.custom_tool_call_input.delta", "delta", "custom_tool_call"),
     ("response.custom_tool_call_input.done", "input", "custom_tool_call"),
 ]
+_REASONING_EVENTS = [
+    "response.reasoning.delta", "response.reasoning.done",
+    "response.reasoning_text.delta", "response.reasoning_text.done",
+    "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+    "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+]
 
 
 def assert_type_conflict(action):
@@ -157,10 +163,14 @@ def test_payload_families_cannot_change_each_others_implied_type(
 
 
 @pytest.mark.parametrize("boundary", ["events", "characters"])
-def test_terminal_type_conflict_rolls_back_snapshot_prefix_and_exact_budgets(boundary):
+@pytest.mark.parametrize("reasoning_event", [None, "response.reasoning_text.delta"])
+def test_terminal_type_conflict_rolls_back_snapshot_prefix_and_exact_budgets(boundary, reasoning_event):
     prefix = [delta("Earlier \U0001f680 e\u0301 preview"), item_evidence(
         "reasoning", item_id="established", output_index=3,
     )]
+    if reasoning_event:
+        prefix[1] = {"type": reasoning_event, "item_id": "established", "output_index": 3,
+                     "delta": "Private reasoning stays raw"}
     bad = terminal(text="fake-private-body-marker")
     bad["response"]["output"].extend([
         {"id": "new_a", "type": "function_call", "call_id": "call_a"},
@@ -283,7 +293,7 @@ def test_missing_terminal_types_do_not_clear_semantics_or_gain_assistant_content
 
 
 def test_unknown_extension_fields_do_not_infer_semantics_and_adapters_are_independent():
-    for event_type in ("response.future", "response.content_part.added", "response.reasoning_text.delta"):
+    for event_type in ("response.future", "response.content_part.added", "response.future_reasoning.delta"):
         adapter = ResponsesEventAdapter("resp_1")
         extension = {"type": event_type, "output_index": 0, "item_type": "reasoning", "call_id": "call_9",
                      "item": {"id": "msg_1", "type": "function_call"},
@@ -297,6 +307,79 @@ def test_unknown_extension_fields_do_not_infer_semantics_and_adapters_are_indepe
     separate = ResponsesEventAdapter("resp_1")
     proposal, = separate.feed(item_evidence("custom_tool_call", call_id="call_9"))
     assert (proposal.event.kind, proposal.event.complete, proposal.call_id) == ("tool_proposal", False, "call_9")
+
+
+@pytest.mark.parametrize("event_type", _REASONING_EVENTS)
+@pytest.mark.parametrize("message_type,field", [
+    ("response.output_text.delta", "delta"), ("response.refusal.done", "refusal"),
+])
+def test_reasoning_families_establish_type_without_trusting_extension_fields(event_type, message_type, field):
+    reasoning = {"type": event_type, "item_id": "reason_1", "delta": "Exact \U0001f680 e\u0301",
+                 "item": {"type": "function_call"}, "item_type": "message"}
+    bad = {"type": message_type, "item_id": "reason_1", "output_index": 0,
+           "call_id": "new_call", "content_index": 0, field: "Must not become assistant text"}
+    valid = item_evidence("message", item_id="msg_1", call_id="new_call")
+    final = terminal(text="Independent answer \U0001f680 e\u0301")
+    final["response"]["output"].append({"id": "reason_1", "type": "reasoning"})
+    fixtures = [reasoning, valid, final]
+    before = deepcopy(fixtures)
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in fixtures)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(max_events=3, max_total_chars=budget))
+    earlier, = adapter.feed(reasoning)
+    assert (earlier.event.kind, earlier.event.text, earlier.output_index) == ("reasoning", None, None)
+    assert_type_conflict(lambda: adapter.feed(bad))
+    # The rejected message's new call and index remain available for a distinct item.
+    outputs = (earlier,) + adapter.feed(valid) + adapter.feed(final)
+    assert [o.event.reference.source for o in outputs] == [
+        "events/0", "events/1", "events/2", "events/2/response/output/0",
+        "events/2/response/output/0/content/0", "events/2/response/output/1",
+    ]
+    assert outputs[1].call_id == outputs[3].call_id == "new_call"
+    assert readable(outputs).text == "Assistant:\nIndependent answer \U0001f680 e\u0301"
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+    assert fixtures == before
+
+
+@pytest.mark.parametrize("event_type", _REASONING_EVENTS)
+@pytest.mark.parametrize("terminated", [False, True])
+def test_reasoning_families_check_existing_types_and_preserve_first_terminal(event_type, terminated):
+    adapter = ResponsesEventAdapter("resp_1")
+    earlier = adapter.feed(terminal(text="Accepted answer") if terminated else item_evidence("message"))
+    bad = {"type": event_type, "item_id": "msg_1", "output_index": 0, "delta": "Private body"}
+    assert_type_conflict(lambda: adapter.feed(bad))
+    # Without an identity, reasoning metadata does not reserve a type for arbitrary extensions.
+    anonymous = {"type": event_type, "item": {"type": "function_call"}, "delta": "\U0001f680 e\u0301"}
+    accepted, = adapter.feed(anonymous)
+    assert (accepted.event.reference.source, accepted.event.kind, accepted.item_id, accepted.disposition) == (
+        "events/1", "reasoning", None, "late" if terminated else "accepted",
+    )
+    assert json.loads(accepted.event.raw) == anonymous
+    assert adapter.response_status == ("completed" if terminated else "in_progress")
+    assert readable(earlier + (accepted,)).text == ("Assistant:\nAccepted answer" if terminated else "")
+
+
+@pytest.mark.parametrize("event_type", _REASONING_EVENTS)
+@pytest.mark.parametrize("terminated", [False, True])
+def test_repeated_reasoning_evidence_can_first_establish_type_late(event_type, terminated):
+    first = terminal(text="Unselected content") if terminated else item_evidence(call_id="call_9")
+    if terminated:
+        first["response"]["output"][0].pop("type")
+        first["response"]["output"][0]["call_id"] = "call_9"
+    reasoning = {"type": event_type, "item_id": "msg_1", "delta": "Exact \U0001f680 e\u0301"}
+    adapter = ResponsesEventAdapter("resp_1")
+    earlier = adapter.feed(first)
+    repeated = adapter.feed(reasoning) + adapter.feed(deepcopy(reasoning))
+    assert [(o.event.reference.source, o.event.kind, o.event.text, o.item_id,
+             o.call_id, o.output_index, o.disposition) for o in repeated] == [
+        (f"events/{i}", "reasoning", None, "msg_1", "call_9", 0,
+         "late" if terminated else "accepted") for i in (1, 2)
+    ]
+    assert all(json.loads(o.event.raw) == reasoning and not o.event.complete for o in repeated)
+    assert readable(earlier + repeated).text == ""
+    assert_type_conflict(lambda: adapter.feed(item_evidence("message")))
+    same, = adapter.feed(item_evidence("reasoning", event_type="response.output_item.done"))
+    assert (same.event.reference.source, same.event.kind, same.call_id) == ("events/3", "reasoning", "call_9")
+    assert adapter.response_status == ("completed" if terminated else "in_progress")
 
 
 def test_terminal_only_stream_preserves_distinct_item_kinds_and_exact_answer():
@@ -330,13 +413,24 @@ def test_terminal_only_stream_preserves_distinct_item_kinds_and_exact_answer():
 
 @pytest.mark.parametrize("raise_errors", [False, True])
 @pytest.mark.parametrize("shape", ["item", "payload", "terminal"])
-def test_streaming_turn_fails_and_closes_once_on_semantic_conflict(shape, raise_errors, capsys, caplog):
+@pytest.mark.parametrize("established_via", ["response.output_item.added", "response.reasoning_text.delta"])
+def test_streaming_turn_fails_and_closes_once_on_semantic_conflict(
+    shape, raise_errors, established_via, capsys, caplog,
+):
     private_item, private_call, private_body = (
         "fake-private-item-marker", "fake-private-call-marker", "fake-private-body-marker",
     )
     prefix = [delta("Admitted \U0001f680 e\u0301 preview"), item_evidence(
         "function_call", item_id=private_item, output_index=1, call_id=private_call,
     )]
+    established_kind = "tool_proposal"
+    expected_counts = {"response.output_text.delta": 1, "response.output_item.added": 1}
+    if established_via == "response.reasoning_text.delta":
+        prefix[1] = {"type": established_via, "item_id": private_item, "output_index": 1,
+                     "call_id": private_call, "delta": private_body}
+        established_kind = "reasoning"
+        # Telemetry's bounded vocabulary groups this family under `other`.
+        expected_counts = {"response.output_text.delta": 1, "other": 1}
     if shape == "item":
         bad = item_evidence("message", item_id=private_item, output_index=1)
         bad["item"]["body"] = private_body
@@ -398,7 +492,7 @@ def test_streaming_turn_fails_and_closes_once_on_semantic_conflict(shape, raise_
              o.call_id, o.output_index, o.content_index, o.status) for o in result.output_events] == [
         (0, "response.output_text.delta", "assistant", "Admitted \U0001f680 e\u0301 preview",
          "msg_1", None, 0, 0, "in_progress"),
-        (1, "response.output_item.added", "tool_proposal", None, private_item, private_call, 1, None, "unknown"),
+        (1, established_via, established_kind, None, private_item, private_call, 1, None, "unknown"),
     ]
     assert all(not o.event.complete and o.response_id == "resp_1" and o.response_status == "in_progress"
                and o.disposition == "accepted" for o in result.output_events)
@@ -407,7 +501,7 @@ def test_streaming_turn_fails_and_closes_once_on_semantic_conflict(shape, raise_
         "status": "failed", "time_to_first_event_seconds": 0.25,
         "time_to_first_text_seconds": 0.25, "total_latency_seconds": 0.75,
         "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None},
-        "event_count": 2, "event_counts": {"response.output_text.delta": 1, "response.output_item.added": 1},
+        "event_count": 2, "event_counts": expected_counts,
     }
     assert turn.run() is turn.run(raise_errors=True) is turn.close() is result
     assert client.payloads == [payload]
