@@ -22,6 +22,7 @@ from plaino.session import TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner, _snapshot
 from plaino.streaming_turn import StreamingTurnLimits
+from test_session import expected_drafts, expected_drafts_basis, prepared_drafts
 
 
 class InstructionRule(StrEnum):
@@ -120,6 +121,207 @@ def remove_write_failure(path):
 
 def runner(store, base, **kwargs):
     return DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), store, **kwargs)
+
+
+def test_complete_prepared_stream_pins_full_wire_and_reopened_submission_basis(tmp_path):
+    path = tmp_path / "prepared-stream.sqlite"
+    create_database(path, "support")
+    prepared, authority = prepared_drafts()
+
+    with provider(wire(events(text="Private."))) as (base, requests):
+        class MutatingClient:
+            def stream(self, payload):
+                prepared.request.payload["instructions"] = "Changed after admission"
+                prepared.request.payload["input"].clear()
+                return ResponsesClient(base, timeout=3).stream(payload)
+
+        with TurnStore(path) as store:
+            store.append_user_message("support", "Unselected history")
+            result = DurableStreamingTurnRunner(MutatingClient(), store).run(
+                "support", "Where do drafts go?", model="example-model",
+                prepared_context=prepared, authority=authority)
+            assert result.publication["messages"] == [{"role": "user", "content": "Where do drafts go?"},
+                                                      {"role": "assistant", "content": "Private."}]
+        assert requests == [{**expected_drafts(), "stream": True}]
+    with TurnStore(path) as store:
+        turn = store.recover("support")[0]
+        assert turn["status"] == "published"
+        assert turn["request"] == {
+            "schema": "plaino.streaming.proposal/1", "request": {**expected_drafts(), "stream": True},
+            "limits": {"max_events": 1000, "max_raw_evidence_chars": 1000000,
+                       "max_output_events": 1000, "max_output_chars": 100000,
+                       "max_event_chars": 100000, "max_depth": 32, "max_nodes": 10000},
+            "context": expected_drafts_basis(),
+        }
+        assert turn["effects"][0]["tool_call"]["arguments"] == {**expected_drafts(), "stream": True}
+        assert turn["effects"][0]["result"]["raw_evidence"] == events(text="Private.")
+        assert len(turn["effects"]) == 2  # Model and local publication, no dispatch/continuation.
+        turn["request"]["context"]["provenance"].clear()
+    with TurnStore(path) as store:
+        assert store.recover("support")[0]["request"]["context"] == expected_drafts_basis()
+        from test_session import Client, message, response
+        client = Client(response("later", message("Later.")))
+        TurnRunner(client, store=store).run("support", "Continue")
+        assert client.requests == [{"model": "gpt-4.1", "input": [
+            {"role": "user", "content": "Unselected history"},
+            {"role": "user", "content": "Where do drafts go?"},
+            {"role": "assistant", "content": "Private."},
+            {"role": "user", "content": "Continue"}]}]
+
+
+def test_prepared_stream_rejects_stale_binding_and_edited_payload_before_store_io(tmp_path):
+    prepared, authority = prepared_drafts()
+    path = tmp_path / "invalid-prepared-stream.sqlite"
+    create_database(path, "support")
+    from plaino.authority import Authority
+
+    class NoStream:
+        def stream(self, payload):
+            pytest.fail("invalid context reached provider")
+
+    with TurnStore(path) as store:
+        durable = DurableStreamingTurnRunner(NoStream(), store)
+        store.recover = lambda *args: pytest.fail("invalid context reached store")
+        for options in ({"authority": Authority("project")}, {"session_id": "other"},
+                        {"user_input": "Changed"}, {"model": "different"},
+                        {"instructions": "Override"}, {"authority": None}):
+            args = {"session_id": "support", "user_input": "Where do drafts go?",
+                    "model": "example-model", "prepared_context": prepared, "authority": authority}
+            args.update(options)
+            with pytest.raises((TypeError, ValueError)):
+                durable.run(**args)
+        prepared.request.payload["input"].append({"role": "user", "content": "Injected"})
+        with pytest.raises(ValueError):
+            durable.run("support", "Where do drafts go?", model="example-model",
+                        prepared_context=prepared, authority=authority)
+    with TurnStore(path) as store:
+        assert store.events("support") == []
+
+
+@pytest.mark.parametrize("failure", ["interrupt", "publication"])
+def test_prepared_stream_unknown_basis_survives_and_reconciliation_never_publishes_partial(tmp_path, failure):
+    path = tmp_path / "prepared-unknown.sqlite"
+    create_database(path, "support")
+    prepared, authority = prepared_drafts()
+    if failure == "publication":
+        fail_write(path, "NEW.kind = 'published'")
+
+    class Interrupted:
+        def stream(self, payload):
+            assert payload == {**expected_drafts(), "stream": True}
+            yield from events()[:2]
+            raise KeyboardInterrupt()
+
+    with provider(wire(events())) as (base, requests):
+        with TurnStore(path) as store:
+            durable = (DurableStreamingTurnRunner(Interrupted(), store) if failure == "interrupt"
+                       else runner(store, base))
+            with pytest.raises(KeyboardInterrupt if failure == "interrupt" else DurableStreamingTurnError):
+                durable.run("support", "Where do drafts go?", model="example-model",
+                            prepared_context=prepared, authority=authority)
+        if failure == "publication":
+            remove_write_failure(path)
+        with TurnStore(path) as store:
+            durable = runner(store, base)
+            turn = durable.recover("support")[0]
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["request"]["context"] == expected_drafts_basis()
+            assert turn["effects"][0]["tool_call"]["arguments"] == {**expected_drafts(), "stream": True}
+            assert turn["response"] is None and store.messages("support") == []
+            if failure == "interrupt":
+                assert turn["effects"][0]["status"] == "unknown"
+                assert stream_diagnostics(turn)["raw_evidence"] == events()[:2]
+            else:
+                assert turn["unknown"] == "publication"
+                assert turn["effects"][0]["result"]["raw_evidence"] == events()
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("support", "Blocked", instructions="New rule")
+            with pytest.raises(TurnError, match="reconciliation"):
+                TurnRunner(ResponsesClient(base, timeout=3), store=store).run("support", "Blocked")
+            durable.reconcile("support", turn["turn_id"], {
+                "provider_lookup": "original request stopped or completed; no outstanding work",
+                "local_readback": "no published assistant", "decision": "Allow deliberate later work",
+            })
+            assert store.messages("support") == []
+            assert len(requests) == (0 if failure == "interrupt" else 1)
+        with TurnStore(path) as store:
+            # A deliberate new preparation owns its current instructions.
+            from plaino.authority import adopt, propose
+            from plaino.context import Passage, Record, Source
+            rule = Record(Source("project", "storage", "r2", "user"), "Keep only accepted drafts.")
+            selected = Passage(rule.source, 0, len(rule.text), rule.text)
+            new_authority = adopt(authority, propose(authority, "storage", selected),
+                                  decision=Passage(Source("project", "decision", "r2", "user"), 0, 6, "Adopt."),
+                                  current_record=rule)
+            later, _ = prepared_drafts(authority=new_authority)
+            runner(store, base).run("support", "Where do drafts go?", model="example-model",
+                                    prepared_context=later, authority=new_authority)
+            assert len(store.messages("support")) == 1
+            assert len(store.recover("support")) == 2
+            assert store.recover("support")[0]["request"]["context"] == expected_drafts_basis()
+            assert store.recover("support")[1]["request"]["context"]["binding"]["authority_revision"] == 2
+        assert requests == ([{**expected_drafts(), "stream": True}] if failure == "publication" else []) + [
+            {**expected_drafts(), "instructions": "Keep only accepted drafts.", "stream": True}]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_prepared_attempt_process_exit_retains_exact_basis_and_fences_successors(tmp_path, streamed):
+    path = tmp_path / "prepared-crash.sqlite"
+    create_database(path, "support")
+    script = r'''
+import os, sys
+from plaino.session import TurnRunner
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+from test_session import prepared_drafts
+class CrashStore(TurnStore):
+    def record_attempt(self, turn_id, effect_id, call):
+        super().record_attempt(turn_id, effect_id, call)
+        os._exit(37)
+class NoProvider:
+    def create(self, payload):
+        os._exit(99)
+    def stream(self, payload):
+        os._exit(99)
+prepared, authority = prepared_drafts()
+with CrashStore(sys.argv[1]) as store:
+    runner = (DurableStreamingTurnRunner(NoProvider(), store) if sys.argv[2] == 'stream'
+              else TurnRunner(NoProvider(), store=store))
+    runner.run('support', 'Where do drafts go?', model='example-model',
+               prepared_context=prepared, authority=authority)
+'''
+    root = Path(__file__).resolve().parents[1]
+    child = subprocess.run([sys.executable, "-B", "-c", script, str(path), "stream" if streamed else "direct"],
+                           env={**os.environ, "PYTHONPATH": os.pathsep.join([str(root / "src"), str(root / "tests")])},
+                           capture_output=True, timeout=15)
+    assert child.returncode == 37, child.stderr.decode("utf-8", "replace")
+    from test_session import Client, message, response
+    client = Client(response("new", message("Later.")))
+    class NoStream:
+        def stream(self, payload):
+            pytest.fail("recovery opened a provider stream")
+    with TurnStore(path) as store:
+        turn = store.recover("support")[0]
+        expected = {**expected_drafts(), **({"stream": True} if streamed else {})}
+        assert turn["status"] == "needs_reconciliation"
+        assert turn["request"]["context"] == expected_drafts_basis()
+        assert turn["request"]["request"] == expected
+        assert turn["effects"][0]["status"] == "unknown"
+        assert turn["effects"][0]["tool_call"]["arguments"] == expected
+        direct = TurnRunner(client, store=store)
+        durable = DurableStreamingTurnRunner(NoStream(), store)
+        with pytest.raises(TurnError, match="reconciliation"):
+            direct.run("support", "Blocked")
+        with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+            durable.run("support", "Blocked")
+        assert client.requests == [] and store.messages("support") == []
+        (durable if streamed else direct).reconcile("support", turn["turn_id"], {
+            "provider_check": "No dispatch occurred; process exited after attempt commit"})
+        direct.run("support", "Deliberate new work")
+        assert client.requests == [{"model": "gpt-4.1", "input": [
+            {"role": "user", "content": "Deliberate new work"}]}]
+        assert len(store.messages("support")) == 1
+        assert len(store.recover("support")) == 2
 
 
 @pytest.mark.parametrize("instruction_type", [str, InstructionRule, InstructionText])

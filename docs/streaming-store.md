@@ -30,7 +30,8 @@ not provide a session lease. Different sessions can run concurrently using
 separate `TurnStore` connections. The caller owns connection lifetime.
 
 `run(session_id, user_input, *, model="gpt-4.1", instructions=None,
-cancellation=None)` accepts optional `instructions: str | None = None`.
+prepared_context=None, authority=None, cancellation=None)` accepts optional
+`instructions: str | None = None`.
 `None` preserves the default request shape exactly by omitting the field. A
 supplied string, including `""`, is sent exactly as the separate Responses
 `instructions` field; it adds no system/developer or canonical conversation
@@ -61,6 +62,43 @@ history intact. Empty text, whitespace, controls, supplementary characters,
 combining sequences and literal backslash-u text retain their exact spelling.
 
 ## Durable boundaries
+
+For complete scoped submission, pass `prepared_context=prepared` from
+`prepare_conversation_context` and `authority=current_authority`, as in the
+[direct runner example](session.md#submit-complete-prepared-context). These
+keywords validate one detached submission before store, clock or stream access.
+The binding, current rules, source provenance, complete payload, model and user
+text must agree; edited/stale/mismatched preparation requires deliberate fresh
+preparation. The caller loads current authority at this boundary; the runner does
+not reread a governing database or substitute newer rules mid-attempt.
+
+The complete prepared input replaces automatic history selection. Its exact
+evidence/required-fact/recent-message/current-input ordering is sent with
+`stream: true`; current instructions occupy `instructions`. The new user input
+is already included and is not appended again. `instructions` and
+`prepared_context` cannot be combined. The runner dispatches no tools and makes
+no continuation request. Later publication still adds only this turn's user and
+complete assistant text to canonical history.
+
+The existing proposal retains an optional `context` member with schema
+`plaino.conversation.submission/1`, preserving the exact prepared request,
+authority binding, origins and original source provenance/ranges. This metadata
+does not enter the provider payload. `max_request_chars` bounds this submission
+snapshot as well as the actual request; `max_stored_chars` bounds the complete
+proposal, including repeated request/provenance framing. Submission also limits
+context to 4096 items and JSON to depth 64 and 200000 nodes. Failure rejects the
+whole submission before writes or provider I/O. Defaults and instruction-only
+proposal shapes remain unchanged.
+
+Partial delivery, process loss and failed publication retain the original
+submission basis after SQLite reopen. The existing unknown-attempt and
+publication fences apply equally to prepared and ordinary streams. An unpublished
+prepared direct turn also blocks streamed admission, even when the direct model
+receipt committed. Reconcile using the runner owning that earlier proposal:
+`TurnRunner.reconcile` for prepared direct turns, this runner's `reconcile` for
+streams. Reconciliation never promotes previews into successful answers or
+publishes old output. Only an explicit later `run`, with deliberately supplied
+current instructions/context, sends new work.
 
 The proposal has schema `plaino.streaming.proposal/1`, containing the captured
 `request` and composition `limits`. The request includes the explicit model,
@@ -135,7 +173,7 @@ and selected assistant messages. Later turns expand only its user/assistant text
 into history. Raw receipts, telemetry and source references do not become
 instructions.
 
-Before proposing another turn, this runner shares
+With default history selection, before proposing another turn this runner shares
 `plaino.session.prepare_conversation_history(rows)` with the direct runner.
 An assistant root object with any `schema` member equal to
 `plaino.session.turn/1` claims the receipt format, even if a duplicate schema
@@ -309,6 +347,18 @@ Instruction tests additionally compare complete captured POST bodies with
 independently reopened proposal/attempt JSON, ordinary canonical history,
 deliberate correction and omission, explicit empty text, session isolation,
 early invalid admission, partial delivery and failed publication recovery.
+Prepared-context tests pin complete POST bodies and reopened binding/provenance,
+including a selected artifact passage with identity. They interrupt a partial
+stream, reject publication through real SQLite triggers, and kill child processes
+after attempt persistence for each runner. Cross-runner fences and explicit
+evidence-backed reconciliation are checked before a deliberate later turn;
+none of these deterministic fixtures establish real-model competence.
+The focused prepared-submission/recovery command is:
+
+```text
+python -B -m pytest tests/test_session.py tests/test_streaming_store.py -q -o pythonpath=src
+```
+
 Run the required conversation compatibility suites with:
 
 ```text

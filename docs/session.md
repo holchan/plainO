@@ -3,7 +3,8 @@
 `plaino.session.TurnRunner(client, tools=None, store=None, *, tool_observations=None,
 clock=time.monotonic)`
 owns one synchronous model/tool continuation. `run(session_id, user_input, *, model="gpt-4.1",
-instructions=None, max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
+instructions=None, prepared_context=None, authority=None, max_context_chars=1000000,
+max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
 request. It does not construct a workflow or extract memory. Construction and
 obtaining tool definitions do not execute work; calling `run` does.
 
@@ -85,9 +86,9 @@ result = runner.run("chat", "Where do drafts go?", model="example-model",
 ```
 
 Original records, authority decision history and `prepared.provenance` remain
-caller-owned. The runner accepts the instruction string, not the builder's entire
-prepared request, and does not adopt evidence or persist that local provenance
-automatically. Keep those originals and provenance when the application needs them.
+caller-owned. This instruction-only handoff does not retain the builder's
+provenance. Use the complete prepared-context API below to submit selected
+evidence and preserve its provenance with the request.
 
 Instructions are validated before a clock sample, store access, tool definitions
 or provider call. Nonstrings other than `None` raise a fixed, payload-free
@@ -104,9 +105,102 @@ earlier outcome; it never resends the old request, publishes an unaccepted answe
 or settles tool effects automatically. Only a deliberate later `run` submits its
 newly supplied instructions.
 
+## Submit complete prepared context
+
+Pass a `PreparedConversationContext` from
+[`prepare_conversation_context`](conversation-context.md), together with the
+current `Authority` snapshot. Preparation remains local; only `run` submits.
+The same optional keywords work on the durable streamed runner.
+
+```python
+from plaino.context import Passage
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+
+# Reuse the explicitly adopted authority and deterministic runner above.
+current = Passage(Source("chat", "draft", "edit-1", "user"), 0, 19, "Where do drafts go?")
+selected = Passage(Source("archive", "artifact", "r1", "assistant"), 7, 22, "Publish drafts.")
+prepared = prepare_conversation_context(
+    ConversationBinding("chat", "chat", authority.revision), authority=authority,
+    current_input=current, selected=(OptionalEvidence(selected),),
+    model="example-model", max_items=10, max_bytes=1000, max_request_bytes=10000,
+)
+result = runner.run("chat", current.text, model="example-model",
+                    prepared_context=prepared, authority=authority)
+```
+
+The runner validates and detaches one submission snapshot before clock, store,
+tool-definition or provider access. Session, model, current input, project and
+authority revision must match. Instructions, original source passages, origins,
+provenance and the complete payload must agree with preparation against the
+supplied authority, including its actual current rules. Edited payloads and
+same-revision authorities containing different rules are rejected. Supplying
+`instructions` alongside `prepared_context` is an error. Reprepare after edits;
+no rule is silently replaced or normalized.
+
+Load current authority at this consumption boundary, for example with
+`GoverningStore.load`. This API checks that supplied immutable snapshot, not a
+database secretly reopened by the runner. It cannot discover an authority change
+the caller has not loaded, and does not provide a lock against concurrent edits.
+Once captured, the same instructions govern every model/tool continuation in this
+invocation. Revalidate consequential tool effects against actual current state.
+
+The prepared input is complete: selected evidence envelopes (with identity and
+ranges), required effect facts, selected chronological recent messages, then the
+current user input. The runner neither prepends stored history nor appends the
+input again. A current-input passage also supplied as recent history is rejected.
+The caller owns the chosen recent window and stable source identities. Default
+chat still expands stored history when no prepared context is supplied.
+Publication adds only this turn's user/assistant messages, once; selected evidence
+and prepared recent messages are not copied into canonical history. Later ordinary
+turns do not inherit the earlier evidence or instructions automatically.
+
+Prepared direct proposals use `plaino.session.proposal/1`, with `request` holding
+the actual initial request (including explicitly configured tools) and `context`
+holding `plaino.conversation.submission/1`. That detached context contains the
+binding, original source provenance/ranges, origin labels and exact prepared
+request. It records admitted inputs, not omitted candidates or authority decision
+history. Every model attempt separately retains its complete request. None of the
+local metadata enters the provider input; current rules use `instructions` and
+evidence retains preparation's JSON text envelopes. Default proposals keep their
+existing request-only format.
+
+`max_context_chars` bounds the compact ASCII-escaped JSON submission and complete
+proposal, including repeated request framing and provenance. Preparation's UTF-8
+and token limits still apply at preparation time. Submission additionally admits
+at most 4096 context items, depth 64 and 200000 JSON nodes, rejecting overflow
+before persistence or dispatch. This bound covers initial context, not later
+tool outputs or provider responses. No evidence is silently dropped to fit.
+
+An unpublished prepared direct proposal fences both runners even when all model
+observations committed, including a failed publication or a crash after the last
+receipt. Inspect `store.recover(session_id)` and its events; the base store may
+label an all-observed unpublished proposal `proposed`, while runner admission
+still requires reconciliation. Record actual provider/tool/publication facts
+explicitly after inspection:
+
+```python
+runner.reconcile("chat", pending_turn_id, {
+    "provider_lookup": "Receipt established; no outstanding provider work.",
+    "local_readback": "No published assistant record.",
+})
+# Only a deliberate new invocation sends again.
+runner.run("chat", "Continue with a new question.", instructions="Keep drafts private.")
+```
+
+`TurnRunner.reconcile` accepts only an unpublished prepared direct turn in the
+given session and a nonempty JSON evidence object, bounded to 1000000 characters.
+Its unknown marker fences admission throughout observation writes; only the final
+`plaino.session.reconciliation/1` receipt clears the prepared-proposal fence.
+Invalid evidence writes nothing. Failed writes can leave the marker unknown;
+inspect durable readback before continuing reconciliation. It never resubmits
+old effects, publishes retained output or verifies caller-established facts.
+The streamed runner retains its own existing `reconcile` API and recovery fences.
+Serialize runs/reconciliation within a session; no session lease is supplied.
+
 ## Published history admission
 
-Both direct and durable streamed runners use
+With default history selection, both direct and durable streamed runners use
 `plaino.session.prepare_conversation_history(rows)` before proposing another
 turn. It returns detached user/assistant text in stored order, stripping local
 IDs. An assistant row whose decoded root object has **any** `schema` member
@@ -464,3 +558,12 @@ submission tests require the actual client, registry and SQLite store and use
 loopback HTTP, complete request oracles, independent effect counts and reopened
 JSON evidence. They cover correction, omission, empty strings, session isolation,
 tool continuation, ambiguous-request fences and explicit reconciliation.
+
+Prepared-context verification pins complete provider input and durable source
+provenance, exercises attempt-persistence crashes for both runners, interrupted
+streams, publication rollback and interrupted reconciliation. Run the focused
+contract checks in the configured dependency environment:
+
+```text
+python -B -m pytest tests/test_session.py tests/test_streaming_store.py -q -o pythonpath=src
+```

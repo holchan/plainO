@@ -8,8 +8,16 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol
+
+from .authority import Authority
+from .context import ContextItem, Passage, Source
+from .context_budget import ContextPlan, OptionalEvidence
+from .context_request import PreparedContextRequest
+from .conversation_context import (
+    ConversationBinding, PreparedConversationContext, prepare_conversation_context,
+)
 
 
 class ToolObservations:
@@ -40,25 +48,126 @@ def _identifier(name: str, value: str) -> None:
     _scalar_string(value)
 
 
-def _snapshot(value: Any) -> Any:
+def _snapshot(value: Any, max_chars: int | None = None) -> Any:
     """Validate JSON without coercing caller-owned objects, then detach it."""
-    def validate(item):
+    nodes, chars = 0, 0
+
+    def validate(item, depth=0):
+        nonlocal nodes, chars
+        nodes += 1
+        if max_chars is not None:
+            if depth > 64 or nodes > 200_000:
+                raise ValueError("submission exceeds structure budget")
+            if type(item) is str:
+                chars += len(item)
+            if chars > max_chars or (type(item) is int and item.bit_length() > max_chars * 4):
+                raise ValueError("submission exceeds character budget")
         if type(item) is dict:
             if any(type(key) is not str for key in item):
                 raise ValueError("JSON object keys must be strings")
             for key, child in item.items():
-                _scalar_string(key)
-                validate(child)
+                validate(key, depth + 1)
+                validate(child, depth + 1)
         elif type(item) is list:
             for child in item:
-                validate(child)
+                validate(child, depth + 1)
         elif type(item) is str:
             _scalar_string(item)
         elif type(item) not in (int, float, bool, type(None)):
             raise ValueError("unsupported JSON value")
 
     validate(value)
-    return json.loads(json.dumps(value, allow_nan=False, ensure_ascii=True))
+    encoded = json.dumps(value, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
+    if max_chars is not None and len(encoded) > max_chars:
+        raise ValueError("submission exceeds character budget")
+    return json.loads(encoded)
+
+
+_CONTEXT_PROPOSAL = "plaino.session.proposal/1"
+_CONTEXT_RECONCILIATION = "plaino.session.reconciliation/1"
+
+
+def _prepare_submission(prepared_context, authority, session_id, user_input, model,
+                        instructions, max_chars):
+    """Capture and check the prerequisite contract before any operational I/O."""
+    if prepared_context is None:
+        if authority is not None:
+            raise ValueError("authority requires prepared_context")
+        return None
+    if not isinstance(prepared_context, PreparedConversationContext):
+        raise TypeError("prepared_context must be PreparedConversationContext")
+    if not isinstance(authority, Authority):
+        raise TypeError("prepared_context requires the current Authority snapshot")
+    if instructions is not None:
+        raise ValueError("instructions and prepared_context are mutually exclusive")
+    if type(max_chars) is not int or max_chars < 1:
+        raise ValueError("max_context_chars must be a positive integer")
+    binding = prepared_context.binding
+    if (not isinstance(binding, ConversationBinding)
+            or not isinstance(prepared_context.request, PreparedContextRequest)
+            or not isinstance(prepared_context.plan, ContextPlan)):
+        raise TypeError("invalid prepared context contract")
+    if (binding.session_scope != session_id or binding.project_scope != authority.scope
+            or binding.authority_revision != authority.revision):
+        raise ValueError("prepared context binding is stale or mismatched; prepare again")
+    items, origins = prepared_context.plan.items, prepared_context.origins
+    if (type(items) is not tuple or type(origins) is not tuple or not items
+            or len(items) > 4096 or len(origins) != len(items)):
+        raise ValueError("invalid prepared context items")
+    text_chars = 0
+    groups = {name: [] for name in ("governing", "selected", "required_effect", "recent", "current_input")}
+    for item, origin in zip(items, origins, strict=True):
+        if (not isinstance(item, ContextItem) or not isinstance(item.passage, Passage)
+                or not isinstance(item.passage.source, Source)
+                or type(origin) is not str or origin not in groups):
+            raise ValueError("invalid prepared context item")
+        text_chars += len(item.passage.text)
+        if text_chars > max_chars:
+            raise ValueError("submission exceeds character budget")
+        groups[origin].append(item.passage)
+    if (len(groups["current_input"]) != 1 or groups["current_input"][0].text != user_input
+            or groups["current_input"][0] in groups["recent"]):
+        raise ValueError("prepared context must contain the submitted current input exactly once")
+    # Reuse the prerequisite's validators and exact framing. Modified payloads,
+    # provenance, roles, order, and same-revision foreign rules cannot slip in.
+    request = _snapshot(prepared_context.request.payload, max_chars)
+    rebuilt = prepare_conversation_context(
+        binding, authority=authority, current_input=groups["current_input"][0], model=model,
+        recent=groups["recent"], required_effects=groups["required_effect"],
+        selected=(OptionalEvidence(passage) for passage in groups["selected"]),
+        max_items=4096, max_bytes=max_chars, max_request_bytes=max_chars,
+    )
+    if (rebuilt.request.payload != request or rebuilt.plan.items != items
+            or rebuilt.origins != origins
+            or rebuilt.request.provenance != prepared_context.request.provenance):
+        raise ValueError("prepared context changed or mismatched; prepare again")
+    provenance = []
+    for entry in rebuilt.request.provenance:
+        value = asdict(entry)
+        value["request_path"] = list(entry.request_path)
+        provenance.append(value)
+    return _snapshot({
+        "schema": "plaino.conversation.submission/1", "binding": asdict(binding),
+        "request": request, "origins": list(origins), "provenance": provenance,
+    }, max_chars)
+
+
+def _pending_context_turns(events):
+    """Unpublished prepared direct turns remain fenced even after model receipt."""
+    pending, markers = set(), set()
+    for event in events:
+        if event["type"] == "proposal" and event["data"].get("schema") == _CONTEXT_PROPOSAL:
+            pending.add(event["turn_id"])
+        elif event["type"] == "attempt" and event["data"].get("type") == "context_reconciliation":
+            markers.add((event["turn_id"], event["effect_id"]))
+        elif event["type"] == "published" or (
+            event["type"] == "observation"
+            and (event["turn_id"], event["effect_id"]) in markers
+            and event["data"].get("schema") == _CONTEXT_RECONCILIATION
+            and event["data"].get("complete") is True
+        ):
+            pending.discard(event["turn_id"])
+    return pending
 
 
 class ResponsesClient(Protocol):
@@ -327,8 +436,39 @@ class TurnRunner:
         self.tool_observations = tool_observations
         self.clock = clock
 
+    def reconcile(self, session_id: str, turn_id: str, evidence: dict) -> None:
+        """Record caller-established facts for an unpublished prepared turn.
+
+        Never replay a request/effect or publish a retained answer. The marker
+        stays unknown until all earlier unknown attempts have observations.
+        """
+        if type(evidence) is not dict or not evidence:
+            raise ValueError("reconciliation requires a nonempty evidence object")
+        observation = _snapshot({"schema": _CONTEXT_RECONCILIATION,
+                                 "evidence": evidence}, 1_000_000)
+        events = self.store.events(session_id)
+        if turn_id not in _pending_context_turns(events):
+            raise ValueError("no unpublished prepared turn in this session")
+        unknown = set()
+        for event in events:
+            if event["turn_id"] == turn_id:
+                if event["type"] == "attempt":
+                    unknown.add(event["effect_id"])
+                elif event["type"] == "observation":
+                    unknown.discard(event["effect_id"])
+        marker = uuid.uuid4().hex
+        self.store.record_attempt(turn_id, marker, {
+            "type": "context_reconciliation", "name": "session.reconcile",
+            "call_id": f"{turn_id}:reconcile:{marker}", "arguments": {},
+        })
+        for effect_id in sorted(unknown):
+            self.store.record_observation(turn_id, effect_id, _snapshot(observation))
+        self.store.record_observation(turn_id, marker, {**observation, "complete": True})
+
     def run(self, session_id: str, user_input: str, *, model: str = "gpt-4.1",
             instructions: str | None = None,
+            prepared_context: PreparedConversationContext | None = None,
+            authority: Authority | None = None, max_context_chars: int = 1_000_000,
             max_tool_rounds: int = 8, cancel: threading.Event | None = None) -> TurnResult:
         if instructions is not None:
             if not isinstance(instructions, str):
@@ -346,6 +486,10 @@ class TurnRunner:
             _scalar_string(text)
         if type(max_tool_rounds) is not int or max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must be a nonnegative integer")
+        context = _prepare_submission(prepared_context, authority, session_id, user_input,
+                                      model, instructions, max_context_chars)
+        if context is not None:
+            instructions = context["request"]["instructions"]
 
         turn_id = uuid.uuid4().hex
         responses, output, ids, messages = [], [], [], []
@@ -426,24 +570,33 @@ class TurnRunner:
             # The event log is the store's public durable boundary. An unresolved
             # attempt fences a new run even if the provider changes its call ID.
             unresolved = set()
-            for event in self.store.events(session_id):
+            retained_events = list(self.store.events(session_id))
+            for event in retained_events:
                 if event["type"] == "attempt":
                     unresolved.add(event["effect_id"])
                 elif event["type"] == "observation":
                     unresolved.discard(event["effect_id"])
-            if unresolved:
+            if unresolved or _pending_context_turns(retained_events):
                 raise TurnError("earlier attempts require caller-owned reconciliation",
                                 code="needs_reconciliation")
             definitions = _snapshot(self.tools.specifications()) if self.tools is not None else []
             if not isinstance(definitions, list) or any(type(item) is not dict for item in definitions):
                 raise ValueError("specifications must return an array of definitions")
-            history = prepare_conversation_history(self.store.messages(session_id))
-            request = {"model": model, "input": [*history, {"role": "user", "content": user_input}]}
+            if context is None:
+                history = prepare_conversation_history(self.store.messages(session_id))
+                request = {"model": model, "input": [*history, {"role": "user", "content": user_input}]}
+            else:
+                request = _snapshot(context["request"])
             if instructions is not None:
                 request["instructions"] = instructions
             if definitions:
                 request["tools"] = definitions
-            self.store.begin_turn(session_id, turn_id, _snapshot(request))
+            proposal = request if context is None else {
+                "schema": _CONTEXT_PROPOSAL, "request": request, "context": context,
+            }
+            if context is not None:
+                proposal = _snapshot(proposal, max_context_chars)
+            self.store.begin_turn(session_id, turn_id, _snapshot(proposal))
             rounds, seen = 0, set()
             while True:
                 check_cancel()
