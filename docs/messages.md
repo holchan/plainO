@@ -128,6 +128,16 @@ This matches the local encoder's JSON byte count; a provider may apply its own
 wire representation separately.
 Even an empty history needs two bytes for `[]`; a lower budget is rejected.
 
+JSON byte accounting escapes and UTF-8 encodes string fields in chunks of at
+most 1,024 characters, including text, original argument strings, names and
+call IDs. Temporary accounting storage is bounded independently of the full
+string length: rejecting an oversized item does not allocate its whole escaped
+JSON string or UTF-8 copy. Conversion stops at byte overflow without pulling
+the next history item, returning a partial array or changing caller records
+and source references. This scratch-space guarantee is separate from storage
+for caller-owned history and the returned dictionaries and lists; accepted
+payloads still retain their complete original strings.
+
 The default limits are conservative local safety bounds (1,000 messages, 64
 parts per message, 1,000,000 encoded input bytes). Callers can lower them with
 `max_messages` and `max_bytes`; increasing limits beyond these defaults is not

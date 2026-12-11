@@ -222,6 +222,32 @@ def _bound(name: str, value: int, *, minimum: int = 0) -> None:
         raise ValueError(f"{name} must be an integer >= {minimum}")
 
 
+def _json_byte_sizes(value: object) -> Iterable[int]:
+    """Count compact JSON for the converter's string/list/dict payload shapes."""
+    if isinstance(value, str):
+        yield 2  # String quotes.
+        # iterencode emits a whole escaped string at once. Scalar strings can
+        # instead be escaped independently in bounded slices; omit each slice's
+        # quotes so the total matches one ensure_ascii=False JSON string.
+        for start in range(0, len(value), 1024):
+            chunk = json.dumps(value[start:start + 1024], ensure_ascii=False)
+            yield len(chunk.encode("utf-8")) - 2
+    elif isinstance(value, list):
+        yield 2  # Brackets.
+        for index, item in enumerate(value):
+            yield int(index > 0)
+            yield from _json_byte_sizes(item)
+    elif isinstance(value, dict):
+        yield 2  # Braces.
+        for index, (key, item) in enumerate(value.items()):
+            yield int(index > 0)
+            yield from _json_byte_sizes(key)
+            yield 1  # Colon.
+            yield from _json_byte_sizes(item)
+    else:
+        raise TypeError("unsupported message JSON value")
+
+
 def to_responses_input(
     messages: Iterable[Message],
     *,
@@ -259,7 +285,6 @@ def to_responses_input(
     result: list[dict[str, object]] = []
     calls: set[str] = set()
     results: set[str] = set()
-    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
     used_bytes = 2  # The outer array's opening and closing brackets.
     if used_bytes > max_bytes:
         raise ValueError("input exceeds max_bytes")
@@ -307,8 +332,8 @@ def to_responses_input(
                 "output": part.text,
             })
         used_bytes += int(len(result) > 1)  # Comma between array items.
-        for chunk in encoder.iterencode(result[-1]):
-            used_bytes += len(chunk.encode("utf-8"))
+        for size in _json_byte_sizes(result[-1]):
+            used_bytes += size
             if used_bytes > max_bytes:
                 raise ValueError("input exceeds max_bytes")
 

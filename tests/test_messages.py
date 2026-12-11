@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import traceback
+import tracemalloc
 
 import pytest
 
@@ -437,6 +438,132 @@ def test_encoded_byte_budget_counts_json_escaping_and_call_metadata():
     assert to_responses_input(history, max_bytes=encoded_bytes) == expected
     with pytest.raises(ValueError, match="max_bytes"):
         to_responses_input(history, max_bytes=encoded_bytes - 1)
+
+
+def test_chunked_json_accounting_matches_exact_normal_exchange_bytes():
+    user_text = "x" * 1023 + '\x00\b\f\n\r\t"\\/\u00e9\u6771\u4eac\U0001f600e\u0301' + r"\ud800"
+    assistant_text = "\U0001f600" * 1023 + "".join(map(chr, range(32))) * 40
+    reference = SourceReference("notes", "local.txt", "rev-1", "document", 0, 8)
+    history = [
+        Message("user", [TextPart(user_text), TextPart("")], [reference, reference]),
+        Message("assistant", [TextPart(assistant_text)]),
+    ]
+    expected = [
+        {"role": "user", "content": [
+            {"type": "input_text", "text": user_text},
+            {"type": "input_text", "text": ""},
+        ]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": assistant_text}]},
+    ]
+    wire = json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    assert to_responses_input(history, max_bytes=len(wire)) == expected
+    with pytest.raises(ValueError, match="^input exceeds max_bytes$"):
+        to_responses_input(history, max_bytes=len(wire) - 1)
+    assert history[0].source_references == (reference, reference)
+    assert all(item is reference for item in history[0].source_references)
+
+
+def test_chunked_json_accounting_matches_exact_correlated_call_bytes():
+    call_id = 'id"\\\n\x00\U0001f600' * 50
+    name = "lookup_" + "x" * 57
+    arguments = ' \n{ "text": "' + r"\u0000\uD83d\uDe00\\ud800" * 100 + '", "n":1.2500e+02 }\t'
+    output = '\U0001f600\x00"\\\n' * 400
+    reference = SourceReference("archive", "call.txt", "rev-2", "tool")
+    history = [
+        Message("assistant", [FunctionCallPart(call_id, name, arguments)], [reference]),
+        Message("tool", [TextPart(output)], [reference], tool_call_id=call_id),
+    ]
+    expected = [
+        {"type": "function_call", "call_id": call_id, "name": name, "arguments": arguments},
+        {"type": "function_call_output", "call_id": call_id, "output": output},
+    ]
+    wire = json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    assert to_responses_input(history, max_bytes=len(wire)) == expected
+    with pytest.raises(ValueError, match="^input exceeds max_bytes$"):
+        to_responses_input(history, max_bytes=len(wire) - 1)
+    assert history[0].content[0].arguments == arguments
+    assert all(message.source_references[0] is reference for message in history)
+
+
+def test_byte_overflow_leaves_history_unchanged_and_does_not_pull_next_item():
+    parts = [TextPart(chr(0) * 262144)]
+    reference = SourceReference("notes", "local.txt", "rev-1", "document", 0, 4)
+    references = [reference, reference]
+    rejected = Message("user", parts, references)
+    history = [Message("assistant", [TextPart("Earlier reply")]), rejected]
+    original = history.copy()
+    pulled = []
+
+    def guarded():
+        for message in history:
+            pulled.append(message)
+            yield message
+        pytest.fail("byte overflow consumed the next history item")
+
+    payload = None
+    with pytest.raises(ValueError, match="^input exceeds max_bytes$"):
+        payload = to_responses_input(guarded(), max_bytes=150)
+
+    assert payload is None
+    assert pulled == original and history == original
+    assert all(actual is before for actual, before in zip(history, original))
+    assert rejected.content == tuple(parts) and rejected.content[0] is parts[0]
+    assert references == [reference, reference]
+    assert all(item is reference for item in rejected.source_references)
+    assert rejected.source_references == tuple(references)
+
+
+def _measure_rejected_history_json_allocation(case):
+    # Caller-owned records, validation and imports precede the measured region.
+    if case == "control_text":
+        history = [Message("user", [TextPart(chr(0) * 262144)])]
+        max_bytes = 100
+    elif case == "supplementary_text":
+        history = [Message("assistant", [TextPart("\U0001f600" * 65536)])]
+        max_bytes = 100
+    elif case == "arguments":
+        arguments = '{"text":"' + r"\u0000" * 43688 + '"}'
+        history = [Message("assistant", [FunctionCallPart("call-1", "lookup", arguments)])]
+        max_bytes = 100
+    else:
+        assert case == "tool_output"
+        history = [
+            Message("assistant", [FunctionCallPart("call-1", "lookup", "{}")]),
+            Message("tool", [TextPart(chr(0) * 262144)], tool_call_id="call-1"),
+        ]
+        max_bytes = 200
+    diagnostic = None
+    tracemalloc.start()
+    try:
+        to_responses_input(history, max_bytes=max_bytes)
+    except ValueError as error:
+        diagnostic = str(error)
+    finally:
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    return {"diagnostic": diagnostic, "peak_bytes": peak}
+
+
+@pytest.mark.parametrize("case", [
+    "control_text", "supplementary_text", "arguments", "tool_output",
+])
+def test_rejected_history_json_accounting_uses_bounded_scratch_in_isolated_process(case):
+    script = (
+        "import json, runpy, sys; "
+        "measure = runpy.run_path(sys.argv[1])['_measure_rejected_history_json_allocation']; "
+        "print(json.dumps(measure(sys.argv[2])))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(Path(__file__).resolve()), case],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == ""
+    measured = json.loads(result.stdout)
+    assert measured["diagnostic"] == "input exceeds max_bytes"
+    assert measured["peak_bytes"] < 128 * 1024, measured
 
 
 def test_default_byte_cap_rejects_large_empty_content_history():
