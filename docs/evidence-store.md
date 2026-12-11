@@ -45,6 +45,60 @@ apply final context budgets when assembling context. The archive does not
 authenticate source claims, select relevant history, decide authority, send
 context, call a model or dispatch effects.
 
+## Rebuild a scoped retrieval index
+
+`records` enumerates every original in one explicitly allowed scope without
+requiring known source keys. Supply finite record and byte limits; the operation
+returns a complete tuple or raises, never a truncated prefix. Use that tuple to
+rebuild the existing replaceable [`LexicalIndex`](retrieval.md):
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.context import Passage, Record, Source
+from plaino.evidence_store import EvidenceStore
+from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "evidence.sqlite"
+    r1 = Source("project", "deployment", "r1", "user")
+    r2 = Source("project", "deployment", "r2", "user")
+    writer = EvidenceStore(path, allowed_scopes=["project", "private"])
+    writer.archive([
+        Record(r1, "Falcon timeout is 10 seconds."),
+        Record(r2, "Falcon timeout is 30 seconds, only for staging."),
+        Record(Source("project", "z-notes", "opaque", "assistant"), "Grow tomatoes."),
+        Record(Source("private", "deployment", "r3", "user"), "Private observation."),
+    ])
+
+    # Reopen after restart with only the deliberately selected scope allowed.
+    reader = EvidenceStore(path, allowed_scopes=["project"])
+    limits = RetrievalLimits(3, 1000, 10, 10, 1000)
+    originals = reader.records("project", max_records=limits.max_records,
+                               max_archive_bytes=limits.max_archive_bytes)
+    assert tuple(record.source for record in originals) == (
+        r1, r2, Source("project", "z-notes", "opaque", "assistant"),
+    )
+    index = LexicalIndex()
+    index.rebuild(originals, limits=limits)
+    query = RetrievalQuery("Falcon timeout", ("project",), "all", limits)
+    assert retrieve(originals, query, index).passages == (
+        Passage(r1, 0, 29, "Falcon timeout is 10 seconds."),
+        Passage(r2, 0, 47, "Falcon timeout is 30 seconds, only for staging."),
+    )
+    current = RetrievalQuery("Falcon timeout", ("project",), "current", limits, pins=(r2,))
+    assert retrieve(originals, current, index).passages == (
+        Passage(r2, 0, 47, "Falcon timeout is 30 seconds, only for staging."),
+    )
+```
+
+The archive retains both revisions. Binary source-key then revision ordering
+provides repeatability, not chronology or currentness (`"10"` sorts before
+`"2"`). A `current` query requires caller-selected pins; no pins means no
+results. Enumeration neither promotes historical instructions nor creates
+another canonical store. The derived index can be discarded and rebuilt.
+
 ## Public API
 
 - `EvidenceStore(db_path, *, allowed_scopes)` initializes archive schema version
@@ -55,8 +109,8 @@ context, call a model or dispatch effects.
 - `allowed_scopes` is a read-only `frozenset` copied from the required iterable
   of scope strings. An empty allowlist denies every scope. A bare string is
   rejected, rather than interpreted as individual scope names. Each write,
-  lookup, range selection and revision listing checks the allowlist. Changing
-  the caller's original collection does not change an existing instance.
+  lookup, range selection, revision listing and enumeration checks the allowlist.
+  Changing the caller's original collection does not change an existing instance.
 - `archive(records) -> int` explicitly stores a batch of original `Record`
   values and returns the number newly inserted after commit. The identity is
   `(scope, key, revision)`. An identical repeat, within a batch or across
@@ -76,6 +130,27 @@ context, call a model or dispatch effects.
   for that allowed source without loading original text. An unseen source
   returns `()`. Binary revision ordering provides deterministic output, not
   chronology: revision strings are opaque and there is no implicit latest pin.
+- `records(scope, *, max_records, max_archive_bytes) -> tuple[Record, ...]`
+  reads all originals for exactly one allowed scope through one SQLite read
+  snapshot. An empty allowed scope returns `()`, including with zero limits.
+  Both required limits must be nonnegative integers (excluding `bool`) and are
+  validated before database reads. Each original counts once; bytes are the sum
+  of strict UTF-8 sizes of scope, key, revision, role and original text, including
+  repeated metadata and empty bodies. This is independent of file encoding and
+  SQLite storage overhead. Exact fits succeed. The first excess raises
+  `ValueError("archive exceeds max_records")` or
+  `ValueError("archive exceeds max_archive_bytes")`; no tuple or prefix is
+  returned. Record overflow is detected without fetching the excess original's
+  fields. Before loading each admitted original, a read-only incremental scan
+  validates and measures all five fields in fixed-size chunks, decoding the file
+  encoding and counting strict UTF-8 bytes. Rejected payloads are never loaded
+  whole into Python. Validation finishes for that row even if it exceeds the
+  byte budget, so malformed stored evidence still takes precedence over byte
+  overflow; these limits bound retained payloads, not validation I/O or time.
+  No later rows are admitted after an excess. A deliberate larger-limit
+  call starts a new snapshot and can succeed. Malformed rows use the same stored
+  evidence validation as `get`; SQLite errors propagate. Reads and reopen leave
+  archive rows, schema, file encoding, unrelated scopes and other owners intact.
 
 Source labels must be nonblank strings. Text may be empty. All stored strings
 must contain Unicode scalar values; surrogate code points raise `ValueError`
@@ -94,8 +169,9 @@ originals, character offsets and source pins without changing that encoding.
 SQLite replaces U+FFFE and U+FFFF with U+FFFD when converting UTF-8 bindings to
 UTF-16. For UTF-16le and UTF-16be files, `archive` therefore rejects either scalar
 in any source field or original text with `ValueError`, rejecting the entire
-batch before any inserts. `get`, `select` and `revisions` also reject those
-scalars in requested pins before lookup so distinct identities cannot alias.
+batch before any inserts. `get`, `select`, `revisions` and `records` also reject
+those scalars in requested pins or scopes before lookup so distinct identities
+cannot alias.
 Scope denial still precedes lookup validation. UTF-8 files preserve both scalars
 exactly, including ranges and idempotent repeats. Use a new UTF-8 database if
 these values are needed; the archive never converts a shared file's encoding.
@@ -112,7 +188,7 @@ payload-free archive diagnostics.
 | `MissingSourceError` (`LookupError`) | No archived record has this allowed scope and key. Archive an original explicitly or correct the reference. |
 | `StaleSourceError` (`LookupError`) | The source exists, but the requested revision is unavailable. Inspect `revisions` and deliberately select a pin; nothing automatically advances it. |
 | `SourceConflictError` (`ValueError`) | A pinned identity has different original text or role, or lookup requests a mismatched role. Preserve the existing original and use the correct identity or a distinct revision. |
-| `ValueError` | Invalid labels, Unicode, ranges, stored cells or unsupported schema version. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
+| `ValueError` | Invalid labels, Unicode, ranges, enumeration limits, stored cells or unsupported schema version. An enumeration excess names `max_records` or `max_archive_bytes`; deliberately choose larger finite limits if appropriate. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
 | `sqlite3.Error` | SQLite rejected the operation, for example because of locking, storage failure or an incompatible schema. The batch rolls back; resolve the underlying cause before retrying. |
 
 Missing and stale errors are the existing classes from
@@ -152,7 +228,7 @@ coordinated rewriting by another database writer.
 From the checkout root with the project's configured Python environment:
 
 ```powershell
-python -B -m pytest tests/test_evidence_store.py -q -o pythonpath=src
+python -B -m pytest tests/test_evidence_store.py tests/test_retrieval.py -q -o pythonpath=src
 ```
 
 Tests use real SQLite files, child-process writer exit and fresh-process readback,
@@ -168,3 +244,12 @@ ranges and revision pins, idempotent duplicates and atomic conflict rollback.
 They also cover U+FFFE/U+FFFF in every stored field, whole-batch rejection for
 both UTF-16 byte orders, replacement-character identity and scope isolation,
 and exact UTF-8 readback and repeat archival from a fresh process.
+Scoped enumeration regressions cover exact metadata-inclusive byte limits,
+empty originals, first-excess failures without prefixes, scope denial before
+database access, real WAL snapshot isolation across a concurrent commit,
+unchanged shared SQLite owners, and a fresh-process rebuild of the real
+`LexicalIndex` with explicit current pins and exact original passages.
+Large-original and metadata regressions measure Python allocations during
+rejected reads with zero and small budgets in all three supported file encodings;
+they exclude fixture construction and SQLite's native page cache. Unicode split
+across incremental read boundaries retains exact metadata-inclusive byte limits.

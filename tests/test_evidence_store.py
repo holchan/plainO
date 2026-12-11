@@ -9,6 +9,7 @@ import sys
 import textwrap
 from threading import Barrier
 import traceback
+import tracemalloc
 
 import pytest
 
@@ -31,6 +32,315 @@ def child(code, directory, *args):
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
+
+
+def sqlite_snapshot(path):
+    """Observe all persisted owners, schema and file settings independently."""
+    with sqlite3.connect(path) as db:
+        db.text_factory = bytes
+        schema = db.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall()
+        tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall()
+        rows = {}
+        for (name,) in tables:
+            quoted = name.decode("utf-8").replace('"', '""')
+            rows[name] = db.execute(f'SELECT * FROM "{quoted}" ORDER BY rowid').fetchall()
+        return schema, rows, tuple(db.execute(f"PRAGMA {name}").fetchone()
+                                   for name in ("encoding", "schema_version", "user_version"))
+
+
+def test_scoped_records_rebuild_real_index_after_process_restart(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    child('''
+        import sys
+        from plaino.context import Record, Source
+        from plaino.evidence_store import EvidenceStore
+        store = EvidenceStore(sys.argv[1], allowed_scopes=["project", "private"])
+        assert store.archive([
+            Record(Source("project", "z-notes", "opaque", "assistant"), "Grow tomatoes."),
+            Record(Source("project", "deployment", "r2", "user"),
+                   "Falcon timeout is 30 seconds, only for staging."),
+            Record(Source("private", "deployment", "r3", "user"), "Falcon timeout is private."),
+            Record(Source("project", "deployment", "r1", "user"), "Falcon timeout is 10 seconds."),
+        ]) == 4
+    ''', tmp_path, path)
+    before = sqlite_snapshot(path)
+    output = child('''
+        import json, sys
+        from dataclasses import asdict, replace
+        from plaino.context import Record, Source
+        from plaino.evidence_store import EvidenceStore
+        from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
+        store = EvidenceStore(sys.argv[1], allowed_scopes=["project"])
+        records = store.records("project", max_records=3, max_archive_bytes=1000)
+        assert records == (
+            Record(Source("project", "deployment", "r1", "user"), "Falcon timeout is 10 seconds."),
+            Record(Source("project", "deployment", "r2", "user"),
+                   "Falcon timeout is 30 seconds, only for staging."),
+            Record(Source("project", "z-notes", "opaque", "assistant"), "Grow tomatoes."),
+        )
+        limits = RetrievalLimits(3, 1000, 10, 10, 1000)
+        index = LexicalIndex()
+        index.rebuild(records, limits=limits)
+        query = RetrievalQuery("Falcon timeout", ("project",), "all", limits)
+        historical = retrieve(records, query, index)
+        current = replace(query, revision_policy="current")
+        assert retrieve(records, current, index).passages == ()
+        # The caller can explicitly designate either opaque revision as current.
+        assert retrieve(records, replace(current, pins=(records[0].source,)), index).passages == (
+            historical.passages[0],
+        )
+        assert retrieve(records, replace(current, pins=(records[1].source,)), index).passages == (
+            historical.passages[1],
+        )
+        for passage in historical.passages:
+            assert store.select(passage.source, start=passage.start, end=passage.end) == passage
+        print(json.dumps([asdict(passage) for passage in historical.passages]))
+    ''', tmp_path, path)
+    assert json.loads(output) == [
+        {"source": {"scope": "project", "key": "deployment", "revision": "r1", "role": "user"},
+         "start": 0, "end": 29, "text": "Falcon timeout is 10 seconds."},
+        {"source": {"scope": "project", "key": "deployment", "revision": "r2", "role": "user"},
+         "start": 0, "end": 47, "text": "Falcon timeout is 30 seconds, only for staging."},
+    ]
+    assert sqlite_snapshot(path) == before
+
+
+def test_records_limits_count_utf8_metadata_and_empty_text_without_mutation(encoded_database):
+    path = encoded_database
+    original = Record(Source("\u4e2d", "k\U0001f642", "r-\u00e9", "u-e\u0301"),
+                      "\u00e9\U0001f642e\u0301\x00\r\n")
+    empty = Record(Source("\u4e2d", "z", "opaque", "user"), "")
+    store = EvidenceStore(path, allowed_scopes=["\u4e2d", "empty", "private"])
+    store.archive([record(scope="private"), original])
+    # Literal UTF-8 oracle: scope 3 + key 5 + revision 4 + role 5 + text 12 = 29.
+    before = sqlite_snapshot(path)
+    assert store.records("empty", max_records=0, max_archive_bytes=0) == ()
+    assert store.records("\u4e2d", max_records=1, max_archive_bytes=29) == (original,)
+    sentinel = object()
+    for count, size, message in [(0, 29, "archive exceeds max_records"),
+                                 (1, 0, "archive exceeds max_archive_bytes"),
+                                 (1, 28, "archive exceeds max_archive_bytes")]:
+        result = sentinel
+        with pytest.raises(ValueError) as caught:
+            result = store.records("\u4e2d", max_records=count, max_archive_bytes=size)
+        assert str(caught.value) == message
+        assert result is sentinel
+    assert store.records("\u4e2d", max_records=1, max_archive_bytes=29) == (original,)
+    assert sqlite_snapshot(path) == before
+
+    store.archive([empty])
+    before = sqlite_snapshot(path)
+    # Empty text still costs scope 3 + key 1 + revision 6 + role 4 = 14 bytes.
+    for count, size, message in [(1, 43, "archive exceeds max_records"),
+                                 (2, 42, "archive exceeds max_archive_bytes")]:
+        result = sentinel
+        with pytest.raises(ValueError) as caught:
+            result = store.records("\u4e2d", max_records=count, max_archive_bytes=size)
+        assert str(caught.value) == message
+        assert result is sentinel
+    assert store.records("\u4e2d", max_records=2, max_archive_bytes=43) == (original, empty)
+    reopened = EvidenceStore(path, allowed_scopes=["\u4e2d"])
+    assert reopened.records("\u4e2d", max_records=2, max_archive_bytes=43) == (original, empty)
+    assert sqlite_snapshot(path) == before
+
+
+def test_records_use_binary_key_then_opaque_revision_order(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence.sqlite", allowed_scopes=["archive"])
+    values = (record("second", key="a", revision="2"), record("last", key="z"),
+              record("first", key="a", revision="10", role="user"), record("capital", key="A"))
+    store.archive(values)
+    assert store.records("archive", max_records=4, max_archive_bytes=1000) == (
+        values[3], values[2], values[0], values[1],
+    )
+
+
+@pytest.mark.parametrize("count,size,prefix,category", [
+    (0, 0, False, "max_records"),
+    (1, 0, False, "max_archive_bytes"),
+    (1, 1024, False, "max_archive_bytes"),
+    (1, 1024, True, "max_records"),
+    (2, 1024, True, "max_archive_bytes"),
+])
+def test_records_reject_large_original_before_payload_allocation(
+    encoded_database, count, size, prefix, category,
+):
+    path = encoded_database
+    large = record("A" * 8_388_608, key="z")
+    originals = (record("small", key="a"), large) if prefix else (large,)
+    writer = EvidenceStore(path, allowed_scopes=["archive"])
+    writer.archive(originals)
+    before = sqlite_snapshot(path)
+    reader = EvidenceStore(path, allowed_scopes=["archive"])
+    # Trace only the public read, excluding fixture construction and SQLite's
+    # native page cache. A rejected 8 MiB body must not become a Python payload.
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError) as caught:
+            reader.records("archive", max_records=count, max_archive_bytes=size)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert str(caught.value) == f"archive exceeds {category}"
+    assert peak < 512 * 1024, f"rejected original allocated {peak} Python bytes"
+    assert reader.records("archive", max_records=2, max_archive_bytes=8_389_608) == originals
+    assert sqlite_snapshot(path) == before
+
+
+@pytest.mark.parametrize("field", ["key", "revision", "role"])
+def test_records_bound_rejected_metadata_allocation(encoded_database, field):
+    source = replace(record().source, **{field: "A" * 2_097_152})
+    original = Record(source, "small")
+    store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+    store.archive([original])
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="^archive exceeds max_archive_bytes$"):
+            store.records("archive", max_records=1, max_archive_bytes=1024)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 512 * 1024, f"rejected metadata allocated {peak} Python bytes"
+    assert store.records("archive", max_records=1, max_archive_bytes=2_098_152) == (original,)
+
+
+def test_records_count_unicode_across_streaming_boundaries(encoded_database):
+    original = record("a" * 4095 + "\U0001f642e\u0301\x00")
+    store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+    store.archive([original])
+    before = sqlite_snapshot(encoded_database)
+    # Body: 4095 + 4 + 1 + 2 + 1 = 4103 UTF-8 bytes; metadata: 7 + 4 + 1 + 9.
+    # The supplementary scalar crosses both a UTF-8 and a UTF-16 chunk boundary.
+    with pytest.raises(ValueError, match="^archive exceeds max_archive_bytes$"):
+        store.records("archive", max_records=1, max_archive_bytes=4123)
+    assert store.records("archive", max_records=1, max_archive_bytes=4124) == (original,)
+    assert sqlite_snapshot(encoded_database) == before
+
+
+def test_records_preserve_malformed_row_precedence_with_small_byte_budget(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record()
+    store.archive([original])
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE plaino_evidence_records SET original_text = CAST(? AS TEXT)",
+                   (b"a" * 8192 + b"\xed\xa0\x80",))
+    before = sqlite_snapshot(path)
+    with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+        store.get(original.source)
+    # Validation reaches the malformed tail without retaining a rejected body.
+    for size in (0, 10000):
+        with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+            store.records("archive", max_records=1, max_archive_bytes=size)
+    with pytest.raises(ValueError, match="^archive exceeds max_records$"):
+        store.records("archive", max_records=0, max_archive_bytes=0)
+    assert sqlite_snapshot(path) == before
+
+
+@pytest.mark.parametrize("limit", ["max_records", "max_archive_bytes"])
+@pytest.mark.parametrize("value", [-1, True, False, 1.0, float("inf"), "1", None])
+def test_records_validate_limits_before_database_access(tmp_path, limit, value):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    # Removing the file makes an accidental read observable even if it returns ().
+    path.unlink()
+    limits = {"max_records": 1, "max_archive_bytes": 1000, limit: value}
+    with pytest.raises(ValueError) as caught:
+        store.records("archive", **limits)
+    assert str(caught.value) == f"{limit} must be a nonnegative integer"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_records_deny_scope_before_database_access(tmp_path, exists):
+    path = tmp_path / "evidence.sqlite"
+    writer = EvidenceStore(path, allowed_scopes=["private"])
+    if exists:
+        writer.archive([record(scope="private")])
+    store = EvidenceStore(path, allowed_scopes=["public"])
+    with pytest.raises(ScopeDeniedError, match="^source scope is not allowed$"):
+        store.records("private", max_records=0, max_archive_bytes=0)
+    path.unlink()
+    with pytest.raises(ScopeDeniedError, match="^source scope is not allowed$"):
+        store.records("private", max_records=1, max_archive_bytes=1000)
+    assert not path.exists()
+
+
+def test_records_read_one_sqlite_snapshot_during_concurrent_archive(tmp_path, monkeypatch):
+    import plaino.evidence_store as evidence_store
+
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    originals = (record("A", key="a"), record("Z", key="z"))
+    store.archive(originals)
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    late = record("Written during read", key="m")
+    decode = evidence_store._record
+    inserted = []
+
+    def decode_with_concurrent_commit(row):
+        value = decode(row)
+        if not inserted:
+            inserted.append(store.archive([late]))
+        return value
+
+    # Synchronize after SQLite has produced a row; keep its real cursor and
+    # transaction open while a separate real connection commits in WAL mode.
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_store, "_record", decode_with_concurrent_commit)
+        assert store.records("archive", max_records=2, max_archive_bytes=1000) == originals
+    assert inserted == [1]
+    assert store.records("archive", max_records=3, max_archive_bytes=1000) == (
+        originals[0], late, originals[1],
+    )
+
+
+def test_records_stop_at_first_excess_without_reading_later_malformed_row(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([record("A", key="a"), record("B", key="b"), record("C", key="c")])
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE plaino_evidence_records SET original_text = X'FF' WHERE source_key = 'c'")
+    before = sqlite_snapshot(path)
+    # The malformed third row must not replace the second row's limit failure.
+    for count, size, message in [(1, 1000, "archive exceeds max_records"),
+                                 (3, 20, "archive exceeds max_archive_bytes")]:
+        with pytest.raises(ValueError) as caught:
+            store.records("archive", max_records=count, max_archive_bytes=size)
+        assert str(caught.value) == message
+    with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+        store.records("archive", max_records=3, max_archive_bytes=1000)
+    assert sqlite_snapshot(path) == before
+
+
+@pytest.mark.parametrize("field", ["source_key", "revision", "role", "original_text"])
+@pytest.mark.parametrize("expression", ["X'FF'", "CAST(X'EDA080' AS TEXT)", "42", "NULL", "''"])
+def test_records_reject_malformed_stored_fields(tmp_path, field, expression):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    store.archive([record()])
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE plaino_evidence_records RENAME TO previous_records")
+        db.execute("CREATE TABLE plaino_evidence_records (scope, source_key, revision, role, original_text)")
+        db.execute("INSERT INTO plaino_evidence_records SELECT * FROM previous_records")
+        db.execute(f"UPDATE plaino_evidence_records SET {field} = {expression}")
+    before = sqlite_snapshot(path)
+    if field == "original_text" and expression == "''":
+        assert store.records("archive", max_records=1, max_archive_bytes=1000) == (record(""),)
+    else:
+        with pytest.raises(ValueError, match="^invalid stored evidence record$") as caught:
+            store.records("archive", max_records=1, max_archive_bytes=1000)
+        assert "Original observation" not in "".join(traceback.format_exception(caught.value))
+    assert sqlite_snapshot(path) == before
+
+
+def test_records_preserve_sqlite_errors(tmp_path):
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE plaino_evidence_records")
+    with pytest.raises(sqlite3.OperationalError, match="no such table: plaino_evidence_records"):
+        store.records("archive", max_records=1, max_archive_bytes=1000)
 
 
 @pytest.fixture(params=["UTF-8", "UTF-16le", "UTF-16be"])
@@ -121,6 +431,7 @@ def test_noncharacter_encoding_policy_is_atomic_and_repeatable(encoded_database,
         reopened = EvidenceStore(path, allowed_scopes=[value.source.scope])
         assert reopened.archive([value]) == 0
         assert reopened.get(value.source) == value
+        assert value in reopened.records(value.source.scope, max_records=3, max_archive_bytes=1000)
         assert reopened.select(value.source, start=0, end=len(value.text)).text == value.text
         assert reopened.revisions(value.source.scope, value.source.key) == (value.source,)
         source = value.source
@@ -176,6 +487,9 @@ def test_noncharacter_pins_never_alias_replacement_characters(encoded_database, 
         if field in ("scope", "key"):
             with pytest.raises(ValueError, match="UTF-16"):
                 reader.revisions(source.scope, source.key)
+        if field == "scope":
+            with pytest.raises(ValueError, match="UTF-16"):
+                reader.records(source.scope, max_records=1, max_archive_bytes=1000)
     assert replacement_reader.get(replacement) == Record(replacement, "Separate original")
     if field == "scope":
         assert replacement_reader.revisions(replacement.scope, replacement.key) == (replacement,)
@@ -540,6 +854,14 @@ def test_archive_coexists_with_other_sqlite_owners_without_changing_their_rows(t
     store = EvidenceStore(path, allowed_scopes=["chat"])
     assert store.archive([suggestion]) == 1
     assert store.get(suggestion.source) == suggestion
+    snapshot = sqlite_snapshot(path)
+    with pytest.raises(ValueError, match="^archive exceeds max_records$"):
+        store.records("chat", max_records=0, max_archive_bytes=1000)
+    assert store.records("chat", max_records=1, max_archive_bytes=1000) == (suggestion,)
+    assert EvidenceStore(path, allowed_scopes=["chat"]).records(
+        "chat", max_records=1, max_archive_bytes=1000,
+    ) == (suggestion,)
+    assert sqlite_snapshot(path) == snapshot
     with sqlite3.connect(path) as db:
         assert {name: db.execute(f'SELECT * FROM "{name}"').fetchall() for name in names} == before
         assert db.execute("PRAGMA user_version").fetchone() == (73,)
