@@ -25,6 +25,15 @@ from plaino.streaming_turn import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def collect_prior_test_resources():
+    # Warning checks below force collection of their own deferred resources.
+    # Collect unreachable resources from earlier modules first, while pytest
+    # still owns warning reporting, so their finalizers cannot pollute those
+    # checks (notably sqlite3.Connection ResourceWarning on Python 3.13).
+    gc.collect()
+
+
 def created():
     return {"type": "response.created", "response": {
         "id": "resp-1", "status": "in_progress",

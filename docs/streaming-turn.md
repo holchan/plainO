@@ -247,6 +247,9 @@ retain complete terminal evidence. Runtime fixtures distinguish wrapper executio
 from deferred body entry, retain exact earlier previews and telemetry, and guard
 following event pulls.
 They inspect formatted errors, output/logs and warnings after garbage collection.
+Module setup first collects unreachable resources left by earlier test modules,
+under pytest's warning policy, before each scenario captures its own
+cleanup warnings.
 Started generator/coroutine fixtures retain caller ownership and verify that
 neither normal nor failing finalizers execute during rejection, including when
 the provider stream's independent cleanup also fails.
