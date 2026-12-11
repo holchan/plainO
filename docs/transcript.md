@@ -147,9 +147,25 @@ directory. This pins path selection across working-directory changes; it does
 not protect against symlink changes or filesystem entries being replaced.
 
 Export stages in the existing destination directory, flushes and `fsync`s the
-temporary file, closes it, then calls `os.replace`. Validation, iterator and write
-failures leave the prior destination untouched and remove the staged file. The
-destination parent is never created. Atomic replacement requires filesystem
+temporary file, closes it, finalizes the input iterator, then calls `os.replace`.
+After argument/header admission and destination selection, export acquires
+`iter(records)` once. It calls that iterator's optional synchronous `close()` once
+on exhaustion or failure, including bounded rejection and staging failures;
+it does not close a separate iterable container or consume more records during
+cleanup. Iterators without `close` remain supported. A cleanup-only exception
+prevents publication. If processing and cleanup both fail, the exact processing
+exception remains primary, with the cleanup exception available as `__cause__`.
+Neither input, cleanup nor publication is automatically retried.
+
+A `close()` result that is a coroutine, generator, async generator or other
+awaitable raises `TypeError("transcript input cleanup must be synchronous")`.
+Export never awaits, advances or schedules that work. Fresh native coroutine and
+generator results are closed synchronously without running their bodies; async
+generators and other awaitables are not dispatched. This is a synchronous API.
+
+Validation, iterator, write and input-cleanup failures leave the prior destination
+untouched and remove the staged file. The destination parent is never created.
+Atomic replacement requires filesystem
 support; this is a single-file operation, with no multi-file transaction, directory
 `fsync`, power-loss guarantee or concurrency conflict detection. Concurrent writers
 must coordinate outside this API. It does not persist continuation or reconcile

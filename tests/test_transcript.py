@@ -1,6 +1,7 @@
 """Real file boundaries and independent wire fixtures for evidence archives."""
 
 from dataclasses import replace
+import inspect
 import json
 import math
 import os
@@ -39,6 +40,26 @@ def read_bytes(tmp_path, raw, *, limits=LIMITS):
     path = tmp_path / "evidence.jsonl"
     path.write_bytes(raw)
     return import_jsonl(path, limits=limits)
+
+
+class ClosingInput:
+    def __init__(self, records, on_close=None):
+        self.records = iter(records)
+        self.on_close = on_close
+        self.next_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.next_calls += 1
+        return next(self.records)
+
+    def close(self):
+        self.close_calls += 1
+        if self.on_close is not None:
+            return self.on_close()
 
 
 @pytest.fixture
@@ -390,6 +411,251 @@ def test_unbounded_original_iterator_stops_at_one_excess_record(tmp_path):
         export_jsonl(originals(), tmp_path / "out.jsonl", limits=Limits(3, 10000, 1000))
     assert visited == [0, 1, 2, 3]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_bounded_export_releases_retained_original_reader_before_return(tmp_path):
+    source = tmp_path / "original.txt"
+    source.write_bytes(b"first\nsecond\nthird\n")
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    readers, consumed, finalized = [], [], []
+
+    def originals():
+        with source.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            try:
+                for index, line in enumerate(reader):
+                    consumed.append(line)
+                    yield message(identity=str(index), content=line)
+            finally:
+                finalized.append(True)
+
+    retained = originals()
+    try:
+        with pytest.raises(TranscriptError, match="transcript exceeds max_records"):
+            export_jsonl(retained, destination, limits=replace(LIMITS, max_records=1))
+        assert consumed == ["first\n", "second\n"]
+        assert source.read_bytes() == b"first\nsecond\nthird\n"
+        assert destination.read_bytes() == b"previous archive"
+        assert sorted(item.name for item in tmp_path.iterdir()) == ["archive.jsonl", "original.txt"]
+        assert readers[0].closed
+        assert finalized == [True]
+    finally:
+        # Release the real reader even when demonstrating the unfixed exporter.
+        retained.close()
+
+
+def test_export_finalizes_acquired_iterator_before_publication(tmp_path, monkeypatch):
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    monkeypatch.chdir(tmp_path)
+    expected = HEADER + ORIGINAL.replace(
+        b'"state":', b'"sha256":"' + DIGEST.encode() + b'","state":')
+
+    def finalize():
+        assert destination.read_bytes() == b"previous archive"
+        staged, = tmp_path.glob(".transcript-*")
+        assert staged.read_bytes() == expected
+        monkeypatch.chdir(alternate)
+
+    class AcquiredIterator(ClosingInput):
+        def __iter__(self):
+            pytest.fail("the acquired iterator must not be acquired again")
+
+    iterator = AcquiredIterator([message(sha256=DIGEST)], finalize)
+
+    class Originals:
+        acquisitions = 0
+
+        def __iter__(self):
+            self.acquisitions += 1
+            return iterator
+
+        def close(self):
+            pytest.fail("the iterable container does not own the acquired reader")
+
+    originals = Originals()
+    assert export_jsonl(originals, "archive.jsonl", limits=LIMITS) == 1
+    assert originals.acquisitions == 1
+    assert iterator.next_calls == 2  # One record, then exhaustion; no cleanup pull.
+    assert iterator.close_calls == 1
+    assert destination.read_bytes() == expected
+    assert import_jsonl(destination, limits=LIMITS) == (message(sha256=DIGEST),)
+    assert not list(tmp_path.glob(".transcript-*"))
+    assert list(alternate.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", ["max_records", "max_bytes", "max_record_bytes", "validation"])
+def test_export_rejections_close_input_once_without_extra_consumption(tmp_path, failure):
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    limits = LIMITS
+    if failure == "max_records":
+        limits = replace(limits, max_records=1)
+        records = [message(), message(identity="m2"), message(identity="unread")]
+        expected_calls = 2
+    elif failure == "validation":
+        records = [message(kind="instruction"), message(identity="unread")]
+        expected_calls = 1
+    else:
+        limits = replace(limits, **{failure: 300})
+        records = [message(content="x" * 400), message(identity="unread")]
+        expected_calls = 1
+    iterator = ClosingInput(records)
+    with pytest.raises(TranscriptError, match="kind" if failure == "validation" else failure):
+        export_jsonl(iterator, destination, limits=limits)
+    assert iterator.next_calls == expected_calls
+    assert iterator.close_calls == 1
+    assert destination.read_bytes() == b"previous archive"
+    assert [item.name for item in tmp_path.iterdir()] == ["archive.jsonl"]
+
+
+def test_cleanup_only_failure_prevents_publication_and_is_not_retried(tmp_path):
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    cleanup_error = RuntimeError("input finalization failed")
+
+    def finalize():
+        assert destination.read_bytes() == b"previous archive"
+        staged, = tmp_path.glob(".transcript-*")
+        assert staged.read_bytes() == HEADER + ORIGINAL
+        raise cleanup_error
+
+    iterator = ClosingInput([message()], finalize)
+    with pytest.raises(RuntimeError) as failure:
+        export_jsonl(iterator, destination, limits=LIMITS)
+    assert failure.value is cleanup_error
+    assert iterator.close_calls == 1
+    assert iterator.next_calls == 2
+    assert destination.read_bytes() == b"previous archive"
+    assert [item.name for item in tmp_path.iterdir()] == ["archive.jsonl"]
+
+
+@pytest.mark.parametrize("boundary", ["iteration", "validation", "staged_output"])
+def test_primary_failure_identity_survives_cleanup_failure(tmp_path, monkeypatch, boundary):
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    cleanup_error = RuntimeError("input finalization failed")
+    observed_primary = []
+    original_error = RuntimeError("iterator failed") if boundary == "iteration" else OSError("fsync failed")
+
+    def originals():
+        yield message()
+        raise original_error
+
+    def fail_fsync(descriptor):
+        assert os.fstat(descriptor).st_size == len(HEADER + ORIGINAL)
+        raise original_error
+
+    def finalize():
+        observed_primary.append(sys.exception())
+        raise cleanup_error
+
+    if boundary == "staged_output":
+        monkeypatch.setattr("plaino.transcript.os.fsync", fail_fsync)
+    records = originals() if boundary == "iteration" else [message()]
+    if boundary == "validation":
+        records = [message(kind="instruction")]
+    iterator = ClosingInput(records, finalize)
+    try:
+        with pytest.raises(TranscriptError if boundary == "validation" else type(original_error)) as failure:
+            export_jsonl(iterator, destination, limits=LIMITS)
+        assert failure.value is observed_primary[0]
+        if boundary != "validation":
+            assert failure.value is original_error
+        assert failure.value.__cause__ is cleanup_error
+        assert iterator.close_calls == 1
+        assert iterator.next_calls == (1 if boundary == "validation" else 2)
+        assert destination.read_bytes() == b"previous archive"
+        assert [item.name for item in tmp_path.iterdir()] == ["archive.jsonl"]
+    finally:
+        if boundary == "iteration":
+            records.close()
+
+
+def test_staging_creation_failure_still_finalizes_acquired_input(tmp_path):
+    iterator = ClosingInput([message()])
+    with pytest.raises(FileNotFoundError):
+        export_jsonl(iterator, tmp_path / "missing" / "archive.jsonl", limits=LIMITS)
+    assert iterator.next_calls == 0
+    assert iterator.close_calls == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("admission", ["limits", "include_hashes", "header_line", "header_total"])
+def test_argument_and_header_rejection_do_not_acquire_input(tmp_path, admission):
+    class Originals:
+        def __iter__(self):
+            pytest.fail("input acquired before ordinary admission")
+
+    limits, options = LIMITS, {}
+    if admission == "limits":
+        limits = None
+    elif admission == "include_hashes":
+        options["include_hashes"] = 1
+    elif admission == "header_line":
+        limits = replace(limits, max_record_bytes=len(HEADER) - 1)
+    else:
+        limits = replace(limits, max_bytes=len(HEADER) - 1)
+    with pytest.raises(TypeError if admission in ("limits", "include_hashes") else TranscriptError):
+        export_jsonl(Originals(), tmp_path / "archive.jsonl", limits=limits, **options)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable"])
+def test_deferred_close_results_are_rejected_without_running_work(tmp_path, kind):
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    executed, returned = [], []
+
+    async def coroutine():
+        executed.append("coroutine body")
+
+    def generator():
+        executed.append("generator body")
+        yield None
+
+    async def async_generator():
+        executed.append("async generator body")
+        yield None
+
+    class Awaitable:
+        def __await__(self):
+            executed.append("awaitable body")
+            return iter(())
+
+        def close(self):
+            pytest.fail("do not dispatch cleanup to an arbitrary awaitable")
+
+    factories = {"coroutine": coroutine, "generator": generator,
+                 "async_generator": async_generator, "awaitable": Awaitable}
+
+    def finalize():
+        result = factories[kind]()
+        returned.append(result)
+        return result
+
+    iterator = ClosingInput([message()], finalize)
+    try:
+        with pytest.raises(TypeError) as failure:
+            export_jsonl(iterator, destination, limits=LIMITS)
+        assert str(failure.value) == "transcript input cleanup must be synchronous"
+        assert executed == []
+        assert iterator.close_calls == 1
+        assert iterator.next_calls == 2
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(returned[0]) == inspect.GEN_CLOSED
+        assert destination.read_bytes() == b"previous archive"
+        assert [item.name for item in tmp_path.iterdir()] == ["archive.jsonl"]
+    finally:
+        # Also dispose fresh native objects if this test fails on a regression.
+        for result in returned:
+            if inspect.iscoroutine(result) or inspect.isgenerator(result):
+                result.close()
 
 
 def test_iterator_failure_preserves_previous_destination_and_is_visible(tmp_path):

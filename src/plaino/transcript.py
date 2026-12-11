@@ -1,9 +1,10 @@
 """Bounded JSONL storage of caller-selected original evidence, without activation."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
@@ -145,14 +146,36 @@ def _limits(limits: Limits) -> None:
         raise TypeError("limits must be a Limits value")
 
 
+def _close_input(iterator: Iterator[Evidence]) -> None:
+    close = getattr(iterator, "close", None)
+    if close is None:
+        return
+    result = close()
+    if (inspect.isawaitable(result) or inspect.isgenerator(result)
+            or inspect.isasyncgen(result)):
+        # Fresh native objects can be disposed without executing their bodies.
+        # Async generators have no synchronous close; never invoke aclose().
+        if ((inspect.iscoroutine(result)
+             and inspect.getcoroutinestate(result) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(result)
+                    and inspect.getgeneratorstate(result) == inspect.GEN_CREATED)):
+            try:
+                result.close()
+            except BaseException:
+                # Disposal must not replace the fixed contract diagnostic.
+                pass
+        raise TypeError("transcript input cleanup must be synchronous") from None
+
+
 def export_jsonl(
     records: Iterable[Evidence], path: str | os.PathLike[str], *, limits: Limits,
     include_hashes: bool = False,
 ) -> int:
     """Validate and atomically replace one file; return its evidence record count.
 
-    Validation/iteration/write failures leave an existing destination unchanged.
+    Validation/iteration/write/cleanup failures leave the destination unchanged.
     The destination is made absolute before consuming caller-supplied records.
+    The acquired iterator's optional synchronous close runs before replacement.
     The temporary file is flushed and fsynced before replacement. The parent
     directory must exist. Filesystem errors propagate to the caller.
     """
@@ -164,27 +187,41 @@ def export_jsonl(
         raise TranscriptError("transcript exceeds max_bytes")
     destination = Path(path).absolute()
     temporary = None
+    iterator = iter(records)
     try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent,
-                                         prefix=".transcript-", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(header)
-            total = len(header)
-            seen: set[str] = set()
-            for index, evidence in enumerate(records):
-                if index >= limits.max_records:
-                    raise TranscriptError("transcript exceeds max_records")
-                record = _record(evidence, limits.max_record_bytes, include_hashes)
-                if evidence.identity in seen:
-                    raise TranscriptError("duplicate evidence identity")
-                seen.add(evidence.identity)
-                line = _encode(record, limits.max_record_bytes)
-                total += len(line)
-                if total > limits.max_bytes:
-                    raise TranscriptError("transcript exceeds max_bytes")
-                stream.write(line)
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent,
+                                             prefix=".transcript-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(header)
+                total = len(header)
+                seen: set[str] = set()
+                while True:
+                    try:
+                        evidence = next(iterator)
+                    except StopIteration:
+                        break
+                    if len(seen) >= limits.max_records:
+                        raise TranscriptError("transcript exceeds max_records")
+                    record = _record(evidence, limits.max_record_bytes, include_hashes)
+                    if evidence.identity in seen:
+                        raise TranscriptError("duplicate evidence identity")
+                    seen.add(evidence.identity)
+                    line = _encode(record, limits.max_record_bytes)
+                    total += len(line)
+                    if total > limits.max_bytes:
+                        raise TranscriptError("transcript exceeds max_bytes")
+                    stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException as error:
+            try:
+                _close_input(iterator)
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
+            raise
+        else:
+            _close_input(iterator)
         os.replace(temporary, destination)
         return len(seen)
     finally:
