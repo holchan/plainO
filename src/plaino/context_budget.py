@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .context import ContextItem, Passage, assemble
+from .context_request import prepare_context_request
 
-_OmissionReason = Literal["byte_limit", "token_limit", "item_limit"]
+_OmissionReason = Literal["byte_limit", "token_limit", "item_limit", "request_byte_limit"]
 
 
 def _limit(name: str, value: int) -> None:
@@ -92,6 +93,8 @@ def plan_context(
     max_candidates: int | None = None,
     max_tokens: int | None = None,
     tokenizer: Callable[[str], int] | None = None,
+    model: str | None = None,
+    max_request_bytes: int | None = None,
 ) -> ContextPlan:
     """Reserve required instructions and messages, then fit optional evidence.
 
@@ -108,6 +111,9 @@ def plan_context(
     ``text_bytes`` counts strict UTF-8 passage bytes. ``token_count`` is ``None``
     without a tokenizer. With a tokenizer, it measures the concatenated exact
     candidate text and is never inferred from byte or character counts.
+    Supplying both ``model`` and ``max_request_bytes`` additionally fits the
+    complete compact request through public request preparation. Its validation
+    and message safety limits apply; this mode still performs no submission.
     """
     if not isinstance(scope, str) or not scope.strip():
         raise ValueError("scope must be a nonempty string")
@@ -122,6 +128,14 @@ def plan_context(
             raise ValueError("max_tokens requires a tokenizer callback")
     if tokenizer is not None and not callable(tokenizer):
         raise TypeError("tokenizer must be callable")
+    if (model is None) != (max_request_bytes is None):
+        raise ValueError("model and max_request_bytes must be supplied together")
+    if max_request_bytes is not None:
+        _limit("max_request_bytes", max_request_bytes)
+        # Validate configuration and empty framing before opening caller inputs.
+        prepare_context_request(
+            scope, (), model=model, max_items=max_items, max_bytes=max_request_bytes,
+        )
 
     required = assemble(
         scope, instructions=instructions, messages=messages,
@@ -139,6 +153,11 @@ def plan_context(
             if message_passages:
                 raise ValueError("required instructions and messages exceed max_tokens")
             raise ValueError("required instructions exceed max_tokens")
+    if max_request_bytes is not None:
+        # Reserve every required occurrence before opening optional evidence.
+        prepare_context_request(
+            scope, required, model=model, max_items=max_items, max_bytes=max_request_bytes,
+        )
 
     candidates: list[tuple[int, OptionalEvidence]] = []
     for index, candidate in enumerate(selected):
@@ -166,17 +185,37 @@ def plan_context(
         if used_bytes + passage_bytes > max_bytes:
             omitted[index] = OmittedEvidence(candidate, "byte_limit")
             continue
-        if max_tokens is not None and tokenizer is not None:
+        if max_tokens is not None or max_request_bytes is not None:
             # Adjacent text can affect tokenization. Measure the output's
             # caller order, even though priority controls admission.
             prospective_indices = sorted((*accepted, index))
-            prospective = instruction_passages + tuple(
+            prospective_evidence = tuple(
                 candidate.passage if key == index else accepted[key].passage
                 for key in prospective_indices
-            ) + message_passages
-            if _count_tokens(tokenizer, prospective) > max_tokens:
+            )
+            prospective = instruction_passages + prospective_evidence + message_passages
+            if (max_tokens is not None and tokenizer is not None
+                    and _count_tokens(tokenizer, prospective) > max_tokens):
                 omitted[index] = OmittedEvidence(candidate, "token_limit")
                 continue
+            if max_request_bytes is not None:
+                prospective_items = (
+                    tuple(ContextItem("instruction", passage) for passage in instruction_passages)
+                    + tuple(ContextItem("evidence", passage) for passage in prospective_evidence)
+                    + tuple(ContextItem("message", passage) for passage in message_passages)
+                )
+                try:
+                    prepare_context_request(
+                        scope, prospective_items, model=model,
+                        max_items=max_items, max_bytes=max_request_bytes,
+                    )
+                except ValueError as error:
+                    # Only the public builder's complete-request capacity error
+                    # is an omission. Structural and message safety errors fail.
+                    if str(error) != "request exceeds max_bytes":
+                        raise
+                    omitted[index] = OmittedEvidence(candidate, "request_byte_limit")
+                    continue
         accepted[index] = candidate
         used_bytes += passage_bytes
 

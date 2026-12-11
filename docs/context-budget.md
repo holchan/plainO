@@ -72,8 +72,10 @@ can still fit.
 its original source identity, role, character offsets and exact text.
 `plan.omitted` contains `OmittedEvidence` values with the original
 `OptionalEvidence` and one reason: `"item_limit"`, `"byte_limit"`, or
-`"token_limit"`, in original caller order. The first failed check supplies the
-reason: item count, then bytes, then tokens. A rejected passage is never partially
+`"token_limit"` (also `"request_byte_limit"` in the opt-in request mode below),
+in original caller order. The first failed check supplies the
+reason: item count, then text bytes, then tokens, then complete request bytes.
+A rejected passage is never partially
 included. Repeated passages retain their separate positions and are counted each
 time; empty text still uses one item. No role, revision or evidence contents can
 promote an optional passage into an instruction.
@@ -202,6 +204,51 @@ limits. To assemble again, explicitly pass each item's `passage` in the matching
 `ContextItem` objects. `plan.context`, `plan.bytes_used`, and `plan.tokens_used`
 are read-only aliases for `items`, `text_bytes`, and `token_count`.
 
+## Fit the complete request
+
+Supply both `model` and `max_request_bytes` to additionally fit the complete
+compact Responses request. Omitting both preserves provider-independent text
+planning. Supplying only one raises `ValueError`; `model` must be a nonempty
+Unicode scalar string, and `max_request_bytes` must be a finite nonnegative
+integer, excluding booleans. Invalid configuration fails before any caller
+iterator is opened. Even an empty request requires framing bytes.
+
+```python
+from plaino.context_request import prepare_context_request
+
+plan = plan_context(
+    "chat", instructions=(current_instruction,), messages=(current_question,),
+    selected=(OptionalEvidence(older_quote, priority=2),),
+    max_items=3, max_bytes=55,
+    model="example-model", max_request_bytes=512,
+)
+prepared = prepare_context_request(
+    "chat", plan.items, model="example-model", max_items=3, max_bytes=512,
+)
+```
+
+The planner reuses public [request preparation](context-request.md), reserving
+the complete required request before opening optional evidence. Required
+overflow raises; no instruction or conversation passage is dropped, shortened
+or relabeled. Each candidate passing the item, text-byte and token checks is
+tested in its prospective caller order through that same builder. A complete
+request overflow omits the candidate whole as `"request_byte_limit"` and ranking
+continues, so a smaller lower-priority passage can still fit. Other builder
+validation failures propagate as errors, including its message count, text-part
+and input-array safety limits. Increasing the request allowance does not disable
+those limits. Existing item-limit noninspection and byte/token precedence remain.
+
+The allowance covers exactly compact `ensure_ascii=False`, `allow_nan=False`
+JSON encoded as strict UTF-8 with `separators=(",", ":")`: model, instruction
+separators, evidence metadata, nested escaping, message framing and punctuation.
+Local provenance is excluded. An exact allowance succeeds; one byte less can
+omit evidence or overflow the required request. Return fields do not change:
+`text_bytes` still measures passage text only, and `token_count` still measures
+the existing concatenated text without instruction separators. This is greedy
+whole-passage selection, not an optimal packing solver, transport encoding
+guarantee or provider token estimate. It performs no provider I/O, persistence,
+dispatch, authority adoption or submission.
+
 The planner has no persistent state or I/O of its own. Candidate storage and
 sorting are bounded by the active scan capacity. Limits do not bound the
 caller's existing passage allocations, metadata, iterator execution time, or
@@ -214,8 +261,11 @@ when constructing the final plan. Omission retains the caller's original passage
 so its input storage is not released by the planner. Token admission can
 construct and tokenize the growing context once per candidate; without a token
 limit it only measures required and final text when a
-callback is supplied. Byte-only planning does not construct combined candidate
-text. This API neither resolves source revisions nor authenticates provenance;
+callback is supplied. Text-byte-only planning does not construct combined candidate
+text. Opt-in request fitting prepares the growing prospective payload once per
+candidate reaching the request check; the builder's bounded encoding scratch
+does not bound these admitted payload allocations or total execution time.
+This API neither resolves source revisions nor authenticates provenance;
 manually supplied passages must describe their originals truthfully.
 
 ## Verification
@@ -223,7 +273,7 @@ manually supplied passages must describe their originals truthfully.
 Run the focused checks from the repository root with the project source visible:
 
 ```powershell
-python -m pytest tests/test_context_budget.py tests/test_context.py tests/test_context_selection.py tests/test_context_request.py -q -o pythonpath=src
+python -B -m pytest tests/test_context_budget.py tests/test_context_request.py -q -o pythonpath=src
 ```
 
 Use the configured Python environment with pytest installed. A successful check
@@ -241,6 +291,11 @@ surrogate shapes, empty bodies at zero capacity, admission before body/token
 checks, item-limit noninspection, unchanged originals and prior plans, and
 payload-free diagnostics including active caller exception context. Successful
 Unicode plans reassemble under the same body/item limits and pass real request
-preparation with exact wire payloads and provenance. Text-byte limits here exclude
-request framing; the request preparer separately enforces wire-byte limits. These checks do not
+preparation with exact wire payloads and provenance. Request-mode checks cover
+long source metadata rejected before smaller evidence, independent compact JSON
+byte boundaries, nested escaping, supplementary Unicode, instruction separators,
+repeated and empty occurrences, required overflow before optional iteration,
+configuration validation, omission precedence and real message safety failures.
+Text-byte limits exclude request framing; opt-in request fitting additionally
+enforces the request preparer's complete wire-byte contract. These checks do not
 establish conformance to a provider tokenizer or provider request limits.
