@@ -114,6 +114,22 @@ is local resource release, not remote cancellation, content acquisition or skill
 activation. A caller may deliberately list again after rejection, then explicitly
 acquire a selected descriptor through the separate API.
 
+If `close()` returns a coroutine, generator, async generator or custom awaitable,
+listing raises `TypeError("skill catalogue cleanup must be synchronous")` instead
+of publishing a catalogue. This also applies to a synchronous wrapper returning
+deferred work. Listing does not await, advance, schedule or retry that work; an
+unstarted native coroutine is disposed of without running its body to prevent an
+unawaited-coroutine warning. Suspended or running native coroutines are rejected
+without closing or advancing them, so their deferred finalizers do not run during
+inspection. The adapter retains responsibility for that returned work.
+Synchronous side effects already performed by the wrapper remain factual, but
+resources whose release exists only in the deferred
+body remain unreleased. The adapter must correct its cleanup implementation.
+The diagnostic includes no returned payload or private provider value. If
+inspection also failed, that exact original exception remains primary with this
+`TypeError` as its explicit cause. The ownership boundary remains the obtained
+iterator's single optional close call, never a separate wrapper or provider.
+
 Acquisition counts the procedural record and every supporting record.
 `max_bytes` charges the descriptor string fields once, each supporting record's
 source fields, and every complete original body in strict UTF-8. It excludes
@@ -179,6 +195,13 @@ reuse after rejection. Separate compatibility tests exercise complete memory
 catalogues and reopened real transcript archives with old/corrected pins and
 supplementary/combining Unicode. These are local lifecycle and adapter checks,
 not evidence of live remote-provider cancellation or compatibility.
+
+Deferred-return regressions cover all four forms above, empty and nonempty
+catalogues, count/metadata rejection, invalid descriptors and iteration failures.
+They verify retained file handles remain open when release is deferred, deferred
+bodies remain unentered, and synchronous wrapper effects are preserved.
+Retained suspended-coroutine cases also check that finalizers stay unentered,
+including throwing finalizers and an original inspection failure.
 
 The deterministic comparison uses the same CSV task and real registry/file read
 with a scripted Responses fixture: provider alone, provider plus selected skill,
