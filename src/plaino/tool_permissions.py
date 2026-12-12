@@ -96,6 +96,8 @@ class PermissionGrant:
                     raise ValueError(f"{field} cannot precede granted_at")
         if self.consumed_at is not None and not self.one_use:
             raise ValueError("only one-use grants can be consumed")
+        if self.consumed_at is not None and self.consumed_at >= self.expires_at:
+            raise ValueError("consumed_at must be earlier than expires_at")
 
 
 @dataclass(frozen=True, slots=True)

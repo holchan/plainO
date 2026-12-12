@@ -91,6 +91,15 @@ the module never reads system time. Non-finite times, booleans, invalid scope
 identifiers and inconsistent lifecycle snapshots raise errors instead of becoming
 permission decisions.
 
+Pure `PermissionGrant` construction and `dataclasses.replace` require any retained
+one-use consumption to satisfy `granted_at <= consumed_at < expires_at`. A
+consumption at or after expiry raises `ValueError` with the fixed message
+`consumed_at must be earlier than expires_at` before returning a snapshot.
+Comparisons preserve exact integer timestamps and valid fractional values without
+coercing them to floats. Rejection leaves the original grant unchanged and usable;
+it performs no dispatch or persistence. Revocation must be at or after
+`granted_at`, but can follow expiry.
+
 Decision precedence is: `unknown_effect`, `no_grant`, `proposal_only`,
 `scope_mismatch`, `revoked`, `already_used`, `not_yet_valid`, `expired`, then
 `granted`. Denial reasons never echo tool arguments or arbitrary payload text.
