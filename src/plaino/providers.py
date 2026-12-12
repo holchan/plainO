@@ -128,6 +128,20 @@ def _identifier(value):
     return value
 
 
+def _remote_observation(value) -> dict:
+    """Admit completed callback evidence without entering deferred work."""
+    if type(value) is not dict:
+        # Dispose only fresh native coroutines, without running body or finalizer
+        # code. Started work and other deferred values stay caller-owned.
+        if inspect.iscoroutine(value) and inspect.getcoroutinestate(value) == inspect.CORO_CREATED:
+            value.close()
+        raise ResponsesProtocolError("Invalid provider remote operation evidence") from None
+    try:
+        return _snapshot(value)
+    except ValueError:
+        raise ResponsesProtocolError("Invalid provider remote operation evidence") from None
+
+
 class _CapabilityBoundary:
     def __init__(self, capabilities):
         if not isinstance(capabilities, ProviderCapabilities):
@@ -218,16 +232,16 @@ class ResponsesProvider(_CapabilityBoundary):
         return self._client.stream(request)
 
     def cancel_response(self, response_id: str) -> dict:
-        """Return original acknowledgement evidence; do not assert quiescence."""
+        """Return detached acknowledgement evidence; do not assert quiescence."""
         if not self.capabilities.cancellation:
             raise UnsupportedCapability("cancellation")
-        return self._cancel(_identifier(response_id))
+        return _remote_observation(self._cancel(_identifier(response_id)))
 
     def inspect_response(self, response_id: str) -> dict:
         if not self.capabilities.outcome_inspection:
             raise UnsupportedCapability("outcome_inspection")
-        result = self._inspect(_identifier(response_id))
-        if not isinstance(result, dict) or result.get("id") != response_id:
+        result = _remote_observation(self._inspect(_identifier(response_id)))
+        if result.get("id") != response_id:
             raise ResponsesProtocolError("Inspection response identity mismatch")
         return result
 

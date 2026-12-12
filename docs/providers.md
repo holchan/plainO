@@ -134,11 +134,30 @@ SQLite reopen. The original unknown evidence alone does not justify settlement.
 `ResponsesClient` has no remote cancel/retrieve operation. Declare these flags
 false for it. To support them, inject explicit `cancel(response_id)` and/or
 `inspect(response_id)` callables into `ResponsesProvider`, with matching flags.
-Construction rejects a callable/flag mismatch. `cancel_response(id)` returns
-original acknowledgement evidence: acceptance is not remote quiescence.
-`inspect_response(id)` returns lookup evidence with matching identity. The
-injected operation owns its protocol validation and the caller owns any durable
-settlement. Closing a local stream does not call either operation.
+Construction rejects a callable/flag mismatch. Both Responses operations are
+synchronous: each invokes its injected callable once and admits the actual
+return as a dictionary of finite scalar-Unicode JSON with string keys. The
+returned evidence is a detached nested snapshot; edits to either the original
+or the snapshot cannot alter the other. Nonfinite numbers, surrogate text,
+non-string keys, cycles and non-dictionary results raise the payload-free
+`ResponsesProtocolError('Invalid provider remote operation evidence')`.
+
+Coroutine, generator, async-generator and custom awaitable results also fail
+that admission check. The adapter never awaits, advances, schedules or retries
+them. Fresh native coroutines are closed without entering their bodies to avoid
+unawaited-coroutine diagnostics. Started work and other deferred values remain
+caller-owned and are not finalized. Ordinary callback exceptions propagate;
+they are not converted into acknowledgement evidence.
+
+`cancel_response(id)` returns acknowledgement evidence without inventing an ID
+or terminal state: `{"accepted": true, "state": "working"}` is valid, and
+acceptance is not remote quiescence. `inspect_response(id)` returns all admitted
+lookup fields with the exact requested identity; a mismatch retains
+`ResponsesProtocolError('Inspection response identity mismatch')`. The injected
+operation owns its protocol-specific validation and the caller owns any durable
+settlement. Neither a local admission failure, a cancellation acknowledgement
+nor a valid inspection clears an unresolved attempt or resubmits work. Closing
+a local stream does not call either operation.
 
 ## Fixture protocol v1
 
