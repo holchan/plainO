@@ -12,9 +12,15 @@ Reason = Literal[
 ]
 
 
+def _scalar_text(name: str, value: str) -> None:
+    if any("\ud800" <= char <= "\udfff" for char in value):
+        raise ValueError(f"{name} must contain only Unicode scalar values")
+
+
 def _name(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
+    _scalar_text(name, value)
 
 
 def _time(name: str, value: float) -> None:
@@ -34,6 +40,7 @@ class PermissionProposal:
     Effects are 'read', 'write', 'external', or an unknown declaration (including
     None). The host derives the effect from its trusted tool definition, never
     from model-supplied arguments. Names are opaque, case-sensitive identifiers.
+    All retained text must contain only Unicode scalar values.
     """
 
     conversation_id: str
@@ -43,8 +50,10 @@ class PermissionProposal:
     def __post_init__(self) -> None:
         _name("conversation_id", self.conversation_id)
         _name("tool_name", self.tool_name)
-        if self.effect is not None and not isinstance(self.effect, str):
-            raise TypeError("effect must be a string or None")
+        if self.effect is not None:
+            if not isinstance(self.effect, str):
+                raise TypeError("effect must be a string or None")
+            _scalar_text("effect", self.effect)
 
 
 @dataclass(frozen=True, slots=True)

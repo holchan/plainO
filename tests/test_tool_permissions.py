@@ -1,4 +1,6 @@
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
+import json
+import traceback
 
 import pytest
 
@@ -109,14 +111,27 @@ def test_model_and_tool_output_cannot_create_or_revoke_grants(source):
         replace(user_grant(), source=source)
 
 
-@pytest.mark.parametrize("effect", [None, "", "unknown", "execute", "READ", "write;external"])
+@pytest.mark.parametrize("effect", [
+    None, "", "unknown", "execute", "READ", "write;external",
+    "\U0001f680e\u0301", r"\ud800",
+])
 def test_unknown_effects_deny_even_with_otherwise_matching_authority(effect):
     request = proposal(effect=effect)
-    for permission in (None, request, user_grant()):
+    original_request = asdict(request)
+    grant = user_grant()
+    original_grant = asdict(grant)
+    for permission in (None, request, grant):
         result = authorize(request, permission=permission, now=110)
         assert (result.allowed, result.reason) == (False, "unknown_effect")
+        encoded = json.dumps(asdict(result), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        assert json.loads(encoded) == {
+            "allowed": False, "reason": "unknown_effect",
+            "next_grant": original_grant if permission is grant else None,
+        }
     with pytest.raises(ValueError, match="unknown effect"):
         user_grant(request)
+    assert asdict(request) == original_request
+    assert asdict(grant) == original_grant
 
 
 @pytest.mark.parametrize("arguments", [
@@ -198,3 +213,147 @@ def test_denial_and_success_only_return_data_without_dispatching_or_mutating():
     assert allowed.next_grant.consumed_at == 110
     assert (grant.consumed_at, grant.revoked_at) == (None, None)
     assert isinstance(allowed.next_grant, PermissionGrant)
+
+
+@pytest.mark.parametrize("surrogate", [
+    pytest.param("\ud800", id="high-start"),
+    pytest.param("\udbff", id="high-end"),
+    pytest.param("\udc00", id="low-start"),
+    pytest.param("\udfff", id="low-end"),
+    pytest.param("\ud83d\ude80", id="surrogate-pair"),
+])
+@pytest.mark.parametrize("boundary,field", [
+    ("proposal", "conversation_id"), ("proposal", "tool_name"), ("proposal", "effect"),
+    ("grant", "grant_id"), ("grant", "user_event_id"),
+    ("grant_permission", "grant_id"), ("grant_permission", "user_event_id"),
+])
+def test_unusable_retained_text_creates_no_authority(boundary, field, surrogate, capsys, caplog):
+    request = proposal()
+    grant = user_grant(request)
+    original_request = asdict(request)
+    original_grant = asdict(grant)
+    marker = "private_permission_marker"
+    invalid = marker + surrogate
+    candidate = None
+
+    with pytest.raises(ValueError) as error:
+        if boundary == "proposal":
+            candidate = PermissionProposal(**{**original_request, field: invalid})
+        elif boundary == "grant":
+            candidate = PermissionGrant(**{**original_grant, "proposal": request, field: invalid})
+        else:
+            candidate = grant_permission(request, **{
+                "source": "user", "user_event_id": "user-17", "grant_id": "grant-1",
+                "now": 100, "expires_at": 200, field: invalid,
+            })
+
+    assert candidate is None
+    assert type(error.value) is ValueError
+    assert str(error.value) == f"{field} must contain only Unicode scalar values"
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    formatted = "".join(traceback.format_exception(error.value))
+    assert marker not in formatted
+    formatted.encode("utf-8", errors="strict")
+    assert asdict(request) == original_request
+    assert asdict(grant) == original_grant
+
+    deliberate = proposal(conversation_id="chat-deliberate")
+    assert authorize(deliberate, now=110).reason == "no_grant"
+    assert authorize(deliberate, permission=deliberate, now=110).reason == "proposal_only"
+    assert authorize(deliberate, permission=grant, now=110).reason == "scope_mismatch"
+    current = user_grant(deliberate, grant_id="grant-deliberate", user_event_id="user-deliberate")
+    current_snapshot = asdict(current)
+    allowed = authorize(deliberate, permission=current, now=110)
+    assert (allowed.allowed, allowed.reason) == (True, "granted")
+    assert asdict(allowed.next_grant) == {**current_snapshot, "consumed_at": 110}
+    spent = authorize(deliberate, permission=allowed.next_grant, now=111)
+    assert (spent.allowed, spent.reason, spent.next_grant) == (
+        False, "already_used", allowed.next_grant,
+    )
+    assert asdict(current) == current_snapshot
+    assert asdict(request) == original_request
+    assert asdict(grant) == original_grant
+    captured = capsys.readouterr()
+    assert marker not in captured.out + captured.err + caplog.text
+    assert captured.out == captured.err == caplog.text == ""
+
+
+@pytest.mark.parametrize("suffix", [
+    pytest.param("\U0001f680", id="supplementary"),
+    pytest.param("e\u0301", id="combining"),
+    pytest.param(r"\ud800\udfff", id="literal-escapes"),
+    pytest.param("\U00010000\U0010ffffe\u0301" + r"\ud83d\ude80", id="mixed"),
+])
+@pytest.mark.parametrize("one_use", [True, False])
+def test_portable_text_stays_exact_through_pure_grant_lifecycle(suffix, one_use):
+    expected_request = {
+        "conversation_id": "Chat-" + suffix, "tool_name": "Save-" + suffix, "effect": "write",
+    }
+    request = PermissionProposal(**expected_request)
+    grant = grant_permission(
+        request, source="user", user_event_id="event-" + suffix, grant_id="grant-" + suffix,
+        now=100, expires_at=200, one_use=one_use,
+    )
+    expected_grant = {
+        "grant_id": "grant-" + suffix, "proposal": expected_request, "source": "user",
+        "user_event_id": "event-" + suffix, "granted_at": 100, "expires_at": 200,
+        "one_use": one_use, "consumed_at": None, "revoked_at": None,
+    }
+    first = authorize(request, permission=grant, now=100)
+    current = first.next_grant
+    expected_current = {**expected_grant, "consumed_at": 100 if one_use else None}
+    second = authorize(request, permission=current, now=110)
+    revoked = revoke_permission(current, source="user", now=120)
+    denied = authorize(request, permission=revoked, now=121)
+    assert revoke_permission(revoked, source="user", now=130) is revoked
+
+    for result, allowed, reason, expected_snapshot in (
+        (first, True, "granted", expected_current),
+        (second, not one_use, "already_used" if one_use else "granted", expected_current),
+        (denied, False, "revoked", {**expected_current, "revoked_at": 120}),
+    ):
+        encoded = json.dumps(asdict(result), ensure_ascii=False, allow_nan=False).encode(
+            "utf-8", errors="strict",
+        )
+        expected = {"allowed": allowed, "reason": reason, "next_grant": expected_snapshot}
+        assert asdict(result) == expected
+        assert json.loads(encoded) == expected
+        fields = asdict(result.next_grant)
+        fields["proposal"] = PermissionProposal(**fields["proposal"])
+        assert PermissionGrant(**fields) == result.next_grant
+
+    for field in ("conversation_id", "tool_name"):
+        mismatch = PermissionProposal(**{**expected_request, field: expected_request[field].lower()})
+        decision = authorize(mismatch, permission=grant, now=110)
+        assert (decision.allowed, decision.reason, decision.next_grant) == (
+            False, "scope_mismatch", grant,
+        )
+    assert asdict(request) == expected_request
+    assert asdict(grant) == expected_grant
+    assert asdict(current) == expected_current
+
+
+def test_denial_precedence_preserves_current_snapshots():
+    request = proposal()
+    original = user_grant(request)
+    consumed = authorize(request, permission=original, now=110).next_grant
+    revoked = revoke_permission(consumed, source="user", now=120)
+    original_snapshot = asdict(original)
+    consumed_snapshot = asdict(consumed)
+    revoked_snapshot = asdict(revoked)
+
+    for call, current, now, reason in (
+        (proposal(effect=None), revoked, 99, "unknown_effect"),
+        (proposal(tool_name="other"), revoked, 200, "scope_mismatch"),
+        (request, revoked, 99, "revoked"),
+        (request, revoked, 200, "revoked"),
+        (request, consumed, 99, "already_used"),
+        (request, consumed, 200, "already_used"),
+    ):
+        decision = authorize(call, permission=current, now=now)
+        assert (decision.allowed, decision.reason) == (False, reason)
+        assert decision.next_grant is current
+    assert asdict(original) == original_snapshot
+    assert asdict(consumed) == consumed_snapshot
+    assert asdict(revoked) == revoked_snapshot

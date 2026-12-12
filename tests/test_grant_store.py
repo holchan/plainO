@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 import json
 import os
@@ -708,16 +709,18 @@ def test_create_rejects_surrogates_in_retained_strings_without_writes(store, sur
     store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
     invalid = "private_payload_marker" + surrogate
     original = grant()
-    if field in ("conversation_id", "tool_name"):
-        candidate = replace(original, proposal=replace(original.proposal, **{field: invalid}))
-    else:
-        candidate = replace(original, **{field: invalid})
+    # Corrupt a separate fixture without invoking the validating constructors.
+    # GrantStore must independently reject malformed records at its own boundary.
+    candidate = deepcopy(original)
+    target = candidate.proposal if field in ("conversation_id", "tool_name") else candidate
+    object.__setattr__(target, field, invalid)
     before = database_records(store.db_path)
     with pytest.raises(ValueError) as error:
         store.create(candidate)
     assert str(error.value) == "grant store values must use Unicode scalar strings and finite numbers"
     assert "private_payload_marker" not in "".join(traceback.format_exception(error.value))
     assert database_records(store.db_path) == before
+    assert original == grant()
 
 
 @pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
