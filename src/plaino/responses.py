@@ -75,6 +75,20 @@ class _ResponsesHTTPResponse(http.client.HTTPResponse):
             raise ResponsesProtocolError("Invalid negative HTTP chunk size")
         return int(token, 16)
 
+    def _read_and_discard_trailer(self):
+        # A zero chunk completes the body only after a CRLF-terminated trailer
+        # section. Validate each encountered line before accepting its terminator.
+        while True:
+            line = self.fp.readline(http.client._MAXLINE + 1)
+            if len(line) > http.client._MAXLINE:
+                raise http.client.LineTooLong("trailer line")
+            if not line.endswith(b"\n"):
+                raise http.client.IncompleteRead(b"")
+            if not line.endswith(b"\r\n"):
+                raise ResponsesProtocolError("Invalid HTTP trailer line ending")
+            if line == b"\r\n":
+                return
+
 
 def _invalid_constant(value):
     raise ValueError("Non-finite JSON number")
