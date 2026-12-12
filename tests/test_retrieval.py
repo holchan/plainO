@@ -15,6 +15,7 @@ import weakref
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Passage, Record, Source, assemble, select
 from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.context_selection import (
@@ -1615,3 +1616,304 @@ def test_real_archive_roundtrip_and_readback_without_new_archive_contract(tmp_pa
                   and item.sha256 == selected.source.revision)
     assert source.content[selected.start:selected.end] == selected.text
     assert readback == imported  # Retrieval did not modify the archive.
+
+
+def assert_request_only(token):
+    state = token.snapshot()
+    assert state.requested
+    assert not state.stopped and not state.closed and not state.external_outcome_unknown
+
+
+def test_cancellation_admission_precedes_original_provider_and_index_work():
+    archive = OriginalArchive(())
+    provider = CandidateLifecycle(())
+    active = CancellationToken()
+    index = LexicalIndex(cancellation=active)
+    stopped = CancellationToken(turn_id="literal-turn")
+    stopped.request(r"  stop \u0041 now  ")
+
+    class ProbeOnly:
+        def checkpoint(self):
+            pytest.fail("duck-typed probes must not be invoked")
+
+    for value in (False, ProbeOnly(), stopped):
+        expected = CancellationRequested if value is stopped else TypeError
+        operations = (
+            lambda: retrieve(archive, query(), provider, cancellation=value),
+            lambda: LexicalIndex(cancellation=value),
+            lambda: index.rebuild(archive, limits=LIMITS, cancellation=value),
+            lambda: index.search(query(), cancellation=value),
+        )
+        for operation in operations:
+            with pytest.raises(expected) as caught:
+                operation()
+            if value is stopped:
+                assert caught.value.reason == r"  stop \u0041 now  "
+                assert caught.value.turn_id == "literal-turn"
+    assert archive.acquisitions == archive.pulls == archive.closes == 0
+    assert provider.searches == provider.iters == provider.pulls == provider.closes == 0
+    assert_request_only(stopped)
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild", "candidate"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_cancelled_real_reader_closes_once_before_propagation(tmp_path, operation, cleanup_fails):
+    path = tmp_path / "original.txt"
+    path.write_text("Use Python 3.13", encoding="utf-8")
+    token = CancellationToken(turn_id="reader-turn")
+    cleanup = OSError("reader cleanup failed")
+    original = record("discussion", "Use Python 3.13", role="user")
+    pulls = []
+    handles = []
+    closes = []
+
+    def values():
+        with path.open(encoding="utf-8") as handle:
+            handles.append(handle)
+            pulls.append("first")
+            value = record("discussion", handle.read(), role="user")
+            token.request("stop reader")
+            yield claim(value) if operation == "candidate" else value
+            pytest.fail("cancellation must prevent the next pull")
+
+    retained = values()
+
+    class Reader:
+        def __iter__(self):
+            pytest.fail("acquired iterator must not be reacquired")
+
+        def __next__(self):
+            return next(retained)
+
+        def close(self):
+            closes.append("closed")
+            retained.close()
+            if cleanup_fails:
+                raise cleanup
+
+    reader = Reader()  # Strongly retained separately from both iterable wrappers.
+
+    class Archive:
+        def __iter__(self):
+            return reader
+
+        def close(self):
+            pytest.fail("the iterable is not owned")
+
+    archive = Archive()
+
+    class Provider:
+        def search(self, query):
+            if operation != "candidate":
+                pytest.fail("cancelled originals must prevent provider entry")
+            return archive
+
+    published = []
+    try:
+        with pytest.raises(CancellationRequested) as caught:
+            if operation == "rebuild":
+                published.append(LexicalIndex(cancellation=token).rebuild(archive, limits=LIMITS))
+            else:
+                published.append(retrieve((original,) if operation == "candidate" else archive,
+                                          query(text="python"), Provider(), cancellation=token))
+        assert caught.value.reason == "stop reader"
+        assert caught.value.turn_id == "reader-turn"
+        assert caught.value.__cause__ is (cleanup if cleanup_fails else None)
+        assert published == [] and pulls == ["first"] and closes == ["closed"]
+        assert len(handles) == 1 and handles[0].closed
+        assert_request_only(token)
+        path.unlink()  # Real handle release is established before caller teardown.
+    finally:
+        retained.close()
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+def test_cancellation_stops_large_original_hash_at_next_chunk(monkeypatch, operation):
+    import plaino.retrieval as retrieval
+
+    token = CancellationToken()
+    original = record("large", "\U0001f642" * 20_000)
+    limits = replace(LIMITS, max_archive_bytes=200_000)
+    real_sha256 = hashlib.sha256
+    updates = []
+
+    class Digest:
+        def __init__(self):
+            self.digest = real_sha256()
+
+        def update(self, value):
+            updates.append(value)
+            self.digest.update(value)
+            token.request("stop hashing")
+
+        def hexdigest(self):
+            pytest.fail("cancelled hash must not be finalized")
+
+    monkeypatch.setattr(retrieval.hashlib, "sha256", Digest)
+    archive = OriginalArchive((original, AssertionError("guarded original")))
+    provider = CandidateLifecycle(())
+    with pytest.raises(CancellationRequested, match="stop hashing"):
+        if operation == "retrieve":
+            retrieve(archive, query(limits=limits), provider, cancellation=token)
+        else:
+            LexicalIndex(cancellation=token).rebuild(archive, limits=limits)
+    assert updates == [("\U0001f642" * 4096).encode("utf-8")]
+    assert (archive.acquisitions, archive.pulls, archive.closes) == (1, 1, 1)
+    assert provider.searches == 0
+    assert_request_only(token)
+
+
+def test_cancelled_term_extraction_is_chunked_and_preserves_old_index(monkeypatch):
+    import plaino.retrieval as retrieval
+
+    old = record("discussion", "Use Python 3.13", "old", role="user")
+    corrected = record("discussion", "Use Python 3.14 " * 1000 + "\n\nLater paragraph.",
+                       "corrected", role="user")
+    originals = (old, corrected)
+    before = deepcopy(originals)
+    token = CancellationToken()
+    index = LexicalIndex(cancellation=token)
+    index.rebuild((old,), limits=LIMITS)
+    # This is separately accepted current authority, not derived from the archive.
+    from plaino.authority import Authority, adopt, propose
+    current = record("rule", "Use Python 3.12", scope="chat", role="user")
+    passage = select(current, start=0, end=len(current.text))
+    authority = adopt(Authority("chat"), propose(Authority("chat"), "python", passage),
+                      decision=passage, current_record=current)
+    authority_before = deepcopy(authority)
+    real_finditer = retrieval.re.finditer
+    scanned = []
+
+    def finditer(pattern, text):
+        assert pattern == r"[^\W_]+"
+        scanned.append(text)
+        assert len(text) <= 4096
+        for match in real_finditer(pattern, text):
+            token.request("stop extracting")
+            yield match
+        pytest.fail("term extraction must stop at its next checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retrieval.re, "finditer", finditer)
+        with pytest.raises(CancellationRequested, match="stop extracting"):
+            index.rebuild((corrected,), limits=LIMITS)
+    assert scanned == [corrected.text[:4096]]
+    assert_request_only(token)
+    # Deliberate uncancelled reuse of the same index, with exact historical pins.
+    deliberate = query(text="python", policy="pinned", pins=(old.source,))
+    result = retrieve(originals, deliberate, _UncancelledIndex(index))
+    hit, = result.hits
+    assert hit.passage == Passage(old.source, 0, 15, "Use Python 3.13")
+    assert hit.passage.source is old.source
+    assert hit.sha256 == hashlib.sha256(b"Use Python 3.13").hexdigest()
+    assert originals == before and authority == authority_before
+    index.rebuild((corrected,), limits=LIMITS, cancellation=None)
+    fresh = retrieve(originals, query(text="python", policy="pinned", pins=(corrected.source,),
+                                     limits=replace(LIMITS, max_context_bytes=20_000)),
+                     _UncancelledIndex(index))
+    assert fresh.passages[0].source is corrected.source
+    assert fresh.passages[0].text == "Use Python 3.14 " * 1000
+    assert fresh.hits[0].sha256 == hashlib.sha256(corrected.text.encode("utf-8")).hexdigest()
+    assert originals == before and authority == authority_before
+
+
+class _UncancelledIndex:
+    """Explicit per-search override, retaining the provider's one-argument API."""
+
+    def __init__(self, index):
+        self.index = index
+
+    def search(self, query):
+        return self.index.search(query, cancellation=None)
+
+
+def test_cancellation_inside_builtin_search_stops_before_next_row(monkeypatch):
+    import plaino.retrieval as retrieval
+
+    originals = tuple(record(str(i), "Python discussion") for i in range(80))
+    index = LexicalIndex()
+    index.rebuild(originals, limits=LIMITS)
+    token = CancellationToken()
+    real_allowed = retrieval._allowed
+    scanned = []
+
+    def allowed(source, query):
+        scanned.append(source)
+        token.request("stop scanning rows")
+        return real_allowed(source, query)
+
+    monkeypatch.setattr(retrieval, "_allowed", allowed)
+    with pytest.raises(CancellationRequested, match="stop scanning rows"):
+        retrieve(originals, query(text="python"), index, cancellation=token)
+    assert scanned == [originals[0].source]
+    assert_request_only(token)
+
+
+def test_paragraph_scan_checks_between_chunks_before_any_term_extraction(monkeypatch):
+    import plaino.retrieval as retrieval
+
+    token = CancellationToken()
+    index = LexicalIndex(cancellation=token)
+    old = record("discussion", "Use Python 3.13")
+    index.rebuild((old,), limits=LIMITS)
+    original = record("large", " " * 20_000 + "Python")
+    real_snapshot, real_chunks = retrieval._snapshot, retrieval._chunks
+    armed = False
+    chunks = []
+
+    def snapshot(*args):
+        nonlocal armed
+        result = real_snapshot(*args)
+        armed = True
+        return result
+
+    def chunked(text, cancellation, **kwargs):
+        for chunk in real_chunks(text, cancellation, **kwargs):
+            if armed:
+                chunks.append(chunk)
+            yield chunk
+            if armed:
+                token.request("stop paragraphs")
+
+    def no_terms(*args):
+        pytest.fail("no paragraph should reach term extraction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retrieval, "_snapshot", snapshot)
+        patch.setattr(retrieval, "_chunks", chunked)
+        patch.setattr(retrieval, "_terms", no_terms)
+        with pytest.raises(CancellationRequested, match="stop paragraphs"):
+            index.rebuild((original,), limits=LIMITS)
+    assert chunks == [" " * 4096]
+    assert retrieve((old,), query(text="python"), _UncancelledIndex(index)).passages == (
+        Passage(old.source, 0, 15, "Use Python 3.13"),)
+    assert_request_only(token)
+
+
+def test_none_preserves_results_metrics_ties_and_injected_protocol(corpus):
+    index = LexicalIndex(cancellation=None)
+    index.rebuild(corpus, limits=LIMITS)
+    expected = retrieve(corpus, query(), index)
+    assert retrieve(corpus, query(), index, cancellation=None) == expected
+    assert retrieve(corpus, query(), index, cancellation=CancellationToken()) == expected
+
+    class ExistingProvider:
+        def search(self, query):
+            return index.search(query)
+
+    assert retrieve(corpus, query(), ExistingProvider(), cancellation=CancellationToken()) == expected
+
+
+def test_chunk_boundaries_preserve_unicode_words_and_exact_paragraphs():
+    long_word = "A" * 4095 + "\u00df\u0130"
+    first = long_word + "_Python"
+    separator = "\r\n" + " \t" * 3000 + "\r\n"
+    original = record("large", first + separator + "Use Python 3.13")
+    index = LexicalIndex(cancellation=CancellationToken())
+    index.rebuild((original,), limits=LIMITS)
+    result = retrieve((original,), query(text=long_word, limits=replace(
+        LIMITS, max_query_bytes=20_000, max_context_bytes=20_000)), index)
+    hit, = result.hits
+    assert hit.passage == Passage(original.source, 0, len(first), first)
+    assert hit.matched_terms == (long_word.casefold(),)
+    assert hit.whole_paragraph

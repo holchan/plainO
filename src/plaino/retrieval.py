@@ -9,6 +9,7 @@ import math
 import re
 from typing import Literal, Protocol
 
+from .cancellation import CancellationToken
 from .context import Passage, Record, Source, select
 from .context_selection import MissingSourceError, StaleSourceError
 
@@ -18,35 +19,110 @@ def _bound(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a nonnegative integer")
 
 
-def _text(value: str) -> None:
+class _DefaultCancellation:
+    """Distinguish an omitted override from an explicitly uncancelled operation."""
+
+
+_DEFAULT_CANCELLATION = _DefaultCancellation()
+
+
+def _validate_cancellation(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be None or CancellationToken")
+
+
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
+def _chunks(text: str, cancellation: CancellationToken | None, *,
+            start: int = 0, end: int | None = None) -> Iterator[str]:
+    end = len(text) if end is None else end
+    for offset in range(start, end, 4096):
+        _checkpoint(cancellation)
+        yield text[offset:min(offset + 4096, end)]
+    _checkpoint(cancellation)
+
+
+def _text(value: str, cancellation: CancellationToken | None = None) -> None:
     if not isinstance(value, str):
         raise TypeError("retrieval text fields must be strings")
-    if any("\ud800" <= char <= "\udfff" for char in value):
-        raise ValueError("retrieval text must contain only Unicode scalar values")
+    for chunk in _chunks(value, cancellation):
+        if any("\ud800" <= char <= "\udfff" for char in chunk):
+            raise ValueError("retrieval text must contain only Unicode scalar values")
 
 
-def _source(source: Source) -> None:
+def _source(source: Source, cancellation: CancellationToken | None = None) -> None:
     if not isinstance(source, Source):
         raise TypeError("source must be a Source")
     for value in (source.scope, source.key, source.revision, source.role):
-        _text(value)
+        _text(value, cancellation)
 
 
 def _identity(source: Source) -> tuple[str, str, str]:
     return source.scope, source.key, source.revision
 
 
-def _terms(text: str) -> frozenset[str]:
-    return frozenset(match.group().casefold() for match in re.finditer(r"[^\W_]+", text))
+def _terms(text: str, cancellation: CancellationToken | None = None) -> frozenset[str]:
+    words = set()
+    pending = []
+    for chunk in _chunks(text, cancellation):
+        end = 0
+        for match in re.finditer(r"[^\W_]+", chunk):
+            _checkpoint(cancellation)
+            if pending and match.start() != 0:
+                words.add("".join(pending))
+                pending = []
+            pending.append(match.group().casefold())
+            end = match.end()
+            if end != len(chunk):
+                words.add("".join(pending))
+                pending = []
+        if pending and end != len(chunk):
+            words.add("".join(pending))
+            pending = []
+    if pending:
+        words.add("".join(pending))
+    _checkpoint(cancellation)
+    return frozenset(words)
 
 
-def _paragraphs(text: str) -> Iterator[tuple[int, int]]:
+def _paragraphs(text: str, cancellation: CancellationToken | None = None) -> Iterator[tuple[int, int]]:
+    # Recognize \r?\n[ \t]*\r?\n incrementally, including separators whose
+    # whitespace spans chunks. No full-record regex or strip pass is required.
     start = 0
-    for separator in re.finditer(r"\r?\n[ \t]*\r?\n", text):
-        if text[start:separator.start()].strip():
-            yield start, separator.start()
-        start = separator.end()
-    if text[start:].strip():
+    offset = 0
+    separator = None
+    pending_cr = False
+    previous = ""
+    content = False
+    for chunk in _chunks(text, cancellation):
+        for char in chunk:
+            if separator is not None:
+                if char == "\n":
+                    if content:
+                        _checkpoint(cancellation)
+                        yield start, separator
+                    start = offset + 1
+                    content = False
+                    separator = None
+                    pending_cr = False
+                    previous = char
+                    offset += 1
+                    continue
+                if (char in " \t" or char == "\r") and not pending_cr:
+                    pending_cr = char == "\r"
+                else:
+                    separator = None
+                    pending_cr = False
+            elif char == "\n":
+                separator = offset - 1 if previous == "\r" else offset
+            if not char.isspace():
+                content = True
+            previous = char
+            offset += 1
+    if content:
         yield start, len(text)
 
 
@@ -171,22 +247,26 @@ class RetrievalProvider(Protocol):
 
 def _snapshot(
     records: Iterable[Record], limits: RetrievalLimits,
+    cancellation: CancellationToken | None = None,
 ) -> dict[tuple[str, str, str], tuple[Record, str]]:
     originals = {}
     size = 0
+    _checkpoint(cancellation)
     iterator = iter(records)
     primary = None
     try:
         while True:
+            _checkpoint(cancellation)
             try:
                 record = next(iterator)
             except StopIteration:
                 break
+            _checkpoint(cancellation)
             if len(originals) >= limits.max_records:
                 raise ValueError("archive exceeds max_records")
             if not isinstance(record, Record):
                 raise TypeError("archive must contain Record values")
-            _source(record.source)
+            _source(record.source, cancellation)
             identity = _identity(record.source)
             if identity in originals:
                 raise ValueError("duplicate archive revision identity")
@@ -195,15 +275,16 @@ def _snapshot(
             for field in (source.scope, source.key, source.revision, source.role, record.text):
                 if len(field) > limits.max_archive_bytes - size:
                     raise ValueError("archive exceeds max_archive_bytes")
-                _text(field)
-                for start in range(0, len(field), 4096):
-                    encoded = field[start:start + 4096].encode("utf-8")
+                _text(field, cancellation)
+                for chunk in _chunks(field, cancellation):
+                    encoded = chunk.encode("utf-8")
                     size += len(encoded)
                     if size > limits.max_archive_bytes:
                         raise ValueError("archive exceeds max_archive_bytes")
-            for start in range(0, len(record.text), 4096):
-                digest.update(record.text[start:start + 4096].encode("utf-8"))
+            for chunk in _chunks(record.text, cancellation):
+                digest.update(chunk.encode("utf-8"))
             originals[identity] = record, digest.hexdigest()
+        _checkpoint(cancellation)
     except BaseException as error:
         primary = error
         raise
@@ -214,6 +295,7 @@ def _snapshot(
             if primary is not None:
                 raise primary from cleanup
             raise
+    _checkpoint(cancellation)
     return originals
 
 
@@ -225,26 +307,47 @@ def _allowed(source: Source, query: RetrievalQuery) -> bool:
 class LexicalIndex:
     """Deterministic paragraph index using distinct Unicode word overlap."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, cancellation: CancellationToken | None = None) -> None:
+        _validate_cancellation(cancellation)
+        _checkpoint(cancellation)
+        self._cancellation = cancellation
         self._rows: tuple[tuple[Candidate, frozenset[str]], ...] = ()
 
-    def rebuild(self, records: Iterable[Record], *, limits: RetrievalLimits) -> None:
+    def _operation_cancellation(
+        self, cancellation: CancellationToken | None | _DefaultCancellation,
+    ) -> CancellationToken | None:
+        if cancellation is _DEFAULT_CANCELLATION:
+            cancellation = self._cancellation
+        _validate_cancellation(cancellation)
+        _checkpoint(cancellation)
+        return cancellation
+
+    def rebuild(self, records: Iterable[Record], *, limits: RetrievalLimits,
+                cancellation: CancellationToken | None | _DefaultCancellation = _DEFAULT_CANCELLATION) -> None:
+        cancellation = self._operation_cancellation(cancellation)
         if not isinstance(limits, RetrievalLimits):
             raise TypeError("limits must be RetrievalLimits")
-        originals = _snapshot(records, limits)
+        originals = _snapshot(records, limits, cancellation)
         rows = []
         for record, digest in originals.values():
-            for start, end in _paragraphs(record.text):
+            _checkpoint(cancellation)
+            for start, end in _paragraphs(record.text, cancellation):
+                _checkpoint(cancellation)
                 rows.append((Candidate(record.source, start, end, digest, 0),
-                             _terms(record.text[start:end])))
+                             _terms(record.text[start:end], cancellation)))
         # Failed rebuilds leave the previous derived index intact.
-        self._rows = tuple(rows)
+        replacement = tuple(rows)
+        _checkpoint(cancellation)
+        self._rows = replacement
 
-    def search(self, query: RetrievalQuery) -> Iterable[Candidate]:
-        terms = _terms(query.text)
+    def search(self, query: RetrievalQuery, *,
+               cancellation: CancellationToken | None | _DefaultCancellation = _DEFAULT_CANCELLATION) -> Iterable[Candidate]:
+        cancellation = self._operation_cancellation(cancellation)
+        terms = _terms(query.text, cancellation)
 
         def matches() -> Iterator[Candidate]:
             for row, words in self._rows:
+                _checkpoint(cancellation)
                 if not _allowed(row.source, query):
                     continue
                 overlap = terms & words
@@ -254,7 +357,13 @@ class LexicalIndex:
 
         # Exact-budget prefixes conservatively report no proof of exhaustion.
         # Retained ranking memory is O(candidate budget), not O(index size).
-        return heapq.nsmallest(query.limits.max_candidates, matches(), key=_rank)
+        def rank(candidate):
+            _checkpoint(cancellation)
+            return _rank(candidate)
+
+        result = heapq.nsmallest(query.limits.max_candidates, matches(), key=rank)
+        _checkpoint(cancellation)
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +418,7 @@ def _close_iterator(iterator: Iterator[object], kind: Literal["original", "candi
 
 def retrieve(
     records: Iterable[Record], query: RetrievalQuery, provider: RetrievalProvider,
+    *, cancellation: CancellationToken | None = None,
 ) -> RetrievalResult:
     """Validate index claims against explicit originals, then admit whole ranges.
 
@@ -316,10 +426,13 @@ def retrieve(
     rows are counted and excluded; they cannot supply or replace original text.
     No provider is rebuilt implicitly. No instruction/permission/tool API is used.
     """
+    _validate_cancellation(cancellation)
+    _checkpoint(cancellation)
     if not isinstance(query, RetrievalQuery):
         raise TypeError("query must be RetrievalQuery")
-    originals = _snapshot(records, query.limits)
+    originals = _snapshot(records, query.limits, cancellation)
     for pin in query.pins:
+        _checkpoint(cancellation)
         original = originals.get(_identity(pin))
         if original is None:
             if not any(key[:2] == (pin.scope, pin.key) for key in originals):
@@ -331,18 +444,28 @@ def retrieve(
     candidates = []
     exhausted = False
     if query.limits.max_candidates:
-        iterator = iter(provider.search(query))
+        _checkpoint(cancellation)
+        # Only the exact built-in implementation accepts our local override;
+        # injected providers retain the unchanged search(query) protocol.
+        offered = (provider.search(query, cancellation=cancellation)
+                   if type(provider) is LexicalIndex and cancellation is not None
+                   else provider.search(query))
+        _checkpoint(cancellation)
+        iterator = iter(offered)
         primary = None
         try:
             for _ in range(query.limits.max_candidates):
+                _checkpoint(cancellation)
                 try:
                     candidate = next(iterator)
                 except StopIteration:
                     exhausted = True
                     break
+                _checkpoint(cancellation)
                 if not isinstance(candidate, Candidate):
                     raise TypeError("provider must return Candidate values")
                 candidates.append(candidate)
+            _checkpoint(cancellation)
         except BaseException as error:
             primary = error
             raise
@@ -357,8 +480,14 @@ def retrieve(
     filtered = stale = duplicates = context_omissions = result_omissions = used = 0
     seen = set()
     hits = []
-    terms = _terms(query.text)
-    for candidate in sorted(candidates, key=_rank):
+    terms = _terms(query.text, cancellation)
+
+    def rank(candidate):
+        _checkpoint(cancellation)
+        return _rank(candidate)
+
+    for candidate in sorted(candidates, key=rank):
+        _checkpoint(cancellation)
         source = candidate.source
         if not _allowed(source, query):
             filtered += 1
@@ -384,20 +513,20 @@ def retrieve(
         # Count on the original before copying a range that might be omitted.
         # Each slice and strict encoding have at most 16 KiB of payload apiece;
         # live counting scratch stays below 64 KiB regardless of range length.
-        size = sum(len(record.text[start:min(start + 4096, candidate.end)].encode(
-            "utf-8", errors="strict"))
-            for start in range(candidate.start, candidate.end, 4096))
+        size = sum(len(chunk.encode("utf-8", errors="strict")) for chunk in
+                   _chunks(record.text, cancellation, start=candidate.start, end=candidate.end))
         if size > query.limits.max_context_bytes - used:
             context_omissions += 1
             continue
         passage = select(record, start=candidate.start, end=candidate.end)
-        matched = tuple(sorted(terms & _terms(passage.text)))
+        matched = tuple(sorted(terms & _terms(passage.text, cancellation)))
         hits.append(RetrievalHit(
             passage, candidate.sha256, candidate.score, matched, len(matched) / len(terms) if terms else 0,
             candidate.start == 0 and candidate.end == len(record.text),
-            (candidate.start, candidate.end) in _paragraphs(record.text),
+            (candidate.start, candidate.end) in _paragraphs(record.text, cancellation),
         ))
         used += size
+    _checkpoint(cancellation)
     return RetrievalResult(tuple(hits), RetrievalMetrics(
         len(candidates), exhausted, filtered, stale, duplicates,
         context_omissions, result_omissions, used,

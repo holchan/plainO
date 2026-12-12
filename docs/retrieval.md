@@ -170,6 +170,60 @@ still miss relevant material or rank it badly; archive validation cannot prove
 search recall. Rebuild and repeat retrieval when stale rows or corpus changes
 matter. No implicit rebuild, repair or fallback provider runs.
 
+## Stop local retrieval or rebuilding
+
+Pass `cancellation=None` (the default) or a
+[`CancellationToken`](cancellation.md) as a keyword to `retrieve`. Invalid values
+raise `TypeError` before acquiring originals or calling a provider. An already
+requested token raises `CancellationRequested` with its literal `reason` and
+`turn_id` before acquisition. Retrieval returns no partial result on cancellation.
+
+`LexicalIndex(cancellation=token)` sets the default token for explicit `rebuild`
+and `search` calls. Both built-in methods also accept a keyword-only
+`cancellation` override: omit it to use the constructor token, pass a fresh token
+for another operation, or explicitly pass `None` for deliberate uncancelled work.
+Tokens are never reset. A token passed to `retrieve` also governs search inside
+the exact built-in `LexicalIndex`; injected providers still receive only
+`search(query)`, with no protocol change. With no retrieval token, the built-in
+index keeps its own configured default.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+
+stop = CancellationToken(turn_id="historical-lookup")
+index = LexicalIndex(cancellation=stop)
+index.rebuild(originals, limits=limits)
+stop.request("host stopped local evidence work")
+try:
+    index.rebuild(originals, limits=limits)
+except CancellationRequested as error:
+    assert error.reason == "host stopped local evidence work"
+
+# A separate deliberate search can still use the earlier index.
+claims = index.search(query, cancellation=None)
+```
+
+Checkpoints run before original acquisition, provider search and each iterator
+pull, after yielded items, between local scan/ranking steps and before returning
+results or publishing replacement rows. Unicode validation, strict UTF-8
+accounting/hashing, word extraction and paragraph recognition check in chunks of
+at most 4096 Python characters. Words and blank-line separators crossing chunk
+boundaries keep their original semantics and offsets. This is cooperative local
+stopping: a checkpoint cannot interrupt arbitrary injected provider code, a
+single blocking iterator pull, synchronous cleanup or an individual Python
+operation already in progress. It makes no remote-quiescence claim.
+
+Cancellation closes only acquired original/candidate iterators, once, under the
+synchronous cleanup contract above. If cleanup also fails after cancellation was
+observed, the cancellation exception stays primary with cleanup as its explicit
+`__cause__`. No result prefix or replacement index is published. A cancelled
+rebuild leaves the previous derived rows usable; originals and separately accepted
+instructions remain unchanged. A later search or successful replacement rebuild
+requires an explicit caller action. There is no retry, implicit rebuild, rule
+adoption or model submission. Retrieval does not mark the token `stopped`,
+`closed` or `external_outcome_unknown`; the host owns those observations and token
+lifetime.
+
 ## Budgets, results and completeness
 
 `RetrievalLimits` requires finite nonnegative integer allowances, excluding bools:
@@ -272,6 +326,13 @@ rebuild callers, without collection or caller teardown. Counted original iterato
 cover admission errors and cleanup failures without draining, preserving earlier
 index contents. Successful pinned Unicode readback checks literal source identity,
 Python character offsets, full-original digest and release before provider search.
+Cancellation tests retain real file readers through exception delivery, check
+single close/pull counts and dual-failure causes, and deterministically request
+stops inside hashing, term extraction, paragraph scanning and built-in row search.
+They verify that a cancelled replacement preserves the literal `Use Python 3.13`
+revision/range/digest, leaves accepted instructions unchanged, and permits a later
+deliberate rebuild discovering `Use Python 3.14`. These are local cooperative
+checks, not evidence that arbitrary provider calls can be forcibly interrupted.
 
 The second provider is a deterministic fixture establishing replacement protocol
 behavior, not search quality. No real model, embedding service, FTS, relation or
