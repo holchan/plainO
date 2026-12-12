@@ -1225,7 +1225,8 @@ def test_product_incomplete_stream_does_not_hide_an_observation_write_failure(
 @pytest.mark.parametrize("failure", [
     "provider", "disconnect", "malformed", "oversized-frame", "oversized-stream",
     "oversized-delta", "invalid-delta", "missing-terminal", "done-only",
-    "status-mismatch", "bad-terminal", "bad-usage",
+    "status-mismatch", "bad-terminal", "bad-usage", "conflicting-refusal",
+    "conflicting-terminal-refusal",
 ])
 def test_product_stream_failures_keep_partial_text_without_completion_or_retry(
     streaming_components, command, provider, tmp_path, failure,
@@ -1233,6 +1234,10 @@ def test_product_stream_failures_keep_partial_text_without_completion_or_retry(
     from plaino.store import TurnStore
 
     events = stream_events("Partial")
+    refusal_response = completed()
+    refusal_response["output"][0]["content"] = [
+        {"type": "refusal", "refusal": "Must not publish"},
+    ]
     prefix = sse_wire(events[:-1])
     suffix = {
         "provider": sse_wire([{"type": "error", "message": "Echo " + KEY}]),
@@ -1250,6 +1255,13 @@ def test_product_stream_failures_keep_partial_text_without_completion_or_retry(
             "id": "resp_fixture", "status": "completed"}}]),
         "bad-usage": sse_wire([{"type": "response.completed", "response": {
             **completed("Partial"), "usage": {"output_tokens": -1}}}]),
+        "conflicting-refusal": sse_wire([{
+            "type": "response.refusal.done", "item_id": "msg_fixture", "output_index": 0,
+            "content_index": 0, "refusal": "Must not publish",
+        }]),
+        "conflicting-terminal-refusal": sse_wire([
+            {"type": "response.completed", "response": refusal_response},
+        ]),
     }[failure]
     state = tmp_path / "failed.sqlite3"
     provider[2].append(sse_reply(prefix + suffix))
@@ -1297,6 +1309,8 @@ def test_product_stream_displays_terminal_answer_without_nonempty_preview(
 
     response = completed()
     response["output"][0]["content"] = content
+    kind = content[0]["type"]
+    field = "text" if kind == "output_text" else "refusal"
     events = [{"type": "response.completed", "response": response}]
     if prefix != "none":
         events[:0] = [
@@ -1305,13 +1319,12 @@ def test_product_stream_displays_terminal_answer_without_nonempty_preview(
         ]
     if prefix == "empty-deltas":
         events[-1:-1] = [
-            {"type": kind, "item_id": "msg_fixture", "output_index": 0,
-             "content_index": 0, "delta": ""}
-            for kind in ("response.output_text.delta", "response.refusal.delta")
+            {"type": f"response.{kind}.delta", "item_id": "msg_fixture", "output_index": 0,
+             "content_index": 0, "delta": ""},
         ]
     elif prefix == "done-events":
         events[-1:-1] = [
-            {"type": "response.output_text.done", "text": "HIDDEN DONE TEXT",
+            {"type": f"response.{kind}.done", field: "HIDDEN DONE TEXT",
              "item_id": "msg_fixture", "output_index": 0, "content_index": 0},
             {"type": "response.output_item.done", "output_index": 0, "item": response["output"][0]},
         ]
