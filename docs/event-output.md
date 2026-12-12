@@ -74,6 +74,7 @@ never `tool` (the formatter's tool-observation role).
 | --- | --- |
 | `response.output_text.delta` / `.done` | Exact `delta` / `text` as incomplete assistant content |
 | `response.refusal.delta` / `.done` | Exact `delta` / `refusal` as incomplete assistant content |
+| `response.content_part.added` / `.done` | Dictionary `part`; recognized `output_text` / `refusal` types establish message/content-kind correlations as incomplete metadata |
 | `response.function_call_arguments.delta` / `.done` | Exact `delta` / `arguments` as tool proposal content |
 | `response.custom_tool_call_input.delta` / `.done` | Exact `delta` / `input` as tool proposal content |
 | `response.output_item.added` / `.done` | Item and call correlation; reasoning, tool proposal, or metadata kind |
@@ -81,11 +82,32 @@ never `tool` (the formatter's tool-observation role).
 | `response.reasoning.*`, `response.reasoning_text.*`, `response.reasoning_summary_*` | Reasoning kind, no selected readable text |
 | `response.completed`, `.incomplete`, `.failed`, `.cancelled` | Explicit terminal metadata and any supplied output snapshots |
 | `error` | Terminal error metadata; code/message remain in raw evidence |
-| Other event types, including content-part/audio/image/search telemetry | Inspectable metadata, no inferred prose or completion |
+| Other event types, including audio/image/search telemetry | Inspectable metadata, no inferred prose or completion |
 
 Text events require `item_id`, `output_index`, and `content_index`; argument
 events require the first two. Added/done item events require `item.id` and
-`output_index`. An earlier event's call ID and output index are carried forward
+`output_index`. Content-part added/done declarations require a dictionary `part`.
+When `part.type` is `output_text` or `refusal`, they also require explicit valid
+`item_id`, `output_index` and `content_index` fields, even if an earlier event
+established the output index. For example:
+
+```python
+{
+    "type": "response.content_part.done",
+    "item_id": "msg_7", "output_index": 0, "content_index": 0,
+    "part": {"type": "refusal", "refusal": "Refused"},
+}
+```
+
+Both declaration families imply item type `message` and establish the declared
+content kind at that position. They emit one source-linked metadata occurrence
+with `text=None` and `complete=False`; `.done` alone is not a completed answer.
+The dictionary, including empty or Unicode text, remains exact in decoded raw
+evidence. Declaration text is neither selected nor compared with later text;
+the metadata contract does not require a text payload. Unknown `part.type` values
+stay opaque and infer neither an item type nor a content kind.
+
+An earlier event's call ID and output index are carried forward
 for that item when later events omit them; conflicting supplied identities are
 rejected. This also applies to terminal `response.output` items: an omitted
 `call_id` retains the established call ID in the derived occurrence without
@@ -108,8 +130,9 @@ ownership. Separate adapters may use the same call ID.
 Each identified item's semantic type is also correlated within the adapter.
 Explicit string `item.type` declarations in `response.output_item.added` / `.done`
 and item `type` declarations in the first accepted terminal `response.output`
-snapshot establish that type. Recognized text/refusal delta and done events imply
-`message`; function-call argument events imply `function_call`; custom-tool input
+snapshot establish that type. Recognized text/refusal delta and done events and
+recognized content-part declarations imply `message`; function-call argument
+events imply `function_call`; custom-tool input
 events imply `custom_tool_call`. Recognized `response.reasoning.*`,
 `response.reasoning_text.*` and `response.reasoning_summary_*` families imply
 `reasoning` when an item identity is available. These families establish their
@@ -126,8 +149,9 @@ terminal type does not select assistant content. These correlations check item
 kinds, not answer correctness, tool effects or authority; preview text is not
 compared with the provider's terminal answer.
 
-Recognized `response.output_text.delta` / `.done` and `response.refusal.delta` /
-`.done` events also establish a content kind (`output_text` or `refusal`) for
+Recognized `response.output_text.delta` / `.done`, `response.refusal.delta` /
+`.done` and `response.content_part.added` / `.done` events also establish a
+content kind (`output_text` or `refusal`) for
 their `(item_id, content_index)` position. Recognized parts of assistant messages
 in the first accepted terminal snapshot check or establish the same correlation.
 A position cannot change from text to refusal or from refusal to text: either
@@ -137,7 +161,7 @@ may use different kinds. Repeated same-kind evidence and changed wording remain
 valid, including empty strings and Unicode; no preview/terminal text comparison
 occurs. Empty delta and done payloads establish their declared content kind too;
 a later terminal may supply different wording but must keep that kind.
-Unknown content types, content-part telemetry and arbitrary extension
+Unknown content types and arbitrary extension
 fields do not establish or clear content kinds. Separate adapters own separate
 correlations.
 
@@ -192,9 +216,9 @@ correlations or budgets. Output arrays in late or duplicate terminals are not
 revalidated for item/content semantics or used to establish correlations; they
 remain raw evidence only. Recursive JSON, Unicode and budget validation still
 applies to the entire event, including those arrays.
-Late recognized nonterminal item and payload events must still agree with an
-established semantic type and content kind; they cannot change the accepted
-terminal or publish another assistant snapshot.
+Late recognized nonterminal item, content-part declaration and payload events
+must still agree with an established semantic type and content kind; they cannot
+change the accepted terminal or publish another assistant snapshot.
 
 ## Evidence and limits
 
@@ -344,6 +368,17 @@ late/duplicate terminals and adapter isolation remain covered. A counted provide
 iterator through the real `StreamingTurn` stops at conflicting refusal evidence,
 retains the admitted text only, reports `malformed_event`, emits no completed
 answer and closes exactly once.
+Content-part declaration regressions cover both lifecycle families, exact raw
+empty/Unicode text, matching repeated declarations, independent positions and
+contradictions with payloads and terminal snapshots in both directions. Malformed
+declarations and semantic conflicts leave admission budgets, identities and
+first-terminal status unchanged. A refusal declaration followed by a completed
+text snapshot rejects before returning any completed output; a matching refusal
+retains literal text and terminal content provenance. Deterministic closeable
+providers through the real `StreamingTurn` and formatter check visible
+`malformed_event` failure, only admitted original evidence, one close and no
+completed answer or retry; a matching stream yields exactly one completed answer.
+These are deterministic dictionary-protocol checks, not live provider conformance.
 CLI HTTP/subprocess checks use same-kind empty/done prefixes for successful
 terminal text and refusal rendering and durable publication. Separate conflicting
 refusal events and terminal snapshots retain the earlier preview without

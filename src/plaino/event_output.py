@@ -274,7 +274,17 @@ class ResponsesEventAdapter:
                 response_status = status
 
         kind, text = "metadata", None
-        if event_type in _TEXT or event_type in _ARGUMENTS:
+        if event_type in ("response.content_part.added", "response.content_part.done"):
+            part = data.get("part")
+            if type(part) is not dict:
+                raise TypeError("content part event requires a part dictionary")
+            if part.get("type") in ("output_text", "refusal"):
+                if (data.get("item_id") is None or data.get("output_index") is None
+                    or content_index is None):
+                    raise ValueError("content part event requires item_id, output_index and content_index")
+                correlate_type(item_id, "message")
+                correlate_content(item_id, content_index, part["type"])
+        elif event_type in _TEXT or event_type in _ARGUMENTS:
             field = (_TEXT | _ARGUMENTS)[event_type]
             text = data.get(field)
             if not isinstance(text, str):
