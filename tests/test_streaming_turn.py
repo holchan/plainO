@@ -110,6 +110,222 @@ def collector():
     return iter([10.0, 10.25, 10.5, 10.75, 11.0, 11.25]).__next__
 
 
+def test_output_observer_receives_admitted_preview_before_next_pull():
+    observed = []
+
+    class GatedStream(ProviderStream):
+        def __next__(self):
+            if self.index == 1:
+                assert [item.event.text for item in observed] == ["Checking notes"]
+            return super().__next__()
+
+    values = [delta("Checking notes"), created(), completed("Use Python 3.14")]
+    stream = GatedStream(values)
+
+    def observe(output):
+        assert stream.pull_count == output.input_index + 1
+        assert asdict(output.event.reference) == {
+            "origin": "provider-a", "turn": "turn-a", "sequence": None,
+            "source": ("events/2/response/output/0/content/0"
+                       if output.event.complete and output.event.kind == "assistant" else
+                       "events/2/response/output/0" if output.item_id and output.input_index == 2
+                       else f"events/{output.input_index}"),
+        }
+        observed.append(output)
+
+    turn = StreamingTurn(Client(stream), {"model": "m"}, origin="provider-a", turn="turn-a",
+                         on_output=observe)
+    result = turn.run()
+    assert result.status == "completed"
+    assert [item.input_index for item in observed] == [0, 1, 2, 2, 2]
+    assert [item.response_id for item in observed] == ["response", "resp-1", "resp-1", "resp-1", "resp-1"]
+    preview = observed[0]
+    assert (preview.item_id, preview.output_index, preview.content_index) == ("msg-1", 0, 0)
+    assert not preview.event.complete
+    assert result.output_events[0].response_id == "resp-1"  # Binding never redelivers.
+    assert observed[-1].event.text == "Use Python 3.14" and observed[-1].event.complete
+    assert result.raw_evidence == tuple(values)
+    assert stream.pull_count == 3 and stream.close_count == 1
+    assert turn.run() is turn.close() is result
+    assert len(observed) == 5
+
+
+def test_output_observer_nested_mutations_do_not_change_retained_evidence():
+    values = [created(), delta("Checking notes"), completed("Use Python 3.14")]
+    expected = copy.deepcopy(values)
+    observed = []
+
+    def mutate(output):
+        observed.append(output)
+        # Frozen records discourage edits; even deliberate nested mutation of
+        # the callback's copy must not reach the evidence owner's records.
+        object.__setattr__(output.event.reference, "origin", "changed")
+        object.__setattr__(output.event, "text", "changed")
+        object.__setattr__(output.event, "raw", "changed")
+
+    result = StreamingTurn(Client(ProviderStream(values)), {"model": "m"},
+                           on_output=mutate).run()
+    assert result.status == "completed" and result.raw_evidence == tuple(expected)
+    assert [item.event.text for item in result.output_events] == [
+        None, "Checking notes", None, None, "Use Python 3.14",
+    ]
+    assert all(item.event.reference.origin == "responses" for item in result.output_events)
+    assert [json.loads(item.event.raw) for item in result.output_events[:3]] == expected
+    assert all(item.event.reference.origin == "changed" for item in observed)
+
+
+@pytest.mark.parametrize("failure", ["adapter", "telemetry", "outputs", "characters", "raw"])
+def test_rejected_input_never_reaches_output_observer(failure):
+    first = delta("Checking notes")
+    terminal = completed("Use Python 3.14")
+    options = {}
+    if failure == "adapter":
+        terminal["response"]["output"][0]["id"] = "conflicting-item"
+    elif failure == "telemetry":
+        terminal["response"]["usage"]["input_tokens"] = -1
+    elif failure == "outputs":
+        options["max_output_events"] = 2  # Terminal's two outputs must fail together.
+    elif failure == "characters":
+        options["max_output_chars"] = len("Checking notes")
+    else:
+        options["max_raw_evidence_chars"] = len(json.dumps(first, separators=(",", ":")))
+    observed = []
+    stream = ProviderStream([first, terminal])
+    turn = StreamingTurn(Client(stream), {"model": "m"}, on_output=observed.append,
+                         limits=StreamingTurnLimits(**options))
+    result = turn.run()
+    assert result.status == "failed" and result.terminal_status is None
+    assert result.raw_evidence == (first,)
+    assert len(observed) == len(result.output_events) == 1
+    assert observed[0].event.text == "Checking notes"
+    assert result.telemetry["event_count"] == 1
+    assert stream.close_count == 1
+    assert turn.run() is result and len(observed) == 1
+
+
+@pytest.mark.parametrize("definition", ["noncallable", "coroutine", "bound-generator", "partial-async-generator"])
+def test_invalid_output_observer_rejected_before_clock_and_client_access(definition):
+    entries = []
+    callback = {
+        "noncallable": lambda: 42,
+        "coroutine": lambda: deferred_probe("coroutine", entries),
+        "bound-generator": lambda: probe_form(deferred_probe("generator", entries), "bound"),
+        "partial-async-generator": lambda: partial(deferred_probe("async-generator", entries)),
+    }[definition]()
+
+    class UntouchedClient:
+        @property
+        def stream(self):
+            pytest.fail("client.stream accessed before callback admission")
+
+    def clock():
+        pytest.fail("clock accessed before callback admission")
+
+    with pytest.raises(TypeError, match="on_output must be"):
+        StreamingTurn(UntouchedClient(), {"model": "m"}, clock=clock, on_output=callback)
+    assert entries == []
+
+
+@pytest.mark.parametrize("failure", ["exception", "coroutine", "generator", "async-generator", "awaitable",
+                                    "interrupt", "exit", "provider-exception", "terminal"])
+def test_output_observer_failure_retains_admitted_event_and_closes_once(failure):
+    entries, deliveries = [], []
+    error = {"interrupt": KeyboardInterrupt(), "exit": SystemExit(7)}.get(
+        failure, RuntimeError("private-callback-payload"))
+    if failure == "provider-exception":
+        from plaino.responses import ResponsesProviderError
+        error = ResponsesProviderError(event=completed())
+
+    class Awaitable:
+        def __await__(self):
+            entries.append("awaited")
+            yield
+
+    def observe(output):
+        deliveries.append(output)
+        if output.event.text != "Checking notes" and failure != "terminal":
+            return
+        if failure == "terminal" and not output.event.complete:
+            return
+        if failure in ("coroutine", "generator", "async-generator"):
+            return deferred_probe(failure, entries)()
+        if failure == "awaitable":
+            return Awaitable()
+        raise error
+
+    values = [delta("Checking notes"), completed("Use Python 3.14")]
+    stream = ProviderStream(values)
+    turn = StreamingTurn(Client(stream), {"model": "m"}, on_output=observe)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        if failure in ("interrupt", "exit"):
+            with pytest.raises(type(error)) as caught:
+                turn.run()
+            assert caught.value is error
+        else:
+            result = turn.run()
+            assert "private-callback-payload" not in repr(result)
+        gc.collect()
+    assert recorded == [] and entries == []
+    result = turn.result
+    assert result.status == "failed" and result.error == "output_callback_failure"
+    assert result.cleanup_error is None
+    assert result.raw_evidence == tuple(values if failure == "terminal" else values[:1])
+    assert stream.pull_count == (2 if failure == "terminal" else 1)
+    assert stream.close_count == 1
+    count_before = len(deliveries)
+    assert turn.run() is turn.close() is result and len(deliveries) == count_before
+
+
+def test_output_observer_can_request_cancellation_before_next_pull():
+    token = threading.Event()
+    observed = []
+
+    def observe(output):
+        observed.append(output)
+        token.set()
+
+    stream = ProviderStream([delta("Checking notes"), completed("Use Python 3.14")])
+    result = StreamingTurn(Client(stream), {"model": "m"}, cancellation=token,
+                           on_output=observe).run()
+    assert result.status == "cancelled" and result.terminal_status is None
+    assert len(observed) == 1 and observed[0].event.text == "Checking notes"
+    assert result.raw_evidence == (delta("Checking notes"),)
+    assert stream.pull_count == stream.close_count == 1
+
+
+def test_output_observer_raise_errors_preserves_primary_failure_after_failed_cleanup():
+    error = ValueError("private-callback-payload")
+
+    class BadClose(ProviderStream):
+        def close(self):
+            super().close()
+            raise OSError("private-cleanup-payload")
+
+    def fail(output):
+        raise error
+
+    stream = BadClose([delta("Checking notes"), completed()])
+    turn = StreamingTurn(Client(stream), {"model": "m"}, on_output=fail)
+    with pytest.raises(ValueError) as caught:
+        turn.run(raise_errors=True)
+    assert caught.value is error
+    assert turn.result.error == "output_callback_failure"
+    assert turn.result.cleanup_error == "stream_close_failure"
+    assert turn.result.raw_evidence == (delta("Checking notes"),)
+    assert "private-" not in repr(turn.result)
+    assert stream.pull_count == stream.close_count == 1
+    assert turn.close() is turn.run() is turn.result
+
+
+def test_explicit_none_output_observer_preserves_default_result():
+    values = [created(), delta("Checking notes"), completed("Use Python 3.14")]
+    default = StreamingTurn(Client(ProviderStream(values)), {"model": "m"}, clock=collector()).run()
+    explicit = StreamingTurn(Client(ProviderStream(values)), {"model": "m"}, clock=collector(),
+                             on_output=None).run()
+    assert explicit == default and explicit.status == "completed"
+
+
 PROBE_DIAGNOSTIC = "cancellation probes must be synchronous"
 PRIVATE_PROBE_MARKERS = (
     "fake-private-probe", "fake-private-body", "fake-private-request",

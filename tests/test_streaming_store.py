@@ -2631,6 +2631,149 @@ def test_enabled_missing_terminal_fact_never_authorizes_continuation(tmp_path, f
         assert store.messages("chat") == []
 
 
+def test_output_observer_reads_committed_attempts_across_tool_rounds(tmp_path):
+    from dataclasses import asdict
+    from plaino.session import prepare_conversation_history
+
+    path, consequences = tmp_path / "observed.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    first = tool_stream(events(text="Interim note")[-1]["response"]["output"][0], append_call())
+    preview = {"type": "response.output_text.delta", "item_id": "msg-1", "output_index": 0,
+               "content_index": 0, "delta": "Checking notes"}
+    first.insert(1, preview)
+    last = events("final-response", "Use Python 3.14")
+    last[1]["delta"] = "Checking notes"
+    received = []
+
+    def observe(output):
+        reference = output.event.reference
+        with TurnStore(path) as independent:
+            turn, = independent.recover("chat")
+            assert turn["turn_id"] == reference.turn
+            assert turn["response"] is None and independent.messages("chat") == []
+            attempt, = [effect for effect in turn["effects"]
+                        if effect["effect_id"] == reference.origin]
+            assert attempt["status"] == "unknown" and attempt["result"] is None
+            assert attempt["tool_call"]["type"] == "model_request"
+            round_number = 0 if output.response_id == "tool-response" else 1
+            assert attempt["tool_call"]["call_id"] == f"{reference.turn}:model:{round_number}"
+            assert consequences.exists() == bool(round_number)
+        received.append(asdict(output))
+        object.__setattr__(output.event.reference, "origin", "callback-mutated")
+        object.__setattr__(output.event, "raw", "callback-mutated")
+        object.__setattr__(output.event, "text", "callback-mutated")
+
+    with round_provider(first, last) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=tools, tool_observations=observations).run(
+                "chat", "Read the notes", on_output=observe)
+        assert len(requests) == 2
+    assert consequences.read_text(encoding="utf-8") == "first\n"
+    assert len([event for event in observations.events() if event["phase"] == "attempted"]) == 1
+    assert result.publication["messages"] == [
+        {"role": "user", "content": "Read the notes"},
+        {"role": "assistant", "content": "Use Python 3.14"},
+    ]
+    with TurnStore(path) as reopened:
+        turn, = reopened.recover("chat")
+        assert turn["status"] == "published" and turn["response"] == result.publication
+        assert prepare_conversation_history(reopened.messages("chat")) == result.publication["messages"]
+        model_effects = [effect for effect in turn["effects"]
+                         if effect["tool_call"]["type"] == "model_request"]
+        assert len(model_effects) == 2
+        assert [effect["result"]["raw_evidence"] for effect in model_effects] == [first, last]
+        assert received == [output for effect in model_effects for output in effect["result"]["output_events"]]
+        assert {output["event"]["reference"]["origin"] for output in received} == {
+            effect["effect_id"] for effect in model_effects}
+        assert [output["event"]["text"] for output in received
+                if output["event_type"] == "response.output_text.delta"] == ["Checking notes"] * 2
+
+
+def test_output_observer_failure_survives_reopen_without_replay_or_retry(tmp_path):
+    from test_streaming_turn import Client, ProviderStream, delta, completed
+
+    path = tmp_path / "observer-failure.sqlite"
+    create_database(path)
+    values = [delta("Checking notes"), completed("Use Python 3.14")]
+    stream = ProviderStream(values)
+    client = Client(stream)
+    received = []
+
+    def fail(output):
+        received.append(output)
+        assert output.event.text == "Checking notes" and stream.pull_count == 1
+        raise ValueError("private-presentation-failure")
+
+    with TurnStore(path) as store:
+        with pytest.raises(DurableStreamingTurnError) as caught:
+            DurableStreamingTurnRunner(client, store).run("chat", "Read notes", on_output=fail)
+        failure = caught.value
+        assert failure.code == "stream_unknown" and not failure.evidence_write_failed
+        assert failure.stream_result.error == "output_callback_failure"
+        assert failure.stream_result.raw_evidence == tuple(values[:1])
+        assert "private-presentation-failure" not in repr(failure.pending_observation)
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 1
+
+    later_stream = ProviderStream([completed("Use Python 3.14")])
+    later_client = Client(later_stream)
+    with TurnStore(path) as reopened:
+        durable = DurableStreamingTurnRunner(later_client, reopened)
+        turn, = durable.recover("chat")
+        assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+        assert reopened.messages("chat") == []
+        unknown = [effect for effect in turn["effects"] if effect["status"] == "unknown"]
+        assert {effect["tool_call"]["type"] for effect in unknown} == {"model_request", "stream_publication"}
+        model, = [effect for effect in unknown if effect["tool_call"]["type"] == "model_request"]
+        assert model["effect_id"] == failure.effect_id
+        diagnostic, = [effect for effect in turn["effects"]
+                       if effect["tool_call"]["type"] == "stream_evidence"]
+        retained = diagnostic["tool_call"]["arguments"]["observation"]
+        assert retained["error"] == "output_callback_failure" and retained["raw_evidence"] == values[:1]
+        for ordinary in (False, True):
+            with pytest.raises((DurableStreamingTurnError, TurnError)):
+                if ordinary:
+                    class NoCreate:
+                        def create(self, payload):
+                            pytest.fail("ordinary provider called before reconciliation")
+
+                    TurnRunner(NoCreate(), store=reopened).run("chat", "Retry")
+                else:
+                    durable.run("chat", "Retry", on_output=received.append)
+        assert later_client.stream_constructions == 0
+        durable.reconcile("chat", turn["turn_id"], {
+            "provider_readback": {"status": "cancelled", "receipt": "fixture-readback-1"},
+            "local_readback": "No assistant was published.",
+            "decision": "Allow a deliberate new question.",
+        })
+        assert durable.recover("chat")[0]["status"] == "reconciled"
+        assert len(received) == 1 and later_client.stream_constructions == 0
+        assert reopened.messages("chat") == []
+        result = durable.run("chat", "New question", on_output=received.append)
+        assert result.publication["messages"][-1] == {"role": "assistant", "content": "Use Python 3.14"}
+        assert len(received) == 4 and later_client.stream_constructions == 1
+        assert all(output.event.reference.origin == result.effect_id for output in received[1:])
+
+
+def test_invalid_output_observer_does_not_create_durable_proposal(tmp_path):
+    path = tmp_path / "invalid-observer.sqlite"
+    create_database(path)
+
+    async def deferred(output):
+        pytest.fail("deferred body entered")
+
+    class NoStream:
+        def stream(self, payload):
+            pytest.fail("provider accessed")
+
+    with TurnStore(path) as store:
+        durable = DurableStreamingTurnRunner(NoStream(), store,
+                                             clock=lambda: pytest.fail("clock accessed"))
+        with pytest.raises(TypeError, match="on_output must be synchronous"):
+            durable.run("chat", "Read notes", on_output=deferred)
+        assert store.recover("chat") == store.events("chat") == store.messages("chat") == []
+
+
 def test_installed_wheel_opts_into_durable_tool_continuation_outside_checkout(tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
@@ -2664,13 +2807,29 @@ assert not Path.cwd().is_relative_to(Path(sys.argv[3]))
 observations = ToolObservations()
 tools = ToolRegistry(observe=observations)
 register_file_tools(tools, allowed_root=Path.cwd())
+received = []
+def observe(output):
+    with TurnStore('installed.sqlite') as independent:
+        turn, = independent.recover('chat')
+        assert independent.messages('chat') == [] and turn['response'] is None
+        attempt, = [effect for effect in turn['effects']
+                    if effect['effect_id'] == output.event.reference.origin]
+        assert attempt['status'] == 'unknown'
+        assert attempt['tool_call']['type'] == 'model_request'
+        assert output.event.reference.turn == turn['turn_id']
+    received.append(output)
 with TurnStore('installed.sqlite') as store:
     store.create_session('chat')
     runner = durable.DurableStreamingTurnRunner(ResponsesClient(sys.argv[2], timeout=3), store,
                                                tools=tools, tool_observations=observations)
-    result = runner.run('chat', 'Select the word', instructions='Use the pinned passage.', max_tool_rounds=1)
+    result = runner.run('chat', 'Select the word', instructions='Use the pinned passage.', max_tool_rounds=1,
+                        on_output=observe)
     assert result.publication['messages'] == [
         {'role': 'user', 'content': 'Select the word'}, {'role': 'assistant', 'content': 'Selected café.'}]
+    assert [output.event.text for output in received
+            if output.event_type == 'response.output_text.delta'] == ['Checking notes']
+    assert len({output.event.reference.origin for output in received}) == 2
+    assert received[-1].event.text == 'Selected café.' and received[-1].event.complete
 assert len([event for event in observations.events() if event['phase'] == 'attempted']) == 1
 assert json.loads(observations.events()[-1]['result']['output'])['text'] == 'café'
 with TurnStore('installed.sqlite') as store:
@@ -2679,7 +2838,9 @@ with TurnStore('installed.sqlite') as store:
 print(json.dumps(result.publication['telemetry']))
 '''
     first = tool_stream(tool_call(arguments=json.dumps(selection)))
-    with round_provider(first, events("wheel-final", "Selected café.")) as (base, requests):
+    last = events("wheel-final", "Selected café.")
+    last[1]["delta"] = "Checking notes"
+    with round_provider(first, last) as (base, requests):
         telemetry = json.loads(run(sys.executable, "-I", "-S", "-c", probe, target, base, root))
         assert telemetry["response_count"] == 2
         assert telemetry["tool_calls"] == 1
