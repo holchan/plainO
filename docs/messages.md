@@ -120,6 +120,29 @@ ambiguous. Unsupported roles, image-like content, malformed JSON, duplicate
 JSON keys, orphan results and missing results are rejected. Unicode is preserved
 and byte budgets use strict UTF-8 encoding.
 
+History conversion and `Message` construction own each iterator they acquire
+from history, content and source-reference collections. On success or rejection,
+they call that iterator's optional `close()` exactly once before returning or
+raising. They do not close a distinct iterable container or drain rejected
+input. Invalid roles and converter limit settings are rejected before acquiring
+the affected input. Count limits still pull the first item beyond the limit;
+byte overflow stops before pulling the next history item. Snapshots retain
+exact part and reference order, identity and repeated occurrences.
+
+Cleanup must complete synchronously. A cleanup exception prevents a successful
+return; when admission also fails, the original admission exception remains
+primary and cleanup is its explicit cause. If a cause is already attached,
+an exception group retains it together with the new cleanup failure, so failures
+releasing both content and reference readers remain available in tracebacks.
+An awaitable, generator or async generator returned by `close()` raises
+`TypeError("message iterator cleanup must be synchronous")`.
+Conversion neither awaits, schedules, advances nor
+retries deferred cleanup. Fresh native coroutines and generators are closed
+without running their bodies; other deferred work remains caller-owned.
+Rejected admission returns no partial value and does not change caller-owned
+records or unsent collections. A consumed iterator is not rewound: to retry,
+the host must supply a new reader over its retained original evidence.
+
 `max_bytes` limits the UTF-8 bytes of the complete compact JSON input array,
 counted as `json.dumps(payload, ensure_ascii=False, separators=(",", ":"))`.
 The bound includes array/message framing, JSON escaping, names and call/result
