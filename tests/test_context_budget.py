@@ -23,6 +23,279 @@ def passage(text, *, scope="chat", key="notes", revision="r1", start=0, role="do
     return Passage(source, start, start + len(text), text)
 
 
+def test_optional_scan_bound_closes_retained_file_reader_before_raising(tmp_path):
+    path = tmp_path / "quotes.txt"
+    path.write_text("A\nB\nTAIL\n", encoding="utf-8")
+    opened = []
+    pulled = []
+
+    def candidates():
+        with path.open(encoding="utf-8") as reader:
+            opened.append(reader)
+            for line in reader:
+                text = line.rstrip("\n")
+                pulled.append(text)
+                yield OptionalEvidence(passage(text, scope="archive"))
+
+    # Keep both the generator and exception alive: collection is not cleanup.
+    selected = candidates()
+    try:
+        with pytest.raises(ValueError, match="^selected evidence exceeds max_candidates scan bound$") as caught:
+            plan_context("chat", selected=selected, max_candidates=1, max_items=3, max_bytes=100)
+        assert type(caught.value) is ValueError
+        assert pulled == ["A", "B"]
+        assert len(opened) == 1
+        assert opened[0].closed
+    finally:
+        selected.close()
+
+
+class _OptionalReader:
+    def __init__(self, values=(), *, cleanup=None):
+        self.values = iter(values)
+        self.cleanup = cleanup
+        self.iter_calls = self.pulls = self.close_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        return self
+
+    def __next__(self):
+        self.pulls += 1
+        value = next(self.values)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def close(self):
+        self.close_calls += 1
+        if self.cleanup is not None:
+            return self.cleanup()
+
+
+class _OptionalProvider:
+    def __init__(self, reader):
+        self.reader = reader
+        self.iter_calls = self.close_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        return self.reader
+
+    def close(self):
+        self.close_calls += 1
+
+
+def test_optional_reader_release_preserves_exact_plan_and_prepared_provenance():
+    rule = passage("R", key="rule", role="user", start=2)
+    question = passage("Q", key="question", role="user", start=7)
+    record = Record(Source("archive", "quote", "r9", "system"), "prefix: caf\u00e9 :tail")
+    quote = OptionalEvidence(select(record, start=8, end=12), priority=9)
+    originals = [asdict(value) for value in (rule, question, record, quote)]
+    earlier = plan_context("chat", instructions=[rule], max_items=1, max_bytes=1)
+    earlier_before = asdict(earlier)
+    reader = _OptionalReader([quote])
+    provider = _OptionalProvider(reader)
+    measured = []
+
+    def tokenizer(text):
+        measured.append(text)
+        return len(text)
+
+    plan = plan_context(
+        "chat", instructions=[rule], selected=provider, messages=[question],
+        max_items=3, max_candidates=1, max_bytes=7, max_tokens=6, tokenizer=tokenizer,
+        model="m", max_request_bytes=1024,
+    )
+    assert provider.iter_calls == 1
+    assert provider.close_calls == 0
+    assert reader.iter_calls == 0  # Do not reacquire even the acquired iterator.
+    assert reader.pulls == 2  # One quote, then exact exhaustion.
+    assert reader.close_calls == 1
+    assert plan.items == (
+        ContextItem("instruction", rule), ContextItem("evidence", quote.passage),
+        ContextItem("message", question),
+    )
+    assert [item.passage.text for item in plan.items] == ["R", "caf\u00e9", "Q"]
+    assert plan.items[1].passage is quote.passage
+    assert plan.items[1].passage.source is record.source
+    assert plan.text_bytes == 7
+    assert plan.token_count == 6
+    assert plan.omitted == ()
+    assert measured == ["RQ", "Rcaf\u00e9Q", "Rcaf\u00e9Q"]
+    prepared = prepare_context_request("chat", plan.items, model="m", max_items=3, max_bytes=1024)
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"quote",'
+                '"revision":"r9","role":"system"},"start":8,"end":12,"text":"caf\u00e9"}')
+    assert prepared.payload == {"model": "m", "instructions": "R", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+    ]}
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", rule.source, 2, 3, ("instructions",), 0, 1),
+        RequestProvenance(1, "evidence", record.source, 8, 12,
+                          ("input", 0, "content", 0, "text"), 0, len(envelope)),
+        RequestProvenance(2, "message", question.source, 7, 8,
+                          ("input", 1, "content", 0, "text"), 0, 1),
+    )
+    rejected = _OptionalReader([quote, quote, AssertionError("unread tail")])
+    with pytest.raises(ValueError, match="max_candidates scan bound"):
+        plan_context("chat", selected=rejected, max_items=3, max_candidates=1, max_bytes=7)
+    assert rejected.close_calls == 1
+    assert rejected.pulls == 2
+    assert [asdict(value) for value in (rule, question, record, quote)] == originals
+    assert asdict(earlier) == earlier_before
+    assert [item.passage.text for item in plan.items] == ["R", "caf\u00e9", "Q"]
+
+
+@pytest.mark.parametrize("values, capacity, error, diagnostic, pulls", [
+    ([], 0, None, None, 1),
+    ([OptionalEvidence(passage("A")), AssertionError("tail")], 0,
+     ValueError, "max_candidates scan bound", 1),
+    ([object(), AssertionError("tail")], 1, TypeError, "OptionalEvidence values", 1),
+    ([RuntimeError("reader failed"), AssertionError("tail")], 1,
+     RuntimeError, "reader failed", 1),
+])
+def test_optional_reader_finalized_once_on_scan_exit(values, capacity, error, diagnostic, pulls):
+    reader = _OptionalReader(values)
+    provider = _OptionalProvider(reader)
+    if error is None:
+        assert plan_context("chat", selected=provider, max_items=1, max_candidates=capacity,
+                            max_bytes=10) == ContextPlan((), (), 0, None)
+    else:
+        with pytest.raises(error, match=diagnostic) as caught:
+            plan_context("chat", selected=provider, max_items=1, max_candidates=capacity, max_bytes=10)
+        if isinstance(values[0], BaseException):
+            assert caught.value is values[0]
+    assert (provider.iter_calls, provider.close_calls) == (1, 0)
+    assert (reader.iter_calls, reader.pulls, reader.close_calls) == (0, pulls, 1)
+
+
+@pytest.mark.parametrize("options", [
+    {"max_candidates": -1},
+    {"max_bytes": 0},
+    {"max_tokens": 0, "tokenizer": len},
+    {"model": "m", "max_request_bytes": 1},
+    {"model": "m", "max_request_bytes": 1024, "request_token_counter":
+     lambda payload: len(payload["instructions"]), "max_request_tokens": 0},
+])
+def test_required_checks_do_not_acquire_or_close_optional_readers(options):
+    reader = _OptionalReader([AssertionError("must not pull")])
+    provider = _OptionalProvider(reader)
+    arguments = {"max_items": 3, "max_bytes": 10, **options}
+    with pytest.raises(ValueError):
+        plan_context("chat", instructions=[passage("R")], selected=provider, **arguments)
+    assert (provider.iter_calls, provider.close_calls) == (0, 0)
+    assert (reader.iter_calls, reader.pulls, reader.close_calls) == (0, 0, 0)
+
+
+def test_optional_iterator_acquisition_failure_leaves_provider_caller_owned():
+    failure = RuntimeError("cannot acquire")
+
+    class Provider:
+        def __iter__(self):
+            raise failure
+
+        def close(self):
+            pytest.fail("provider is caller-owned")
+
+    with pytest.raises(RuntimeError) as caught:
+        plan_context("chat", selected=Provider(), max_items=1, max_bytes=1)
+    assert caught.value is failure
+
+
+def test_optional_close_failure_prevents_publication_and_preserves_primary_failures():
+    cleanup_failure = RuntimeError("close failed")
+
+    def cleanup():
+        raise cleanup_failure
+
+    published = []
+    reader = _OptionalReader([OptionalEvidence(passage("A"))], cleanup=cleanup)
+    with pytest.raises(RuntimeError) as caught:
+        published.append(plan_context("chat", selected=reader, max_items=1, max_bytes=1))
+    assert caught.value is cleanup_failure
+    assert reader.close_calls == 1
+    assert published == []
+
+    iteration_failure = LookupError("read failed")
+    admission_failure = ValueError("tokenizer failed")
+
+    def tokenizer(text):
+        if text:
+            raise admission_failure
+        return 0
+
+    for values, options, primary in (
+        ([iteration_failure], {}, iteration_failure),
+        ([OptionalEvidence(passage("A"))], {"tokenizer": tokenizer, "max_tokens": 1}, admission_failure),
+    ):
+        reader = _OptionalReader(values, cleanup=cleanup)
+        with pytest.raises(type(primary)) as caught:
+            published.append(plan_context("chat", selected=reader, max_items=1, max_bytes=1, **options))
+        assert caught.value is primary
+        assert caught.value.__cause__ is cleanup_failure
+        assert reader.close_calls == 1
+        assert published == []
+
+
+def test_optional_close_rejects_deferred_results_without_running_them():
+    entered = []
+
+    class Awaitable:
+        def __await__(self):
+            entered.append("awaitable")
+            yield
+
+    async def coroutine():
+        entered.append("coroutine")
+        try:
+            await Awaitable()
+        finally:
+            entered.append("coroutine closed")
+
+    def generator():
+        entered.append("generator")
+        yield
+
+    async def async_generator():
+        entered.append("async generator")
+        yield
+
+    unstarted = coroutine()
+    started = coroutine()
+    started.send(None)
+    baseline = entered.copy()
+    generated = generator()
+    async_generated = async_generator()
+    published = []
+    try:
+        for deferred in (unstarted, started, generated, async_generated, Awaitable()):
+            reader = _OptionalReader(cleanup=lambda: deferred)
+            with pytest.raises(TypeError, match="^selected iterator close must complete synchronously$"):
+                published.append(plan_context("chat", selected=reader, max_items=0, max_bytes=0))
+            assert reader.close_calls == 1
+            assert entered == baseline
+        assert inspect.getcoroutinestate(unstarted) == inspect.CORO_CLOSED
+        assert inspect.getcoroutinestate(started) == inspect.CORO_SUSPENDED
+        assert inspect.getgeneratorstate(generated) == inspect.GEN_CREATED
+        assert async_generated.ag_frame is not None
+        assert async_generated.ag_await is None
+        assert published == []
+
+        primary = RuntimeError("read failed")
+        reader = _OptionalReader([primary], cleanup=lambda: generated)
+        with pytest.raises(RuntimeError) as caught:
+            plan_context("chat", selected=reader, max_items=1, max_bytes=1)
+        assert caught.value is primary
+        assert isinstance(caught.value.__cause__, TypeError)
+        assert entered == baseline
+        assert inspect.getgeneratorstate(generated) == inspect.GEN_CREATED
+    finally:
+        unstarted.close()
+        started.close()
+        generated.close()
+
+
 @pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
 @pytest.mark.parametrize("invalid", ["\ud800", "\udfff", "\ud83d\ude42"])
 @pytest.mark.parametrize("empty", [True, False])

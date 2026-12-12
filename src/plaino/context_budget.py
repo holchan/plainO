@@ -147,6 +147,10 @@ def plan_context(
     is consumed at most one value beyond that bound, raising ``ValueError`` for
     an excess candidate instead of returning a partial plan. ``max_items`` always
     bounds the combined output, including required instructions and messages.
+    After required validation, the acquired selected iterator is closed once
+    before returning or raising if it offers ``close``. Distinct iterable
+    providers remain caller-owned. Cleanup must complete synchronously; a cleanup
+    failure prevents publication, or becomes the cause of an existing failure.
 
     ``text_bytes`` counts strict UTF-8 passage bytes. ``token_count`` is ``None``
     without a tokenizer. With a tokenizer, it measures the concatenated exact
@@ -221,89 +225,116 @@ def plan_context(
             if max_request_tokens is not None and request_token_count > max_request_tokens:
                 raise ValueError("required request exceeds max_request_tokens")
 
-    candidates: list[tuple[int, OptionalEvidence]] = []
-    for index, candidate in enumerate(selected):
-        if index >= scan_limit:
-            name = "max_items" if max_candidates is None else "max_candidates"
-            raise ValueError(f"selected evidence exceeds {name} scan bound")
-        if not isinstance(candidate, OptionalEvidence):
-            raise TypeError("selected inputs must contain OptionalEvidence values")
-        candidates.append((index, candidate))
+    selected_iterator = iter(selected)
+    primary_error = None
+    try:
+        candidates: list[tuple[int, OptionalEvidence]] = []
+        for index in range(scan_limit + 1):
+            try:
+                candidate = next(selected_iterator)
+            except StopIteration:
+                break
+            if index >= scan_limit:
+                name = "max_items" if max_candidates is None else "max_candidates"
+                raise ValueError(f"selected evidence exceeds {name} scan bound")
+            if not isinstance(candidate, OptionalEvidence):
+                raise TypeError("selected inputs must contain OptionalEvidence values")
+            candidates.append((index, candidate))
 
-    accepted: dict[int, OptionalEvidence] = {}
-    omitted: dict[int, OmittedEvidence] = {}
-    ranked = sorted(candidates, key=lambda pair: (-pair[1].priority, pair[0]))
-    for index, candidate in ranked:
-        if len(required) + len(accepted) >= max_items:
-            omitted[index] = OmittedEvidence(candidate, "item_limit")
-            continue
-        for name in ("scope", "key", "revision", "role"):
-            # Scan labels locally without encoding or chaining payload-bearing
-            # exceptions, including a caller exception currently being handled.
-            value = getattr(candidate.passage.source, name)
-            if any("\ud800" <= char <= "\udfff" for char in value):
-                raise ValueError(f"source {name} must contain only Unicode scalar values") from None
-        passage_bytes = _text_bytes(candidate.passage.text)
-        if used_bytes + passage_bytes > max_bytes:
-            omitted[index] = OmittedEvidence(candidate, "byte_limit")
-            continue
-        if max_tokens is not None or max_request_bytes is not None:
-            # Adjacent text can affect tokenization. Measure the output's
-            # caller order, even though priority controls admission.
-            prospective_indices = sorted((*accepted, index))
-            prospective_evidence = tuple(
-                candidate.passage if key == index else accepted[key].passage
-                for key in prospective_indices
-            )
-            prospective = instruction_passages + prospective_evidence + message_passages
-            if (max_tokens is not None and tokenizer is not None
-                    and _count_tokens(tokenizer, prospective) > max_tokens):
-                omitted[index] = OmittedEvidence(candidate, "token_limit")
+        accepted: dict[int, OptionalEvidence] = {}
+        omitted: dict[int, OmittedEvidence] = {}
+        ranked = sorted(candidates, key=lambda pair: (-pair[1].priority, pair[0]))
+        for index, candidate in ranked:
+            if len(required) + len(accepted) >= max_items:
+                omitted[index] = OmittedEvidence(candidate, "item_limit")
                 continue
-            if max_request_bytes is not None:
-                prospective_items = (
-                    tuple(ContextItem("instruction", passage) for passage in instruction_passages)
-                    + tuple(ContextItem("evidence", passage) for passage in prospective_evidence)
-                    + tuple(ContextItem("message", passage) for passage in message_passages)
+            for name in ("scope", "key", "revision", "role"):
+                # Scan labels locally without encoding or chaining payload-bearing
+                # exceptions, including a caller exception currently being handled.
+                value = getattr(candidate.passage.source, name)
+                if any("\ud800" <= char <= "\udfff" for char in value):
+                    raise ValueError(f"source {name} must contain only Unicode scalar values") from None
+            passage_bytes = _text_bytes(candidate.passage.text)
+            if used_bytes + passage_bytes > max_bytes:
+                omitted[index] = OmittedEvidence(candidate, "byte_limit")
+                continue
+            if max_tokens is not None or max_request_bytes is not None:
+                # Adjacent text can affect tokenization. Measure the output's
+                # caller order, even though priority controls admission.
+                prospective_indices = sorted((*accepted, index))
+                prospective_evidence = tuple(
+                    candidate.passage if key == index else accepted[key].passage
+                    for key in prospective_indices
                 )
-                try:
-                    prospective_request = prepare_context_request(
-                        scope, prospective_items, model=model,
-                        max_items=max_items, max_bytes=max_request_bytes,
-                    )
-                except ValueError as error:
-                    # Only the public builder's complete-request capacity error
-                    # is an omission. Structural and message safety errors fail.
-                    if str(error) != "request exceeds max_bytes":
-                        raise
-                    omitted[index] = OmittedEvidence(candidate, "request_byte_limit")
+                prospective = instruction_passages + prospective_evidence + message_passages
+                if (max_tokens is not None and tokenizer is not None
+                        and _count_tokens(tokenizer, prospective) > max_tokens):
+                    omitted[index] = OmittedEvidence(candidate, "token_limit")
                     continue
-                if request_token_counter is not None:
-                    prospective_tokens = _count_request_tokens(
-                        request_token_counter, prospective_request.payload,
+                if max_request_bytes is not None:
+                    prospective_items = (
+                        tuple(ContextItem("instruction", passage) for passage in instruction_passages)
+                        + tuple(ContextItem("evidence", passage) for passage in prospective_evidence)
+                        + tuple(ContextItem("message", passage) for passage in message_passages)
                     )
-                    if max_request_tokens is not None and prospective_tokens > max_request_tokens:
-                        omitted[index] = OmittedEvidence(candidate, "request_token_limit")
+                    try:
+                        prospective_request = prepare_context_request(
+                            scope, prospective_items, model=model,
+                            max_items=max_items, max_bytes=max_request_bytes,
+                        )
+                    except ValueError as error:
+                        # Only the public builder's complete-request capacity error
+                        # is an omission. Structural and message safety errors fail.
+                        if str(error) != "request exceeds max_bytes":
+                            raise
+                        omitted[index] = OmittedEvidence(candidate, "request_byte_limit")
                         continue
-                    request_token_count = prospective_tokens
-        accepted[index] = candidate
-        used_bytes += passage_bytes
+                    if request_token_counter is not None:
+                        prospective_tokens = _count_request_tokens(
+                            request_token_counter, prospective_request.payload,
+                        )
+                        if max_request_tokens is not None and prospective_tokens > max_request_tokens:
+                            omitted[index] = OmittedEvidence(candidate, "request_token_limit")
+                            continue
+                        request_token_count = prospective_tokens
+            accepted[index] = candidate
+            used_bytes += passage_bytes
 
-    ordered = tuple(accepted[index] for index in sorted(accepted))
-    final_passages = instruction_passages + tuple(item.passage for item in ordered) + message_passages
-    # Required inputs were assembled above; optional inputs have now passed
-    # all admission checks. Preserve those exact passages without re-encoding
-    # admitted evidence into an unbounded temporary buffer in assemble.
-    items = (
-        tuple(item for item in required if item.kind == "instruction")
-        + tuple(ContextItem("evidence", item.passage) for item in ordered)
-        + tuple(item for item in required if item.kind == "message")
-    )
-    token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
-    return ContextPlan(
-        items, tuple(omitted[index] for index in sorted(omitted)), used_bytes,
-        token_count, request_token_count,
-    )
+        ordered = tuple(accepted[index] for index in sorted(accepted))
+        final_passages = instruction_passages + tuple(item.passage for item in ordered) + message_passages
+        # Required inputs were assembled above; optional inputs have now passed
+        # all admission checks. Preserve those exact passages without re-encoding
+        # admitted evidence into an unbounded temporary buffer in assemble.
+        items = (
+            tuple(item for item in required if item.kind == "instruction")
+            + tuple(ContextItem("evidence", item.passage) for item in ordered)
+            + tuple(item for item in required if item.kind == "message")
+        )
+        token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
+        return ContextPlan(
+            items, tuple(omitted[index] for index in sorted(omitted)), used_bytes,
+            token_count, request_token_count,
+        )
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        try:
+            close = getattr(selected_iterator, "close", None)
+            if close is not None:
+                result = close()
+                if (inspect.isawaitable(result) or inspect.isgenerator(result)
+                        or inspect.isasyncgen(result)):
+                    # Only an unstarted native coroutine can be disposed without
+                    # executing deferred work or taking over started work.
+                    if (inspect.iscoroutine(result)
+                            and inspect.getcoroutinestate(result) == inspect.CORO_CREATED):
+                        result.close()
+                    raise TypeError("selected iterator close must complete synchronously")
+        except BaseException as cleanup_error:
+            if primary_error is not None:
+                raise primary_error from cleanup_error
+            raise
 
 
 __all__ = ["ContextPlan", "OmittedEvidence", "OptionalEvidence", "plan_context"]
