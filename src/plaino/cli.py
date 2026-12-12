@@ -58,6 +58,17 @@ def _positive_integer(value: str) -> int:
     return number
 
 
+def _evidence_range(value: str) -> tuple[str, int, int]:
+    parts = value.rsplit(":", 2)
+    if (len(parts) != 3 or not parts[0]
+            or any(re.fullmatch(r"[0-9]+", offset) is None for offset in parts[1:])):
+        raise argparse.ArgumentTypeError("use PATH:START:END with character offsets")
+    start, end = map(int, parts[1:])
+    if start > end:
+        raise argparse.ArgumentTypeError("start must not exceed end")
+    return parts[0], start, end
+
+
 def _base_url(value: str) -> str:
     try:
         url = urlsplit(value)
@@ -93,6 +104,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--governing-state", metavar="FILE",
                         help="persisted GoverningStore; requires --project-scope and --durable-stream")
     parser.add_argument("--project-scope", metavar="ID", help="project authority bound to this session")
+    parser.add_argument("--evidence", action="append", type=_evidence_range, default=[],
+                        metavar="PATH:START:END", help="explicit root-relative UTF-8 character range; repeat up to 64 times")
+    parser.add_argument("--evidence-root", metavar="DIR", help="allowed root for selected file evidence; requires governed durable chat")
+    parser.add_argument("--max-evidence-bytes", type=_positive_integer, metavar="BYTES",
+                        help="aggregate selected UTF-8 byte allowance per prompt (default: 65536)")
+    parser.add_argument("--max-evidence-source-bytes", type=_positive_integer, metavar="BYTES",
+                        help="whole-file byte limit per evidence source (default: 1048576)")
     parser.add_argument("--reconcile-turn", metavar="ID", help="explicitly reconcile one durable streamed turn")
     parser.add_argument("--reconciliation", metavar="FILE", help="identified readback and authority JSON")
     parser.add_argument("--instructions", metavar="TEXT",
@@ -533,6 +551,41 @@ def _contains_credential(value, secret):
     return False
 
 
+class _EvidenceRejected(ValueError):
+    """Explicit acquisition failed before a turn could be proposed."""
+
+
+def _selected_file_evidence(args):
+    if not args.evidence:
+        return ()
+    from plaino.context import Passage, Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.file_tools import ScopedFiles
+
+    try:
+        root = Path(args.evidence_root).resolve(strict=True)
+        remaining = args.max_evidence_bytes or 65536
+        files = ScopedFiles(root, max_source_bytes=args.max_evidence_source_bytes or 1048576,
+                            max_read_bytes=remaining)
+        selected = []
+        for path, start, end in args.evidence:
+            inspected = files.inspect_file(path)
+            if "error" in inspected:
+                raise _EvidenceRejected
+            acquired = files.read_file(path, inspected["source"]["revision"], start, end, remaining)
+            if "error" in acquired:
+                raise _EvidenceRejected
+            source = acquired["source"]
+            selected.append(OptionalEvidence(Passage(
+                Source(root.as_uri(), source["path"], source["revision"], "tool"),
+                acquired["start"], acquired["end"], acquired["text"],
+            )))
+            remaining -= acquired["selected_bytes"]
+        return tuple(selected)
+    except (OSError, ValueError, RuntimeError):
+        raise _EvidenceRejected from None
+
+
 def _submission_options(args, prompt, secret, store):
     if args.governing_state is None:
         return {"instructions": args.instructions}
@@ -576,6 +629,7 @@ def _submission_options(args, prompt, secret, store):
         ),
         recent=tuple(passage(args.session_id, f"message-{i}", "published", m["role"], m["content"])
                      for i, m in enumerate(history)),
+        selected=_selected_file_evidence(args),
         model=args.model, max_items=256, max_bytes=1_000_000, max_request_bytes=2_000_000,
     )
     # Provenance and binding are retained even though they are not wire input.
@@ -583,6 +637,9 @@ def _submission_options(args, prompt, secret, store):
     # the runner still owns public-contract validation and snapshot capture.
     if _contains_credential(asdict(prepared), secret):
         raise ValueError("credential found in governing input")
+    if prepared.plan.omitted:
+        print(f"plaino: omitted {len(prepared.plan.omitted)} selected evidence range(s) "
+              "to fit context limits.", file=sys.stderr)
     return {"prepared_context": prepared, "authority": authority}
 
 
@@ -720,6 +777,17 @@ def main(argv=None, *, components=None) -> int:
         print("plaino: governing chat requires --durable-stream, an existing governing file "
               "and a nonblank project scope.", file=sys.stderr)
         return 2
+    evidence_configured = (args.evidence or args.evidence_root is not None
+                           or args.max_evidence_bytes is not None
+                           or args.max_evidence_source_bytes is not None)
+    if evidence_configured and (
+        not args.evidence or len(args.evidence) > 64 or args.evidence_root is None
+        or not args.durable_stream or args.governing_state is None
+        or args.state_status or args.reconcile_turn is not None or args.reconciliation is not None
+    ):
+        print("plaino: evidence requires governed durable chat, --evidence-root and "
+              "1 to 64 --evidence PATH:START:END selections.", file=sys.stderr)
+        return 2
     if args.reconcile_turn is not None or args.reconciliation is not None:
         if (not args.state or not args.session_id.strip() or not args.reconcile_turn
                 or not args.reconciliation or args.prompt is not None or args.state_status
@@ -770,6 +838,7 @@ def main(argv=None, *, components=None) -> int:
                     if any(secret in value for value in (
                         args.model, args.base_url, args.session_id, args.state or "", prompt,
                         args.instructions or "", args.governing_state or "", args.project_scope or "",
+                        args.evidence_root or "", *(path for path, _, _ in args.evidence),
                     )):
                         print("plaino: credential material is only accepted through the transport environment.",
                               file=sys.stderr)
@@ -850,6 +919,11 @@ def main(argv=None, *, components=None) -> int:
         return 130
     except _PromptTooLarge:
         print("plaino: prompt exceeds --max-prompt-bytes; chat stopped. No automatic retry.",
+              file=sys.stderr)
+        return 1
+    except _EvidenceRejected:
+        print("plaino: selected file evidence rejected; check root-relative paths, UTF-8, "
+              "character ranges, byte limits and source revisions. No work sent; no automatic retry.",
               file=sys.stderr)
         return 1
     except Exception:
