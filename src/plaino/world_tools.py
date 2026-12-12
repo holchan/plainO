@@ -1,0 +1,257 @@
+"""Explicit provider selection, exact-call grants and turn-owned dispatch evidence."""
+
+from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
+from functools import partial
+import hashlib
+import inspect
+import json
+import time
+
+from plaino.grant_store import GrantConflict, GrantStore
+from plaino.session import ToolObservations, TurnStore
+from plaino.tool_permissions import PermissionProposal, authorize
+from plaino.tools import ToolRegistry, _signature_target
+
+
+def _capture(value):
+    def validate(item):
+        if type(item) is dict:
+            if any(type(key) is not str for key in item):
+                raise ValueError("object keys must be strings")
+            for key, child in item.items():
+                validate(key)
+                validate(child)
+        elif type(item) is list:
+            for child in item:
+                validate(child)
+        elif type(item) is str:
+            if any(0xD800 <= ord(char) <= 0xDFFF for char in item):
+                raise ValueError("strings must contain Unicode scalar values")
+        elif type(item) not in (int, float, bool, type(None)):
+            raise ValueError("unsupported JSON value")
+    validate(value)
+    return json.loads(json.dumps(value, allow_nan=False))
+
+
+class WorldPreconditionError(ValueError):
+    """Preflight or native execution refused before any consequence.
+
+    Providers must never use this error after an effect may have started. The
+    code is trusted static text; other execution failures remain ambiguous.
+    """
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class WorldDispatchError(RuntimeError):
+    """Missing durable ownership or unresolved evidence prevents dispatch."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class WorldTool:
+    """A trusted selected handler and its side-effect-free current preflight.
+
+    binding identifies provider/configuration revision, including the allowed
+    root and command policy. Change it whenever that configuration changes.
+    execute must itself enforce preconditions at the consequence boundary;
+    preflight cannot make a filesystem check and a later write atomic.
+    """
+
+    name: str
+    description: str
+    parameters: dict
+    effect: str
+    binding: str
+    preflight: Callable
+    execute: Callable
+
+
+@dataclass(frozen=True)
+class GrantSelection:
+    """Host-selected grant revision, never taken from model arguments."""
+
+    grant_id: str
+    revision: int
+
+
+def _refusal(code):
+    return {"error": {"code": code, "message": "World tool refused before provider execution."}}
+
+
+class WorldTools:
+    """ToolRegistry-compatible adapter for one serialized session/turn owner.
+
+    No turn loop, grant database, replay or provider fallback is introduced.
+    The owner records the original attempt before calling dispatch. Auxiliary
+    admission evidence goes to that same owner's store before provider I/O.
+    """
+
+    def __init__(self, *, session_id: str, store: TurnStore, grants: GrantStore,
+                 tools: Iterable[WorldTool], select_grant: Callable[[dict], GrantSelection | None],
+                 observations: ToolObservations, clock: Callable[[], float] = time.time):
+        PermissionProposal(session_id, "world", "read")
+        _capture(session_id)
+        if not callable(select_grant) or not callable(clock):
+            raise TypeError("select_grant and clock must be callable")
+        self.session_id = session_id
+        self.store = store
+        self.grants = grants
+        self.observations = observations
+        self._select_grant = select_grant
+        self._clock = clock
+        self._tools = {}
+        self._context = None
+        definitions = []
+        validation = ToolRegistry()
+        for tool in tools:
+            if (tool.effect not in ("read", "write", "external")
+                    or type(tool.binding) is not str or not tool.binding.strip()
+                    or not callable(tool.preflight) or not callable(tool.execute)):
+                raise ValueError("select an explicit binding, effect, preflight and handler")
+            if tool.name in self._tools:
+                raise ValueError("select only one binding per tool name")
+            captured = WorldTool(tool.name, tool.description, _capture(tool.parameters),
+                                 tool.effect, tool.binding, tool.preflight, tool.execute)
+            # Preserve the registry's synchronous-handler admission even though
+            # the installed handler is an authorization wrapper.
+            validation.register(tool.name, tool.description, captured.parameters, tool.execute)
+            ToolRegistry().register(tool.name, tool.description, captured.parameters, tool.preflight)
+            self._tools[tool.name] = captured
+            handler = partial(self._execute, captured)
+            # Admission must bind the provider's effective invocation before the
+            # authorization wrapper starts. Share the registry's partial-override
+            # inspection; invoke the original provider unchanged after admission.
+            handler.__signature__ = inspect.signature(_signature_target(captured.execute))
+            definitions.append((tool.name, tool.description, captured.parameters,
+                                handler))
+        self._registry = ToolRegistry(observe=observations)
+        self._registry.register_many(definitions)
+
+    def specifications(self) -> list[dict]:
+        return self._registry.specifications()
+
+    def proposal(self, name: str, arguments: Mapping) -> PermissionProposal:
+        """Pure exact-call scope for authenticated host grant creation.
+
+        Permission names are opaque: the registered name plus a digest binds
+        provider configuration, schema, effect and exact JSON argument values.
+        A plain conversation/tool grant deliberately does not match this scope.
+        """
+        tool = self._tools[name]
+        if type(arguments) is not dict:
+            raise ValueError("arguments must be an object")
+        scope = _capture({"schema": "plaino.world.scope/1", "name": name,
+                          "binding": tool.binding, "parameters": tool.parameters,
+                          "effect": tool.effect, "arguments": arguments})
+        encoded = json.dumps(scope, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()
+        return PermissionProposal(self.session_id, f"{name}@sha256:{digest}", tool.effect)
+
+    def dispatch(self, call: dict) -> dict:
+        """Dispatch only the matching unresolved attempt already held by the owner."""
+        if self._context is not None:
+            raise WorldDispatchError("dispatch_in_progress")
+        call = _capture(call)
+        events = self.store.events(self.session_id)
+        attempts = [event for event in events if event["type"] == "attempt"
+                    and event["data"].get("call_id") == call.get("call_id")]
+        if len(attempts) != 1 or attempts[0]["data"] != call:
+            raise WorldDispatchError("missing_owned_attempt")
+        attempt = attempts[0]
+        observed = {event["effect_id"] for event in events if event["type"] == "observation"}
+        if attempt["effect_id"] in observed:
+            raise WorldDispatchError("already_observed")
+        if any(event["effect_id"] != attempt["effect_id"] and event["effect_id"] not in observed
+               for event in events if event["type"] == "attempt"):
+            raise WorldDispatchError("needs_reconciliation")
+        # Durable admission evidence also fences re-entry after a lost outcome.
+        evidence_id = attempt["effect_id"] + ":world-admission"
+        if any(event["effect_id"] == evidence_id for event in events):
+            raise WorldDispatchError("needs_reconciliation")
+        # The grant transaction may have committed before the admission journal
+        # write (or its acknowledgement) failed. A receipt alone cannot settle
+        # that original attempt, even if the host now selects different authority.
+        if self.grants.get_receipt(attempt["effect_id"], call["call_id"]) is not None:
+            raise WorldDispatchError("needs_reconciliation")
+        self._context = (attempt, evidence_id, call)
+        try:
+            return self._registry.dispatch(call)
+        finally:
+            self._context = None
+
+    def _execute(self, tool: WorldTool, /, **arguments):
+        attempt, evidence_id, call = self._context
+        arguments = _capture(arguments)
+        try:
+            self._preflight(tool, arguments)
+        except WorldPreconditionError as error:
+            return _refusal(error.code)
+        selection = self._select_grant(deepcopy(call))
+        if selection is None:
+            return _refusal("no_grant")
+        if not isinstance(selection, GrantSelection):
+            raise TypeError("select_grant must return GrantSelection or None")
+        proposal = self.proposal(tool.name, arguments)
+        try:
+            claim = self.grants.claim(
+                selection.grant_id, proposal, expected_revision=selection.revision,
+                attempt_id=attempt["effect_id"], call_id=call["call_id"], now=self._clock(),
+            )
+        except GrantConflict:
+            return _refusal("stale_grant_revision")
+        except KeyError:
+            return _refusal("no_grant")
+        if not claim.allowed:
+            return _refusal(claim.reason)
+        evidence = {
+            "schema": "plaino.world.admission/1", "effect_id": attempt["effect_id"],
+            "attempt_id": attempt["effect_id"], "call_id": call["call_id"],
+            "tool": tool.name, "binding": tool.binding, "arguments": arguments,
+            "permission": asdict(proposal), "claim": asdict(claim.receipt),
+        }
+        self.store.record_attempt(attempt["turn_id"], evidence_id, {
+            "type": "world_admission", "name": "world.admission",
+            "call_id": evidence_id, "arguments": evidence,
+        })
+        self.store.record_observation(attempt["turn_id"], evidence_id, {
+            "type": "world_admission", "evidence": evidence,
+        })
+        # Persistence/observers can take time. Recheck current provider conditions
+        # after that boundary. The provider still owns its final native check.
+        try:
+            self._preflight(tool, arguments)
+        except WorldPreconditionError as error:
+            return _refusal(error.code)
+        current = self.grants.get(selection.grant_id)
+        if current.grant.revoked_at is not None:
+            return _refusal("revoked")
+        # authorize cannot re-admit a consumed one-use grant. Check its committed
+        # receipt's lifecycle without creating another claim or clearing use.
+        lifecycle = authorize(proposal, permission=replace(current.grant, consumed_at=None),
+                              now=self._clock())
+        if not lifecycle.allowed:
+            return _refusal(lifecycle.reason)
+        if current.revision != claim.revision:
+            return _refusal("stale_grant_revision")
+        try:
+            return tool.execute(**deepcopy(arguments))
+        except WorldPreconditionError as error:
+            # Only the provider can establish that its final native check refused
+            # before a consequence. Preserve that fact as a settled refusal.
+            return _refusal(error.code)
+
+    @staticmethod
+    def _preflight(tool, arguments):
+        returned = tool.preflight(**deepcopy(arguments))
+        if returned is not None:
+            if inspect.iscoroutine(returned):
+                returned.close()
+            raise TypeError("preflight must complete synchronously and return None")
