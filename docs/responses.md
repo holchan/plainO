@@ -160,8 +160,17 @@ A bare-LF trailer line or terminator raises
 without waiting for subsequent framing or EOF. Trailer values are discarded;
 diagnostics omit them, body contents and credentials. The existing finite
 64 KiB per-line acquisition boundary remains in force; an overlong trailer line
-is a transport error. Zero-chunk extensions and complete empty or nonempty CRLF
-trailer sections remain supported.
+is a transport error. A consumed trailer section is also limited to 64 KiB
+aggregate (`MAX_TRAILER_BYTES`) and 100 nonempty fields
+(`MAX_TRAILER_FIELDS`). Aggregate bytes count the exact wire bytes acquired for
+each line, including each CRLF and the final empty line's CRLF; fields count
+nonempty CRLF-terminated lines only. Exact limits are accepted. The first line
+that would take either aggregate over its limit raises a content-free
+`ResponsesProtocolError` immediately, before another line is acquired. These
+aggregate limits apply whenever body consumption reaches the trailer section,
+including successful direct responses and non-success HTTP-error body reads.
+Zero-chunk extensions and complete empty or nonempty CRLF trailer sections
+remain supported.
 
 These checks apply to encountered framing in direct reads, streaming reads and
 HTTP-error evidence reads. A bounded HTTP-error read that reaches complete
@@ -205,7 +214,7 @@ All client errors inherit from `ResponsesError`:
 | --- | --- |
 | `ResponsesHTTPError` | Non-success status, including redirects. `status_code` and up to 64 KiB of raw `body` bytes are retained. |
 | `ResponsesTransportError` | Connection failure, timeout or interrupted HTTP message. The remote turn may already have been accepted. |
-| `ResponsesProtocolError` | Invalid HTTP transfer-chunk size-line ending, token, separator or trailer line ending, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
+| `ResponsesProtocolError` | Invalid HTTP transfer-chunk size-line ending, token, separator or trailer line ending, over-budget trailer section, oversized direct body, ambiguous/invalid JSON, invalid media type, response shape/status, stream event or missing terminal event. |
 | `ResponsesProviderError` | Provider-declared failure or cancellation. Original `response` and/or `event` are retained. |
 
 Invalid local configuration/payloads raise `ValueError` or `TypeError` before
@@ -286,10 +295,12 @@ provider-error evidence preservation, excessive nesting, incremental delivery,
 interruption and socket release.
 Trailer regressions cover EOF after the zero line and after nonempty trailers,
 bare-LF lines and terminators with the peer held open, per-line acquisition
-bounds, complete CRLF trailers with exact Unicode results, bounded HTTP-error
-evidence and real SSE prefix retention and early stopping. Each independently
-asserts socket release and one POST. This deterministic loopback evidence makes
-no live-provider claim.
+bounds, exact aggregate byte and field limits plus their first excess, the
+12,000-short-field regression, completed direct and non-success HTTP reads held
+open after an over-budget field, complete CRLF trailers with exact Unicode
+results, bounded HTTP-error evidence and real SSE prefix retention and early
+stopping. Loopback rejection cases independently assert socket release and one
+POST. This deterministic loopback evidence makes no live-provider claim.
 Streaming tests for bare-LF transfer size lines, invalid chunk tokens, corrupt
 chunk-data separators and valid chunked Unicode events use the real SSE parser,
 including success/error

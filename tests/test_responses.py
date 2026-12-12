@@ -6,6 +6,7 @@ for the separate parser's UTF-8, framing, bounds or provider-error behavior.
 
 import copy
 import http.client
+import io
 import json
 import socket
 import sys
@@ -19,6 +20,9 @@ from itertools import product
 import pytest
 
 from plaino.responses import (
+    MAX_TRAILER_BYTES,
+    MAX_TRAILER_FIELDS,
+    _ResponsesHTTPResponse,
     ResponsesClient,
     ResponsesHTTPError,
     ResponsesProtocolError,
@@ -1564,6 +1568,67 @@ def test_chunk_size_line_truncation_and_acquisition_bound_remain_transport_failu
                     else:
                         client.create(PAYLOAD)
                 assert len(requests) == 1
+
+
+def test_repeated_short_trailers_exceed_section_budget():
+    trailers = io.BytesIO(b"X: a\r\n" * 12000 + b"\r\n")
+    assert len(trailers.getvalue()) == 72002
+    with pytest.raises(ResponsesProtocolError):
+        _ResponsesHTTPResponse._read_and_discard_trailer(types.SimpleNamespace(fp=trailers))
+
+
+def test_trailer_section_accepts_exact_aggregate_limits_and_rejects_first_excess():
+    long_line = b"X: " + b"a" * 64935 + b"\r\n"
+    exact = long_line + b"X: a\r\n" * 99 + b"\r\n"
+    assert len(exact) == MAX_TRAILER_BYTES == 65536
+    exact_reader = io.BytesIO(exact)
+    _ResponsesHTTPResponse._read_and_discard_trailer(types.SimpleNamespace(fp=exact_reader))
+    assert exact_reader.tell() == len(exact)
+    assert MAX_TRAILER_FIELDS == 100
+
+    over_bytes = io.BytesIO(b"X: " + b"a" * 65529 + b"\r\nX: a\r\nTAIL")
+    with pytest.raises(ResponsesProtocolError, match="byte limit"):
+        _ResponsesHTTPResponse._read_and_discard_trailer(types.SimpleNamespace(fp=over_bytes))
+    assert over_bytes.tell() == 65534 + 6
+    assert over_bytes.read() == b"TAIL"
+
+    over_fields = io.BytesIO(b"X: a\r\n" * 101 + b"TAIL")
+    with pytest.raises(ResponsesProtocolError, match="field limit"):
+        _ResponsesHTTPResponse._read_and_discard_trailer(types.SimpleNamespace(fp=over_fields))
+    assert over_fields.tell() == 6 * 101
+    assert over_fields.read() == b"TAIL"
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_excessive_short_trailers_reject_direct_and_http_error_reads(status):
+    disconnected = threading.Event()
+    release = threading.Event()
+    body = (b'{"id":"resp_test","status":"completed","output":[]}' if status == 200
+            else b"provider error evidence")
+    over_budget = b"X: a\r\n" * (MAX_TRAILER_FIELDS + 1)
+
+    def respond(handler):
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        handler.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n" + over_budget)
+        handler.wfile.flush()
+        try:
+            observe_disconnect(handler, disconnected)
+        finally:
+            release.wait(3)
+
+    with provider(respond) as (base, requests):
+        try:
+            client = ResponsesClient(base, timeout=0.75)
+            with pytest.raises(ResponsesProtocolError, match="field limit"):
+                client.create(PAYLOAD)
+            assert disconnected.wait(3), "Reject the first excess field without waiting for EOF"
+            assert not release.is_set()
+            assert len(requests) == 1
+        finally:
+            release.set()
 
 
 def assert_trailer_diagnostic(error, capsys, caplog):
