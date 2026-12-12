@@ -892,16 +892,133 @@ def test_schema_is_namespaced_and_does_not_change_other_sqlite_owners(tmp_path):
     assert names == {"unrelated_state", "plaino_governing_meta", "plaino_governing_proposals", "plaino_governing_changes"}
 
 
+_UNSUPPORTED_SCHEMA = (
+    "unsupported governing schema metadata; expected one integer row "
+    "(singleton=1, schema_version=1); use a supported database or restore a known-good backup"
+)
+
+
+def metadata_snapshot(path):
+    # Independent schema, typed metadata and unrelated-owner observations work
+    # even before governing payload tables exist.
+    with sqlite3.connect(path) as connection:
+        connection.text_factory = bytes
+        return tuple(connection.execute(query).fetchall() for query in (
+            "SELECT * FROM sqlite_master ORDER BY type, name",
+            "PRAGMA schema_version", "PRAGMA user_version", "PRAGMA encoding",
+            "SELECT rowid, *, typeof(singleton), typeof(schema_version) "
+            "FROM plaino_governing_meta ORDER BY rowid",
+            "SELECT rowid, *, typeof(value) FROM unrelated_state ORDER BY rowid",
+        ))
+
+
+def metadata_database(tmp_path, rows):
+    path = tmp_path / "metadata.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA user_version = 73")
+        connection.execute("CREATE TABLE unrelated_state (value BLOB)")
+        connection.execute("INSERT INTO unrelated_state VALUES (?)", (b"other-owner\x00\xff",))
+        # No affinity or constraints: retain independently supplied storage
+        # classes and duplicates rather than letting SQLite normalize them.
+        connection.execute("CREATE TABLE plaino_governing_meta (singleton, schema_version)")
+        connection.executemany("INSERT INTO plaino_governing_meta VALUES (?, ?)", rows)
+    return path
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([(2, 99)], id="missing-singleton-contradictory-version"),
+    pytest.param([(1, 1), (2, 99)], id="valid-marker-beside-contradiction"),
+    pytest.param([(1, 1.0)], id="real-version-equal-to-one"),
+])
+def test_inconsistent_schema_metadata_cannot_publish_initialization(tmp_path, rows):
+    path = metadata_database(tmp_path, rows)
+    before = metadata_snapshot(path)
+    with pytest.raises(ValueError) as error:
+        GoverningStore(path)
+    assert str(error.value) == _UNSUPPORTED_SCHEMA
+    assert metadata_snapshot(path) == before
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([(2, 1)], id="missing-singleton"),
+    pytest.param([(1, 1), (1, 1)], id="duplicate-valid-row"),
+    pytest.param([(1, None)], id="null-version"),
+    pytest.param([(1, b"1")], id="blob-version"),
+    pytest.param([(1, "1")], id="text-version"),
+    pytest.param([(1, "private-schema-marker")], id="private-version"),
+    pytest.param([(None, 1)], id="null-singleton"),
+    pytest.param([(b"1", 1)], id="blob-singleton"),
+    pytest.param([("1", 1)], id="text-singleton"),
+    pytest.param([(1.0, 1)], id="real-singleton-equal-to-one"),
+])
+def test_malformed_nonempty_schema_metadata_is_preserved(tmp_path, rows, capsys):
+    path = metadata_database(tmp_path, rows)
+    before = metadata_snapshot(path)
+    with pytest.raises(ValueError) as error:
+        GoverningStore(path)
+    assert type(error.value) is ValueError
+    assert str(error.value) == _UNSUPPORTED_SCHEMA
+    assert metadata_snapshot(path) == before
+    captured = capsys.readouterr()
+    for output in (repr(error.value), "".join(traceback.format_exception(error.value)),
+                   captured.out, captured.err):
+        assert "private-schema-marker" not in output
+
+
 def test_unsupported_schema_fails_without_overwriting_or_creating_other_tables(tmp_path):
     path = tmp_path / "future.sqlite"
     with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA user_version = 73")
+        connection.execute("CREATE TABLE unrelated_state (value TEXT)")
+        connection.execute("INSERT INTO unrelated_state VALUES ('unchanged')")
         connection.execute("CREATE TABLE plaino_governing_meta (singleton INTEGER PRIMARY KEY, schema_version INTEGER)")
         connection.execute("INSERT INTO plaino_governing_meta VALUES (1, 99)")
-    with pytest.raises(ValueError, match="unsupported governing schema version: 99"):
+    before = metadata_snapshot(path)
+    with pytest.raises(ValueError) as error:
         GoverningStore(path)
+    assert str(error.value) == _UNSUPPORTED_SCHEMA
+    assert metadata_snapshot(path) == before
+
+
+@pytest.mark.parametrize("initial_metadata", ["new", "empty", "valid"])
+def test_valid_schema_initialization_and_reopen_preserve_current_and_original_evidence(
+    tmp_path, initial_metadata,
+):
+    path = metadata_database(tmp_path, [(1, 1)] if initial_metadata == "valid" else [])
+    if initial_metadata == "new":
+        with sqlite3.connect(path) as connection:
+            connection.execute("DROP TABLE plaino_governing_meta")
+    store = GoverningStore(path)
     with sqlite3.connect(path) as connection:
-        assert connection.execute("SELECT * FROM plaino_governing_meta").fetchall() == [(1, 99)]
-        assert connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [("plaino_governing_meta",)]
+        assert connection.execute(
+            "SELECT singleton, schema_version, typeof(singleton), typeof(schema_version) "
+            "FROM plaino_governing_meta"
+        ).fetchall() == [(1, 1, "integer", "integer")]
+        assert connection.execute("PRAGMA user_version").fetchone() == (73,)
+        assert connection.execute("SELECT * FROM unrelated_state").fetchall() == [(b"other-owner\x00\xff",)]
+    initialized = metadata_snapshot(path)
+    originals = [record("Preface|Use Python 3.13.|Tail"),
+                 record("Correction|Use Python 3.14.|Tail", revision="original-2")]
+    saved = []
+    for revision, original in enumerate(originals):
+        text = "Use Python 3.13." if revision == 0 else "Use Python 3.14."
+        start = original.text.index(text)
+        candidate = propose(store.load("catalogue"), "python",
+                            select(original, start=start, end=start + len(text)))
+        proposal_id = f"python-{revision}"
+        saved.append(store.record_proposal(proposal_id, candidate, original_record=original))
+        store.adopt("catalogue", proposal_id, expected_revision=revision,
+                    decision=decision(), current_record=original)
+        store = GoverningStore(path)
+        assert metadata_snapshot(path) == initialized
+    current = store.load("catalogue")
+    assert current.revision == 2
+    assert current.instructions == (saved[1].proposal.passage,)
+    assert [change.proposal.passage.text for change in current.history] == [
+        "Use Python 3.13.", "Use Python 3.14.",
+    ]
+    assert store.proposals("catalogue") == tuple(saved)
+    assert [item.original_record for item in store.proposals("catalogue")] == originals
 
 
 @pytest.mark.parametrize("invalid", ["", " ", ":memory:"])

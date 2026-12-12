@@ -15,6 +15,10 @@ _INVALID_UNICODE = "governing strings must contain only Unicode scalar values"
 _INVALID_JSON = "stored governing JSON must be valid and have unique object members"
 _INVALID_DECISION = "stored governing decision must be a valid passage"
 _INVALID_TEXT = "invalid stored governing text"
+_UNSUPPORTED_SCHEMA = (
+    "unsupported governing schema metadata; expected one integer row "
+    "(singleton=1, schema_version=1); use a supported database or restore a known-good backup"
+)
 
 
 class RevisionConflict(ValueError):
@@ -176,14 +180,20 @@ class GoverningStore:
                     schema_version INTEGER NOT NULL
                 )
             """)
-            connection.execute("""
-                INSERT OR IGNORE INTO plaino_governing_meta VALUES (1, 1)
-            """)
-            version = connection.execute(
-                "SELECT schema_version FROM plaino_governing_meta WHERE singleton = 1"
-            ).fetchone()[0]
-            if version != 1:
-                raise ValueError(f"unsupported governing schema version: {version}")
+            metadata = connection.execute("""
+                SELECT typeof(singleton), singleton,
+                       typeof(schema_version), schema_version
+                FROM plaino_governing_meta
+            """).fetchall()
+            if metadata:
+                # Storage classes distinguish REAL 1.0 from integer 1; inspect
+                # all rows before inserting a marker or creating payload tables.
+                if metadata != [(b"integer", 1, b"integer", 1)]:
+                    raise ValueError(_UNSUPPORTED_SCHEMA) from None
+            else:
+                connection.execute("""
+                    INSERT INTO plaino_governing_meta VALUES (1, 1)
+                """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS plaino_governing_proposals (
                     scope TEXT NOT NULL,
