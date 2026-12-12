@@ -1,13 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, get_ident
 import traceback
 
 import pytest
@@ -1868,3 +1868,438 @@ def test_missing_records_and_nonfresh_grants_fail_explicitly(store):
             store.create(snapshot)
     with pytest.raises(ValueError, match="persistent"):
         GrantStore(":memory:")
+
+
+def test_read_only_inventory_rediscovers_current_conversation_without_writes(tmp_path):
+    path = tmp_path / "inventory.sqlite"
+    writer = GrantStore(path)
+    specs = (
+        ("a", "chat-a", "read", True, None),
+        ("z-\U0001f680", "chat-a", "write", False, "revoked"),
+        ("\u00e9", "chat-a", "external", False, None),
+        ("other", "chat-b", "external", False, None),
+    )
+    saved = {}
+    for index, (grant_id, conversation_id, effect, one_use, _) in enumerate(specs):
+        call = PermissionProposal(conversation_id, "tool-" + effect, effect)
+        value = grant_permission(call, source="user", user_event_id=f"user-{index}",
+                                 grant_id=grant_id, now=100, expires_at=200, one_use=one_use)
+        saved[grant_id] = writer.create(value)
+    writer.claim("a", PermissionProposal("chat-a", "tool-read", "read"),
+                 expected_revision=1, attempt_id="attempt", call_id="read-call", now=110)
+    revoked = writer.revoke("z-\U0001f680", expected_revision=1, source="user",
+                            user_event_id="revocation-event", now=120)
+    # An unrelated malformed payload must not be admitted or decoded by this inventory.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
+                   ("{private malformed payload", "other"))
+    before = database_records(path)
+    with sqlite3.connect(path) as db:
+        user_version = db.execute("PRAGMA user_version").fetchone()
+
+    # No grant IDs are carried into the read-only instance: it discovers the rows
+    # from the retained conversation identity alone.
+    reader = GrantStore(path, read_only=True)
+    expected = (
+        replace(saved["a"], grant=replace(saved["a"].grant, consumed_at=110), revision=2),
+        revoked,
+        saved["\u00e9"],
+    )
+    assert reader.get("a") == expected[0]
+    assert reader.get_receipt("attempt", "read-call").grant == expected[0].grant
+    assert reader.list_grants("chat-a", max_grants=3, max_bytes=100_000) == expected
+    assert tuple(item.grant.proposal.effect for item in expected) == ("read", "write", "external")
+    assert tuple(item.grant.user_event_id for item in expected) == ("user-0", "user-1", "user-2")
+    assert expected[0].grant.consumed_at == 110
+    assert expected[1].grant.revoked_at == 120
+    assert expected[1].revocation_user_event_id == "revocation-event"
+    encoded = json.dumps([asdict(item) for item in expected], ensure_ascii=False,
+                        separators=(",", ":")).encode("utf-8")
+    assert reader.list_grants("chat-a", max_grants=3, max_bytes=len(encoded)) == expected
+    with pytest.raises(ValueError, match="max_bytes"):
+        reader.list_grants("chat-a", max_grants=3, max_bytes=len(encoded) - 1)
+    with pytest.raises(ValueError, match="max_grants"):
+        reader.list_grants("chat-a", max_grants=2, max_bytes=100_000)
+    assert reader.list_grants("no-grants", max_grants=0, max_bytes=2) == ()
+    with pytest.raises(ValueError, match="max_bytes"):
+        reader.list_grants("no-grants", max_grants=0, max_bytes=1)
+    assert before == database_records(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == user_version
+
+    with pytest.raises(PermissionError, match="read-only"):
+        reader.create(grant(grant_id="new", user_event_id="new-event"))
+    with pytest.raises(PermissionError, match="read-only"):
+        reader.claim("a", PermissionProposal("chat-a", "tool-read", "read"),
+                     expected_revision=2, attempt_id="new", call_id="new", now=111)
+    with pytest.raises(PermissionError, match="read-only"):
+        reader.revoke("a", expected_revision=2, source="user", user_event_id="new-revoke", now=112)
+    assert before == database_records(path)
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 1.5, "2", None])
+def test_inventory_limits_reject_before_opening_database(tmp_path, monkeypatch, invalid):
+    reader = GrantStore(GrantStore(tmp_path / "valid.sqlite").db_path, read_only=True)
+
+    def unexpected_transaction(*, write=False):
+        pytest.fail("invalid inventory limits must fail before database access")
+
+    monkeypatch.setattr(reader, "_transaction", unexpected_transaction)
+    for field in ("max_grants", "max_bytes"):
+        limits = {"max_grants": 1, "max_bytes": 100}
+        limits[field] = invalid
+        with pytest.raises(ValueError, match=field):
+            reader.list_grants("chat", **limits)
+
+
+def test_read_only_open_rejects_missing_or_incompatible_schema_without_writes(tmp_path):
+    missing = tmp_path / "missing.sqlite"
+    with pytest.raises(sqlite3.OperationalError):
+        GrantStore(missing, read_only=True)
+    assert not missing.exists()
+
+    path = tmp_path / "incompatible.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE plaino_grant_schema(version INTEGER NOT NULL)")
+        db.execute("INSERT INTO plaino_grant_schema VALUES(99)")
+    with sqlite3.connect(path) as db:
+        before = list(db.iterdump())
+    with pytest.raises(sqlite3.DatabaseError, match="incompatible GrantStore schema"):
+        GrantStore(path, read_only=True)
+    with sqlite3.connect(path) as db:
+        assert list(db.iterdump()) == before
+
+    initialized = GrantStore(path.with_name("unknown-version.sqlite"))
+    with sqlite3.connect(initialized.db_path) as db:
+        db.execute("UPDATE plaino_grant_schema SET version = 99")
+    before = database_records(initialized.db_path)
+    with pytest.raises(ValueError, match="unsupported grant schema"):
+        GrantStore(initialized.db_path, read_only=True)
+    assert database_records(initialized.db_path) == before
+    with pytest.raises(TypeError, match="read_only"):
+        GrantStore(initialized.db_path, read_only=1)
+
+
+def test_read_only_open_rejects_duplicate_grant_ids_without_unique_key(tmp_path):
+    path = tmp_path / "ambiguous-grants.sqlite"
+    GrantStore(path)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE plaino_grants")
+        db.execute("""CREATE TABLE plaino_grants (
+            grant_id TEXT, conversation_id TEXT NOT NULL, user_event_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, payload TEXT NOT NULL, revocation_user_event_id TEXT,
+            UNIQUE (conversation_id, user_event_id)
+        )""")
+        for event in ("user-12", "another-user-event"):
+            value = grant(user_event_id=event)
+            db.execute("INSERT INTO plaino_grants VALUES (?, ?, ?, 1, ?, NULL)", (
+                value.grant_id, value.proposal.conversation_id, event, json.dumps(asdict(value)),
+            ))
+        assert db.execute("SELECT grant_id FROM plaino_grants").fetchall() == [
+            ("grant-1",), ("grant-1",),
+        ]
+    before = database_records(path)
+    with pytest.raises(sqlite3.DatabaseError, match="incompatible GrantStore schema"):
+        GrantStore(path, read_only=True)
+    assert database_records(path) == before
+
+
+@pytest.mark.parametrize("missing_key", ["user-event", "receipt", "partial", "wider", "nocase"])
+def test_read_only_open_requires_complete_unique_identity_keys(tmp_path, missing_key):
+    path = tmp_path / "incompatible-keys.sqlite"
+    GrantStore(path)
+    with sqlite3.connect(path) as db:
+        if missing_key == "receipt":
+            db.execute("DROP TABLE plaino_grant_receipts")
+            db.execute("""CREATE TABLE plaino_grant_receipts (
+                attempt_id TEXT NOT NULL, call_id TEXT NOT NULL,
+                grant_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                claimed_at REAL NOT NULL, payload TEXT NOT NULL
+            )""")
+        else:
+            db.execute("DROP TABLE plaino_grants")
+            grant_key = "PRIMARY KEY" if missing_key == "user-event" else ""
+            event_key = "" if missing_key == "user-event" else ", UNIQUE (conversation_id, user_event_id)"
+            db.execute(f"""CREATE TABLE plaino_grants (
+                grant_id TEXT {grant_key}, conversation_id TEXT NOT NULL,
+                user_event_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                payload TEXT NOT NULL, revocation_user_event_id TEXT {event_key}
+            )""")
+            if missing_key == "partial":
+                db.execute("CREATE UNIQUE INDEX partial_grants ON plaino_grants(grant_id) "
+                           "WHERE revision = 1")
+            elif missing_key == "wider":
+                db.execute("CREATE UNIQUE INDEX wider_grants ON plaino_grants(grant_id, revision)")
+            elif missing_key == "nocase":
+                db.execute("CREATE UNIQUE INDEX folded_grants ON plaino_grants(grant_id COLLATE NOCASE)")
+    before = database_records(path)
+    with pytest.raises(sqlite3.DatabaseError, match="incompatible GrantStore schema"):
+        GrantStore(path, read_only=True)
+    assert database_records(path) == before
+
+
+def test_read_only_open_accepts_equivalent_named_unique_indexes(tmp_path):
+    path = tmp_path / "named-keys.sqlite"
+    GrantStore(path)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE plaino_grants")
+        db.execute("""CREATE TABLE plaino_grants (
+            grant_id TEXT, conversation_id TEXT NOT NULL, user_event_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, payload TEXT NOT NULL, revocation_user_event_id TEXT
+        )""")
+        db.execute('CREATE UNIQUE INDEX "grant identity" ON plaino_grants(grant_id)')
+        db.execute("CREATE UNIQUE INDEX event_identity ON plaino_grants(conversation_id, user_event_id)")
+        value = grant()
+        db.execute("INSERT INTO plaino_grants VALUES (?, ?, ?, 1, ?, NULL)", (
+            value.grant_id, value.proposal.conversation_id, value.user_event_id, json.dumps(asdict(value)),
+        ))
+    before = database_records(path)
+    reader = GrantStore(path, read_only=True)
+    saved, = reader.list_grants("conversation-7", max_grants=1, max_bytes=100_000)
+    assert saved.grant == value
+    assert saved.revision == 1
+    assert reader.get(value.grant_id) == saved
+    assert database_records(path) == before
+
+
+def test_inventory_identities_remain_exact_with_nocase_column_defaults(tmp_path):
+    path = tmp_path / "column-collations.sqlite"
+    GrantStore(path)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE plaino_grant_receipts")
+        db.execute("DROP TABLE plaino_grants")
+        db.execute("""CREATE TABLE plaino_grants (
+            grant_id TEXT COLLATE NOCASE, conversation_id TEXT COLLATE NOCASE NOT NULL,
+            user_event_id TEXT COLLATE NOCASE NOT NULL, revision INTEGER NOT NULL,
+            payload TEXT NOT NULL, revocation_user_event_id TEXT,
+            UNIQUE (grant_id COLLATE BINARY),
+            UNIQUE (conversation_id COLLATE BINARY, user_event_id COLLATE BINARY)
+        )""")
+        db.execute("""CREATE TABLE plaino_grant_receipts (
+            attempt_id TEXT COLLATE NOCASE NOT NULL, call_id TEXT COLLATE NOCASE NOT NULL,
+            grant_id TEXT NOT NULL, revision INTEGER NOT NULL, claimed_at REAL NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (attempt_id COLLATE BINARY, call_id COLLATE BINARY)
+        )""")
+    writer = GrantStore(path)
+    for identity in ("a", "A", "lone"):
+        writer.create(grant(grant_id=identity, user_event_id="event-" + identity, one_use=False))
+    reader = GrantStore(path, read_only=True)
+    before = database_records(path)
+    inventory = reader.list_grants("conversation-7", max_grants=3, max_bytes=100_000)
+    assert tuple(item.grant.grant_id for item in inventory) == ("A", "a", "lone")
+    assert tuple(reader.get(item.grant.grant_id) for item in inventory) == inventory
+    assert reader.list_grants("CONVERSATION-7", max_grants=0, max_bytes=2) == ()
+    with pytest.raises(KeyError):
+        reader.get("LONE")
+    with pytest.raises(KeyError):
+        writer.claim("LONE", CALL, expected_revision=1,
+                     attempt_id="missing", call_id="missing", now=110)
+    with pytest.raises(KeyError):
+        writer.revoke("LONE", expected_revision=1, source="user",
+                      user_event_id="missing-revocation", now=110)
+    assert database_records(path) == before
+
+    admitted = writer.claim("A", CALL, expected_revision=1,
+                            attempt_id="attempt", call_id="call", now=110)
+    assert admitted.allowed
+    assert reader.get("A").revision == 2
+    assert reader.get("a") == inventory[1]
+    # Each component of a receipt identity also uses exact binary equality.
+    for attempt_id, call_id in (("Attempt", "call"), ("attempt", "Call")):
+        assert reader.get_receipt(attempt_id, call_id) is None
+        result = writer.claim("a", CALL, expected_revision=reader.get("a").revision,
+                              attempt_id=attempt_id, call_id=call_id, now=111)
+        assert result.allowed
+        assert reader.get_receipt(attempt_id, call_id) == result.receipt
+    assert reader.get_receipt("attempt", "call") == admitted.receipt
+    assert reader.get_receipt("ATTEMPT", "CALL") is None
+    revoked = writer.revoke("A", expected_revision=2, source="user",
+                            user_event_id="revoke-A", now=120)
+    assert reader.get("A") == revoked
+    assert reader.get("a").grant.revoked_at is None
+    with pytest.raises(GrantConflict, match="stale"):
+        writer.claim("A", CALL, expected_revision=inventory[0].revision,
+                     attempt_id="later", call_id="later", now=121)
+
+
+@pytest.mark.parametrize("failure", ["count", "bytes", "json", "text"])
+def test_inventory_failure_releases_snapshot_while_exception_is_retained(store, failure):
+    for identity in ("a", "b", "c", "d"):
+        store.create(grant(grant_id=identity, user_event_id="event-" + identity))
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        if failure == "json":
+            db.execute("UPDATE plaino_grants SET payload = 'not-json' WHERE grant_id = 'b'")
+        elif failure == "text":
+            db.execute("UPDATE plaino_grants SET payload = CAST(x'ff' AS TEXT) WHERE grant_id = 'b'")
+    before = database_records(store.db_path)
+    reader = GrantStore(store.db_path, read_only=True)
+    limits = dict(max_grants=1 if failure == "count" else 4,
+                  max_bytes=2 if failure == "bytes" else 100_000)
+    errors = []
+    try:
+        try:
+            reader.list_grants("conversation-7", **limits)
+        except ValueError as error:
+            errors.append(error)
+        assert len(errors) == 1, "a failed inventory must not return a partial tuple"
+        expected = {"count": "max_grants", "bytes": "max_bytes"}.get(
+            failure, "inconsistent grant store record")
+        assert expected in str(errors[0])
+        assert errors[0].__traceback__ is not None
+        # An exhausted/collected traceback must not be needed to release a cursor.
+        db = sqlite3.connect(store.db_path, timeout=0, isolation_level=None)
+        try:
+            db.execute("BEGIN EXCLUSIVE")
+            db.rollback()
+        finally:
+            db.close()
+        assert database_records(store.db_path) == before
+        assert reader.get("a").revision == 1
+    finally:
+        # Preserve useful diagnostics without leaking failed-variant locks during
+        # regression testing; suppressed JSON errors can retain their own frames.
+        seen = set()
+        while errors:
+            error = errors.pop()
+            if id(error) in seen:
+                continue
+            seen.add(id(error))
+            traceback.clear_frames(error.__traceback__)
+            errors.extend(item for item in (error.__cause__, error.__context__) if item is not None)
+
+
+@pytest.mark.parametrize("corruption", ["json", "text"])
+def test_inventory_malformed_selected_record_returns_no_partial_tuple_and_releases_snapshot(
+    store, corruption,
+):
+    store.create(grant(grant_id="a-valid", one_use=False))
+    store.create(grant(grant_id="z-invalid", user_event_id="user-z", one_use=False))
+    if corruption == "text":
+        store.revoke("z-invalid", expected_revision=1, source="user",
+                     user_event_id="revocation-z", now=120)
+    with sqlite3.connect(store.db_path) as db:
+        if corruption == "json":
+            db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
+                       ("not-json", "z-invalid"))
+        else:
+            db.execute("UPDATE plaino_grants SET revocation_user_event_id = CAST(x'ff' AS TEXT) "
+                       "WHERE grant_id = ?", ("z-invalid",))
+    reader = GrantStore(store.db_path, read_only=True)
+    with pytest.raises(ValueError, match="inconsistent grant store record"):
+        reader.list_grants("conversation-7", max_grants=10, max_bytes=100_000)
+    # The failed operation closed its transaction; no partial tuple escaped and a
+    # corrected selected row can be read through the same instance afterward.
+    with sqlite3.connect(store.db_path) as db:
+        if corruption == "json":
+            db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
+                       (json.dumps(asdict(grant(grant_id="z-invalid", user_event_id="user-z"))),
+                        "z-invalid"))
+        else:
+            db.execute("UPDATE plaino_grants SET revocation_user_event_id = ? WHERE grant_id = ?",
+                       ("revocation-z", "z-invalid"))
+    assert len(reader.list_grants("conversation-7", max_grants=2, max_bytes=100_000)) == 2
+
+
+def test_read_only_inventory_surfaces_sqlite_read_failure_and_recovers(store):
+    store.create(grant())
+    reader = GrantStore(store.db_path, read_only=True)
+    with sqlite3.connect(store.db_path, isolation_level=None) as blocker:
+        blocker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            reader.list_grants("conversation-7", max_grants=1, max_bytes=100_000)
+        blocker.rollback()
+    assert reader.list_grants("conversation-7", max_grants=1, max_bytes=100_000) == (
+        store.get("grant-1"),
+    )
+
+
+@pytest.mark.parametrize("mutation", ["claim", "revoke"])
+def test_inventory_uses_one_snapshot_across_concurrent_commit(store, monkeypatch, mutation):
+    store.create(grant(one_use=(mutation == "claim")))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+    reader = GrantStore(store.db_path, read_only=True)
+    selected = Barrier(2)
+    committed = Barrier(2)
+    original = GrantStore._stored_grant
+    first = True
+    inventory_thread = None
+
+    def pause_after_row_read(row):
+        nonlocal first
+        value = original(row)
+        if get_ident() == inventory_thread and first:
+            first = False
+            selected.wait(timeout=10)
+            committed.wait(timeout=10)
+        return value
+
+    monkeypatch.setattr(GrantStore, "_stored_grant", staticmethod(pause_after_row_read))
+
+    def inventory():
+        nonlocal inventory_thread
+        inventory_thread = get_ident()
+        return reader.list_grants("conversation-7", max_grants=1, max_bytes=100_000)
+
+    def concurrent_write():
+        selected.wait(timeout=10)
+        if mutation == "claim":
+            claim(store)
+        else:
+            store.revoke("grant-1", expected_revision=1, source="user",
+                         user_event_id="revocation-1", now=110)
+        committed.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        inventory_result = workers.submit(inventory)
+        writer_result = workers.submit(concurrent_write)
+        old = inventory_result.result(timeout=15)[0]
+        writer_result.result(timeout=15)
+    monkeypatch.setattr(GrantStore, "_stored_grant", staticmethod(original))
+    assert old.revision == 1
+    assert old.grant.consumed_at is None and old.grant.revoked_at is None
+    current = store.get("grant-1")
+    assert current.revision == 2
+    with pytest.raises(GrantConflict, match="stale"):
+        store.claim("grant-1", CALL, expected_revision=old.revision,
+                    attempt_id="later", call_id="later", now=120)
+
+
+def test_installed_wheel_reopens_read_only_and_lists_conversation_grants(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    target = tmp_path / "installed"
+
+    def run(*arguments):
+        result = subprocess.run([str(argument) for argument in arguments], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps",
+        "--target", target, wheel)
+    database = tmp_path / "installed-authority.sqlite"
+    probe = """import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import plaino.grant_store as grant_store
+from plaino.grant_store import GrantStore
+from plaino.tool_permissions import PermissionProposal, grant_permission
+path = pathlib.Path(sys.argv[2])
+call = PermissionProposal('saved-chat', 'read_tool', 'read')
+grant = grant_permission(call, source='user', user_event_id='user-event',
+                          grant_id='unicode-\U0001f680', now=1, expires_at=10)
+writer = GrantStore(path)
+writer.create(grant)
+del writer
+reader = GrantStore(path, read_only=True)
+assert [item.grant.grant_id for item in reader.list_grants(
+    'saved-chat', max_grants=1, max_bytes=10000)] == ['unicode-\U0001f680']
+assert pathlib.Path(grant_store.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]))
+"""
+    run(sys.executable, "-I", "-B", "-S", "-c", probe, target, database)
