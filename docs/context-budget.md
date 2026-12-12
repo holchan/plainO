@@ -133,6 +133,26 @@ starts, including their combined token count when a tokenizer is supplied.
 A foreign-scope message, wrong value type, invalid Unicode or required limit
 overflow fails without consuming optional evidence or returning a partial plan.
 
+After all configuration and required-context/request checks succeed, the planner
+acquires `iter(selected)` exactly once. It owns only that acquired optional
+iterator for this call. If the iterator offers `close()`, the planner calls it
+exactly once before returning or raising, including exact exhaustion, zero scan
+capacity, first excess input, invalid candidate type, iteration failure or later
+admission failure. This releases file-backed generators even when the caller
+retains the generator and exception. A distinct iterable wrapper or provider is
+never closed; plain iterators without `close` remain supported. Failure before
+acquisition does not close `selected`. Required readers and other preparation
+APIs keep their own ownership contracts.
+
+Cleanup must finish synchronously. A close exception prevents a successful plan
+from reaching the caller. When scanning or admission already failed, that exact
+primary exception is re-raised with the cleanup failure as its explicit cause.
+Awaitable, generator and async-generator cleanup results raise `TypeError` rather
+than being awaited or advanced. Only an unstarted native coroutine result is
+closed safely without entering its body; started coroutines and other deferred
+work remain caller-owned. Cleanup has no retry or fallback. Neither rejection
+nor success changes the original passages or previously returned plans.
+
 For example, rank five eligible passages for one evidence slot while reserving
 the current instruction and local question:
 
@@ -396,6 +416,12 @@ quote, one-token overflow, Unicode/escaped and empty evidence, instruction
 separators, original source/range/role/order provenance, order-sensitive
 prospective counting, required reservation, detached mutation and synchronous
 callback failure/deferred-result handling.
+Optional-reader checks retain a real file-backed generator and scan-bound
+exception, assert immediate closure after only the admitted and first excess
+values, and cover acquired-iterator ownership, zero capacity, exact exhaustion,
+required-first rejection, cleanup failures and deferred cleanup results. A
+released reader's Unicode quote retains exact order, byte/token counts and
+public request provenance, with original values and earlier plans unchanged.
 Text-byte limits exclude request framing; opt-in request fitting additionally
 enforces the request preparer's complete wire-byte contract. These checks do not
 establish conformance to a provider tokenizer or provider request limits.
