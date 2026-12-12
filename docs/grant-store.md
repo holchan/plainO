@@ -85,7 +85,8 @@ and its traceback.
 
 `read_only=True` requires an existing compatible version-1 GrantStore database.
 It opens SQLite with read-only access, validates the schema without creating or
-migrating tables, and permits `get`, `get_receipt`, and `list_grants`. A missing,
+migrating tables, and permits `get`, `get_receipt`, `list_grants`, and
+`list_receipts`. A missing,
 incompatible, or unavailable database fails visibly; no file or alternate store
 is created. `create`, `claim`, and `revoke` on that instance raise
 `PermissionError`. Reopen a normal `GrantStore(path)` when a current decision
@@ -125,6 +126,44 @@ SQLite serializes writers with a five-second busy timeout. No tool or network
 operation runs inside a transaction. The database must reside on storage with
 working SQLite locking and durability; distributed admission is not provided.
 
+## Discover admissions after a lost acknowledgement
+
+If a host retains the conversation identity but loses the claim acknowledgement
+and its attempt/call identities, inspect historical admissions from the selected
+database without claiming again:
+
+```python
+reader = GrantStore("permissions.sqlite", read_only=True)
+receipts = reader.list_receipts(
+    "chat-7", max_receipts=100, max_bytes=256_000,
+)
+for receipt in receipts:
+    print(receipt.attempt_id, receipt.call_id, receipt.revision, receipt.claimed_at)
+```
+
+The complete tuple includes one-use and reusable admissions in binary attempt-ID,
+then binary call-ID order, from one read snapshot. Conversation selection uses
+the grant's indexed owner; each selected receipt's original snapshot must agree
+with that conversation. Receipt readback validates identities, metadata and
+payloads through the same private boundary as `get_receipt`. It does not decode
+current grant payloads or compare historical revisions with current authority.
+Later expiry or revocation leaves original admitted snapshots unchanged.
+
+`max_receipts` and `max_bytes` are required nonnegative exact integers (`bool` is
+rejected), validated before SQL. Byte accounting is
+`len(json.dumps([asdict(r) for r in receipts], ensure_ascii=False,
+allow_nan=False, separators=(",", ":")).encode("utf-8"))`: all receipt fields
+(`attempt_id`, `call_id`, nested `grant`, `revision`, `claimed_at`), array brackets
+and commas count. An empty array costs two bytes. Count or byte overflow raises
+`ValueError` without returning a successful prefix. Malformed selected records
+raise the fixed private consistency error. Cursors and the read transaction are
+released on success or failure, including when an exception traceback is retained.
+
+Enumeration performs no claims, revocations or dispatch. Receipt presence proves
+only retained local admission; absence and presence do not prove external success,
+failure or remote quiescence. Use discovered identities for reconciliation with
+the effect owner, never as new permission to dispatch or retry.
+
 ## API
 
 - `create(grant) -> StoredGrant` accepts a fresh `PermissionGrant`, with neither
@@ -150,6 +189,9 @@ working SQLite locking and durability; distributed admission is not provided.
   or `None`. The receipt includes the stable attempt/call IDs, exact admitted grant
   snapshot, committed revision and `claimed_at` timestamp. It remains available
   after expiry and revocation, with no cleanup or release API.
+- `list_receipts(conversation_id, *, max_receipts, max_bytes)` returns the complete
+  bounded tuple of historical admissions described above, without needing saved
+  attempt/call identities or changing authority.
 
 Assign the attempt and call IDs before claiming. Their pair is unique across this
 database, including across grants. A reusable grant (`one_use=False`) also records
@@ -399,6 +441,13 @@ schema before and after inspection, enforce exact JSON byte/count limits, isolat
 malformed records in other conversations, and exercise claim/revocation commits
 during one read snapshot. A wheel smoke installs into a temporary target and
 inspects grants from outside the source checkout.
+Receipt-discovery tests compare historical one-use and reusable admissions with
+independent SQLite rows and direct readback after revocation and expiry across
+all three file encodings. They check exact byte/count bounds, malformed selected
+identities/payloads, unchanged storage and exclusive access while failure tracebacks
+remain retained. A barrier-controlled WAL test commits a claim and revocation
+during enumeration and observes complete before/after inventories. The isolated
+installed-wheel smoke also discovers admission identities after revocation.
 Retained-exception cases verify exclusive SQLite access after count/byte overflow
 and malformed selected JSON/TEXT; case-distinct grant and receipt histories verify
 exact readback and CAS with nonbinary column defaults and binary unique keys.

@@ -1950,6 +1950,11 @@ def test_inventory_limits_reject_before_opening_database(tmp_path, monkeypatch, 
         limits[field] = invalid
         with pytest.raises(ValueError, match=field):
             reader.list_grants("chat", **limits)
+    for field in ("max_receipts", "max_bytes"):
+        limits = {"max_receipts": 1, "max_bytes": 100}
+        limits[field] = invalid
+        with pytest.raises(ValueError, match=field):
+            reader.list_receipts("chat", **limits)
 
 
 def test_read_only_open_rejects_missing_or_incompatible_schema_without_writes(tmp_path):
@@ -2114,6 +2119,12 @@ def test_inventory_identities_remain_exact_with_nocase_column_defaults(tmp_path)
         assert reader.get_receipt(attempt_id, call_id) == result.receipt
     assert reader.get_receipt("attempt", "call") == admitted.receipt
     assert reader.get_receipt("ATTEMPT", "CALL") is None
+    receipts = reader.list_receipts("conversation-7", max_receipts=3, max_bytes=100_000)
+    assert tuple((item.attempt_id, item.call_id) for item in receipts) == (
+        ("Attempt", "call"), ("attempt", "Call"), ("attempt", "call"),
+    )
+    assert receipts == tuple(reader.get_receipt(item.attempt_id, item.call_id) for item in receipts)
+    assert reader.list_receipts("CONVERSATION-7", max_receipts=0, max_bytes=2) == ()
     revoked = writer.revoke("A", expected_revision=2, source="user",
                             user_event_id="revoke-A", now=120)
     assert reader.get("A") == revoked
@@ -2267,7 +2278,7 @@ def test_inventory_uses_one_snapshot_across_concurrent_commit(store, monkeypatch
                     attempt_id="later", call_id="later", now=120)
 
 
-def test_installed_wheel_reopens_read_only_and_lists_conversation_grants(tmp_path):
+def test_installed_wheel_reopens_read_only_and_discovers_grants_and_receipts(tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels = tmp_path / "wheels"
     wheels.mkdir()
@@ -2296,10 +2307,168 @@ grant = grant_permission(call, source='user', user_event_id='user-event',
                           grant_id='unicode-\U0001f680', now=1, expires_at=10)
 writer = GrantStore(path)
 writer.create(grant)
+writer.claim(grant.grant_id, call, expected_revision=1,
+             attempt_id='lost-attempt', call_id='lost-call', now=2)
+writer.revoke(grant.grant_id, expected_revision=2, source='user',
+              user_event_id='revoke', now=3)
 del writer
 reader = GrantStore(path, read_only=True)
 assert [item.grant.grant_id for item in reader.list_grants(
     'saved-chat', max_grants=1, max_bytes=10000)] == ['unicode-\U0001f680']
+receipt, = reader.list_receipts('saved-chat', max_receipts=1, max_bytes=10000)
+assert (receipt.attempt_id, receipt.call_id, receipt.revision, receipt.claimed_at) == (
+    'lost-attempt', 'lost-call', 2, 2.0)
+assert receipt.grant.consumed_at == 2 and receipt.grant.revoked_at is None
+assert reader.get_receipt(receipt.attempt_id, receipt.call_id) == receipt
 assert pathlib.Path(grant_store.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]))
 """
     run(sys.executable, "-I", "-B", "-S", "-c", probe, target, database)
+
+
+def test_read_only_receipts_discover_historical_admissions_without_writes(encoded_database):
+    path, _ = encoded_database
+    writer = GrantStore(path)
+    admitted = []
+    for identity, call, one_use, attempt, call_id in (
+        ("once", CALL, True, "z-\U0001f680", "call-e\u0301"),
+        ("reuse", CALL, False, "A", "call-a"),
+        ("other", replace(CALL, conversation_id="other-chat"), False, "other", "other"),
+    ):
+        value = grant_permission(call, source="user", user_event_id=identity,
+                                 grant_id=identity, now=100, expires_at=200, one_use=one_use)
+        writer.create(value)
+        admitted.append(writer.claim(identity, call, expected_revision=1,
+                                     attempt_id=attempt, call_id=call_id, now=110.125).receipt)
+        writer.revoke(identity, expected_revision=2, source="user",
+                      user_event_id="revoke-" + identity, now=210)
+    # Unselected malformed evidence cannot poison another conversation's discovery.
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                   ("bad", "other", "other", 2, 110, "private invalid JSON"))
+    del writer
+    before = shared_database_records(path)
+    reader = GrantStore(path, read_only=True)
+    expected = (admitted[1], admitted[0])
+    receipts = reader.list_receipts("conversation-7", max_receipts=2, max_bytes=100_000)
+    assert receipts == expected
+    with sqlite3.connect(path) as db:
+        records = db.execute("""SELECT r.attempt_id, r.call_id, r.revision, r.claimed_at, r.payload
+            FROM plaino_grant_receipts r JOIN plaino_grants g ON g.grant_id = r.grant_id
+            WHERE g.conversation_id = ? ORDER BY r.attempt_id COLLATE BINARY,
+            r.call_id COLLATE BINARY""", ("conversation-7",)).fetchall()
+    for receipt, row in zip(receipts, records, strict=True):
+        assert (receipt.attempt_id, receipt.call_id, receipt.revision, receipt.claimed_at) == row[:4]
+        assert asdict(receipt.grant) == json.loads(row[4])
+        assert reader.get_receipt(receipt.attempt_id, receipt.call_id) == receipt
+        assert receipt.grant.revoked_at is None
+    assert receipts[0].grant.consumed_at is None
+    assert receipts[1].grant.consumed_at == 110.125
+    encoded = json.dumps([asdict(item) for item in receipts], ensure_ascii=False,
+                        allow_nan=False, separators=(",", ":")).encode("utf-8")
+    assert reader.list_receipts("conversation-7", max_receipts=2, max_bytes=len(encoded)) == expected
+    with pytest.raises(ValueError, match="max_bytes"):
+        reader.list_receipts("conversation-7", max_receipts=2, max_bytes=len(encoded) - 1)
+    with pytest.raises(ValueError, match="max_receipts"):
+        reader.list_receipts("conversation-7", max_receipts=1, max_bytes=100_000)
+    assert reader.list_receipts("missing", max_receipts=0, max_bytes=2) == ()
+    with pytest.raises(ValueError, match="max_bytes"):
+        reader.list_receipts("missing", max_receipts=0, max_bytes=1)
+    assert shared_database_records(path) == before
+
+
+@pytest.mark.parametrize("failure", ["count", "bytes", "json", "attempt", "call", "owner"])
+def test_receipt_inventory_failure_is_private_and_releases_retained_snapshot(store, failure):
+    store.create(grant(one_use=False))
+    first = claim(store, attempt_id="a", now=110.125).receipt
+    # Insert independent malformed evidence with immutable-receipt triggers intact.
+    payload = asdict(first.grant)
+    if failure == "owner":
+        payload["proposal"]["conversation_id"] = "private-other-conversation"
+    payload = "private invalid JSON" if failure == "json" else json.dumps(payload)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("""INSERT INTO plaino_grant_receipts
+            SELECT CASE WHEN ? = 'attempt' THEN CAST(x'7a00ff' AS TEXT) ELSE 'z' END,
+                   CASE WHEN ? = 'call' THEN CAST(x'ff' AS TEXT) ELSE 'call' END,
+                   grant_id, revision, claimed_at, ? FROM plaino_grant_receipts""",
+                   (failure, failure, payload))
+        # Keep rows pending after the failing record so cursor finalization, not
+        # implicit exhaustion of the SQL statement, must release the read lock.
+        for attempt in ("zz-1", "zz-2"):
+            db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                       (attempt, "call", first.grant.grant_id, first.revision,
+                        first.claimed_at, json.dumps(asdict(first.grant))))
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    reader = GrantStore(store.db_path, read_only=True)
+    before = database_records(store.db_path)
+    one_size = len(json.dumps([asdict(first)], ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8"))
+    retained = None
+    try:
+        try:
+            reader.list_receipts("conversation-7", max_receipts=1 if failure == "count" else 4,
+                                 max_bytes=one_size if failure == "bytes" else 100_000)
+        except ValueError as error:
+            retained = error
+        assert retained is not None, "failed inventory must not return a successful prefix"
+        message = {"count": "receipt inventory exceeds max_receipts",
+                   "bytes": "receipt inventory exceeds max_bytes"}.get(
+                       failure, "inconsistent grant store record")
+        assert str(retained) == message
+        diagnostic = "".join(traceback.format_exception(retained))
+        assert "private invalid JSON" not in diagnostic
+        assert "private-other-conversation" not in diagnostic
+        assert retained.__traceback__ is not None
+        db = sqlite3.connect(store.db_path, timeout=0, isolation_level=None)
+        try:
+            db.execute("BEGIN EXCLUSIVE")
+            db.rollback()
+        finally:
+            db.close()
+        assert database_records(store.db_path) == before
+        assert reader.get_receipt("a", "call-1") == first
+    finally:
+        if retained is not None:
+            traceback.clear_frames(retained.__traceback__)
+
+
+def test_receipt_inventory_keeps_one_snapshot_during_claim_and_revocation(store, monkeypatch):
+    store.create(grant(one_use=False))
+    first = claim(store, attempt_id="a").receipt
+    second = claim(store, expected_revision=2, attempt_id="z", now=111).receipt
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+    reader = GrantStore(store.db_path, read_only=True)
+    selected, committed = Barrier(2), Barrier(2)
+    original = GrantStore._stored_receipt
+    paused = False
+
+    def pause_after_read(row):
+        nonlocal paused
+        receipt = original(row)
+        if not paused:
+            paused = True
+            selected.wait(timeout=10)
+            committed.wait(timeout=10)
+        return receipt
+
+    monkeypatch.setattr(GrantStore, "_stored_receipt", staticmethod(pause_after_read))
+
+    def concurrent_write():
+        selected.wait(timeout=10)
+        third = claim(store, expected_revision=3, attempt_id="m", now=112).receipt
+        store.revoke("grant-1", expected_revision=4, source="user",
+                     user_event_id="revoke", now=113)
+        committed.wait(timeout=10)
+        return third
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        writing = workers.submit(concurrent_write)
+        old = reader.list_receipts("conversation-7", max_receipts=3, max_bytes=100_000)
+        third = writing.result(timeout=15)
+    assert old == (first, second)
+    assert reader.list_receipts("conversation-7", max_receipts=3, max_bytes=100_000) == (
+        first, third, second,
+    )
+    assert store.get("grant-1").grant.revoked_at == 113
+    assert all(item.grant.revoked_at is None for item in old)

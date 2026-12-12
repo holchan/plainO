@@ -22,6 +22,13 @@ _GRANT_COLUMNS = """CASE WHEN typeof(payload) = 'text' THEN payload END,
     CASE WHEN typeof(user_event_id) = 'text' THEN user_event_id END,
     typeof(revocation_user_event_id)"""
 
+_RECEIPT_COLUMNS = """CASE WHEN typeof(payload) = 'text' THEN payload END,
+    CASE WHEN typeof(revision) = 'integer' THEN revision END,
+    CASE WHEN typeof(claimed_at) IN ('integer', 'real') THEN claimed_at END,
+    CASE WHEN typeof(grant_id) = 'text' THEN grant_id END,
+    CASE WHEN typeof(attempt_id) = 'text' THEN attempt_id END,
+    CASE WHEN typeof(call_id) = 'text' THEN call_id END"""
+
 
 class GrantConflict(RuntimeError):
     """A grant/event already exists or an expected revision is stale."""
@@ -288,16 +295,19 @@ class GrantStore:
     def _receipt(db: sqlite3.Connection, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
         # Invalid metadata must reach local validation without Python TEXT decoding.
         row = db.execute(
-            """SELECT CASE WHEN typeof(payload) = 'text' THEN payload END,
-                      CASE WHEN typeof(revision) = 'integer' THEN revision END,
-                      CASE WHEN typeof(claimed_at) IN ('integer', 'real') THEN claimed_at END,
-                      CASE WHEN typeof(grant_id) = 'text' THEN grant_id END
-               FROM plaino_grant_receipts
-               WHERE attempt_id = ? COLLATE BINARY AND call_id = ? COLLATE BINARY""",
+            f"""SELECT {_RECEIPT_COLUMNS} FROM plaino_grant_receipts AS r
+                WHERE r.attempt_id = ? COLLATE BINARY AND r.call_id = ? COLLATE BINARY""",
             (attempt_id, call_id),
         ).fetchone()
         if row is None:
             return None
+        return GrantStore._stored_receipt(row)
+
+    @staticmethod
+    def _stored_receipt(row: tuple) -> ConsumptionReceipt:
+        """Validate immutable admission evidence for both lookup and inventory."""
+        attempt_id = _decode_identity(row[4])
+        call_id = _decode_identity(row[5])
         grant_id = _decode_identity(row[3])
         grant = _decode(row[0])
         if (type(row[1]) is not int or row[1] < 2
@@ -384,6 +394,50 @@ class GrantStore:
         with self._transaction() as db:
             _exact_identities(db, attempt_id, call_id)
             return self._receipt(db, attempt_id, call_id)
+
+    def list_receipts(
+        self, conversation_id: str, *, max_receipts: int, max_bytes: int,
+    ) -> tuple[ConsumptionReceipt, ...]:
+        """Discover complete admission evidence from one read snapshot.
+
+        Order is binary attempt ID, then binary call ID. Nonnegative exact-integer
+        limits bound count and the compact ensure_ascii=False UTF-8 JSON array of
+        receipt dataclass fields (including brackets and commas). Overflow raises
+        ValueError without a prefix. Receipts never establish an external outcome.
+        """
+        _name("conversation_id", conversation_id)
+        for name, value in (("max_receipts", max_receipts), ("max_bytes", max_bytes)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        size = 2
+        if size > max_bytes:
+            raise ValueError("receipt inventory exceeds max_bytes")
+        with self._transaction() as db:
+            _exact_identities(db, conversation_id)
+            # Scope by indexed ownership, never by decoding unselected payloads.
+            # Finalize even when a retained exception keeps this frame alive.
+            with closing(db.execute(
+                f"""SELECT {_RECEIPT_COLUMNS} FROM plaino_grant_receipts AS r
+                    WHERE EXISTS (SELECT 1 FROM plaino_grants AS g
+                        WHERE g.grant_id = r.grant_id COLLATE BINARY
+                        AND g.conversation_id = ? COLLATE BINARY)
+                    ORDER BY r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY""",
+                (conversation_id,),
+            )) as rows:
+                receipts = []
+                for row in rows:
+                    if len(receipts) >= max_receipts:
+                        raise ValueError("receipt inventory exceeds max_receipts")
+                    receipt = self._stored_receipt(row)
+                    if receipt.grant.proposal.conversation_id != conversation_id:
+                        raise ValueError("inconsistent grant store record") from None
+                    encoded = json.dumps(asdict(receipt), ensure_ascii=False, allow_nan=False,
+                                         separators=(",", ":")).encode("utf-8")
+                    size += len(encoded) + bool(receipts)
+                    if size > max_bytes:
+                        raise ValueError("receipt inventory exceeds max_bytes")
+                    receipts.append(receipt)
+            return tuple(receipts)
 
     def revoke(
         self, grant_id: str, *, expected_revision: int, source: str,
