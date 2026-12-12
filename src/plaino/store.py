@@ -126,6 +126,14 @@ def _compact_json_bytes(value: Any) -> int:
     return size
 
 
+_RECOVERY_COLUMNS = (
+    "t.rowid AS id, CAST(t.turn_id AS BLOB) AS turn_id, typeof(t.turn_id) AS turn_id_type, "
+    "CAST(t.session_id AS BLOB) AS session_id, typeof(t.session_id) AS session_id_type, "
+    "CAST(t.request_json AS BLOB) AS request_json, typeof(t.request_json) AS request_json_type, "
+    "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
+)
+
+
 class TurnStore:
     """Persist sessions, proposed turns, effect attempts, and published results.
 
@@ -612,6 +620,68 @@ class TurnStore:
             raise
         return {"turn_id": turn_id, "status": "published", "response": response_value}
 
+    def recovery_page(
+        self, session_id: str, *, limit: int, max_effects: int, max_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Inspect complete recovery records within explicit aggregate budgets.
+
+        Rows add an insertion-position ``id`` to the :meth:`recover` envelope.
+        Reusing upper_id excludes new turns, but does not freeze observations
+        between calls. This read never reconciles or authorizes execution.
+        """
+        session_id = _identifier("session_id", session_id)
+        for name, value, minimum in (
+            ("limit", limit, 1), ("max_effects", max_effects, 0),
+            ("max_bytes", max_bytes, 0), ("after_id", after_id, 0),
+            ("upper_id", 0 if upper_id is None else upper_id, 0),
+        ):
+            if type(value) is not int or value < minimum:
+                qualifier = "positive" if minimum else "nonnegative"
+                raise ValueError(f"{name} must be a {qualifier} integer")
+
+        owns_snapshot = not self._connection.in_transaction
+        if owns_snapshot:
+            with closing(self._connection.execute("SAVEPOINT plaino_recovery_page")):
+                pass
+        try:
+            with closing(self._connection.cursor()) as turns, closing(self._connection.cursor()) as effects:
+                if upper_id is None:
+                    turns.execute("SELECT COALESCE(MAX(rowid), 0) FROM turns WHERE session_id = ?", (session_id,))
+                    upper_id = turns.fetchone()[0]
+                sqlite_max = 2**63 - 1
+                turns.execute(
+                    "SELECT " + _RECOVERY_COLUMNS + " FROM turns t "
+                    "WHERE t.session_id = ? AND t.rowid > ? AND t.rowid <= ? ORDER BY t.rowid LIMIT ?",
+                    (session_id, min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
+                )
+                result = []
+                size = effect_count = 0
+                for turn in turns:
+                    value = {"id": turn["id"], **self._recovery_record(
+                        turn, effects, max_effects=max_effects - effect_count,
+                    )}
+                    effect_count += len(value["effects"])
+                    size += _compact_json_bytes(value)
+                    if size > max_bytes:
+                        raise ValueError("recovery page exceeds max_bytes")
+                    result.append(value)
+                last_id = result[-1]["id"] if result else after_id
+                turns.execute(
+                    "SELECT rowid FROM turns WHERE session_id = ? AND rowid > ? AND rowid <= ? "
+                    "ORDER BY rowid LIMIT 1",
+                    (session_id, min(last_id, sqlite_max), min(upper_id, sqlite_max)),
+                )
+                exhausted = turns.fetchone() is None
+                return {
+                    "rows": result, "upper_id": upper_id,
+                    "next_after_id": None if exhausted else last_id, "exhausted": exhausted,
+                }
+        finally:
+            if owns_snapshot:
+                with closing(self._connection.execute("RELEASE SAVEPOINT plaino_recovery_page")):
+                    pass
+
     def recover(self, session_id: str | None = None) -> list[dict[str, Any]]:
         """Project turns and effects from one snapshot without replaying effects."""
         if session_id is not None:
@@ -631,53 +701,57 @@ class TurnStore:
         try:
             with closing(self._connection.cursor()) as turns, closing(self._connection.cursor()) as effects:
                 turns.execute(
-                    "SELECT CAST(t.turn_id AS BLOB) AS turn_id, typeof(t.turn_id) AS turn_id_type, "
-                    "CAST(t.session_id AS BLOB) AS session_id, typeof(t.session_id) AS session_id_type, "
-                    "CAST(t.request_json AS BLOB) AS request_json, typeof(t.request_json) AS request_json_type, "
-                    "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
-                    "FROM turns t"
+                    "SELECT " + _RECOVERY_COLUMNS + " FROM turns t"
                     + where + " ORDER BY t.rowid", parameters,
                 )
                 recovered = []
                 for turn in turns:
-                    turn_id = _stored_text(turn, "turn_id", self._text_encoding)
-                    stored_session_id = _stored_text(turn, "session_id", self._text_encoding)
-                    request = _stored_json(_stored_text(turn, "request_json", self._text_encoding))
-                    response_text = _stored_text(turn, "response_json", self._text_encoding, nullable=True)
-                    response = _stored_json(response_text) if response_text is not None else None
-                    effects.execute(
-                        "SELECT CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
-                        "CAST(call_id AS BLOB) AS call_id, typeof(call_id) AS call_id_type, "
-                        "CAST(tool_call_json AS BLOB) AS tool_call_json, typeof(tool_call_json) AS tool_call_json_type, "
-                        "CAST(result_json AS BLOB) AS result_json, typeof(result_json) AS result_json_type "
-                        "FROM effects WHERE turn_id = ? ORDER BY rowid", (turn_id,),
-                    )
-                    effect_values = []
-                    for effect in effects:
-                        effect_id = _stored_text(effect, "effect_id", self._text_encoding)
-                        call_id = _stored_text(effect, "call_id", self._text_encoding)
-                        call = _stored_json(_stored_text(effect, "tool_call_json", self._text_encoding))
-                        result_text = _stored_text(effect, "result_json", self._text_encoding, nullable=True)
-                        effect_values.append({
-                            "effect_id": effect_id, "call_id": call_id,
-                            "status": "observed" if result_text is not None else "unknown",
-                            "tool_call": call,
-                            "result": _stored_json(result_text) if result_text is not None else None,
-                        })
-                    status = "published" if response is not None else "proposed"
-                    if any(effect["status"] == "unknown" for effect in effect_values):
-                        status = "needs_reconciliation"
-                    recovered.append({
-                        "turn_id": turn_id, "session_id": stored_session_id, "status": status,
-                        "request": request, "response": response,
-                        "effects": effect_values,
-                    })
+                    recovered.append(self._recovery_record(turn, effects))
                 return recovered
         finally:
             # Nothing was written, so releasing also handles query/JSON errors.
             # A caller's transaction and its snapshot belong to that caller.
             if owns_snapshot:
                 self._connection.execute("RELEASE SAVEPOINT plaino_recovery")
+
+    def _recovery_record(
+        self, turn: sqlite3.Row, effects: sqlite3.Cursor, *, max_effects: int | None = None,
+    ) -> dict[str, Any]:
+        """Admit one complete turn with the caller's snapshot and effect budget."""
+        turn_id = _stored_text(turn, "turn_id", self._text_encoding)
+        stored_session_id = _stored_text(turn, "session_id", self._text_encoding)
+        request = _stored_json(_stored_text(turn, "request_json", self._text_encoding))
+        response_text = _stored_text(turn, "response_json", self._text_encoding, nullable=True)
+        response = _stored_json(response_text) if response_text is not None else None
+        effects.execute(
+            "SELECT CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
+            "CAST(call_id AS BLOB) AS call_id, typeof(call_id) AS call_id_type, "
+            "CAST(tool_call_json AS BLOB) AS tool_call_json, typeof(tool_call_json) AS tool_call_json_type, "
+            "CAST(result_json AS BLOB) AS result_json, typeof(result_json) AS result_json_type "
+            "FROM effects WHERE turn_id = ? ORDER BY rowid", (turn_id,),
+        )
+        effect_values = []
+        for effect in effects:
+            if max_effects is not None and len(effect_values) >= max_effects:
+                raise ValueError("recovery page exceeds max_effects")
+            effect_id = _stored_text(effect, "effect_id", self._text_encoding)
+            call_id = _stored_text(effect, "call_id", self._text_encoding)
+            call = _stored_json(_stored_text(effect, "tool_call_json", self._text_encoding))
+            result_text = _stored_text(effect, "result_json", self._text_encoding, nullable=True)
+            effect_values.append({
+                "effect_id": effect_id, "call_id": call_id,
+                "status": "observed" if result_text is not None else "unknown",
+                "tool_call": call,
+                "result": _stored_json(result_text) if result_text is not None else None,
+            })
+        status = "published" if response is not None else "proposed"
+        if any(effect["status"] == "unknown" for effect in effect_values):
+            status = "needs_reconciliation"
+        return {
+            "turn_id": turn_id, "session_id": stored_session_id, "status": status,
+            "request": request, "response": response,
+            "effects": effect_values,
+        }
 
     def close(self) -> None:
         self._connection.close()

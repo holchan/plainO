@@ -119,7 +119,7 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
 ```
 
 Read-only stores support `sessions`, `messages`, `events`, `message_page`,
-`event_page`, `recover` and `export_transcript` with their normal
+`event_page`, `recovery_page`, `recover` and `export_transcript` with their normal
 detached return values and ordering. Except for `sessions`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
@@ -280,6 +280,94 @@ including local changes, and retains its lifetime. Subsequent calls normally
 see newer commits while still honoring an explicitly reused upper boundary.
 These reads do not create a second journal, reconcile, publish, or execute work.
 Existing complete reads and transcript export retain their contracts.
+
+## Browse bounded recovery records
+
+```python
+recovery_page(session_id, *, limit, max_effects, max_bytes, after_id=0, upper_id=None)
+```
+
+Use this read after reopening one selected conversation to inspect complete
+requests, responses and correlated attempted effects without loading every saved
+request. It returns the same page dictionary as `message_page`: `rows`,
+`upper_id`, `next_after_id` and `exhausted`. Each row is the complete `recover`
+record with an additional first key `id`, the turn's SQLite insertion position:
+`{id, turn_id, session_id, status, request, response, effects}`. Turns and their
+effects retain insertion order; Unicode turn IDs are not sorting keys. Positions
+can have gaps belonging to other sessions. Effect records retain `effect_id`,
+`call_id`, `status`, `tool_call` and `result`. Values are detached and use the
+same strict stored TEXT/JSON admission and status semantics as `recover`:
+unobserved effects remain `unknown`, their turns need reconciliation, and an
+observed unpublished turn remains `proposed`.
+
+```python
+from plaino.store import TurnStore
+
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    page = store.recovery_page("chat", limit=2, max_effects=20, max_bytes=65_536)
+    boundary = page["upper_id"]
+    while True:
+        for turn in page["rows"]:
+            print(turn["turn_id"], turn["status"])
+        if page["exhausted"]:
+            break
+        page = store.recovery_page(
+            "chat", limit=2, max_effects=20, max_bytes=65_536,
+            after_id=page["next_after_id"], upper_id=boundary,
+        )
+```
+
+`limit` is a required positive integer counting turns. `max_effects` and
+`max_bytes` are required finite nonnegative integer budgets for the whole page.
+`after_id` is an exclusive nonnegative insertion position; an explicit `upper_id`
+is inclusive and nonnegative. All exclude `bool`, nonintegers and negative values;
+invalid arguments raise `ValueError` naming the argument before SQL. A session
+must be a nonempty string. Arbitrarily large Python integer budgets and bounds
+are accepted without overflowing SQLite integer bindings.
+
+An omitted upper boundary captures the selected session's maximum turn insertion
+position in this call's snapshot, or zero when empty. Reuse it to exclude later
+turn inserts; start a new traversal to include them. More matching turns yield
+`exhausted=False` and the last returned position as `next_after_id`. Otherwise
+`exhausted=True` and `next_after_id=None`, including a full final page. Empty or
+missing sessions and empty ranges return empty exhausted pages. Keep the file,
+session and turn boundary together; message/event boundaries are independent.
+
+The effect charge is the sum of all effects in the selected turns. The byte
+charge is the sum of compact strict UTF-8 JSON bytes for each complete row,
+including `id`, original request, response, every effect and the derived status.
+It uses the same `ensure_ascii=False`, `allow_nan=False`, `separators=(",", ":")`
+convention and iterative accounting as the other page reads, excluding outer
+page/list framing. Exact-fit budgets succeed. Zero effects permits turns with
+no effects; zero bytes permits only an empty page. The selection is the next
+`limit` turns, or fewer at the end. The first budget overflow raises the fixed
+`ValueError('recovery page exceeds max_effects')` or
+`ValueError('recovery page exceeds max_bytes')`. Request fewer turns or increase
+the named budget. No prefix, truncated turn or nonadvancing empty success is
+returned when the first turn is too large. Effect count is checked before
+decoding an excess effect; bytes are checked after constructing each complete
+record. Processing stops on overflow without decoding later turn payloads.
+Continuation uses insertion positions only, so corrupt unselected turns and
+other sessions do not prevent an earlier selected page from succeeding.
+
+Each page captures its boundary, turn records, responses and all their effects
+from one SQLite snapshot. A concurrent atomic publication cannot split its
+response and effect observations within that page. Owned cursors and the read
+savepoint close on success, count/byte overflow, decoding failure or SQL failure;
+SQLite exceptions retain their category and decoding errors remain private.
+A caller-owned transaction/savepoint supplies its own snapshot and keeps its
+lifetime and local changes. These reads reserve no writer and change no journal
+mode. Without a caller transaction, later pages see newer commits: existing turns
+can acquire effects, observations and responses between pages. The captured
+upper boundary fences new turn membership only; it does not freeze statuses,
+protect against external rewrites, or authorize execution. This is bounded
+inspection, not an execution-admission shortcut or a cross-page recovery snapshot.
+
+Returned records/effect counts/bytes are bounded, but a single selected stored
+field and its JSON decoding can still require proportional memory before budget
+rejection. Inspection performs no provider request, tool dispatch, reconciliation,
+settlement or publication and makes no claim about remote outcomes. `recover`,
+`message_page` and `event_page` retain their existing contracts.
 
 ## Export original session evidence
 
