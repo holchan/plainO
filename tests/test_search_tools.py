@@ -13,9 +13,10 @@ import warnings
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.file_tools import ScopedFiles
 from plaino.search_tools import (
-    ProviderUnavailable, ScopedSearch, StandardSearchProvider, register_search_tools,
+    ProviderUnavailable, ScopedSearch, SearchSources, StandardSearchProvider, register_search_tools,
 )
 from plaino.tools import ToolRegistry
 
@@ -385,7 +386,8 @@ def test_invalid_queries_filters_and_pins_are_visible(tmp_path, arguments):
     assert result["error"]["code"] == "invalid_arguments"
 
 
-def test_construction_registration_and_specs_are_idle_and_atomic(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancellation", [None, CancellationToken()])
+def test_construction_registration_and_specs_are_idle_and_atomic(tmp_path, monkeypatch, cancellation):
     class ForbiddenProvider:
         def execute(self, *args):
             pytest.fail("registration invoked provider")
@@ -397,7 +399,8 @@ def test_construction_registration_and_specs_are_idle_and_atomic(tmp_path, monke
     with monkeypatch.context() as patch:
         patch.setattr(os, "read", forbidden)
         patch.setattr(os, "scandir", forbidden)
-        register_search_tools(registry, allowed_root=tmp_path, provider=ForbiddenProvider())
+        register_search_tools(registry, allowed_root=tmp_path, provider=ForbiddenProvider(),
+                              cancellation=cancellation)
         assert [s["name"] for s in registry.specifications()] == ["discover_files", "search_text"]
     for collision in ("discover_files", "search_text"):
         registry = ToolRegistry()
@@ -653,6 +656,229 @@ def test_non_dictionary_provider_results_are_contract_failures(tmp_path, value):
     assert calls == ["file_discovery", "file_discovery", "text_search", "text_search"]
 
 
+def test_invalid_cancellation_is_rejected_before_root_access_or_registration(tmp_path, monkeypatch):
+    class Lookalike:
+        def checkpoint(self):
+            pytest.fail("unsupported token was called")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid cancellation reached root filesystem access")
+
+    registry = ToolRegistry()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", forbidden)
+        patch.setattr(Path, "stat", forbidden)
+        for token in (False, Lookalike()):
+            with pytest.raises(TypeError, match="CancellationToken or None"):
+                ScopedSearch(tmp_path, cancellation=token)
+            with pytest.raises(TypeError, match="CancellationToken or None"):
+                register_search_tools(registry, allowed_root=tmp_path, cancellation=token)
+    assert registry.specifications() == []
+
+
+def test_prerequested_cancellation_is_idle_until_invoked_and_dispatch_fails_correlated(tmp_path, monkeypatch):
+    token = CancellationToken(turn_id="search-turn")
+    token.request("private cancellation reason")
+    before = token.snapshot()
+    events = []
+
+    class ForbiddenProvider:
+        def execute(self, *args):
+            pytest.fail("cancelled search entered provider")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cancelled search accessed sources")
+
+    registry = ToolRegistry(observe=events.append)
+    ordinary = ToolRegistry()
+    register_search_tools(ordinary, allowed_root=tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", forbidden)
+        patch.setattr(os, "read", forbidden)
+        search = register_search_tools(registry, allowed_root=tmp_path,
+                                       provider=ForbiddenProvider(), cancellation=token)
+        assert registry.specifications() == ordinary.specifications()
+        assert events == []
+        for name in ("discover_files", "search_text"):
+            with pytest.raises(CancellationRequested) as failure:
+                getattr(search, name)("hit", **LIMITS)
+            assert failure.value.reason == "private cancellation reason"
+            assert failure.value.turn_id == "search-turn"
+            result = dispatch(registry, name, call_id=name, query="hit", **LIMITS)
+            assert result == {"error": {
+                "code": "handler_error", "exception_type": "CancellationRequested",
+                "message": "Handler raised an exception; effects may have occurred.",
+            }}
+        assert [event["phase"] for event in events] == ["attempted", "failed"] * 2
+        assert "private cancellation reason" not in json.dumps(events)
+    assert token.snapshot() == before
+
+
+@pytest.mark.parametrize("cooperative", [False, True], ids=["return-checkpoint", "provider-checkpoint"])
+def test_injected_provider_can_checkpoint_and_cannot_complete_after_cancellation(tmp_path, cooperative):
+    token = CancellationToken(turn_id="injected")
+    calls = []
+
+    class Provider:
+        def execute(self, sources, request):
+            calls.append("entered")
+            sources.checkpoint()
+            token.request("host stop")
+            if cooperative:
+                sources.checkpoint()
+            calls.append("returned")
+            return {"status": "complete", "results": []}
+
+    search = ScopedSearch(tmp_path, provider=Provider(), cancellation=token)
+    with pytest.raises(CancellationRequested) as failure:
+        search.search_text("hit", **LIMITS)
+    assert (failure.value.reason, failure.value.turn_id) == ("host stop", "injected")
+    assert calls == (["entered"] if cooperative else ["entered", "returned"])
+    assert not token.snapshot().stopped and not token.snapshot().external_outcome_unknown
+
+
+def test_cancellation_does_not_replace_unexpected_provider_failure(tmp_path):
+    token = CancellationToken()
+    original = RuntimeError("provider failed")
+
+    class Provider:
+        def execute(self, sources, request):
+            token.request("host stop")
+            raise original
+
+    with pytest.raises(RuntimeError) as failure:
+        ScopedSearch(tmp_path, provider=Provider(), cancellation=token).search_text("hit", **LIMITS)
+    assert failure.value is original
+
+
+def test_registered_provider_cancellation_rejects_complete_result_without_retry(tmp_path):
+    token = CancellationToken(turn_id="registered-search")
+    calls, events = [], []
+
+    class Provider:
+        def execute(self, sources, request):
+            calls.append(request.operation)
+            token.request("private provider cancellation")
+            return {"status": "complete", "results": []}
+
+    registry = ToolRegistry(observe=events.append)
+    register_search_tools(registry, allowed_root=tmp_path, provider=Provider(), cancellation=token)
+    result = dispatch(registry, "search_text", call_id="cancelled-search", query="hit", **LIMITS)
+    assert result == {"error": {
+        "code": "handler_error", "exception_type": "CancellationRequested",
+        "message": "Handler raised an exception; effects may have occurred.",
+    }}
+    assert [event["phase"] for event in events] == ["attempted", "failed"]
+    assert "private provider cancellation" not in json.dumps(events)
+    duplicate = dispatch(registry, "search_text", call_id="cancelled-search", query="hit", **LIMITS)
+    assert duplicate["error"]["code"] == "duplicate_call"
+    assert calls == ["text_search"]
+    assert not token.snapshot().stopped and not token.snapshot().external_outcome_unknown
+
+
+def assert_cancelled_sources_released(file, raw, token):
+    # These renames fail on Windows if search retains its file/ancestor handles.
+    renamed_file = file.rename(file.with_name("renamed.txt"))
+    parent = renamed_file.parent
+    renamed_parent = parent.rename(parent.with_name(parent.name + "-closed"))
+    assert (renamed_parent / renamed_file.name).read_bytes() == raw
+    snapshot = token.snapshot()
+    assert snapshot.requested
+    assert not snapshot.stopped and not snapshot.external_outcome_unknown
+
+
+@pytest.mark.parametrize("operation", ["discover_files", "search_text"])
+def test_cancellation_after_directory_entry_prevents_next_pull_and_closes_iterator(
+    tmp_path, record_scandir, monkeypatch, operation,
+):
+    parent = tmp_path / "sources"
+    parent.mkdir()
+    raw = "caf\u00e9 hit".encode("utf-8")
+    file = parent / "a.txt"
+    file.write_bytes(raw)
+    (parent / "b.txt").write_bytes(raw)
+    token = CancellationToken()
+    scans, _ = record_scandir(on_entry=lambda: token.request("stop enumeration"))
+    captured = []
+
+    class Provider(StandardSearchProvider):
+        def execute(self, sources, request):
+            captured.append(sources)
+            return super().execute(sources, request)
+
+    def forbidden(*args):
+        pytest.fail("cancelled enumeration read source contents")
+
+    search = ScopedSearch(parent, provider=Provider(), cancellation=token)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", forbidden)
+        with pytest.raises(CancellationRequested, match="stop enumeration"):
+            getattr(search, operation)("hit", **LIMITS)
+    scan, = scans
+    assert scan.pulls == scan.closes == len(scan.entries) == 1
+    assert captured[0].entries == 1
+    assert captured[0].files == captured[0].bytes == 0
+    assert_cancelled_sources_released(file, raw, token)
+
+
+@pytest.mark.parametrize("raw", ["caf\u00e9 hit".encode("utf-8"), b"hit " * 40000], ids=["final-chunk", "multi-chunk"])
+def test_cancellation_after_real_read_stops_before_another_chunk_or_file(tmp_path, monkeypatch, raw):
+    parent = tmp_path / "sources"
+    parent.mkdir()
+    file = parent / "a.txt"
+    file.write_bytes(raw)
+    (parent / "b.txt").write_bytes(b"hit")
+    token = CancellationToken()
+    search = ScopedSearch(parent, cancellation=token)
+    real_read = os.read
+    reads = []
+
+    def cancel_after_read(fd, size):
+        chunk = real_read(fd, size)
+        reads.append(chunk)
+        token.request("stop reading")
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", cancel_after_read)
+        with pytest.raises(CancellationRequested, match="stop reading"):
+            search.search_text("hit", **{**LIMITS, "max_bytes": 200000})
+    assert reads == [raw[:65536]]
+    assert_cancelled_sources_released(file, raw, token)
+
+
+def test_cancellation_after_first_literal_match_prevents_more_matches_or_files(tmp_path, monkeypatch):
+    parent = tmp_path / "sources"
+    parent.mkdir()
+    raw = "caf\u00e9 hit hit hit".encode("utf-8")
+    file = parent / "a.txt"
+    file.write_bytes(raw)
+    (parent / "b.txt").write_bytes(b"hit")
+    token = CancellationToken()
+    matches, reads = [], []
+    real_read = SearchSources.read
+
+    class ObservedText(str):
+        def find(self, query, start):
+            offset = super().find(query, start)
+            matches.append(offset)
+            token.request("stop matching")
+            return offset
+
+    def observe_read(sources, path):
+        snapshot = real_read(sources, path)
+        reads.append(path)
+        snapshot["text"] = ObservedText(snapshot["text"])
+        return snapshot
+
+    monkeypatch.setattr(SearchSources, "read", observe_read)
+    with pytest.raises(CancellationRequested, match="stop matching"):
+        ScopedSearch(parent, cancellation=token).search_text("hit", **LIMITS)
+    assert matches == [5]
+    assert reads == ["a.txt"]
+    assert_cancelled_sources_released(file, raw, token)
+
+
 def test_provider_unavailability_is_explicit_and_unexpected_failures_stay_visible(tmp_path):
     class Unavailable:
         def __init__(self):
@@ -854,10 +1080,11 @@ def record_scandir(monkeypatch):
             return self.original.stat(**kwargs)
 
     class Scan:
-        def __init__(self, path, failure):
+        def __init__(self, path, failure, on_entry):
             self.original = real_scandir(path)
             self.index = len(scans)
             self.failure = failure
+            self.on_entry = on_entry
             self.entries = []
             self.pulls = self.closes = 0
             scans.append(self)
@@ -878,14 +1105,16 @@ def record_scandir(monkeypatch):
                 raise PermissionError("private enumeration failure")
             entry = Entry(next(self.original))
             self.entries.append(entry)
+            if self.on_entry is not None:
+                self.on_entry()
             return entry
 
     def observed_stat(path, *args, **kwargs):
         metadata.append(path)
         return real_stat(path, *args, **kwargs)
 
-    def observe(failure=None):
-        monkeypatch.setattr(os, "scandir", lambda path: Scan(path, failure))
+    def observe(failure=None, *, on_entry=None):
+        monkeypatch.setattr(os, "scandir", lambda path: Scan(path, failure, on_entry))
         monkeypatch.setattr(os, "stat", observed_stat)
         return scans, metadata
 
@@ -1141,9 +1370,11 @@ def test_byte_budget_counts_real_reads_including_binary_files(tmp_path, monkeypa
 
 def test_documented_example_runs(tmp_path, monkeypatch):
     guide = Path(__file__).resolve().parents[1] / "docs" / "search-tools.md"
-    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    examples = [block.split("```", 1)[0]
+                for block in guide.read_text(encoding="utf-8").split("```python\n")[1:]]
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    exec(compile(example, str(guide), "exec"), {})
+    for example in examples:
+        exec(compile(example, str(guide), "exec"), {"root": tmp_path})
 
 
 def test_installed_wheel_search_and_registry_survive_process_reopen(tmp_path):
