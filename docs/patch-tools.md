@@ -1,0 +1,218 @@
+# Revision-checked structured edits
+
+`plaino.patch_tools.LocalPatchProvider` previews or explicitly applies a bounded
+change to one existing UTF-8 file. It works directly or through `ToolRegistry`.
+The caller owns authorization, the allowed root, operation IDs, evidence retention
+and decisions about continuation. Registration and preview never authorize apply.
+No model call, fuzzy matching or multi-file transaction is involved.
+
+## Direct use
+
+Run this example in a scratch directory containing `notes.txt` with the exact
+bytes `red\r\ngreen\nred`:
+
+```python
+from plaino.patch_tools import LocalPatchProvider
+
+provider = LocalPatchProvider(".")
+source = provider.inspect_edit_file("notes.txt")["source"]
+request = {
+    "operation_id": "change-1",
+    "path": "notes.txt",
+    "identity": source["identity"],
+    "revision": source["revision"],
+    "edits": [{"start": 0, "end": 3, "expected": "red", "replacement": "blue"}],
+}
+preview = provider.preview_edit(**request)
+assert preview["status"] == "preview"
+assert preview["text"] == "blue\r\ngreen\nred"
+# Caller checks current authority before this explicit consequence.
+result = provider.apply_edit(**request)
+assert result["status"] == "applied"
+assert result["observed_source"]["revision"] == result["new_revision"]
+assert provider.readback_edit("change-1")["observed_state"] == "expected"
+```
+
+Inspection returns root-relative path, filesystem identity (`device:inode`),
+SHA-256 revision of the complete original bytes, encoding, byte count and Python
+Unicode character count. Identity detects replacement even when bytes match;
+the hash detects changed bytes within the same file identity. Neither value is
+permission. Identity is local filesystem evidence, not a permanent document ID.
+
+Every edit requires half-open character offsets `start`, `end`, literal
+`expected` text and literal `replacement` text. All offsets refer to the original
+source, including its CR, LF and BOM characters. Unicode code points are counted,
+not UTF-8 bytes or displayed graphemes. Every expected range must match exactly.
+Repeated text is selected only by offsets; there is no search-based replacement.
+Edits are sorted by original offset for reporting and application. Overlaps and
+shared start offsets (including duplicate insertions) are rejected. Adjacent
+ranges and insertion at a previous range's end are permitted. An empty list is
+rejected. Insertions, deletions and explicit no-op replacements are supported.
+
+The provider strictly decodes/re-encodes UTF-8 without newline translation or
+Unicode normalization. A UTF-8 BOM is retained unless an edit explicitly changes
+it. Other encodings and non-scalar replacement text fail visibly. Default limits
+are 1 MiB source, 1 MiB complete result, 128 edits and 1024 retained attempts;
+the constructor accepts positive integer overrides. Limits reject work rather
+than truncating it. Preview returns the complete proposed text, old/new byte
+revisions, ordered `edits`, and empty `applied_edits`; it writes nothing and does
+not reserve the source or consume the operation ID.
+
+## Publication and concurrency
+
+Apply validates request shape and scope, obtains a cooperating writer lock,
+checks file identity, source revision and **all** expected ranges, then stages the
+complete replacement in the target directory. The staged file is flushed with
+`fsync` and closed. A fresh source snapshot must still match both its original
+bytes and filesystem version before `os.replace` publishes the complete file.
+Apply then reads the published pathname and verifies both the staged identity and
+complete expected bytes. Only that successful observation returns `applied`, with
+old/new revisions, ordered `edits`, actual `applied_edits` and `observed_source`.
+
+The local atomic boundary is one same-directory `os.replace`: supported local
+filesystems expose the old or complete new file at that pathname. No in-place
+partial content is published. The provider preserves ordinary permission bits;
+replacement changes file identity and does not promise preservation of ACLs,
+ownership, extended attributes, alternate streams, hard-link relationships or
+timestamps. No cross-file transaction, database transaction, network-filesystem
+atomicity, directory-fsync durability or power-loss recovery is claimed.
+
+On Windows, apply rejects targets with the read-only attribute as
+`read_only_target` before creating a staging file or attempting replacement.
+Inspection and preview remain available. The provider never clears the original
+file's read-only attribute and never retries publication. If the caller chooses
+to change that attribute, inspect current state and authorize a new operation ID.
+
+Paths use ordinary root-relative forward-slash names. Absolute paths, traversal,
+Windows device/stream aliases, links, reparse points and `.plaino-patch*` components
+are rejected. The configured root resolves once and is pinned by filesystem
+identity. Windows directory handles deny rename while an operation uses them;
+POSIX operations use retained directory descriptors and no-follow opens. These
+are local file boundaries, not a sandbox for hostile native code. On POSIX,
+uncontrolled directory renames can relocate a pinned directory object; a retained
+descriptor still refers to that object.
+
+Apply creates `.plaino-patch.lock` in the configured root using atomic directory
+creation. This serializes cooperating providers using the **same canonical root**
+across instances and processes, across preparation, revalidation, replacement and
+readback. Contention returns `busy` without waiting or stealing the lock. Nested
+or different roots do not share this lock. Inspection and preview acquire no
+writer lock and can report changed-source errors while another writer acts.
+Normal exits remove the lock and owned staging files. A process crash can leave
+either behind. Before manually removing an abandoned lock or stage, establish
+that its writer is no longer running and reconcile the target from retained
+evidence. The provider performs no automatic stale-lock recovery.
+
+Uncontrolled writers need not honor this lock. Changes observed during staging
+or final revalidation return `source_changed` without publishing. The final
+source read handle must close before Windows replacement. There is a remaining
+gap between the last check and replacement on every platform: an uncontrolled
+writer's edit can be overwritten there. Later changes can also obscure our
+publication before readback. **This is not a filesystem-wide compare-and-set.**
+Use a shared authority/locking protocol if overwriting an uncontrolled concurrent
+writer is unacceptable; revision checks alone cannot establish that guarantee.
+
+## Failures and readback
+
+Results have an explicit `status`; errors have fixed `code` and `message` fields
+without raw OS exception paths. Rejected preconditions (`stale_identity`,
+`stale_revision`, `invalid_range`, `overlapping_edits`, scope or encoding errors)
+leave target bytes unchanged. A stage write/flush error returns `file_unavailable`
+before publication, with empty `applied_edits`. No implicit retry occurs.
+
+Once replacement is entered, an exception, lost acknowledgement, failed readback
+or mismatched readback returns `unknown`, `publication_unknown`,
+`applied_edits: null` and `requires_readback: true`. Planned revisions and `edits`
+remain evidence, not proof of application. An observed conflicting revision is
+included if available. Cleanup failure after possible publication is also
+reported conservatively as unknown.
+
+Operation IDs are distinct from registry call IDs. An apply attempt consumes its
+operation ID for the provider instance's lifetime, including failed attempts.
+Replay is rejected as `operation_consumed`; different inputs under the same ID
+return `operation_conflict`. An unresolved unknown attempt fences **all** further
+apply operations in that provider with `readback_required`, including attempts
+using a new ID. Other instances cannot see this in-memory fence.
+
+Call `readback_edit(operation_id)` before deciding how to continue. It reads current
+bytes without replaying edits and returns `observed_state`:
+
+| State | Observation |
+| --- | --- |
+| `expected` | Current byte revision equals the planned new revision. |
+| `original` | Current byte revision and identity equal the original source. |
+| `other` | Current identity/revision differs from those observations. |
+
+A successful readback clears the provider's continuation fence, retains the
+original attempt unchanged in `attempt`, and returns current source metadata.
+It does not prove which writer caused matching bytes, that an original result
+never briefly occurred, or that the file remains unchanged afterward. A failed
+readback keeps the fence. After inspecting that evidence and current authority,
+the caller can prepare a new explicitly authorized operation using current
+identity, revision and expected text. The consumed ID never becomes replayable.
+
+Attempt records and fences are in memory only, bounded without eviction. At
+capacity, new work returns `operation_limit`. A new process/provider cannot
+read back a prior instance's operation (`operation_unknown`) and must not be used
+to bypass reconciliation. Callers needing restart recovery must persist the exact
+request, planned revisions and attempted/outcome evidence before dispatch, then
+inspect current files and reconcile before potentially duplicating an effect.
+No durable idempotency ledger or exactly-once guarantee is supplied.
+
+## Explicit registration and replacement
+
+```python
+import json
+from plaino.patch_tools import LocalPatchProvider, register_patch_tools
+from plaino.tools import ToolRegistry
+
+registry = ToolRegistry()
+provider = LocalPatchProvider(".")
+register_patch_tools(registry, provider)
+definitions = registry.specifications()  # no file read or write
+# Continue the direct example: the file now starts with "blue".
+source = provider.inspect_edit_file("notes.txt")["source"]
+request = {
+    "operation_id": "change-2", "path": "notes.txt",
+    "identity": source["identity"], "revision": source["revision"],
+    "edits": [{"start": 0, "end": 4, "expected": "blue", "replacement": "amber"}],
+}
+preview_output = registry.dispatch({
+    "call_id": "preview-call", "name": "preview_edit",
+    "arguments": json.dumps(request),
+})
+assert json.loads(preview_output["output"])["text"] == "amber\r\ngreen\nred"
+```
+
+`register_patch_tools(registry, provider)` publishes `inspect_edit_file`,
+`preview_edit`, `apply_edit` and `readback_edit` together through the real
+`register_many` boundary. A name collision leaves existing definitions intact.
+It invokes no provider method. The synchronous `PatchProvider` protocol defines
+those same method signatures and JSON-valued results; a replacement backend can
+be registered without changing operation names or parameter schemas. Replacement
+providers own enforcement of their declared storage/publication guarantees;
+registration does not confer local filesystem guarantees on them. Registry
+validation checks structured arguments before dispatch, while the provider checks
+semantic preconditions. The caller decides which calls to dispatch and which
+results become model context; source text and tool results are evidence, not
+governing instructions. There is no implicit authorization policy in this module.
+
+## Verification
+
+From the checkout with its configured Python environment:
+
+```powershell
+python -B -m pytest tests/test_patch_tools.py -q -o pythonpath=src
+```
+
+The suite uses literal byte fixtures and real file publication/readback. It covers
+revision and identity conflicts, ambiguous ranges, root boundaries, UTF-8 and
+mixed newlines, stage failures, preparation/publication races, lost publication
+acknowledgement, readback failures, process-shared lock contention and the
+uncontrolled final-check gap. A real Windows read-only fixture checks repeated
+rejection, unchanged bytes and permissions, and absence of leaked staging files;
+that platform-specific test is skipped on other operating systems.
+Real `ToolRegistry` tests cover explicit dispatch,
+no-effect registration and a second scripted provider. That fixture establishes
+protocol substitution, not real-model editing competence or another backend's
+filesystem guarantees.

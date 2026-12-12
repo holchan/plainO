@@ -1,0 +1,464 @@
+"""Explicit single-file edits with revision checks and observed publication."""
+
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+from threading import Lock
+from typing import Protocol, TYPE_CHECKING
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from plaino.tools import ToolRegistry
+
+
+class PatchProvider(Protocol):
+    """Synchronous, JSON-valued operations; authorization belongs to the caller."""
+
+    def inspect_edit_file(self, path: str) -> dict: ...
+
+    def preview_edit(self, operation_id: str, path: str, identity: str,
+                     revision: str, edits: list[dict]) -> dict: ...
+
+    def apply_edit(self, operation_id: str, path: str, identity: str,
+                   revision: str, edits: list[dict]) -> dict: ...
+
+    def readback_edit(self, operation_id: str) -> dict: ...
+
+
+class _Rejected(Exception):
+    def __init__(self, code: str):
+        self.code = code
+
+
+def _revision(raw: bytes) -> str:
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _identity(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _version(info: os.stat_result) -> tuple:
+    return (_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _kind(info: os.stat_result, directory: bool) -> None:
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        raise _Rejected("unsafe_path")
+
+
+def _parts(path: str) -> tuple[str, ...]:
+    if (type(path) is not str or not path or len(path) > 4096
+            or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF
+                   or c in '\\:<>"|?*' for c in path)):
+        raise _Rejected("invalid_path")
+    parts = tuple(path.split("/"))
+    if any(p in ("", ".", "..") or p.endswith((" ", "."))
+           or p.lower().startswith(".plaino-patch")
+           or re.fullmatch(r"(?i:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?", p)
+           for p in parts):
+        raise _Rejected("invalid_path")
+    return parts
+
+
+def _windows_open(path: Path, directory: bool) -> int:
+    # Pin directories against rename. Leaf handles also deny writes until closed.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = create(str(path), 0x80 if directory else 0x80000000,
+                    0x3 if directory else 0x1, None, 3, 0x02200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    raw: bytes
+    text: str
+    info: os.stat_result
+
+    def source(self, path: str) -> dict:
+        return {"path": path, "identity": _identity(self.info),
+                "revision": _revision(self.raw), "encoding": "utf-8",
+                "bytes": len(self.raw), "characters": len(self.text)}
+
+
+@dataclass
+class _Directory:
+    path: Path
+    fd: int
+
+    def options(self) -> dict:
+        return {} if os.name == "nt" else {"dir_fd": self.fd}
+
+    def name(self, name: str):
+        return self.path / name if os.name == "nt" else name
+
+    def unlink(self, name: str) -> None:
+        os.unlink(self.name(name), **self.options())
+
+
+_MESSAGES = {
+    "invalid_path": "Use an ordinary root-relative path with forward slashes, without traversal or reserved names.",
+    "unsafe_path": "Only regular files through ordinary directories are supported; links and reparse points are rejected.",
+    "root_changed": "Configured root identity changed; configure a new provider.",
+    "invalid_arguments": "Supply an operation ID, file identity, SHA-256 revision and explicit edits within the configured limits.",
+    "invalid_encoding": "Source and replacement text must be valid UTF-8 without normalization.",
+    "source_too_large": "Source or complete result exceeds the configured byte limit.",
+    "source_changed": "Source changed during preparation; inspect and prepare a new operation.",
+    "stale_identity": "File identity differs; inspect and prepare a new operation.",
+    "stale_revision": "Source bytes differ; inspect and prepare a new operation.",
+    "invalid_range": "Each half-open character range must be in bounds and match its expected text.",
+    "overlapping_edits": "Overlapping ranges or edits sharing a start offset are ambiguous and rejected.",
+    "busy": "Another cooperating writer holds the root lock; reconcile abandoned work before removing a stale lock.",
+    "read_only_target": "Windows read-only targets cannot be replaced; inspect current permissions before authorizing a new operation.",
+    "file_unavailable": "Cannot safely access the selected file or stage the replacement.",
+    "publication_unknown": "Publication may have occurred. Read back this operation before any potentially duplicate continuation.",
+    "operation_consumed": "Operation ID was already attempted. Read back its outcome; do not replay it.",
+    "readback_required": "Read back the unresolved operation before authorizing another edit through this provider.",
+    "operation_conflict": "Operation ID is bound to different inputs; do not reuse it.",
+    "operation_unknown": "No retained attempt exists for this operation. Inspect the file and reconcile caller-owned evidence.",
+    "operation_limit": "Retained operation limit reached; reconcile and retain evidence before replacing the provider.",
+}
+
+
+def _failure(code: str, *, status: str = "rejected", **details) -> dict:
+    return {"status": status, "error": {"code": code, "message": _MESSAGES[code]}, **details}
+
+
+class LocalPatchProvider:
+    """Bounded UTF-8 pathname replacement, with a cooperating root writer lock.
+
+    Attempts are retained only in this instance. This is neither durable dedupe
+    nor a filesystem compare-and-set against uncontrolled writers. See the guide.
+    """
+
+    def __init__(self, allowed_root: str | Path, *, max_source_bytes: int = 1048576,
+                 max_result_bytes: int = 1048576, max_edits: int = 128,
+                 max_operations: int = 1024):
+        if any(type(n) is not int or n < 1 for n in
+               (max_source_bytes, max_result_bytes, max_edits, max_operations)):
+            raise ValueError("Limits must be positive integers.")
+        try:
+            self._root = Path(allowed_root).resolve(strict=True)
+            info = self._root.stat()
+            _kind(info, True)
+        except (OSError, ValueError, TypeError, RuntimeError, _Rejected):
+            raise ValueError("An existing directory root is required.") from None
+        self._root_identity = _identity(info)
+        self._max_source_bytes = max_source_bytes
+        self._max_result_bytes = max_result_bytes
+        self._max_edits = max_edits
+        self._max_operations = max_operations
+        self._attempts: dict[str, dict] = {}
+        self._mutex = Lock()
+
+    @contextmanager
+    def _directories(self, parts: tuple[str, ...]):
+        with ExitStack() as stack:
+            current = self._root
+            fd = (_windows_open(current, True) if os.name == "nt" else
+                  os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            _kind(info, True)
+            if _identity(info) != self._root_identity:
+                raise _Rejected("root_changed")
+            root = _Directory(current, fd)
+            for part in parts[:-1]:
+                current = current / part
+                fd = (_windows_open(current, True) if os.name == "nt" else
+                      os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd))
+                stack.callback(os.close, fd)
+                _kind(os.fstat(fd), True)
+            yield root, _Directory(current, fd)
+
+    def _snapshot(self, directory: _Directory, name: str, *, limit: int) -> _Snapshot:
+        _kind(os.stat(directory.name(name), follow_symlinks=False, **directory.options()), False)
+        fd = (_windows_open(directory.path / name, False) if os.name == "nt" else
+              os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory.fd))
+        try:
+            before = os.fstat(fd)
+            _kind(before, False)
+            if before.st_size > limit:
+                raise _Rejected("source_too_large")
+            data = bytearray()
+            while len(data) <= limit:
+                chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > limit:
+                raise _Rejected("source_too_large")
+            after = os.fstat(fd)
+            if _version(before) != _version(after):
+                raise _Rejected("source_changed")
+            if os.name != "nt":
+                named = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
+                if _version(after) != _version(named):
+                    raise _Rejected("source_changed")
+        finally:
+            os.close(fd)
+        raw = bytes(data)
+        try:
+            return _Snapshot(raw, raw.decode("utf-8"), after)
+        except UnicodeDecodeError:
+            raise _Rejected("invalid_encoding") from None
+
+    @contextmanager
+    def _writer(self, root: _Directory):
+        lock_name = ".plaino-patch.lock"
+        try:
+            os.mkdir(root.name(lock_name), **root.options())
+        except FileExistsError:
+            raise _Rejected("busy") from None
+        try:
+            yield
+        finally:
+            os.rmdir(root.name(lock_name), **root.options())
+
+    def inspect_edit_file(self, path: str) -> dict:
+        """Read source metadata; do not write or acquire a writer lock."""
+        try:
+            parts = _parts(path)
+            with self._directories(parts) as (_, directory):
+                snapshot = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
+            return {"status": "inspected", "source": snapshot.source(path)}
+        except _Rejected as error:
+            return _failure(error.code)
+        except OSError:
+            return _failure("file_unavailable")
+
+    def _request(self, operation_id, path, identity, revision, edits) -> dict:
+        _parts(path)
+        if (type(operation_id) is not str or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation_id) is None
+                or type(identity) is not str or re.fullmatch(r"[0-9]+:[0-9]+", identity) is None
+                or type(revision) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is None
+                or type(edits) is not list or not 1 <= len(edits) <= self._max_edits):
+            raise _Rejected("invalid_arguments")
+        replacement_bytes = 0
+        for edit in edits:
+            if (type(edit) is not dict or set(edit) != {"start", "end", "expected", "replacement"}
+                    or any(type(edit[k]) is not int for k in ("start", "end"))
+                    or any(type(edit[k]) is not str for k in ("expected", "replacement"))):
+                raise _Rejected("invalid_arguments")
+            if len(edit["expected"]) > self._max_source_bytes:
+                raise _Rejected("source_too_large")
+            try:
+                replacement_bytes += len(edit["replacement"].encode("utf-8"))
+                edit["expected"].encode("utf-8")
+            except UnicodeEncodeError:
+                raise _Rejected("invalid_encoding") from None
+            if replacement_bytes > self._max_result_bytes:
+                raise _Rejected("source_too_large")
+        return {"operation_id": operation_id, "path": path, "identity": identity,
+                "revision": revision, "edits": deepcopy(edits)}
+
+    def _prepare(self, request: dict, source: _Snapshot) -> tuple[bytes, dict]:
+        if request["identity"] != _identity(source.info):
+            raise _Rejected("stale_identity")
+        if request["revision"] != _revision(source.raw):
+            raise _Rejected("stale_revision")
+        edits = sorted(request["edits"], key=lambda edit: (edit["start"], edit["end"]))
+        previous = None
+        for edit in edits:
+            start, end = edit["start"], edit["end"]
+            if not 0 <= start <= end <= len(source.text) or source.text[start:end] != edit["expected"]:
+                raise _Rejected("invalid_range")
+            if previous is not None and (start < previous["end"] or start == previous["start"]):
+                raise _Rejected("overlapping_edits")
+            previous = edit
+        chunks, cursor = [], 0
+        for edit in edits:
+            chunks.extend((source.text[cursor:edit["start"]], edit["replacement"]))
+            cursor = edit["end"]
+        chunks.append(source.text[cursor:])
+        raw = "".join(chunks).encode("utf-8")
+        if len(raw) > self._max_result_bytes:
+            raise _Rejected("source_too_large")
+        return raw, {"operation_id": request["operation_id"], "path": request["path"],
+                     "old_revision": request["revision"], "new_revision": _revision(raw),
+                     "edits": edits, "applied_edits": [], "requires_readback": False}
+
+    def preview_edit(self, operation_id: str, path: str, identity: str,
+                     revision: str, edits: list[dict]) -> dict:
+        """Validate exact edits and return the complete result without writes."""
+        try:
+            request = self._request(operation_id, path, identity, revision, edits)
+            parts = _parts(path)
+            with self._directories(parts) as (_, directory):
+                source = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
+                raw, result = self._prepare(request, source)
+            return {**result, "status": "preview", "text": raw.decode("utf-8")}
+        except _Rejected as error:
+            return _failure(error.code)
+        except OSError:
+            return _failure("file_unavailable")
+
+    @contextmanager
+    def _stage(self, directory: _Directory, name: str, raw: bytes, mode: int):
+        fd = os.open(directory.name(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_BINARY", 0), 0o600, **directory.options())
+        try:
+            try:
+                view = memoryview(raw)
+                while view:
+                    count = os.write(fd, view)
+                    if count <= 0:
+                        raise OSError("Incomplete stage write")
+                    view = view[count:]
+                if os.name == "nt":
+                    os.chmod(directory.path / name, stat.S_IMODE(mode))
+                else:
+                    os.fchmod(fd, stat.S_IMODE(mode))
+                os.fsync(fd)
+                identity = _identity(os.fstat(fd))
+            finally:
+                os.close(fd)
+            yield identity
+        finally:
+            try:
+                directory.unlink(name)
+            except FileNotFoundError:
+                pass
+
+    def _replace(self, directory: _Directory, stage: str, target: str) -> None:
+        if os.name == "nt":
+            os.replace(directory.path / stage, directory.path / target)
+        else:
+            os.replace(stage, target, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+
+    def _publish(self, request: dict) -> dict:
+        parts = _parts(request["path"])
+        result = {"operation_id": request["operation_id"], "applied_edits": [],
+                  "requires_readback": False}
+        publishing = False
+        try:
+            with self._directories(parts) as (root, directory), self._writer(root):
+                source = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
+                raw, result = self._prepare(request, source)
+                # Windows cannot replace a read-only target. Reject before its
+                # attribute can be copied to a stage that cleanup cannot unlink.
+                if (os.name == "nt"
+                        and source.info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+                    raise _Rejected("read_only_target")
+                stage = ".plaino-patch-" + uuid4().hex + ".tmp"
+                with self._stage(directory, stage, raw, source.info.st_mode) as stage_identity:
+                    current = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
+                    if current.raw != source.raw or _version(current.info) != _version(source.info):
+                        raise _Rejected("source_changed")
+                    # Closing the final source read handle permits Windows replacement.
+                    # No OS compare-and-set spans this final check and os.replace.
+                    publishing = True
+                    self._replace(directory, stage, parts[-1])
+                    observed = self._snapshot(directory, parts[-1], limit=self._max_result_bytes)
+                    result["observed_source"] = observed.source(request["path"])
+                    if observed.raw != raw or _identity(observed.info) != stage_identity:
+                        raise _Rejected("publication_unknown")
+                    result = {**result, "status": "applied", "applied_edits": result["edits"]}
+            return result
+        except (_Rejected, OSError) as error:
+            if publishing:
+                return {**result, **_failure("publication_unknown", status="unknown"),
+                        "applied_edits": None, "requires_readback": True}
+            code = error.code if isinstance(error, _Rejected) else "file_unavailable"
+            return {**result, **_failure(code), "applied_edits": []}
+
+    def apply_edit(self, operation_id: str, path: str, identity: str,
+                   revision: str, edits: list[dict]) -> dict:
+        """Explicitly attempt one operation; never retry an already consumed ID."""
+        try:
+            request = self._request(operation_id, path, identity, revision, edits)
+        except _Rejected as error:
+            return _failure(error.code)
+        with self._mutex:
+            prior = self._attempts.get(operation_id)
+            if prior is not None:
+                code = "operation_consumed" if request == prior["request"] else "operation_conflict"
+                return _failure(code, operation_id=operation_id,
+                                requires_readback=prior["result"].get("requires_readback", False)
+                                and not prior.get("reconciled", False))
+            for pending_id, pending in self._attempts.items():
+                if pending["result"].get("requires_readback") and not pending.get("reconciled", False):
+                    return _failure("readback_required", operation_id=pending_id, requires_readback=True)
+            if len(self._attempts) >= self._max_operations:
+                return _failure("operation_limit")
+            # Install an unknown marker before crossing any publication boundary.
+            attempt = {"request": request, "result": _failure("publication_unknown", status="unknown",
+                       operation_id=operation_id, requires_readback=True)}
+            self._attempts[operation_id] = attempt
+            attempt["result"] = self._publish(request)
+            return deepcopy(attempt["result"])
+
+    def readback_edit(self, operation_id: str) -> dict:
+        """Observe current bytes for a retained attempt; do not replay or infer causality."""
+        if type(operation_id) is not str:
+            return _failure("invalid_arguments")
+        with self._mutex:
+            attempt = self._attempts.get(operation_id)
+            if attempt is None:
+                return _failure("operation_unknown")
+            request, result = attempt["request"], attempt["result"]
+            try:
+                parts = _parts(request["path"])
+                with self._directories(parts) as (_, directory):
+                    source = self._snapshot(directory, parts[-1], limit=max(
+                        self._max_source_bytes, self._max_result_bytes)).source(request["path"])
+                state = ("expected" if source["revision"] == result.get("new_revision") else
+                         "original" if source["revision"] == request["revision"]
+                         and source["identity"] == request["identity"] else "other")
+                attempt["reconciled"] = True
+                return {"status": "readback", "operation_id": operation_id, "observed_state": state,
+                        "source": source, "attempt": deepcopy(result), "requires_readback": False}
+            except (_Rejected, OSError) as error:
+                code = error.code if isinstance(error, _Rejected) else "file_unavailable"
+                return _failure(code, status="unknown", operation_id=operation_id, requires_readback=True)
+
+
+def register_patch_tools(registry: "ToolRegistry", provider: PatchProvider) -> None:
+    """Register an interchangeable provider atomically; do not call its operations."""
+    string = {"type": "string"}
+    edit = {"type": "object", "properties": {
+        "start": {"type": "integer"}, "end": {"type": "integer"},
+        "expected": string, "replacement": string,
+    }, "required": ["start", "end", "expected", "replacement"], "additionalProperties": False}
+    request = {"type": "object", "properties": {
+        "operation_id": string, "path": string, "identity": string, "revision": string,
+        "edits": {"type": "array", "items": edit},
+    }, "required": ["operation_id", "path", "identity", "revision", "edits"], "additionalProperties": False}
+    registry.register_many([
+        ("inspect_edit_file", "Inspect one bounded UTF-8 file's identity and byte revision.", {
+            "type": "object", "properties": {"path": string}, "required": ["path"],
+            "additionalProperties": False,
+        }, provider.inspect_edit_file),
+        ("preview_edit", "Validate explicit edits against exact identity, revision and expected ranges without writes.",
+         request, provider.preview_edit),
+        ("apply_edit", "Explicitly publish one authorized single-file replacement; unknown outcomes require readback.",
+         request, provider.apply_edit),
+        ("readback_edit", "Observe a prior operation's file without retrying its edits.", {
+            "type": "object", "properties": {"operation_id": string}, "required": ["operation_id"],
+            "additionalProperties": False,
+        }, provider.readback_edit),
+    ])

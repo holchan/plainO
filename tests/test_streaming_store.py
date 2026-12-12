@@ -280,6 +280,41 @@ def durable_rows(path):
                 for table in ("turns", "effects", "messages", "events")}
 
 
+def test_sqlite_fixture_helpers_close_connections_after_success_and_sql_error(tmp_path, monkeypatch):
+    path = tmp_path / "fixture-connections.sqlite"
+    create_database(path)
+    real_connect = sqlite3.connect
+    connections = []
+
+    def observe_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", observe_connect)
+    try:
+        assert durable_rows(path) == {"turns": [], "effects": [], "messages": [], "events": []}
+        fail_write(path, "1")
+        statement = "INSERT INTO events(session_id, kind, payload_json) VALUES ('chat', 'proposal', '{}')"
+        # A separate real connection observes committed trigger setup/removal.
+        with closing(real_connect(path)) as verification:
+            with pytest.raises(sqlite3.IntegrityError, match="injected disk write failure"), verification:
+                verification.execute(statement)
+            remove_write_failure(path)
+            with verification:
+                verification.execute(statement)
+        assert durable_rows(path)["events"] == [(1, "chat", None, None, "proposal", "{}")]
+        with pytest.raises(sqlite3.OperationalError, match="no such trigger"):
+            remove_write_failure(path)
+        # Retain real connections so GC cannot hide a missing deterministic close.
+        for connection in connections:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                connection.execute("SELECT 1")
+    finally:
+        for connection in connections:
+            connection.close()
+
+
 INVALID_TEXT = ["private-high-\ud800", "private-low-\udfff", "private-pair-\ud83d\ude80"]
 SCALAR_ERROR = "stored evidence must contain only valid Unicode scalar values"
 
