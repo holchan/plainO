@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from io import StringIO
+import inspect
 import json
 from typing import Literal
 
@@ -34,6 +35,26 @@ class PreparedContextRequest:
 
     payload: dict[str, object]
     provenance: tuple[RequestProvenance, ...]
+
+
+def _close_iterator(iterator: Iterator[ContextItem]) -> None:
+    close = getattr(iterator, "close", None)
+    if close is None:
+        return
+    for candidate in (close, getattr(close, "__call__", None)):
+        if (inspect.iscoroutinefunction(candidate)
+                or inspect.isgeneratorfunction(candidate)
+                or inspect.isasyncgenfunction(candidate)):
+            raise TypeError("request iterator cleanup must be synchronous")
+    returned = close()
+    if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+            or inspect.isasyncgen(returned)):
+        # Dispose only an unstarted native coroutine, without executing work or
+        # caller finalizers belonging to already suspended deferred objects.
+        if (inspect.iscoroutine(returned)
+                and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
+            returned.close()
+        raise TypeError("request iterator cleanup must be synchronous") from None
 
 
 def _bound(name: str, value: int) -> None:
@@ -129,8 +150,10 @@ def prepare_context_request(
     compact request JSON (ensure_ascii=False, strict UTF-8), not just text.
     The empty request is checked before opening items, and every occurrence is
     checked before requesting another. The messages value layer's safety limits
-    also apply. No I/O or authority decision occurs here; callers own selection,
-    currentness and submission.
+    also apply. Each acquired iterator's optional synchronous close finishes
+    before returning or raising; cleanup failure blocks success or becomes the
+    original failure's cause. Callers own selection, reader I/O, currentness,
+    authority decisions and submission.
     """
     _bound("max_items", max_items)
     _bound("max_bytes", max_bytes)
@@ -151,79 +174,100 @@ def prepare_context_request(
     group_order = {"instruction": 0, "evidence": 1, "message": 2}
     last_group = 0
 
-    for index, item in enumerate(items):
-        # Inspect at most one excess occurrence, even for infinite iterators.
-        if index >= max_items:
-            raise ValueError("request exceeds max_items")
-        if not isinstance(item, ContextItem):
-            raise TypeError("items must contain ContextItem values")
-        if item.kind not in group_order:
-            raise ValueError("unknown context kind")
-        group = group_order[item.kind]
-        if group < last_group:
-            raise ValueError("context kind groups must be instruction, evidence, message in order")
-        last_group = group
-        passage = item.passage
-        if not isinstance(passage, Passage):
-            raise TypeError("context item must contain a Passage")
-        source = passage.source
-        for name in ("scope", "key", "revision", "role"):
-            _name(f"source {name}", getattr(source, name))
-        if item.kind != "evidence" and source.scope != scope:
-            raise ValueError(f"{item.kind} scope must match the request scope")
-        if len(passage.text) > max_bytes:
-            raise ValueError("request exceeds max_bytes")
-        _scalar_text("passage text", passage.text)
-
-        if item.kind == "instruction":
-            separator = 2 if instructions else 0
-            start = instruction_chars + separator
-            instruction_chars = start + len(passage.text)
-            # Quotes already belong to the empty instructions string. Each LF
-            # in the joining separator becomes two bytes in JSON (backslash+n).
-            used_bytes += _json_string_size(passage.text) - 2 + 2 * separator
-            if used_bytes > max_bytes:
+    # Keep acquisition and cleanup outside a generator boundary so caller
+    # StopIteration failures retain their identity instead of PEP 479 wrapping.
+    iterator = iter(items)
+    primary: BaseException | None = None
+    try:
+        index = 0
+        while True:
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            # Inspect at most one excess occurrence, even for infinite iterators.
+            if index >= max_items:
+                raise ValueError("request exceeds max_items")
+            if not isinstance(item, ContextItem):
+                raise TypeError("items must contain ContextItem values")
+            if item.kind not in group_order:
+                raise ValueError("unknown context kind")
+            group = group_order[item.kind]
+            if group < last_group:
+                raise ValueError("context kind groups must be instruction, evidence, message in order")
+            last_group = group
+            passage = item.passage
+            if not isinstance(passage, Passage):
+                raise TypeError("context item must contain a Passage")
+            source = passage.source
+            for name in ("scope", "key", "revision", "role"):
+                _name(f"source {name}", getattr(source, name))
+            if item.kind != "evidence" and source.scope != scope:
+                raise ValueError(f"{item.kind} scope must match the request scope")
+            if len(passage.text) > max_bytes:
                 raise ValueError("request exceeds max_bytes")
-            instructions.append(passage.text)
-            path: tuple[str | int, ...] = ("instructions",)
-            end = instruction_chars
-        else:
-            if item.kind == "evidence":
-                role = "user"
-            else:
-                if source.role not in ("user", "assistant"):
-                    raise ValueError("conversation role must be 'user' or 'assistant'")
-                role = source.role
-            if len(messages) >= MAX_MESSAGES:
-                raise ValueError("input exceeds max_messages")
-            # This builder only emits one user/assistant text part per message.
-            # Enforce the messages layer's public limits before materializing
-            # an envelope. Calling its converter here would re-encode whole
-            # text strings and allocate scratch proportional to their length.
-            if item.kind == "evidence":
-                text_bytes, text_json_size = _evidence_sizes(source, passage)
-            else:
-                text_bytes = _utf8_size(passage.text)
-                text_json_size = _json_string_size(passage.text)
-            if text_bytes > MAX_TEXT_BYTES:
-                raise ValueError(f"text exceeds {MAX_TEXT_BYTES} UTF-8 bytes")
-            contribution = _text_message_size(role, text_json_size) + int(bool(messages))
-            input_bytes += contribution
-            if input_bytes > MAX_INPUT_BYTES:
-                raise ValueError("input exceeds max_bytes")
-            used_bytes += contribution
-            if used_bytes > max_bytes:
-                raise ValueError("request exceeds max_bytes")
-            text = (_evidence_envelope(source, passage) if item.kind == "evidence"
-                    else passage.text)
-            message = {"role": role, "content": [{"type": "input_text", "text": text}]}
-            path = ("input", len(messages), "content", 0, "text")
-            start, end = 0, len(text)
-            messages.append(message)
+            _scalar_text("passage text", passage.text)
 
-        provenance.append(RequestProvenance(
-            index, item.kind, source, passage.start, passage.end, path, start, end,
-        ))
+            if item.kind == "instruction":
+                separator = 2 if instructions else 0
+                start = instruction_chars + separator
+                instruction_chars = start + len(passage.text)
+                # Quotes already belong to the empty instructions string. Each LF
+                # in the joining separator becomes two bytes in JSON (backslash+n).
+                used_bytes += _json_string_size(passage.text) - 2 + 2 * separator
+                if used_bytes > max_bytes:
+                    raise ValueError("request exceeds max_bytes")
+                instructions.append(passage.text)
+                path: tuple[str | int, ...] = ("instructions",)
+                end = instruction_chars
+            else:
+                if item.kind == "evidence":
+                    role = "user"
+                else:
+                    if source.role not in ("user", "assistant"):
+                        raise ValueError("conversation role must be 'user' or 'assistant'")
+                    role = source.role
+                if len(messages) >= MAX_MESSAGES:
+                    raise ValueError("input exceeds max_messages")
+                # This builder only emits one user/assistant text part per message.
+                # Enforce the messages layer's public limits before materializing
+                # an envelope. Calling its converter here would re-encode whole
+                # text strings and allocate scratch proportional to their length.
+                if item.kind == "evidence":
+                    text_bytes, text_json_size = _evidence_sizes(source, passage)
+                else:
+                    text_bytes = _utf8_size(passage.text)
+                    text_json_size = _json_string_size(passage.text)
+                if text_bytes > MAX_TEXT_BYTES:
+                    raise ValueError(f"text exceeds {MAX_TEXT_BYTES} UTF-8 bytes")
+                contribution = _text_message_size(role, text_json_size) + int(bool(messages))
+                input_bytes += contribution
+                if input_bytes > MAX_INPUT_BYTES:
+                    raise ValueError("input exceeds max_bytes")
+                used_bytes += contribution
+                if used_bytes > max_bytes:
+                    raise ValueError("request exceeds max_bytes")
+                text = (_evidence_envelope(source, passage) if item.kind == "evidence"
+                        else passage.text)
+                message = {"role": role, "content": [{"type": "input_text", "text": text}]}
+                path = ("input", len(messages), "content", 0, "text")
+                start, end = 0, len(text)
+                messages.append(message)
+
+            provenance.append(RequestProvenance(
+                index, item.kind, source, passage.start, passage.end, path, start, end,
+            ))
+            index += 1
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            _close_iterator(iterator)
+        except BaseException as cleanup_error:
+            if primary is not None:
+                raise primary from cleanup_error
+            raise
 
     payload: dict[str, object] = {
         "model": model,
