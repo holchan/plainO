@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
+import inspect
 import json
 from typing import Literal
 
@@ -102,12 +103,39 @@ class ToolView:
             raise ValueError("active names must be an explicit iterable of distinct tool names")
         available = {spec["name"]: spec for spec in registry.specifications()}
         selected = {}
-        for name in names:
-            if type(name) is not str or name in selected:
-                raise ValueError("active names must be distinct tool names")
-            if name not in available:
-                raise ValueError("active tool is not registered")
-            selected[name] = available[name]
+        iterator = iter(names)
+        selection_error: BaseException | None = None
+        try:
+            while True:
+                try:
+                    name = next(iterator)
+                except StopIteration:
+                    break
+                if type(name) is not str or name in selected:
+                    raise ValueError("active names must be distinct tool names")
+                if name not in available:
+                    raise ValueError("active tool is not registered")
+                selected[name] = available[name]
+        except BaseException as error:
+            selection_error = error
+            raise
+        finally:
+            try:
+                close = getattr(iterator, "close", None)
+                if close is not None:
+                    returned = close()
+                    if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+                            or inspect.isasyncgen(returned)):
+                        # Dispose only fresh native coroutines without running
+                        # producer-owned deferred work or its finalizers.
+                        if (inspect.iscoroutine(returned)
+                                and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
+                            returned.close()
+                        raise TypeError("active-name iterator cleanup must be synchronous") from None
+            except BaseException as cleanup_error:
+                if selection_error is not None:
+                    raise selection_error from cleanup_error
+                raise
         self._presentation = presentation
         self._specifications = selected
         self._max_call_bytes = max_call_bytes
