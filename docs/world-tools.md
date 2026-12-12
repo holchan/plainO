@@ -158,6 +158,65 @@ must first use the owner's `begin_turn` and `record_attempt`, then record the
 returned observation themselves. Dispatch refuses a missing/mismatched original
 call, an already observed call, or another unresolved attempt.
 
+## Bind a durable streamed owner
+
+Use the unchanged `DurableStreamingTurnRunner` with an explicit live binding.
+After selecting providers and creating exact-call grants as above, replace the
+example's direct runner invocation with:
+
+```python
+from plaino.responses import ResponsesClient
+from plaino.streaming_store import DurableStreamingTurnRunner
+
+# client is configured by the host; constructing it does not send a request.
+client = ResponsesClient("https://api.openai.com/v1", api_key=host_resolved_key)
+runner = DurableStreamingTurnRunner(
+    client, store, tools=world, tool_observations=observations,
+)
+with world.bind_stream(runner):
+    result = runner.run(
+        "chat", "Inspect note.txt", model="gpt-4.1",
+        instructions="Use only the explicitly selected evidence.",
+    )
+```
+
+`bind_stream` requires the runner to share this WorldTools instance, the exact
+store object and observation bridge. Use one context around one serialized
+`run`, in the WorldTools session. The context captures existing turn identities;
+only one newly created turn can own dispatch inside it. It grants no tool
+authority itself: each provider call still needs its own exact-call grant.
+Opening the context, previewing specifications and recovering do no provider work.
+
+During dispatch, the adapter checks the streamed proposal, the initial model
+attempt's exact request and its publication linkage, the single unobserved
+publication marker, and the latest completed model observation containing the
+original exact call. Only that live owner's publication obligation may remain
+unobserved alongside the current tool attempt. Unknown model/tool/admission
+effects, foreign/duplicate/malformed markers and abandoned earlier streams stay
+fenced before grant consumption. Changing an unknown effect's type to
+`stream_publication` cannot authorize it. Admission evidence additionally retains
+`active_publication` with the turn, publication effect and initial model effect
+identities. The original marker remains unknown through tool execution and model
+continuation; the runner alone settles it atomically with final publication.
+
+The runner sends correlated `function_call_output` values with the completed
+response's `previous_response_id` and this invocation's current instructions.
+It does not resend the user message or turn observations into instructions.
+Without `bind_stream`, the ordinary WorldTools unresolved-attempt fence still
+rejects streamed dispatch. Without explicit runner tools, the default stream
+retains proposals without dispatching them. Direct WorldTools use is unchanged.
+
+This live relationship is a host assertion, not a session lease, authenticated
+execution token or restart handle. The host must serialize all execution and
+reconciliation in the session, and use the bound runner inside the context.
+Exiting clears the binding even after failure. Reopening a context or database
+cannot adopt an older unpublished turn. After a lost tool acknowledgement or
+failed admission write, inspect original evidence and independently read back
+the consequence before `runner.reconcile(session_id, turn_id, evidence)`.
+That explicit caller attestation preserves originals and abandons the old
+publication; it never replays the handler or publishes an earlier answer.
+Only deliberate new work can run afterward, with current authority.
+
 ## Evidence and recovery
 
 The existing owner retains the model's original call and assigns its effect ID.
@@ -221,6 +280,7 @@ From the repository root, with the configured Python environment:
 
 ```text
 python -B -m pytest tests/test_world_tools.py -q -o pythonpath=src
+python -m pytest tests/test_world_tools.py tests/test_streaming_store.py -q -o pythonpath=src
 ```
 
 The suite uses real SQLite reopen/readback, `ScopedFiles`, temporary file edits
@@ -242,6 +302,12 @@ Snapshot regressions cover the pre-store 1,200-level dispatch failure, inclusive
 depth/node accounting over complete schemas/scopes/envelopes, compact shared
 graphs rejected before expansion, cycles, unused grants and unchanged evidence
 after SQLite reopen, and Unicode/exact-value scope digest compatibility.
+Streamed composition checks use real loopback SSE, SQLite grants/turn records
+and a pinned UTF-8 passage. They compare both actual POST bodies, handler count,
+original model/tool evidence, the consumed grant receipt and atomic publication
+after reopen. Real-file acknowledgement loss and a SQLite trigger rejecting
+admission persistence establish one and zero consequences respectively, retained
+unknown effects, cross-runner fences and explicit reconciliation without replay.
 Fixture-provider evidence establishes composition protocol behavior, not live
 model competence or production provider conformance. Production adapters require
 their own root/revision/process qualification, followed by combined installed

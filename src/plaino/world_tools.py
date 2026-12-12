@@ -1,6 +1,7 @@
 """Explicit provider selection, exact-call grants and turn-owned dispatch evidence."""
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from functools import partial
@@ -96,6 +97,7 @@ class WorldTools:
         self._clock = clock
         self._tools = {}
         self._context = None
+        self._stream_owner = None
         definitions = []
         validation = ToolRegistry()
         for tool in tools:
@@ -124,6 +126,93 @@ class WorldTools:
 
     def specifications(self) -> list[dict]:
         return self._registry.specifications()
+
+    @contextmanager
+    def bind_stream(self, runner):
+        """Authorize this live owner relationship around one serialized run.
+
+        Only a turn created inside this context can retain its publication
+        obligation during dispatch. This is not restart authority or a lease.
+        """
+        from plaino.streaming_store import DurableStreamingTurnRunner
+
+        if (not isinstance(runner, DurableStreamingTurnRunner)
+                or runner.store is not self.store or runner.tools is not self
+                or runner.tool_observations is not self.observations):
+            raise ValueError("stream owner must share world tools, store and observations")
+        if self._stream_owner is not None or self._context is not None:
+            raise WorldDispatchError("dispatch_in_progress")
+        self._stream_owner = {turn["turn_id"] for turn in self.store.recover(self.session_id)}
+        try:
+            yield self
+        finally:
+            self._stream_owner = None
+
+    def _active_publication(self, events, attempt):
+        """Validate the one live publication obligation, never just its label."""
+        if self._stream_owner is None:
+            return None
+        turns = self.store.recover(self.session_id)
+        fresh = [turn for turn in turns if turn["turn_id"] not in self._stream_owner]
+        if len(fresh) != 1 or fresh[0]["turn_id"] != attempt["turn_id"]:
+            raise WorldDispatchError("needs_reconciliation")
+        turn = fresh[0]
+        turn_id = turn["turn_id"]
+        proposal = turn["request"]
+        owned = [event for event in events if event["turn_id"] == turn_id]
+        attempts = [event for event in owned if event["type"] == "attempt"]
+        markers = [event for event in attempts if event["data"].get("type") == "stream_publication"]
+        if (proposal.get("schema") != "plaino.streaming.proposal/1"
+                or turn["response"] is not None or len(markers) != 1 or len(attempts) < 3):
+            raise WorldDispatchError("needs_reconciliation")
+        initial, marker = attempts[0], markers[0]
+        if (initial["data"] != {"type": "model_request", "name": "responses.stream",
+                               "call_id": f"{turn_id}:model:0", "arguments": proposal.get("request")}
+                or proposal.get("request", {}).get("stream") is not True
+                or proposal.get("request", {}).get("tools") != self.specifications()
+                or attempts[1] != marker
+                or marker["data"] != {"type": "stream_publication", "name": "stream.publish",
+                                      "call_id": f"{turn_id}:publication",
+                                      "arguments": {"model_effect_id": initial["effect_id"]}}
+                or any(e["type"] == "observation" and e["effect_id"] == marker["effect_id"] for e in owned)
+                or marker["id"] >= attempt["id"]):
+            raise WorldDispatchError("needs_reconciliation")
+        # The latest model completion must actually propose this exact call.
+        models = [event for event in attempts if event["data"].get("type") == "model_request"
+                  and event["id"] < attempt["id"]]
+        model = models[-1]
+        observations = [e for e in owned if e["type"] == "observation"
+                        and e["effect_id"] == model["effect_id"] and e["id"] < attempt["id"]]
+        if len(observations) != 1:
+            raise WorldDispatchError("needs_reconciliation")
+        observation = observations[0]["data"]
+        raw = observation.get("raw_evidence")
+        output = None
+        if type(raw) is list:
+            completed = [e.get("response", {}) for e in raw
+                         if type(e) is dict and e.get("type") == "response.completed"]
+            if len(completed) == 1 and type(completed[0].get("output")) is list:
+                output = completed[0]["output"]
+        if (observation.get("schema") != "plaino.streaming.observation/1"
+                or observation.get("status") != "completed" or observation.get("terminal_status") != "completed"
+                or len(completed) != 1 or completed[0].get("status") != "completed" or output is None
+                or attempt["data"].get("status") != "completed"
+                or output.count(attempt["data"]) != 1):
+            raise WorldDispatchError("needs_reconciliation")
+        # Even fully observed but unpublished abandoned streams need the owner's
+        # explicit reconciliation. An observation alone cannot grant reentry.
+        for earlier in turns:
+            if (earlier["turn_id"] == turn_id or earlier["response"] is not None
+                    or earlier["request"].get("schema") != "plaino.streaming.proposal/1"):
+                continue
+            if (any(e["status"] == "unknown" for e in earlier["effects"])
+                    or not any(e["tool_call"].get("type") == "stream_reconciliation"
+                               and isinstance(e["result"], dict)
+                               and e["result"].get("schema") == "plaino.streaming.reconciliation/1"
+                               for e in earlier["effects"])):
+                raise WorldDispatchError("needs_reconciliation")
+        return {"turn_id": turn_id, "effect_id": marker["effect_id"],
+                "model_effect_id": initial["effect_id"]}
 
     def proposal(self, name: str, arguments: Mapping) -> PermissionProposal:
         """Pure exact-call scope for authenticated host grant creation.
@@ -156,7 +245,11 @@ class WorldTools:
         observed = {event["effect_id"] for event in events if event["type"] == "observation"}
         if attempt["effect_id"] in observed:
             raise WorldDispatchError("already_observed")
-        if any(event["effect_id"] != attempt["effect_id"] and event["effect_id"] not in observed
+        publication = self._active_publication(events, attempt)
+        allowed = {attempt["effect_id"]}
+        if publication is not None:
+            allowed.add(publication["effect_id"])
+        if any(event["effect_id"] not in allowed and event["effect_id"] not in observed
                for event in events if event["type"] == "attempt"):
             raise WorldDispatchError("needs_reconciliation")
         # Durable admission evidence also fences re-entry after a lost outcome.
@@ -168,14 +261,14 @@ class WorldTools:
         # that original attempt, even if the host now selects different authority.
         if self.grants.get_receipt(attempt["effect_id"], call["call_id"]) is not None:
             raise WorldDispatchError("needs_reconciliation")
-        self._context = (attempt, evidence_id, call)
+        self._context = (attempt, evidence_id, call, publication)
         try:
             return self._registry.dispatch(call)
         finally:
             self._context = None
 
     def _execute(self, tool: WorldTool, /, **arguments):
-        attempt, evidence_id, call = self._context
+        attempt, evidence_id, call, publication = self._context
         arguments = _capture(arguments)
         try:
             self._preflight(tool, arguments)
@@ -204,6 +297,8 @@ class WorldTools:
             "tool": tool.name, "binding": tool.binding, "arguments": arguments,
             "permission": asdict(proposal), "claim": asdict(claim.receipt),
         }
+        if publication is not None:
+            evidence["active_publication"] = publication
         self.store.record_attempt(attempt["turn_id"], evidence_id, {
             "type": "world_admission", "name": "world.admission",
             "call_id": evidence_id, "arguments": evidence,
