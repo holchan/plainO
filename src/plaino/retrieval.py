@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import hashlib
 import heapq
+import inspect
 import math
 import re
 from typing import Literal, Protocol
@@ -273,6 +274,22 @@ class RetrievalResult:
         return tuple(hit.passage for hit in self.hits)
 
 
+def _close_candidates(iterator: Iterator[Candidate]) -> None:
+    close = getattr(iterator, "close", None)
+    if close is None:
+        return
+    result = close()
+    if (inspect.isawaitable(result) or inspect.isgenerator(result)
+            or inspect.isasyncgen(result)):
+        # Only fresh native objects can be disposed without entering user code.
+        # Other deferred resources remain caller-owned; never drive or retry them.
+        if inspect.iscoroutine(result) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
+            result.close()
+        elif inspect.isgenerator(result) and inspect.getgeneratorstate(result) == inspect.GEN_CREATED:
+            result.close()
+        raise TypeError("candidate iterator cleanup must be synchronous") from None
+
+
 def retrieve(
     records: Iterable[Record], query: RetrievalQuery, provider: RetrievalProvider,
 ) -> RetrievalResult:
@@ -298,6 +315,7 @@ def retrieve(
     exhausted = False
     if query.limits.max_candidates:
         iterator = iter(provider.search(query))
+        primary = None
         try:
             for _ in range(query.limits.max_candidates):
                 try:
@@ -308,10 +326,16 @@ def retrieve(
                 if not isinstance(candidate, Candidate):
                     raise TypeError("provider must return Candidate values")
                 candidates.append(candidate)
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            close = getattr(iterator, "close", None)
-            if close is not None:
-                close()
+            try:
+                _close_candidates(iterator)
+            except BaseException as cleanup:
+                if primary is not None:
+                    raise primary from cleanup
+                raise
 
     filtered = stale = duplicates = context_omissions = result_omissions = used = 0
     seen = set()

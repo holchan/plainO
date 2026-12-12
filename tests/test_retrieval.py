@@ -3,10 +3,15 @@
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
+import gc
+import inspect
 import json
 from pathlib import Path
 import subprocess
 import sys
+import traceback
+import warnings
+import weakref
 
 import pytest
 
@@ -99,6 +104,469 @@ class CountedProvider:
                 provider.closes += 1
 
         return Stream()
+
+
+class CandidateLifecycle:
+    """Retain one acquired iterator and count each public boundary separately."""
+
+    def __init__(self, rows, cleanup=lambda: None, *, acquisition_error=None):
+        self.rows = tuple(rows)
+        self.cleanup = cleanup
+        self.acquisition_error = acquisition_error
+        self.searches = self.iters = self.pulls = self.closes = 0
+        self.queries = []
+        owner = self
+
+        class Stream:
+            def __iter__(self):
+                owner.iters += 1
+                if owner.acquisition_error is not None:
+                    raise owner.acquisition_error
+                return self
+
+            def __next__(self):
+                index = owner.pulls
+                owner.pulls += 1
+                if index >= len(owner.rows):
+                    raise StopIteration
+                value = owner.rows[index]
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+
+            def close(self):
+                owner.closes += 1
+                return owner.cleanup()
+
+        self.stream = Stream()
+
+    def search(self, query):
+        self.searches += 1
+        self.queries.append(query)
+        return self.stream
+
+    def rebuild(self, records, *, limits):
+        pytest.fail("cleanup must not rebuild an index")
+
+
+class DeferredCleanup:
+    """Keep deferred work alive until assertions and explicitly own teardown."""
+
+    def __init__(self, kind, wrapped=False):
+        self.entries = self.wrappers = self.awaits = self.disposals = 0
+        self.returned = []
+        owner = self
+
+        async def coroutine():
+            owner.entries += 1
+
+        def generator():
+            owner.entries += 1
+            yield None
+
+        async def async_generator():
+            owner.entries += 1
+            yield None
+
+        class Awaitable:
+            def __await__(self):
+                owner.awaits += 1
+                return generator()
+
+            def close(self):
+                owner.disposals += 1
+
+        self.factory = {"coroutine": coroutine, "generator": generator,
+                        "async_generator": async_generator, "awaitable": Awaitable}[kind]
+        self.wrapped = wrapped
+
+    def __call__(self):
+        if self.wrapped:
+            self.wrappers += 1  # Synchronous work before returning the deferred object.
+        result = self.factory()
+        self.returned.append(result)
+        return result
+
+    def dispose(self):
+        # Test teardown owns deliberately unfinished work; never run its body.
+        for value in self.returned:
+            if inspect.iscoroutine(value) or inspect.isgenerator(value):
+                value.close()
+            elif inspect.isasyncgen(value):
+                closing = value.aclose()
+                with pytest.raises(StopIteration):
+                    closing.send(None)
+        self.returned.clear()
+
+
+def test_coroutine_candidate_cleanup_rejects_success():
+    original = record("policy", CORRECTED, "2")
+    deferred = DeferredCleanup("coroutine")
+    provider = CandidateLifecycle((claim(original),), deferred)
+    published = []
+    try:
+        with pytest.raises(TypeError, match="^candidate iterator cleanup must be synchronous$"):
+            published.append(retrieve((original,), query(), provider))
+        assert published == []
+        assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (1, 1, 2, 1)
+        assert deferred.entries == 0
+    finally:
+        deferred.dispose()
+
+
+def test_candidate_cleanup_preserves_primary_lookup_error():
+    original = record("policy", CORRECTED, "2")
+    primary = LookupError("candidate lookup failed")
+    cleanup = OSError("candidate close failed")
+
+    def close():
+        raise cleanup
+
+    provider = CandidateLifecycle((claim(original), primary, AssertionError("guarded tail")), close)
+    published = []
+    with pytest.raises(LookupError) as caught:
+        published.append(retrieve((original,), query(), provider))
+    assert caught.value is primary
+    assert caught.value.__cause__ is cleanup
+    assert published == []
+    assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (1, 1, 2, 1)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["deferred-close", "sync-wrapper"])
+@pytest.mark.parametrize("ending", ["success", "empty", "cutoff", "invalid", "late_failure"])
+def test_deferred_candidate_cleanup_never_publishes_or_runs_work(kind, wrapped, ending, capsys):
+    markers = ("PRIVATE_QUERY_742", "PRIVATE_SOURCE_742", "PRIVATE_BODY_742")
+    original = record(markers[1], markers[2] + " Falcon staging only.", "historical", role="system")
+    originals = (original,)
+    before = deepcopy(originals)
+    candidate = claim(original)
+    primary = LookupError("provider inspection failed")
+    rows = {
+        "success": (candidate,), "empty": (),
+        "cutoff": (candidate, AssertionError("guarded later candidate")),
+        "invalid": (candidate, object(), AssertionError("guarded later candidate")),
+        "late_failure": (candidate, primary, AssertionError("guarded later candidate")),
+    }[ending]
+    deliberate = query(text=markers[0], policy="pinned", pins=(original.source,),
+                       limits=replace(LIMITS, max_candidates=1 if ending == "cutoff" else 4))
+    deferred = DeferredCleanup(kind, wrapped)
+    provider = CandidateLifecycle(rows, deferred)
+    published = []
+    try:
+        with warnings.catch_warnings(record=True) as observed:
+            warnings.simplefilter("always")
+            with pytest.raises((LookupError, TypeError)) as caught:
+                published.append(retrieve(originals, deliberate, provider))
+            error = caught.value
+            cleanup = error.__cause__ if ending in ("invalid", "late_failure") else error
+            assert type(cleanup) is TypeError
+            assert str(cleanup) == "candidate iterator cleanup must be synchronous"
+            assert cleanup.__suppress_context__ is True
+            if ending == "late_failure":
+                assert error is primary
+            elif ending == "invalid":
+                assert str(error) == "provider must return Candidate values"
+                assert error.__suppress_context__ is True
+            else:
+                assert cleanup.__cause__ is None
+            assert published == []
+            assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (
+                1, 1, 1 if ending in ("empty", "cutoff") else 2, 1)
+            assert provider.queries == [deliberate]
+            assert deferred.entries == deferred.awaits == deferred.disposals == 0
+            assert deferred.wrappers == int(wrapped)
+            value = deferred.returned[0]
+            if kind == "coroutine":
+                assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+            elif kind == "generator":
+                assert inspect.getgeneratorstate(value) == inspect.GEN_CLOSED
+            elif kind == "async_generator":
+                assert value.ag_frame is not None  # Still caller-owned, unscheduled.
+            retained = weakref.ref(value)
+            diagnostic = str(error) + repr(error) + "".join(traceback.format_exception(error))
+            captured = capsys.readouterr()
+            for marker in markers:
+                assert marker not in diagnostic + captured.out + captured.err
+            del value
+            if kind == "async_generator":
+                deferred.dispose()
+            deferred.returned.clear()
+            traceback.clear_frames(error.__traceback__)
+            traceback.clear_frames(cleanup.__traceback__)
+            gc.collect()
+            assert retained() is None
+            assert not [warning for warning in observed if "was never awaited" in str(warning.message)]
+        assert originals == before
+    finally:
+        deferred.dispose()
+
+
+@pytest.mark.parametrize("ending", ["success", "empty", "cutoff", "invalid", "late_failure"])
+@pytest.mark.parametrize("close_value", [None, 17, "released", {"closed": True}])
+def test_synchronous_candidate_cleanup_keeps_exact_results_and_failures(ending, close_value):
+    original = record("note", "Falcon staging only.", "old")
+    candidate = claim(original, score=0.5)
+    primary = LookupError("inspection failed")
+    rows = {
+        "success": (candidate,), "empty": (),
+        "cutoff": (candidate, AssertionError("guarded tail")),
+        "invalid": (candidate, object(), AssertionError("guarded tail")),
+        "late_failure": (candidate, primary, AssertionError("guarded tail")),
+    }[ending]
+    provider = CandidateLifecycle(rows, lambda: close_value)
+    deliberate = query(text="falcon staging", policy="pinned", pins=(original.source,),
+                       limits=replace(LIMITS, max_candidates=1 if ending == "cutoff" else 4))
+    before = deepcopy(original)
+    if ending in ("invalid", "late_failure"):
+        with pytest.raises((TypeError, LookupError)) as caught:
+            retrieve((original,), deliberate, provider)
+        if ending == "late_failure":
+            assert caught.value is primary
+        else:
+            assert str(caught.value) == "provider must return Candidate values"
+        assert caught.value.__cause__ is None
+    else:
+        result = retrieve((original,), deliberate, provider)
+        expected_hits = () if ending == "empty" else (RetrievalHit(
+            Passage(Source("project", "note", "old", "document"), 0, 20, "Falcon staging only."),
+            hashlib.sha256(b"Falcon staging only.").hexdigest(), 0.5,
+            ("falcon", "staging"), 1.0, True, True),)
+        assert result == RetrievalResult(expected_hits, RetrievalMetrics(
+            0 if ending == "empty" else 1, ending != "cutoff", 0, 0, 0, 0, 0,
+            0 if ending == "empty" else 20))
+    assert original == before
+    assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (
+        1, 1, 1 if ending in ("empty", "cutoff") else 2, 1)
+
+
+@pytest.mark.parametrize("failure_point", ["zero", "search", "iter"])
+def test_candidate_cleanup_requires_an_acquired_iterator(failure_point):
+    original = record("note", "Falcon")
+    failure = OSError("caller-owned PRIVATE_SOURCE_742")
+    provider = CandidateLifecycle((claim(original),), acquisition_error=failure)
+    if failure_point == "search":
+        def search(query):
+            provider.searches += 1
+            raise failure
+        provider.search = search
+    if failure_point == "zero":
+        result = retrieve((original,), query(limits=replace(LIMITS, max_candidates=0)), provider)
+        assert result == RetrievalResult((), RetrievalMetrics(0, False, 0, 0, 0, 0, 0, 0))
+    else:
+        with pytest.raises(OSError) as caught:
+            retrieve((original,), query(), provider)
+        assert caught.value is failure
+        assert "PRIVATE_SOURCE_742" in str(caught.value)  # Caller payloads are not sanitized.
+    assert (provider.searches, provider.iters, provider.pulls, provider.closes) == {
+        "zero": (0, 0, 0, 0), "search": (1, 0, 0, 0), "iter": (1, 1, 0, 0),
+    }[failure_point]
+
+
+def test_candidate_iterator_without_close_remains_compatible():
+    original = record("note", "Falcon")
+    provider = CandidateLifecycle((claim(original),))
+    # A standard tuple iterator has no close method.
+    provider.stream = iter(provider.rows)
+    result = retrieve((original,), query(), provider)
+    assert result.passages == (Passage(original.source, 0, 6, "Falcon"),)
+    assert result.metrics == RetrievalMetrics(1, True, 0, 0, 0, 0, 0, 6)
+    assert provider.searches == 1 and provider.closes == 0
+
+
+@pytest.mark.parametrize("ending", ["success", "empty", "cutoff", "invalid", "late_failure"])
+def test_candidate_iterator_releases_real_file_before_return_or_failure(tmp_path, ending):
+    original = record("note", "Falcon")
+    path = tmp_path / "candidates.txt"
+    path.write_text("row\nrow\n", encoding="utf-8")
+    handle = path.open(encoding="utf-8")
+    primary = LookupError("file row failed")
+    provider = CandidateLifecycle(())
+
+    class FileStream:
+        def __iter__(self):
+            provider.iters += 1
+            return self
+
+        def __next__(self):
+            provider.pulls += 1
+            line = handle.readline()
+            if ending == "empty" or not line:
+                raise StopIteration
+            if provider.pulls == 1:
+                return claim(original)
+            if ending == "invalid":
+                return object()
+            if ending == "late_failure":
+                raise primary
+            if ending == "cutoff":
+                pytest.fail("candidate cutoff pulled guarded row")
+            raise StopIteration
+
+        def close(self):
+            provider.closes += 1
+            handle.close()
+
+    provider.stream = FileStream()
+    try:
+        deliberate = query(limits=replace(LIMITS, max_candidates=1 if ending == "cutoff" else 4))
+        if ending in ("invalid", "late_failure"):
+            with pytest.raises((TypeError, LookupError)) as caught:
+                retrieve((original,), deliberate, provider)
+            if ending == "late_failure":
+                assert caught.value is primary
+        else:
+            result = retrieve((original,), deliberate, provider)
+            assert result.passages == (() if ending == "empty" else (
+                Passage(original.source, 0, 6, "Falcon"),))
+        assert handle.closed
+        assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (
+            1, 1, 1 if ending in ("empty", "cutoff") else 2, 1)
+        path.unlink()  # On Windows an unclosed file would also block this operation.
+    finally:
+        handle.close()
+
+
+def test_deferred_cleanup_leaves_real_resource_to_caller(tmp_path):
+    original = record("note", "Falcon")
+    path = tmp_path / "unfinished.txt"
+    path.write_text("candidate", encoding="utf-8")
+    handle = path.open(encoding="utf-8")
+    calls = []
+    retained = []
+
+    async def release():
+        calls.append("body")
+        handle.close()
+
+    def close():
+        calls.append("wrapper")
+        value = release()
+        retained.append(value)
+        return value
+
+    provider = CandidateLifecycle((claim(original),), close)
+    try:
+        with pytest.raises(TypeError, match="^candidate iterator cleanup must be synchronous$"):
+            retrieve((original,), query(), provider)
+        assert calls == ["wrapper"]
+        assert not handle.closed
+        assert inspect.getcoroutinestate(retained[0]) == inspect.CORO_CLOSED
+        assert provider.closes == 1
+    finally:
+        for value in retained:
+            value.close()
+        handle.close()  # The test, not rejected deferred cleanup, releases this handle.
+
+
+@pytest.mark.parametrize("ending", ["success", "empty", "cutoff", "invalid", "late_failure"])
+def test_ordinary_cleanup_failure_preserves_exception_objects_and_chain(ending):
+    original = record("note", "Falcon")
+    primary = LookupError("caller inspection payload PRIVATE_BODY_742")
+    cleanup = OSError("caller close payload PRIVATE_SOURCE_742")
+
+    def close():
+        raise cleanup
+
+    rows = {
+        "success": (claim(original),), "empty": (),
+        "cutoff": (claim(original), AssertionError("guarded tail")),
+        "invalid": (claim(original), object(), AssertionError("guarded tail")),
+        "late_failure": (claim(original), primary, AssertionError("guarded tail")),
+    }[ending]
+    provider = CandidateLifecycle(rows, close)
+    published = []
+    with pytest.raises((TypeError, LookupError, OSError)) as caught:
+        published.append(retrieve((original,), query(limits=replace(
+            LIMITS, max_candidates=1 if ending == "cutoff" else 4)), provider))
+    assert published == []
+    if ending in ("invalid", "late_failure"):
+        assert caught.value.__cause__ is cleanup
+        if ending == "late_failure":
+            assert caught.value is primary
+        else:
+            assert str(caught.value) == "provider must return Candidate values"
+        formatted = "".join(traceback.format_exception(caught.value))
+        assert "caller close payload PRIVATE_SOURCE_742" in formatted
+        assert "The above exception was the direct cause" in formatted
+    else:
+        assert caught.value is cleanup
+    assert str(cleanup) == "caller close payload PRIVATE_SOURCE_742"
+    assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (
+        1, 1, 1 if ending in ("empty", "cutoff") else 2, 1)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator"])
+def test_started_native_deferred_cleanup_remains_caller_owned(kind):
+    events = []
+
+    def generator():
+        try:
+            events.append("entered")
+            yield
+        finally:
+            events.append("released")
+
+    class Suspend:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        try:
+            events.append("entered")
+            await Suspend()
+        finally:
+            events.append("released")
+
+    deferred = generator() if kind == "generator" else coroutine()
+    deferred.send(None)  # The caller already started it, outside retrieval.
+    original = record("note", "Falcon")
+    provider = CandidateLifecycle((claim(original),), lambda: deferred)
+    try:
+        with pytest.raises(TypeError, match="^candidate iterator cleanup must be synchronous$"):
+            retrieve((original,), query(), provider)
+        assert events == ["entered"]
+        assert provider.closes == 1
+    finally:
+        deferred.close()
+    assert events == ["entered", "released"]
+
+
+def test_deliberate_retrieval_after_cleanup_rejection_preserves_history_and_authority(corpus):
+    before = deepcopy(corpus)
+    old = corpus[0]
+    deliberate = query(policy="pinned", pins=(old.source,), text="falcon rollout timeout")
+    deferred = DeferredCleanup("coroutine", wrapped=True)
+    rejected = CandidateLifecycle((claim(old),), deferred)
+    try:
+        with pytest.raises(TypeError, match="^candidate iterator cleanup must be synchronous$"):
+            retrieve(corpus, deliberate, rejected)
+        assert (rejected.searches, rejected.iters, rejected.pulls, rejected.closes) == (1, 1, 2, 1)
+        later = CandidateLifecycle((claim(old),))
+        result = retrieve(corpus, deliberate, later)  # Separate caller decision, never a retry.
+        assert result == RetrievalResult((RetrievalHit(
+            Passage(Source("project", "deployment", "1", "document"), 0, 37,
+                    "Falcon rollout timeout is 10 seconds."),
+            "df953856eabbcc9874102d0d43dfb0e7fb99f0f0f5cc330ca05737849d874eac", 1,
+            ("falcon", "rollout", "timeout"), 1.0, True, True),),
+            RetrievalMetrics(1, True, 0, 0, 0, 0, 0, 37))
+        current_record = record("rule", "Keep drafts private.", scope="chat", role="user")
+        current = select(current_record, start=0, end=20)
+        items = assemble("chat", instructions=(current,), selected=result.passages,
+                         max_items=2, max_bytes=1000)
+        prepared = prepare_context_request("chat", items, model="fixture", max_items=2, max_bytes=2000)
+        assert prepared.payload["instructions"] == "Keep drafts private."
+        assert json.loads(prepared.payload["input"][0]["content"][0]["text"]) == {
+            "kind": "evidence", "source": {
+                "scope": "project", "key": "deployment", "revision": "1", "role": "document"},
+            "start": 0, "end": 37, "text": "Falcon rollout timeout is 10 seconds.",
+        }
+        assert prepared.provenance[1].kind == "evidence"
+        assert (later.searches, later.iters, later.pulls, later.closes) == (1, 1, 2, 1)
+        assert corpus == before
+        assert deferred.entries == 0 and deferred.wrappers == 1
+    finally:
+        deferred.dispose()
 
 
 @pytest.mark.parametrize("max_context_bytes", [2_000_000, 7_999_999])
