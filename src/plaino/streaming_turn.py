@@ -263,8 +263,9 @@ class StreamingTurn:
     The request is validated and detached, and provenance labels are admitted,
     before the clock is sampled or ``client.stream(payload)`` is called once
     during construction, while the provider's iterator remains lazy.
-    ``run`` closes that iterator on every
-    exit, including adapter failure and local cancellation. ``run`` returns a
+    ``run`` records the acquired event iterator once and closes it, then the
+    distinct provider stream, on every exit, including adapter failure and
+    local cancellation. ``run`` returns a
     detached result by default; ``raise_errors=True`` also re-raises the original
     exception after cleanup. Process-control exceptions always propagate.
     """
@@ -320,6 +321,7 @@ class StreamingTurn:
         if not callable(getattr(self._stream, "close", None)):
             raise TypeError("client.stream(payload) must return a closeable stream")
         self._closed = False
+        self._iterator: Iterator[object] | None = None
         self._running = False
         self._result: StreamingTurnResult | None = None
         self._raw: list[dict] = []
@@ -483,8 +485,29 @@ class StreamingTurn:
         if self._closed:
             return None
         self._closed = True
+        error: BaseException | None = None
+        # A wrapper may own resources independently of its consumed reader.
+        # Release in acquisition order reversed, deduplicating by identity.
+        resources = ((self._iterator, self._stream)
+                     if self._iterator is not None and self._iterator is not self._stream
+                     else (self._stream,))
+        for resource in resources:
+            release_error = self._close_resource(resource)
+            if release_error is not None and (
+                error is None or (isinstance(error, Exception)
+                                  and not isinstance(release_error, Exception))
+            ):
+                # A later process-control exception must not be hidden by an
+                # ordinary cleanup failure. Both releases are still attempted.
+                error = release_error
+        return error
+
+    def _close_resource(self, resource: object) -> BaseException | None:
         try:
-            value = self._stream.close()
+            close = getattr(resource, "close", None)
+            if not callable(close) and resource is not self._stream:
+                return None
+            value = close()
             if (inspect.isawaitable(value) or inspect.isgenerator(value)
                     or inspect.isasyncgen(value)):
                 # Dispose only native objects whose bodies have not started.
@@ -501,7 +524,7 @@ class StreamingTurn:
         return None
 
     def close(self) -> StreamingTurnResult:
-        """Close the provider iterator and record a local cancellation if needed."""
+        """Release owned resources without acquiring an iterator; record the result."""
         if self._result is not None:
             return self._result
         if self._running:
@@ -530,11 +553,11 @@ class StreamingTurn:
         original_error: BaseException | None = None
         status, category = "partial", None
         try:
-            iterator: Iterator[object] = iter(self._stream)
+            self._iterator = iter(self._stream)
             while True:
                 self._check_cancelled()
                 try:
-                    event = next(iterator)
+                    event = next(self._iterator)
                 except StopIteration:
                     break
                 self._check_cancelled()
