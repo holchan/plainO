@@ -8,7 +8,10 @@ import copy
 import http.client
 import io
 import json
+from pathlib import Path
 import socket
+import sqlite3
+import subprocess
 import sys
 import threading
 import traceback
@@ -66,10 +69,17 @@ def provider(respond, *, traffic=None):
         def do_POST(self):
             if traffic is not None:
                 traffic["posts"] += 1
-            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.handle_request()
+
+        def do_GET(self):
+            self.handle_request()
+
+        def handle_request(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if traffic is not None:
                 traffic["bodies"].append(body)
             requests.append({
+                "method": self.command,
                 "path": self.path,
                 "request_line": self.raw_requestline,
                 "headers": self.headers,
@@ -205,6 +215,295 @@ def test_invalid_wire_response_is_visible_without_retry(body, media_type):
         with pytest.raises(ResponsesProtocolError):
             ResponsesClient(base).create(PAYLOAD)
         assert len(requests) == 1
+
+
+@pytest.mark.parametrize("suffix", ["", "/v1/", "/v1/responses/"])
+@pytest.mark.parametrize("identity,segment", [
+    ("resp_known", "resp_known"),
+    ("resp/a?b#c%2F \u00e9\U0001f680", "resp%2Fa%3Fb%23c%252F%20%C3%A9%F0%9F%9A%80"),
+    ("..", "%2E%2E"),
+])
+def test_retrieve_gets_one_encoded_identity_without_submission(suffix, identity, segment):
+    expected = {**RESULT, "id": identity}
+    disconnected = threading.Event()
+
+    def respond(handler):
+        json_reply(expected)(handler)
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base + suffix, api_key="fake-inspection-key", timeout=3)
+        assert requests == []
+        assert client.retrieve(identity) == expected
+        assert disconnected.wait(3)
+        request, = requests
+        collection = "/responses" if not suffix else "/v1/responses"
+        assert request["method"] == "GET"
+        assert request["path"] == collection + "/" + segment
+        assert request["request_line"] == f"GET {collection}/{segment} HTTP/1.1\r\n".encode("ascii")
+        assert request["headers"]["Authorization"] == "Bearer fake-inspection-key"
+        assert request["headers"]["Accept"] == "application/json"
+        assert "Content-Length" not in request["headers"]
+        assert "Transfer-Encoding" not in request["headers"]
+        assert "Content-Type" not in request["headers"]
+        assert request["body"] == b""
+
+
+@pytest.mark.parametrize("identity", [None, 7, True, b"resp_known", [], "", " \t\n", "resp_\ud800", "\udfff"])
+def test_retrieve_invalid_identity_rejects_before_connection(identity, endpoint_transport_guard):
+    client = ResponsesClient("https://provider.example/v1")
+    with pytest.raises(ValueError, match="response_id must be a nonblank Unicode scalar string"):
+        client.retrieve(identity)
+    assert endpoint_transport_guard == {
+        "connections": 0, "dns": 0, "sockets": 0, "posts": 0, "bodies": [],
+    }
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "incomplete", "failed", "cancelled"])
+def test_retrieve_preserves_noncompleted_status_evidence(status):
+    expected = {**RESULT, "status": status, "output": [], "error": None,
+                "provider_detail": {"literal": "caf\u00e9", "reason": "retained"}}
+    with provider(json_reply(expected)) as (base, requests):
+        assert ResponsesClient(base).retrieve("resp_test") == expected
+        request, = requests
+        assert request["method"] == "GET"
+        assert "Authorization" not in request["headers"]
+
+
+def test_interrupted_stream_inspection_preserves_durable_unknown_until_caller_reconciles(tmp_path):
+    from plaino.governing_state import GoverningStore
+    from plaino.grant_store import GrantStore
+    from plaino.providers import ProviderCapabilities, ResponsesProvider
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import PermissionProposal, grant_permission
+
+    created = {"type": "response.created", "response": {"id": "resp_known", "status": "in_progress"}}
+    delta = {"type": "response.output_text.delta", "item_id": "msg-1", "output_index": 0,
+             "content_index": 0, "delta": "Partial evidence"}
+    partial = frame(created) + frame(delta)
+    pending = {**RESULT, "id": "resp_known", "status": "in_progress", "output": []}
+    completed = {**RESULT, "id": "resp_known", "output": [
+        {"type": "message", "role": "assistant", "status": "completed", "content": [
+            {"type": "output_text", "text": "Exact recovered caf\u00e9 answer."}]}]}
+    observations = iter((pending, completed))
+
+    def interrupted_or_readback(handler):
+        if handler.command == "POST":
+            # Announce more bytes than arrive, retaining the ID and prefix.
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(partial) + 100))
+            handler.end_headers()
+            handler.wfile.write(partial)
+            handler.wfile.flush()
+            handler.close_connection = True
+        else:
+            json_reply(next(observations))(handler)
+
+    state, governing, grants = (tmp_path / name for name in ("turns.sqlite", "governing.sqlite", "grants.sqlite"))
+    rules = GoverningStore(governing)
+    assert rules.load("project").revision == 0
+    permissions = GrantStore(grants)
+    permissions.create(grant_permission(
+        PermissionProposal("s", "send_message", "external"), source="user",
+        user_event_id="user-1", grant_id="grant-1", now=100, expires_at=200))
+
+    def persisted():
+        snapshots = []
+        for path in (state, governing, grants):
+            with sqlite3.connect(path) as db:
+                snapshots.append(tuple(db.iterdump()))
+        return snapshots
+
+    with provider(interrupted_or_readback) as (base, requests):
+        with TurnStore(state) as store:
+            store.create_session("s")
+            runner = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), store)
+            with pytest.raises(DurableStreamingTurnError):
+                runner.run("s", "Recover this answer", model="explicit-model")
+            retained = runner.recover("s")
+            assert retained[0]["status"] == "needs_reconciliation"
+            evidence = next(e["tool_call"]["arguments"]["observation"]
+                            for e in retained[0]["effects"] if e["tool_call"]["type"] == "stream_evidence")
+            assert evidence["response_id"] == "resp_known"
+            assert evidence["raw_evidence"] == [created, delta]
+            assert any(e["status"] == "unknown" for e in retained[0]["effects"])
+            assert store.messages("s") == []
+        before = persisted()
+        client = ResponsesClient(base, timeout=3)  # Deliberately fresh after interruption.
+        adapter = ResponsesProvider(client, capabilities=ProviderCapabilities(outcome_inspection=True),
+                                    inspect=client.retrieve)
+        assert len(requests) == 1
+        first = adapter.inspect_response("resp_known")
+        assert first == pending and first["status"] == "in_progress"
+        assert [r["method"] for r in requests] == ["POST", "GET"]
+        assert persisted() == before
+        assert adapter.inspect_response("resp_known") == completed
+        assert first == pending  # Later observation does not rewrite earlier evidence.
+        assert persisted() == before
+        with TurnStore(state) as store:
+            runner = DurableStreamingTurnRunner(client, store)
+            assert runner.recover("s") == retained
+            assert store.messages("s") == []
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                runner.run("s", "Do not replay")
+        assert [r["method"] for r in requests] == ["POST", "GET", "GET"]
+        assert [r["path"] for r in requests] == ["/responses", "/responses/resp_known", "/responses/resp_known"]
+
+
+@pytest.mark.parametrize("body,media_type,error", [
+    (json.dumps({**RESULT, "id": "resp_other"}).encode(), "application/json", ResponsesProtocolError),
+    (b'{"error":{"message":"fake-provider-secret"}}', "application/json", ResponsesProviderError),
+    (json.dumps({**RESULT, "status": "failed", "error": {"code": "failed"}}).encode(),
+     "application/json", ResponsesProviderError),
+    (b"not JSON", "application/json", ResponsesProtocolError),
+    (b"\xff", "application/json", ResponsesProtocolError),
+    (b"[]", "application/json", ResponsesProtocolError),
+    (b'{"id":"resp_test","status":"completed","output":[],"x":1,"x":2}',
+     "application/json", ResponsesProtocolError),
+    (b'{"id":"resp_test","status":"completed","output":[],"x":1e400}',
+     "application/json", ResponsesProtocolError),
+    (b'{"id":"resp_test","status":"completed","output":[],"x":NaN}',
+     "application/json", ResponsesProtocolError),
+    (b'{"id":"resp_test","status":"cancelled","output":[],"x":"\\ud800"}',
+     "application/json", ResponsesProtocolError),
+    (b'{"id":"resp_test","status":"unknown","output":[]}', "application/json", ResponsesProtocolError),
+    (b'{"id":"resp_test","status":"failed","output":null}', "application/json", ResponsesProtocolError),
+    (b"{}", "text/html", ResponsesProtocolError),
+])
+def test_retrieve_invalid_response_releases_socket_without_partial_observation(body, media_type, error):
+    disconnected = threading.Event()
+
+    def respond(handler):
+        reply(handler, body, media_type=media_type)
+        observe_disconnect(handler, disconnected)
+
+    with provider(respond) as (base, requests):
+        result = None
+        with pytest.raises(error) as caught:
+            result = ResponsesClient(base, timeout=3).retrieve("resp_test")
+        assert result is None
+        if error is ResponsesProviderError:
+            assert caught.value.response == json.loads(body)
+        assert disconnected.wait(3)
+        assert [r["method"] for r in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("status", [404, 410, 429, 503, 307])
+def test_retrieve_http_error_does_not_retry_or_follow_redirect(status):
+    body = b'{"error":{"message":"Unavailable response"}}'
+    disconnected = threading.Event()
+    with provider(json_reply(RESULT)) as (other, other_requests):
+        def respond(handler):
+            reply(handler, body, status=status, headers={"Location": other + "/responses"})
+            observe_disconnect(handler, disconnected)
+
+        with provider(respond) as (base, requests):
+            with pytest.raises(ResponsesHTTPError) as caught:
+                ResponsesClient(base, api_key="fake-key", timeout=3).retrieve("resp_test")
+            assert (caught.value.status_code, caught.value.body) == (status, body)
+            assert disconnected.wait(3)
+            assert [r["method"] for r in requests] == ["GET"]
+            assert other_requests == []
+
+
+@pytest.mark.parametrize("framing", ["length", "chunked", "eof"])
+def test_retrieve_accepts_exact_body_budget_and_rejects_overflow_before_eof(framing):
+    exact, expected = padded_response(DIRECT_BODY_LIMIT)
+    overflowing, _ = padded_response(DIRECT_BODY_LIMIT + 1)
+    for body, overflow in ((exact, False), (overflowing, True)):
+        disconnected = threading.Event()
+
+        def respond(handler):
+            direct_headers(handler, framing, len(body) + (100 if overflow else 0))
+            write_direct_body(handler, framing, body, terminal=not overflow)
+            if framing == "eof" and not overflow:
+                handler.close_connection = True
+            else:
+                observe_disconnect(handler, disconnected)
+
+        with provider(respond) as (base, requests):
+            client = ResponsesClient(base, timeout=3)
+            if overflow:
+                with pytest.raises(ResponsesProtocolError, match="byte limit"):
+                    client.retrieve("resp_test")
+            else:
+                assert client.retrieve("resp_test") == expected
+            if framing != "eof" or overflow:
+                assert disconnected.wait(3)
+            assert [r["method"] for r in requests] == ["GET"]
+
+
+def test_retrieve_rejects_consumed_invalid_or_interrupted_framing(subtests):
+    body = json.dumps(RESULT).encode()
+    chunk = f"{len(body):x}\r\n".encode() + body
+    cases = [
+        ("length", body, len(body) + 1, ResponsesTransportError),
+        ("chunked", chunk + b"\r\n", None, ResponsesTransportError),
+        ("chunked", chunk + b"\r\n0\r\n", None, ResponsesTransportError),
+        ("chunked", chunk + b"\r\n0\r\nX: value\n", None, ResponsesProtocolError),
+        ("chunked", chunk + b"\r\n0\n", None, ResponsesProtocolError),
+        ("chunked", chunk + b"XX", None, ResponsesProtocolError),
+        ("chunked", b"+0\r\n", None, ResponsesProtocolError),
+        ("chunked", chunk + b"\r\n0\r\n" + b"X: a\r\n" * 101, None, ResponsesProtocolError),
+    ]
+    for framing, wire, size, error in cases:
+        with subtests.test(framing=framing, wire=wire[-40:]):
+            disconnected = threading.Event()
+
+            def respond(handler):
+                direct_headers(handler, framing, size)
+                handler.wfile.write(wire)
+                handler.wfile.flush()
+                if error is ResponsesTransportError:
+                    handler.close_connection = True
+                else:
+                    # Invalid complete framing must fail without a later EOF.
+                    observe_disconnect(handler, disconnected)
+
+            with provider(respond) as (base, requests):
+                with pytest.raises(error):
+                    ResponsesClient(base, timeout=3).retrieve("resp_test")
+                if error is ResponsesProtocolError:
+                    assert disconnected.wait(3)
+                assert [r["method"] for r in requests] == ["GET"]
+
+
+def test_installed_wheel_inspects_known_outcome_outside_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([sys.executable, "-B", *map(str, args)], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run("-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run("-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target, wheel)
+    probe = r'''
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.responses as responses
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+assert Path(responses.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+assert not Path.cwd().is_relative_to(Path(sys.argv[3]))
+client = responses.ResponsesClient(sys.argv[2], api_key="fake-wheel-key", timeout=3)
+provider = ResponsesProvider(client, capabilities=ProviderCapabilities(outcome_inspection=True),
+                             inspect=client.retrieve)
+print(json.dumps(provider.inspect_response("resp_test")))
+'''
+    with provider(json_reply(RESULT)) as (base, requests):
+        assert json.loads(run("-I", "-S", "-c", probe, target, base, root)) == RESULT
+        request, = requests
+        assert request["method"] == "GET"
+        assert request["path"] == "/responses/resp_test"
+        assert request["body"] == b""
+        assert request["headers"]["Authorization"] == "Bearer fake-wheel-key"
 
 
 DIRECT_BODY_LIMIT = 8 * 1024 * 1024
