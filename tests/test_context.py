@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError, asdict
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -17,6 +18,315 @@ def record(text, *, scope="chat", key="input", revision="1", role="user"):
 
 def whole(original):
     return select(original, start=0, end=len(original.text))
+
+
+def test_byte_overflow_closes_retained_selected_generator_before_raising():
+    project = "project"
+    old = whole(record("old evidence", scope="archive", role="assistant"))
+    released = []
+    pulls = []
+
+    def passages():
+        try:
+            pulls.append("old")
+            yield old
+            pytest.fail("pulled again after byte rejection")
+        finally:
+            released.append("released")
+
+    reader = passages()
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(assemble(project, selected=reader, max_items=1, max_bytes=1))
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == "context exceeds max_bytes; select less text"
+    assert published == []
+    assert pulls == ["old"]
+    assert released == ["released"], (released, reader.gi_frame)
+    assert reader.gi_frame is None
+
+
+class PassageGroup:
+    """A wrapper whose acquired reader owns a real temporary file handle."""
+
+    def __init__(self, path, values, events, *, cleanup=None):
+        path.write_bytes(b"reader resource")
+        self.path = path
+        self.values = values
+        self.events = events
+        self.cleanup = cleanup
+        self.reader = None
+
+    def __iter__(self):
+        assert self.reader is None, "group acquired twice"
+        self.events.append((self.path.name, "acquire"))
+        self.reader = PassageReader(self)
+        return self.reader
+
+    def close(self):
+        pytest.fail("closed the wrapper instead of its acquired iterator")
+
+
+class PassageReader:
+    def __init__(self, group):
+        self.group = group
+        self.handle = group.path.open("rb")
+        self.values = iter(group.values)
+        self.close_count = 0
+
+    def __iter__(self):
+        pytest.fail("reacquired the exact reader returned by iter(group)")
+
+    def __next__(self):
+        self.group.events.append((self.group.path.name, "next"))
+        value = next(self.values)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def close(self):
+        self.close_count += 1
+        self.group.events.append((self.group.path.name, "close"))
+        self.handle.close()
+        if self.group.cleanup is not None:
+            return self.group.cleanup()
+
+
+def test_each_group_releases_before_next_acquisition_and_preserves_scoped_evidence(tmp_path):
+    current = record("[Use Python 3.14]", key="rule", revision="2", role="author")
+    old = record("[Use Python 3.13]", scope="archive", key="rule", revision="1", role="assistant")
+    question = record("[Why \U0001f642e\u0301?]", key="question", role="user")
+    instruction = select(current, start=1, end=16)
+    evidence = select(old, start=1, end=16)
+    empty = select(old, start=16, end=16)
+    message = select(question, start=1, end=9)
+    originals = [asdict(value) for value in (current, old, question)]
+    events = []
+    groups = {
+        "instructions": PassageGroup(tmp_path / "instructions", [instruction], events),
+        "selected": PassageGroup(tmp_path / "selected", [evidence, empty], events),
+        "messages": PassageGroup(tmp_path / "messages", [message], events),
+    }
+    items = assemble("chat", **groups, max_items=4, max_bytes=42)
+    assert [(item.kind, item.passage.text) for item in items] == [
+        ("instruction", "Use Python 3.14"), ("evidence", "Use Python 3.13"),
+        ("evidence", ""), ("message", "Why \U0001f642e\u0301?"),
+    ]
+    for item, passage, source, offsets in zip(
+        items, (instruction, evidence, empty, message),
+        (current.source, old.source, old.source, question.source),
+        ((1, 16), (1, 16), (16, 16), (1, 9)), strict=True,
+    ):
+        assert item.passage is passage
+        assert passage.source is source
+        assert (passage.start, passage.end) == offsets
+    assert events == [
+        ("instructions", "acquire"), ("instructions", "next"),
+        ("instructions", "next"), ("instructions", "close"),
+        ("selected", "acquire"), ("selected", "next"), ("selected", "next"),
+        ("selected", "next"), ("selected", "close"),
+        ("messages", "acquire"), ("messages", "next"),
+        ("messages", "next"), ("messages", "close"),
+    ]
+    assert all(group.reader.handle.closed and group.reader.close_count == 1
+               for group in groups.values())
+    assert [asdict(value) for value in (current, old, question)] == originals
+    # Separate byte and item bounds, including the empty historical occurrence.
+    for limits, category in [({"max_items": 4, "max_bytes": 41}, "max_bytes"),
+                             ({"max_items": 3, "max_bytes": 42}, "max_items")]:
+        with pytest.raises(ValueError, match=category):
+            assemble("chat", instructions=[instruction], selected=[evidence, empty],
+                     messages=[message], **limits)
+    assert [item.passage.text for item in items] == [
+        "Use Python 3.14", "Use Python 3.13", "", "Why \U0001f642e\u0301?",
+    ]
+
+
+@pytest.mark.parametrize("target,bad,limits,diagnostic", [
+    ("instructions", whole(record("x", scope="foreign")),
+     {"max_items": 1, "max_bytes": 10}, "instruction scope must match the context scope"),
+    ("selected", whole(record("\u00e9", scope="archive")),
+     {"max_items": 1, "max_bytes": 1}, "context exceeds max_bytes; select less text"),
+    ("messages", whole(record("")),
+     {"max_items": 0, "max_bytes": 0}, "context exceeds max_items; select fewer passages"),
+])
+def test_rejection_releases_reached_reader_without_tail_or_later_group(
+    tmp_path, target, bad, limits, diagnostic,
+):
+    original_before = asdict(bad)
+    prior = assemble("chat", selected=[bad], max_items=1, max_bytes=10)
+    prior_before = [asdict(item) for item in prior]
+    events = []
+    groups = {}
+    reached = False
+    for name in ("instructions", "selected", "messages"):
+        values = [bad, AssertionError("pulled rejected reader tail")] if name == target else []
+        groups[name] = PassageGroup(tmp_path / name, values, events)
+        if reached:
+            groups[name].values = [AssertionError("acquired a later group")]
+        reached |= name == target
+    published = []
+    with pytest.raises(ValueError) as caught:
+        published.append(assemble("chat", **groups, **limits))
+    assert str(caught.value) == diagnostic
+    assert published == []
+    for name, group in groups.items():
+        if group.reader is not None:
+            assert group.reader.close_count == 1
+            assert group.reader.handle.closed
+        if name == target:
+            assert events[-2:] == [(name, "next"), (name, "close")]
+            break
+    later = list(groups).index(target) + 1
+    assert all(group.reader is None for group in list(groups.values())[later:])
+    assert asdict(bad) == original_before
+    assert [asdict(item) for item in prior] == prior_before
+    # A new explicit acquisition works immediately, while caught/readers stay live.
+    fresh = PassageGroup(tmp_path / target, [bad], [])
+    assert assemble("chat", selected=fresh, max_items=1, max_bytes=10) == prior
+    assert fresh.reader.handle.closed and fresh.reader.close_count == 1
+
+
+def test_invalid_top_level_arguments_do_not_acquire_any_reader():
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid top-level argument acquired a reader")
+
+    for scope, limits in [("", {"max_items": 1, "max_bytes": 1}),
+                          (None, {"max_items": 1, "max_bytes": 1}),
+                          ("chat", {"max_items": -1, "max_bytes": 1}),
+                          ("chat", {"max_items": 1, "max_bytes": True})]:
+        with pytest.raises(ValueError):
+            assemble(scope, instructions=Unopened(), selected=Unopened(),
+                     messages=Unopened(), **limits)
+
+
+@pytest.mark.parametrize("primary", [RuntimeError("iteration failed"), KeyboardInterrupt()])
+def test_iteration_failure_identity_survives_failing_cleanup(tmp_path, primary):
+    cleanup_error = OSError("cleanup failed")
+
+    def cleanup():
+        raise cleanup_error
+
+    events = []
+    group = PassageGroup(tmp_path / "selected", [primary], events, cleanup=cleanup)
+    published = []
+    with pytest.raises(type(primary)) as caught:
+        published.append(assemble("chat", selected=group, max_items=1, max_bytes=1))
+    assert caught.value is primary
+    assert caught.value.__cause__ is cleanup_error
+    assert published == []
+    assert group.reader.close_count == 1 and group.reader.handle.closed
+    assert events == [("selected", "acquire"), ("selected", "next"), ("selected", "close")]
+
+
+def test_admission_failure_identity_survives_failing_cleanup(tmp_path):
+    cleanup_error = OSError("release failed")
+    observed = []
+
+    def cleanup():
+        observed.append(sys.exception())
+        raise cleanup_error
+
+    group = PassageGroup(tmp_path / "selected", [whole(record("old evidence", scope="archive"))],
+                         [], cleanup=cleanup)
+    with pytest.raises(ValueError) as caught:
+        assemble("chat", selected=group, max_items=1, max_bytes=1)
+    assert str(caught.value) == "context exceeds max_bytes; select less text"
+    assert observed == [caught.value]
+    assert observed[0] is caught.value
+    assert caught.value.__cause__ is cleanup_error
+    assert group.reader.close_count == 1 and group.reader.handle.closed
+
+
+def test_cleanup_only_failure_blocks_later_acquisition_and_publication(tmp_path):
+    cleanup_error = OSError("cleanup failed")
+
+    def cleanup():
+        raise cleanup_error
+
+    events = []
+    first = PassageGroup(tmp_path / "instructions", [], events, cleanup=cleanup)
+    later = PassageGroup(tmp_path / "messages", [], events)
+    published = []
+    with pytest.raises(OSError) as caught:
+        published.append(assemble("chat", instructions=first, messages=later,
+                                  max_items=0, max_bytes=0))
+    assert caught.value is cleanup_error
+    assert first.reader.handle.closed and first.reader.close_count == 1
+    assert later.reader is None
+    assert published == []
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable",
+                                 "suspended-coroutine", "suspended-generator"])
+def test_deferred_cleanup_is_rejected_without_driving_caller_owned_work(tmp_path, kind):
+    driven = []
+
+    class Awaitable:
+        def __await__(self):
+            driven.append("awaited")
+            yield
+
+        def close(self):
+            driven.append("custom close")
+
+    async def coroutine():
+        try:
+            driven.append("coroutine body")
+            await Awaitable()
+        finally:
+            driven.append("coroutine finally")
+
+    def generator():
+        try:
+            driven.append("generator body")
+            yield
+        finally:
+            driven.append("generator finally")
+
+    async def async_generator():
+        driven.append("async generator body")
+        yield
+
+    if kind in ("coroutine", "suspended-coroutine"):
+        returned = coroutine()
+    elif kind in ("generator", "suspended-generator"):
+        returned = generator()
+    elif kind == "async-generator":
+        returned = async_generator()
+    else:
+        returned = Awaitable()
+    if kind == "suspended-coroutine":
+        returned.send(None)
+    elif kind == "suspended-generator":
+        next(returned)
+    before = driven[:]
+    group = PassageGroup(tmp_path / "selected", [], [], cleanup=lambda: returned)
+    try:
+        published = []
+        with pytest.raises(TypeError) as caught:
+            published.append(assemble("chat", selected=group, max_items=0, max_bytes=0))
+        assert str(caught.value) == "context iterator cleanup must be synchronous"
+        assert group.reader.close_count == 1 and group.reader.handle.closed
+        assert published == [] and driven == before
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(returned) == inspect.CORO_CLOSED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(returned) == inspect.GEN_CLOSED
+        elif kind == "suspended-coroutine":
+            assert inspect.getcoroutinestate(returned) == inspect.CORO_SUSPENDED
+        elif kind == "suspended-generator":
+            assert inspect.getgeneratorstate(returned) == inspect.GEN_SUSPENDED
+        elif kind == "async-generator":
+            assert returned.ag_frame is not None
+    finally:
+        # The caller retains deferred work and explicitly disposes its own objects.
+        if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
+            returned.close()
+        elif inspect.isasyncgen(returned):
+            import asyncio
+            asyncio.run(returned.aclose())
 
 
 @pytest.mark.parametrize("max_bytes", [2_000_000, 8_000_000, 7_999_999])
