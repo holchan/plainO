@@ -138,6 +138,61 @@ without raw OS exception paths. Rejected preconditions (`stale_identity`,
 leave target bytes unchanged. A stage write/flush error returns `file_unavailable`
 before publication, with empty `applied_edits`. No implicit retry occurs.
 
+## Cooperative cancellation
+
+Pass an optional keyword-only `cancellation=CancellationToken(...)` from
+`plaino.cancellation` to `LocalPatchProvider`. Other non-`None` values raise
+`TypeError` before resolving or stat-ing the allowed root. Construction validates
+and resolves the root but never checks the token or executes an edit;
+`register_patch_tools` also never checks the token. Omitting it preserves ordinary
+behavior. The caller owns the token's lifetime and stop/ambiguity observations;
+the provider never resets, closes or marks it stopped.
+
+Inspection, preview and new apply work check before opening source handles,
+creating a writer lock or consuming an operation ID. Checks also run between
+64 KiB source reads, edit admission/preparation units, 4096-character replacement
+encoding chunks and 64 KiB stage writes; after stage fsync and final source
+revalidation; and immediately before entering replacement. These are cooperative
+checkpoints: blocking OS calls and individual in-memory units are not interrupted.
+
+An observed pre-replacement request attempts to release owned handles, stage and
+writer lock, then raises `CancellationRequested` carrying the token's original `reason`
+and `turn_id`. If apply already retained its ID, its attempt remains `rejected`
+with error code `cancelled`, empty `applied_edits` and `requires_readback: false`.
+It never becomes replayable. A request observed before admission consumes no ID.
+After examining retained evidence, use a fresh uncancelled provider to inspect
+current bytes and explicitly authorize a new operation; do not reset the old
+token or erase the earlier attempt.
+
+If source/stage/directory handle closing, stage removal or writer-lock removal
+fails while unwinding cancellation, the original `CancellationRequested` still
+propagates and the retained result stays `rejected`/`cancelled`. Payload-free
+exception notes and the retained result's
+optional `cleanup_errors` list identify which cleanup failed and its exception
+type; raw OS messages and paths are omitted. A failed close leaves handle release
+unconfirmed and is not retried because the descriptor could have been reused.
+A denied removal can leave a stage or lock behind. Establish that the writer has
+exited, inspect the target and retained evidence, then remove the leftover resource
+before explicitly continuing.
+Cleanup failure does not imply that replacement began. Once replacement has
+begun, cleanup errors retain the existing `unknown` publication behavior.
+
+There is a race between the last checkpoint and replacement. This is **not an OS
+cancellation fence**. Once replacement is entered, the provider finishes its
+bounded verification and cleanup without further token checks. A later request
+cannot erase observed success: exact readback still returns `applied`. A lost
+acknowledgement or failed verification still returns `unknown` with
+`applied_edits: null` and `requires_readback: true`, even while cancellation is
+requested. Cancellation alone proves neither publication nor nonexecution.
+
+Consumed-ID/conflict diagnostics and unresolved-attempt fences remain available
+after cancellation. `readback_edit` and `compare_edit` deliberately ignore the
+token so recovery can observe current files without replay. Comparison leaves
+the fence intact; successful readback clears it while preserving the original
+attempt. New apply work still observes the requested token after recovery.
+
+## Ambiguous publication
+
 Once replacement is entered, an exception, lost acknowledgement, failed readback
 or mismatched readback returns `unknown`, `publication_unknown`,
 `applied_edits: null` and `requires_readback: true`. Planned revisions and `edits`
@@ -295,7 +350,12 @@ revision and identity conflicts, ambiguous ranges, root boundaries, UTF-8 and
 mixed newlines, exact replacement-byte allowances, aggregate admission overflow,
 late-surrogate diagnostics and fresh-process allocation regressions for oversized
 supplementary and ASCII replacements. It also covers stage failures,
-preparation/publication races, lost publication acknowledgement, readback
+cooperative cancellation during reads, preparation and staging, cancellation
+after real stage fsync and final revalidation, cleanup and consumed IDs, and
+real replacement followed by cancellation with or without a lost acknowledgement.
+Real-file close-error injections cover source, stage and nested directory cleanup,
+retained cancellation diagnostics, and unknown outcomes after replacement.
+Other cases cover preparation/publication races, lost publication acknowledgement, readback
 failures, process-shared lock contention and the
 uncontrolled final-check gap. A real Windows read-only fixture checks repeated
 rejection, unchanged bytes and permissions, and absence of leaked staging files;

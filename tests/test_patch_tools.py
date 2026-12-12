@@ -14,6 +14,7 @@ from threading import Event
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.patch_tools import LocalPatchProvider, register_patch_tools
 from plaino.store import TurnStore
 from plaino.tools import ToolRegistry
@@ -50,6 +51,480 @@ def dispatch(registry, name, call_id, **arguments):
 def assert_clean(file, expected):
     assert file.read_bytes() == expected
     assert sorted(p.name for p in file.parent.iterdir()) == [file.name]
+
+
+def test_cancellation_admission_precedes_root_access_and_setup_never_checks_token(file, monkeypatch):
+    token = CancellationToken(turn_id="edit-turn")
+    token.request("stop before setup")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("setup must not check cancellation or execute local work")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", forbidden)
+        patch.setattr(Path, "stat", forbidden)
+        for unsupported in (True, object(), lambda: False):
+            with pytest.raises(TypeError, match="cancellation must be a CancellationToken or None"):
+                LocalPatchProvider(file.parent, cancellation=unsupported)
+    with monkeypatch.context() as patch:
+        patch.setattr(token, "checkpoint", forbidden)
+        patch.setattr(os, "open", forbidden)
+        patch.setattr(os, "mkdir", forbidden)
+        provider = LocalPatchProvider(file.parent, cancellation=token)
+        register_patch_tools(ToolRegistry(), provider)
+    assert_clean(file, b"red\r\ngreen\nred")
+
+
+def test_already_requested_operations_do_no_source_work_or_consume_id(file, monkeypatch):
+    arguments = request(LocalPatchProvider(file.parent))
+    token = CancellationToken(turn_id="edit-turn")
+    token.request("keep the draft")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("requested operation must not open handles, lock, stage or replace")
+
+    with monkeypatch.context() as patch:
+        for boundary in ("_directories", "_writer", "_stage", "_replace"):
+            patch.setattr(provider, boundary, forbidden)
+        for method, inputs in ((provider.inspect_edit_file, {"path": "notes.txt"}),
+                               (provider.preview_edit, arguments), (provider.apply_edit, arguments)):
+            with pytest.raises(CancellationRequested) as caught:
+                method(**inputs)
+            assert (caught.value.reason, caught.value.turn_id) == ("keep the draft", "edit-turn")
+        assert provider.readback_edit("change-1")["error"]["code"] == "operation_unknown"
+    assert_clean(file, b"red\r\ngreen\nred")
+    assert token.requested and not token.snapshot().stopped
+
+
+@pytest.mark.parametrize("method", ["inspect_edit_file", "preview_edit", "apply_edit"])
+def test_cancellation_between_source_chunks_closes_handles_without_publication(file, monkeypatch, method):
+    original = b"red\r\ngreen\nred" + b"x" * 140_000
+    file.write_bytes(original)
+    arguments = request(LocalPatchProvider(file.parent))
+    token = CancellationToken(turn_id="chunked-read")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    real_read, real_close = os.read, os.close
+    reads, closed = [], []
+
+    def stop_after_read(fd, count):
+        data = real_read(fd, count)
+        reads.append((fd, len(data)))
+        token.request("stop reading")
+        return data
+
+    def record_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", stop_after_read)
+        patch.setattr(os, "close", record_close)
+        with pytest.raises(CancellationRequested, match="stop reading"):
+            getattr(provider, method)(**({"path": "notes.txt"} if method == "inspect_edit_file" else arguments))
+    assert len(reads) == 1 and reads[0][1] == 65536
+    assert reads[0][0] in closed
+    assert_clean(file, original)
+    observed = provider.readback_edit("change-1")
+    if method == "apply_edit":
+        assert observed["observed_state"] == "original"
+        assert observed["attempt"]["error"]["code"] == "cancelled"
+        assert observed["attempt"]["applied_edits"] == []
+        assert observed["attempt"]["requires_readback"] is False
+    else:
+        assert observed["error"]["code"] == "operation_unknown"
+
+
+def test_cancellation_between_edit_admission_units_does_not_consume_id(file, monkeypatch):
+    from plaino import patch_tools
+
+    arguments = request(LocalPatchProvider(file.parent), edits=[edit(), edit(11, 14)])
+    token = CancellationToken()
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    real_size = patch_tools._utf8_size
+    encoded = []
+
+    def stop_after_size(text, cancellation=None):
+        size = real_size(text, cancellation)
+        encoded.append(text)
+        token.request("stop preparing edits")
+        return size
+
+    monkeypatch.setattr(patch_tools, "_utf8_size", stop_after_size)
+    with pytest.raises(CancellationRequested, match="stop preparing edits"):
+        provider.apply_edit(**arguments)
+    assert encoded == ["blue"]
+    assert provider.readback_edit("change-1")["error"]["code"] == "operation_unknown"
+    assert_clean(file, b"red\r\ngreen\nred")
+
+
+def test_cancellation_between_stage_write_chunks_removes_partial_stage(file, monkeypatch):
+    arguments = request(LocalPatchProvider(file.parent), edits=[edit(replacement="x" * 140_000)])
+    token = CancellationToken()
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    real_write = os.write
+    writes, replacements = [], []
+
+    def stop_after_write(fd, data):
+        count = real_write(fd, data)
+        writes.append(count)
+        token.request("stop staging")
+        return count
+
+    monkeypatch.setattr(os, "write", stop_after_write)
+    monkeypatch.setattr(provider, "_replace", lambda *args: replacements.append(args))
+    with pytest.raises(CancellationRequested, match="stop staging"):
+        provider.apply_edit(**arguments)
+    assert writes == [65536]
+    assert replacements == []
+    assert_clean(file, b"red\r\ngreen\nred")
+    attempt = provider.readback_edit("change-1")["attempt"]
+    assert attempt["status"] == "rejected" and attempt["error"]["code"] == "cancelled"
+    assert attempt["applied_edits"] == [] and attempt["requires_readback"] is False
+
+
+def test_cancellation_during_edit_preparation_retains_rejection_before_staging(file, monkeypatch):
+    from plaino import patch_tools
+
+    arguments = request(LocalPatchProvider(file.parent), edits=[edit(), edit(11, 14)])
+    token = CancellationToken()
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    real_revision = patch_tools._revision
+    revisions, stages = [], []
+
+    def stop_after_source_hash(raw):
+        value = real_revision(raw)
+        revisions.append(value)
+        token.request("stop preparing the result")
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patch_tools, "_revision", stop_after_source_hash)
+        patch.setattr(provider, "_stage", lambda *args: stages.append(args))
+        with pytest.raises(CancellationRequested, match="stop preparing the result"):
+            provider.apply_edit(**arguments)
+    assert revisions == [revision(b"red\r\ngreen\nred")]
+    assert stages == []
+    assert_clean(file, b"red\r\ngreen\nred")
+    attempt = provider.readback_edit("change-1")["attempt"]
+    assert attempt["error"]["code"] == "cancelled"
+    assert attempt["applied_edits"] == [] and attempt["requires_readback"] is False
+
+
+def test_cancellation_after_stage_fsync_rejects_consumed_id_and_allows_new_explicit_edit(file, monkeypatch):
+    token = CancellationToken(turn_id="flush-turn")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    arguments = request(provider)
+    real_sync = os.fsync
+    flushed, replacements = [], []
+
+    def stop_after_flush(fd):
+        real_sync(fd)
+        flushed.append(os.fstat(fd).st_size)
+        token.request("stop after flush")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", stop_after_flush)
+        patch.setattr(provider, "_replace", lambda *args: replacements.append(args))
+        with pytest.raises(CancellationRequested) as caught:
+            provider.apply_edit(**arguments)
+    assert (caught.value.reason, caught.value.turn_id) == ("stop after flush", "flush-turn")
+    assert flushed == [len(b"blue\r\ngreen\nred")]
+    assert replacements == []
+    assert_clean(file, b"red\r\ngreen\nred")
+    assert provider.apply_edit(**arguments)["error"]["code"] == "operation_consumed"
+    observed = provider.readback_edit("change-1")
+    assert observed["observed_state"] == "original"
+    attempt = observed["attempt"]
+    assert attempt["status"] == "rejected" and attempt["error"]["code"] == "cancelled"
+    assert attempt["applied_edits"] == [] and attempt["requires_readback"] is False
+    fresh = LocalPatchProvider(file.parent)
+    current = request(fresh, operation_id="deliberate-new-edit")
+    assert current["revision"] == revision(b"red\r\ngreen\nred")
+    assert fresh.apply_edit(**current)["status"] == "applied"
+    assert_clean(file, b"blue\r\ngreen\nred")
+    assert token.requested and token.reason == "stop after flush"
+    assert provider.readback_edit("change-1")["attempt"] == attempt
+
+
+@pytest.mark.parametrize("denied_cleanup", [("stage",), ("writer lock",), ("stage", "writer lock")])
+def test_cleanup_failure_preserves_prepublication_cancellation(file, monkeypatch, denied_cleanup):
+    token = CancellationToken(turn_id="cleanup-turn")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    arguments = request(provider)
+    real_sync, real_unlink, real_rmdir = os.fsync, os.unlink, os.rmdir
+    flushed, replacements, failed_cleanup = [], [], []
+
+    def stop_after_flush(fd):
+        real_sync(fd)
+        flushed.append(os.fstat(fd).st_size)
+        token.request("stop after flush")
+
+    def unlink(path, *args, **kwargs):
+        if Path(path).name.startswith(".plaino-patch-") and "stage" in denied_cleanup:
+            failed_cleanup.append("stage")
+            raise PermissionError("private cleanup detail must not enter retained evidence")
+        return real_unlink(path, *args, **kwargs)
+
+    def rmdir(path, *args, **kwargs):
+        if Path(path).name == ".plaino-patch.lock" and "writer lock" in denied_cleanup:
+            failed_cleanup.append("writer lock")
+            raise PermissionError("private cleanup detail must not enter retained evidence")
+        return real_rmdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", stop_after_flush)
+        patch.setattr(os, "unlink", unlink)
+        patch.setattr(os, "rmdir", rmdir)
+        patch.setattr(provider, "_replace", lambda *args: replacements.append(args))
+        with pytest.raises(CancellationRequested) as caught:
+            provider.apply_edit(**arguments)
+    assert (caught.value.reason, caught.value.turn_id) == ("stop after flush", "cleanup-turn")
+    assert flushed == [15] and replacements == []
+    assert file.read_bytes() == b"red\r\ngreen\nred"
+    assert failed_cleanup == list(denied_cleanup)
+    notes = [f"Could not remove {resource} (PermissionError); manual cleanup is required."
+             for resource in denied_cleanup]
+    assert caught.value.__notes__ == notes
+    observed = provider.readback_edit("change-1")
+    assert observed["observed_state"] == "original"
+    attempt = observed["attempt"]
+    assert attempt["status"] == "rejected" and attempt["error"]["code"] == "cancelled"
+    assert attempt["applied_edits"] == [] and attempt["requires_readback"] is False
+    assert attempt["cleanup_errors"] == notes
+    assert provider.apply_edit(**arguments)["error"]["code"] == "operation_consumed"
+    stages = list(file.parent.glob(".plaino-patch-*.tmp"))
+    assert len(stages) == (1 if "stage" in denied_cleanup else 0)
+    if stages:
+        assert stages[0].read_bytes() == b"blue\r\ngreen\nred"
+        stages[0].unlink()
+    lock = file.parent / ".plaino-patch.lock"
+    assert lock.exists() is ("writer lock" in denied_cleanup)
+    if lock.exists():
+        lock.rmdir()
+    assert_clean(file, b"red\r\ngreen\nred")
+    fresh = LocalPatchProvider(file.parent)
+    assert fresh.apply_edit(**request(fresh, operation_id="explicit-new-edit"))["status"] == "applied"
+    assert_clean(file, b"blue\r\ngreen\nred")
+    assert provider.readback_edit("change-1")["attempt"] == attempt
+    assert token.reason == "stop after flush" and token.requested
+
+
+@pytest.mark.parametrize("boundary", ["source", "stage", "directory"])
+def test_handle_close_failure_preserves_prepublication_cancellation(file, monkeypatch, boundary):
+    root = file.parent
+    nested = root / "nested"
+    nested.mkdir()
+    file = file.rename(nested / file.name)
+    token = CancellationToken(turn_id="handle-cleanup")
+    provider = LocalPatchProvider(root, cancellation=token)
+    arguments = request(provider, path="nested/notes.txt")
+    real_read, real_sync, real_close, real_replace = os.read, os.fsync, os.close, os.replace
+    stopped_fds, failed_closes, replacements, flushed = [], [], [], []
+
+    def read(fd, count):
+        data = real_read(fd, count)
+        if boundary == "source":
+            stopped_fds.append(fd)
+            token.request("stop before replacement")
+        return data
+
+    def fsync(fd):
+        real_sync(fd)
+        flushed.append(os.fstat(fd).st_size)
+        if boundary != "source":
+            stopped_fds.append(fd)
+            token.request("stop before replacement")
+
+    def close(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        real_close(fd)
+        if token.requested and (directory if boundary == "directory" else fd in stopped_fds):
+            failed_closes.append(fd)
+            raise OSError("private close detail must not enter retained evidence")
+
+    def replace(*args, **kwargs):
+        replacements.append(1)
+        return real_replace(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", read)
+        patch.setattr(os, "fsync", fsync)
+        patch.setattr(os, "close", close)
+        patch.setattr(os, "replace", replace)
+        with pytest.raises(CancellationRequested) as caught:
+            provider.apply_edit(**arguments)
+    assert (caught.value.reason, caught.value.turn_id) == ("stop before replacement", "handle-cleanup")
+    assert len(failed_closes) == (2 if boundary == "directory" else 1)
+    assert flushed == ([] if boundary == "source" else [15])
+    assert replacements == []
+    assert_clean(file, b"red\r\ngreen\nred")
+    assert list(root.iterdir()) == [nested]  # root lock and nested stage are both released
+    notes = [f"Could not close {boundary} handle (OSError); handle release is unconfirmed."] * len(failed_closes)
+    assert caught.value.__notes__ == notes
+    assert provider.apply_edit(**arguments)["error"]["code"] == "operation_consumed"
+    observed = provider.readback_edit("change-1")
+    assert observed["observed_state"] == "original"
+    attempt = observed["attempt"]
+    assert attempt["status"] == "rejected" and attempt["error"]["code"] == "cancelled"
+    assert attempt["applied_edits"] == [] and attempt["requires_readback"] is False
+    assert attempt["cleanup_errors"] == notes
+    fresh = LocalPatchProvider(root)
+    current = request(fresh, operation_id="explicit-new-edit", path="nested/notes.txt")
+    assert current["revision"] == revision(b"red\r\ngreen\nred")
+    assert fresh.apply_edit(**current)["status"] == "applied"
+    assert_clean(file, b"blue\r\ngreen\nred")
+    assert token.requested and token.reason == "stop before replacement"
+    assert provider.readback_edit("change-1")["attempt"] == attempt
+
+
+def test_handle_close_failure_after_cancelled_real_replacement_keeps_unknown(file, monkeypatch):
+    token = CancellationToken(turn_id="close-after-replacement")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+    real_replace, real_close = os.replace, os.close
+    replacements, failed_closes = [], []
+
+    def replace(*args, **kwargs):
+        replacements.append(1)
+        token.request("replacement already entered")
+        return real_replace(*args, **kwargs)
+
+    def close(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        real_close(fd)
+        if token.requested and not directory:
+            failed_closes.append(fd)
+            raise OSError("injected readback close failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        patch.setattr(os, "close", close)
+        result = provider.apply_edit(**arguments)
+    assert replacements == [1] and len(failed_closes) == 1
+    assert_clean(file, b"blue\r\ngreen\nred")
+    assert result["status"] == "unknown" and result["error"]["code"] == "publication_unknown"
+    assert result["applied_edits"] is None and result["requires_readback"] is True
+    assert provider.apply_edit(**arguments)["error"]["code"] == "operation_consumed"
+    successor = {**arguments, "operation_id": "successor"}
+    assert provider.apply_edit(**successor)["error"]["code"] == "readback_required"
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "expected"
+    assert provider.apply_edit(**successor)["error"]["code"] == "readback_required"
+    observed = provider.readback_edit("change-1")
+    assert observed["observed_state"] == "expected" and observed["attempt"] == result
+    with pytest.raises(CancellationRequested, match="replacement already entered"):
+        provider.apply_edit(**successor)
+    assert replacements == [1]
+
+
+def test_cleanup_failure_after_cancelled_real_replacement_keeps_unknown(file, monkeypatch):
+    token = CancellationToken(turn_id="cleanup-after-replacement")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+    real_replace, real_unlink = provider._replace, os.unlink
+    replacements, failed_cleanup = [], []
+
+    def replace(*args):
+        replacements.append(args)
+        token.request("replacement already entered")
+        real_replace(*args)
+        raise OSError("lost acknowledgement")
+
+    def unlink(path, *args, **kwargs):
+        if Path(path).name.startswith(".plaino-patch-"):
+            failed_cleanup.append(1)
+            raise PermissionError("injected cleanup denial")
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "_replace", replace)
+        patch.setattr(os, "unlink", unlink)
+        result = provider.apply_edit(**arguments)
+    assert len(replacements) == 1 and failed_cleanup == [1]
+    assert_clean(file, b"blue\r\ngreen\nred")
+    assert result["status"] == "unknown" and result["error"]["code"] == "publication_unknown"
+    assert result["applied_edits"] is None and result["requires_readback"] is True
+    assert provider.apply_edit(**arguments)["error"]["code"] == "operation_consumed"
+    successor = {**arguments, "operation_id": "successor"}
+    assert provider.apply_edit(**successor)["error"]["code"] == "readback_required"
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "expected"
+    assert provider.apply_edit(**successor)["error"]["code"] == "readback_required"
+    observed = provider.readback_edit("change-1")
+    assert observed["observed_state"] == "expected" and observed["attempt"] == result
+    with pytest.raises(CancellationRequested, match="replacement already entered"):
+        provider.apply_edit(**successor)
+    assert len(replacements) == 1
+
+
+def test_cancellation_after_final_source_revalidation_prevents_replacement(file, monkeypatch):
+    token = CancellationToken()
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    arguments = request(provider)
+    real_snapshot = provider._snapshot
+    snapshots, replacements = [], []
+
+    def stop_after_final_read(*args, **kwargs):
+        snapshot = real_snapshot(*args, **kwargs)
+        snapshots.append(snapshot.raw)
+        if len(snapshots) == 2:
+            token.request("stop before replacement")
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "_snapshot", stop_after_final_read)
+        patch.setattr(provider, "_replace", lambda *args: replacements.append(args))
+        with pytest.raises(CancellationRequested, match="stop before replacement"):
+            provider.apply_edit(**arguments)
+    assert snapshots == [b"red\r\ngreen\nred"] * 2
+    assert replacements == []
+    assert_clean(file, b"red\r\ngreen\nred")
+    assert provider.readback_edit("change-1")["attempt"]["error"]["code"] == "cancelled"
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_cancellation_inside_real_replacement_preserves_outcome_and_recovery(file, monkeypatch, lost_ack):
+    token = CancellationToken(turn_id="replacement-turn")
+    provider = LocalPatchProvider(file.parent, cancellation=token)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+    real_replace = provider._replace
+    replacements = []
+
+    def stop_at_replace(*args):
+        replacements.append(args)
+        token.request("replacement already entered")
+        real_replace(*args)
+        if lost_ack:
+            raise OSError("lost replacement acknowledgement")
+
+    monkeypatch.setattr(provider, "_replace", stop_at_replace)
+    result = provider.apply_edit(**arguments)
+    assert len(replacements) == 1
+    assert_clean(file, b"blue\r\ngreen\nred")
+    assert result["status"] == ("unknown" if lost_ack else "applied")
+    assert result["applied_edits"] == (None if lost_ack else [edit()])
+    assert result["requires_readback"] is lost_ack
+    if lost_ack:
+        assert result["error"]["code"] == "publication_unknown"
+        blocked = provider.apply_edit(**{**arguments, "operation_id": "successor"})
+        assert blocked["error"]["code"] == "readback_required"
+    else:
+        assert result["observed_source"]["revision"] == revision(b"blue\r\ngreen\nred")
+    assert provider.apply_edit(**arguments)["error"]["code"] == "operation_consumed"
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "expected"
+    if lost_ack:
+        assert provider.apply_edit(**{**arguments, "operation_id": "successor"})["error"]["code"] == "readback_required"
+    observed = provider.readback_edit("change-1")
+    assert observed["observed_state"] == "expected"
+    assert observed["attempt"] == result
+    assert observed["requires_readback"] is False
+    with pytest.raises(CancellationRequested, match="replacement already entered"):
+        provider.apply_edit(**{**arguments, "operation_id": "after-readback"})
+    assert len(replacements) == 1
+    assert token.requested
+    assert_clean(file, b"blue\r\ngreen\nred")
 
 
 def test_preview_then_explicit_apply_preserves_literal_bytes_and_returns_actual_edits(file):

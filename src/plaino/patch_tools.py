@@ -12,6 +12,8 @@ from threading import Lock
 from typing import Protocol, TYPE_CHECKING
 from uuid import uuid4
 
+from plaino.cancellation import CancellationRequested, CancellationToken
+
 if TYPE_CHECKING:
     from plaino.tools import ToolRegistry
 
@@ -39,12 +41,14 @@ def _revision(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _utf8_size(text: str) -> int:
+def _utf8_size(text: str, cancellation: CancellationToken | None = None) -> int:
     # Each slice and its strict UTF-8 encoding use at most 16 KiB of payload.
     # Validate the entire edit even after overflow so a later surrogate still
     # reports invalid_encoding, as complete encoding did before chunking.
     total = 0
     for start in range(0, len(text), 4096):
+        if cancellation is not None:
+            cancellation.checkpoint()
         total += len(text[start:start + 4096].encode("utf-8"))
     return total
 
@@ -152,11 +156,32 @@ _MESSAGES = {
     "operation_unknown": "No retained attempt exists for this operation. Inspect the file and reconcile caller-owned evidence.",
     "operation_limit": "Retained operation limit reached; reconcile and retain evidence before replacing the provider.",
     "invalid_plan": "Supply a matching exact request and complete preview with valid original and planned byte revisions.",
+    "cancelled": "Cancellation was observed before replacement; inspect current state and authorize a new operation ID to continue.",
 }
 
 
 def _failure(code: str, *, status: str = "rejected", **details) -> dict:
     return {"status": status, "error": {"code": code, "message": _MESSAGES[code]}, **details}
+
+
+@contextmanager
+def _handle(fd: int, resource: str):
+    # Preserve an observed stop, not merely a token requested during cleanup.
+    # In particular, close failures after replacement must still report unknown.
+    cancellation = None
+    try:
+        yield
+    except CancellationRequested as error:
+        cancellation = error
+        raise
+    finally:
+        try:
+            os.close(fd)
+        except OSError as error:
+            if cancellation is None:
+                raise
+            cancellation.add_note(
+                f"Could not close {resource} handle ({type(error).__name__}); handle release is unconfirmed.")
 
 
 class LocalPatchProvider:
@@ -168,7 +193,9 @@ class LocalPatchProvider:
 
     def __init__(self, allowed_root: str | Path, *, max_source_bytes: int = 1048576,
                  max_result_bytes: int = 1048576, max_edits: int = 128,
-                 max_operations: int = 1024):
+                 max_operations: int = 1024, cancellation: CancellationToken | None = None):
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
         if any(type(n) is not int or n < 1 for n in
                (max_source_bytes, max_result_bytes, max_edits, max_operations)):
             raise ValueError("Limits must be positive integers.")
@@ -185,6 +212,11 @@ class LocalPatchProvider:
         self._max_operations = max_operations
         self._attempts: dict[str, dict] = {}
         self._mutex = Lock()
+        self._cancellation = cancellation
+
+    def _checkpoint(self) -> None:
+        if self._cancellation is not None:
+            self._cancellation.checkpoint()
 
     @contextmanager
     def _directories(self, parts: tuple[str, ...]):
@@ -192,7 +224,7 @@ class LocalPatchProvider:
             current = self._root
             fd = (_windows_open(current, True) if os.name == "nt" else
                   os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
-            stack.callback(os.close, fd)
+            stack.enter_context(_handle(fd, "directory"))
             info = os.fstat(fd)
             _kind(info, True)
             if _identity(info) != self._root_identity:
@@ -202,21 +234,26 @@ class LocalPatchProvider:
                 current = current / part
                 fd = (_windows_open(current, True) if os.name == "nt" else
                       os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd))
-                stack.callback(os.close, fd)
+                stack.enter_context(_handle(fd, "directory"))
                 _kind(os.fstat(fd), True)
             yield root, _Directory(current, fd)
 
-    def _snapshot(self, directory: _Directory, name: str, *, limit: int) -> _Snapshot:
+    def _snapshot(self, directory: _Directory, name: str, *, limit: int,
+                  cancellable: bool = True) -> _Snapshot:
+        if cancellable:
+            self._checkpoint()
         _kind(os.stat(directory.name(name), follow_symlinks=False, **directory.options()), False)
         fd = (_windows_open(directory.path / name, False) if os.name == "nt" else
               os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory.fd))
-        try:
+        with _handle(fd, "source"):
             before = os.fstat(fd)
             _kind(before, False)
             if before.st_size > limit:
                 raise _Rejected("source_too_large")
             data = bytearray()
             while len(data) <= limit:
+                if cancellable:
+                    self._checkpoint()
                 chunk = os.read(fd, min(65536, limit + 1 - len(data)))
                 if not chunk:
                     break
@@ -230,8 +267,8 @@ class LocalPatchProvider:
                 named = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
                 if _version(after) != _version(named):
                     raise _Rejected("source_changed")
-        finally:
-            os.close(fd)
+        if cancellable:
+            self._checkpoint()
         raw = bytes(data)
         try:
             return _Snapshot(raw, raw.decode("utf-8"), after)
@@ -241,17 +278,29 @@ class LocalPatchProvider:
     @contextmanager
     def _writer(self, root: _Directory):
         lock_name = ".plaino-patch.lock"
+        self._checkpoint()
         try:
             os.mkdir(root.name(lock_name), **root.options())
         except FileExistsError:
             raise _Rejected("busy") from None
+        cancellation = None
         try:
             yield
+        except CancellationRequested as error:
+            cancellation = error
+            raise
         finally:
-            os.rmdir(root.name(lock_name), **root.options())
+            try:
+                os.rmdir(root.name(lock_name), **root.options())
+            except OSError as error:
+                if cancellation is None:
+                    raise
+                cancellation.add_note(
+                    f"Could not remove writer lock ({type(error).__name__}); manual cleanup is required.")
 
     def inspect_edit_file(self, path: str) -> dict:
         """Read source metadata; do not write or acquire a writer lock."""
+        self._checkpoint()
         try:
             parts = _parts(path)
             with self._directories(parts) as (_, directory):
@@ -262,7 +311,10 @@ class LocalPatchProvider:
         except OSError:
             return _failure("file_unavailable")
 
-    def _request(self, operation_id, path, identity, revision, edits) -> dict:
+    def _request(self, operation_id, path, identity, revision, edits, *,
+                 cancellable: bool = True) -> dict:
+        if cancellable:
+            self._checkpoint()
         _parts(path)
         if (type(operation_id) is not str or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation_id) is None
                 or type(identity) is not str or len(identity) > 128
@@ -272,6 +324,8 @@ class LocalPatchProvider:
             raise _Rejected("invalid_arguments")
         replacement_bytes = 0
         for edit in edits:
+            if cancellable:
+                self._checkpoint()
             if (type(edit) is not dict or set(edit) != {"start", "end", "expected", "replacement"}
                     or any(type(edit[k]) is not int for k in ("start", "end"))
                     or any(type(edit[k]) is not str for k in ("expected", "replacement"))):
@@ -279,12 +333,15 @@ class LocalPatchProvider:
             if len(edit["expected"]) > self._max_source_bytes:
                 raise _Rejected("source_too_large")
             try:
-                replacement_bytes += _utf8_size(edit["replacement"])
+                replacement_bytes += _utf8_size(
+                    edit["replacement"], self._cancellation if cancellable else None)
                 edit["expected"].encode("utf-8")
             except UnicodeEncodeError:
                 raise _Rejected("invalid_encoding") from None
             if replacement_bytes > self._max_result_bytes:
                 raise _Rejected("source_too_large")
+        if cancellable:
+            self._checkpoint()
         return {"operation_id": operation_id, "path": path, "identity": identity,
                 "revision": revision, "edits": deepcopy(edits)}
 
@@ -296,6 +353,7 @@ class LocalPatchProvider:
         edits = sorted(request["edits"], key=lambda edit: (edit["start"], edit["end"]))
         previous = None
         for edit in edits:
+            self._checkpoint()
             start, end = edit["start"], edit["end"]
             if not 0 <= start <= end <= len(source.text) or source.text[start:end] != edit["expected"]:
                 raise _Rejected("invalid_range")
@@ -304,10 +362,12 @@ class LocalPatchProvider:
             previous = edit
         chunks, cursor = [], 0
         for edit in edits:
+            self._checkpoint()
             chunks.extend((source.text[cursor:edit["start"]], edit["replacement"]))
             cursor = edit["end"]
         chunks.append(source.text[cursor:])
         raw = "".join(chunks).encode("utf-8")
+        self._checkpoint()
         if len(raw) > self._max_result_bytes:
             raise _Rejected("source_too_large")
         return raw, {"operation_id": request["operation_id"], "path": request["path"],
@@ -320,6 +380,7 @@ class LocalPatchProvider:
         try:
             request = self._request(operation_id, path, identity, revision, edits)
             parts = _parts(path)
+            self._checkpoint()
             with self._directories(parts) as (_, directory):
                 source = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
                 raw, result = self._prepare(request, source)
@@ -337,7 +398,7 @@ class LocalPatchProvider:
                 or set(preview) != {"operation_id", "path", "identity", "old_revision", "new_revision",
                                     "edits", "applied_edits", "requires_readback", "status", "text"}):
             raise _Rejected("invalid_plan")
-        admitted = self._request(**request)
+        admitted = self._request(**request, cancellable=False)
         if (preview["status"] != "preview" or preview["requires_readback"] is not False
                 or type(preview["applied_edits"]) is not list or preview["applied_edits"]
                 or type(preview["text"]) is not str
@@ -348,7 +409,7 @@ class LocalPatchProvider:
             raise _Rejected("invalid_plan")
         # Validate both containers before comparing them; neither is provider history.
         pinned = self._request(admitted["operation_id"], admitted["path"], admitted["identity"],
-                               admitted["revision"], preview["edits"])
+                               admitted["revision"], preview["edits"], cancellable=False)
         edits = sorted(admitted["edits"], key=lambda edit: (edit["start"], edit["end"]))
         if pinned["edits"] != edits:
             raise _Rejected("invalid_plan")
@@ -403,7 +464,8 @@ class LocalPatchProvider:
             parts = _parts(admitted["path"])
             with self._directories(parts) as (_, directory):
                 source = self._snapshot(directory, parts[-1], limit=max(
-                    self._max_source_bytes, self._max_result_bytes)).source(admitted["path"])
+                    self._max_source_bytes, self._max_result_bytes),
+                    cancellable=False).source(admitted["path"])
             state = ("expected" if source["revision"] == planned_revision else
                      "original" if source["revision"] == admitted["revision"]
                      and source["identity"] == admitted["identity"] else "other")
@@ -417,30 +479,41 @@ class LocalPatchProvider:
 
     @contextmanager
     def _stage(self, directory: _Directory, name: str, raw: bytes, mode: int):
+        self._checkpoint()
         fd = os.open(directory.name(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | getattr(os, "O_BINARY", 0), 0o600, **directory.options())
+        cancellation = None
         try:
-            try:
+            with _handle(fd, "stage"):
                 view = memoryview(raw)
                 while view:
-                    count = os.write(fd, view)
+                    self._checkpoint()
+                    count = os.write(fd, view[:65536])
                     if count <= 0:
                         raise OSError("Incomplete stage write")
                     view = view[count:]
+                self._checkpoint()
                 if os.name == "nt":
                     os.chmod(directory.path / name, stat.S_IMODE(mode))
                 else:
                     os.fchmod(fd, stat.S_IMODE(mode))
                 os.fsync(fd)
+                self._checkpoint()
                 identity = _identity(os.fstat(fd))
-            finally:
-                os.close(fd)
             yield identity
+        except CancellationRequested as error:
+            cancellation = error
+            raise
         finally:
             try:
                 directory.unlink(name)
             except FileNotFoundError:
                 pass
+            except OSError as error:
+                if cancellation is None:
+                    raise
+                cancellation.add_note(
+                    f"Could not remove stage ({type(error).__name__}); manual cleanup is required.")
 
     def _replace(self, directory: _Directory, stage: str, target: str) -> None:
         if os.name == "nt":
@@ -454,6 +527,7 @@ class LocalPatchProvider:
                   "requires_readback": False}
         publishing = False
         try:
+            self._checkpoint()
             with self._directories(parts) as (root, directory), self._writer(root):
                 source = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
                 raw, result = self._prepare(request, source)
@@ -469,40 +543,56 @@ class LocalPatchProvider:
                         raise _Rejected("source_changed")
                     # Closing the final source read handle permits Windows replacement.
                     # No OS compare-and-set spans this final check and os.replace.
+                    self._checkpoint()
                     publishing = True
                     self._replace(directory, stage, parts[-1])
-                    observed = self._snapshot(directory, parts[-1], limit=self._max_result_bytes)
+                    observed = self._snapshot(directory, parts[-1], limit=self._max_result_bytes,
+                                              cancellable=False)
                     result["observed_source"] = observed.source(request["path"])
                     if observed.raw != raw or _identity(observed.info) != stage_identity:
                         raise _Rejected("publication_unknown")
                     result = {**result, "status": "applied", "applied_edits": result["edits"]}
             return result
-        except (_Rejected, OSError) as error:
+        except (_Rejected, OSError, CancellationRequested) as error:
             if publishing:
                 return {**result, **_failure("publication_unknown", status="unknown"),
                         "applied_edits": None, "requires_readback": True}
+            if isinstance(error, CancellationRequested):
+                # apply_edit owns the mutex and installed this attempt before entry.
+                # Cleanup diagnostics must not replace proven prepublication stop.
+                if getattr(error, "__notes__", None):
+                    result["cleanup_errors"] = list(error.__notes__)
+                self._attempts[request["operation_id"]]["result"] = {
+                    **result, **_failure("cancelled"), "applied_edits": [],
+                    "requires_readback": False}
+                raise
             code = error.code if isinstance(error, _Rejected) else "file_unavailable"
             return {**result, **_failure(code), "applied_edits": []}
 
     def apply_edit(self, operation_id: str, path: str, identity: str,
                    revision: str, edits: list[dict]) -> dict:
         """Explicitly attempt one operation; never retry an already consumed ID."""
-        try:
-            request = self._request(operation_id, path, identity, revision, edits)
-        except _Rejected as error:
-            return _failure(error.code)
         with self._mutex:
-            prior = self._attempts.get(operation_id)
+            prior = self._attempts.get(operation_id) if type(operation_id) is str else None
+            pending_id = next((key for key, pending in self._attempts.items()
+                               if pending["result"].get("requires_readback")
+                               and not pending.get("reconciled", False)), None)
+            try:
+                # Replay and unknown-outcome guards remain visible after a request.
+                request = self._request(operation_id, path, identity, revision, edits,
+                                        cancellable=prior is None and pending_id is None)
+            except _Rejected as error:
+                return _failure(error.code)
             if prior is not None:
                 code = "operation_consumed" if request == prior["request"] else "operation_conflict"
                 return _failure(code, operation_id=operation_id,
                                 requires_readback=prior["result"].get("requires_readback", False)
                                 and not prior.get("reconciled", False))
-            for pending_id, pending in self._attempts.items():
-                if pending["result"].get("requires_readback") and not pending.get("reconciled", False):
-                    return _failure("readback_required", operation_id=pending_id, requires_readback=True)
+            if pending_id is not None:
+                return _failure("readback_required", operation_id=pending_id, requires_readback=True)
             if len(self._attempts) >= self._max_operations:
                 return _failure("operation_limit")
+            self._checkpoint()
             # Install an unknown marker before crossing any publication boundary.
             attempt = {"request": request, "result": _failure("publication_unknown", status="unknown",
                        operation_id=operation_id, requires_readback=True)}
@@ -523,7 +613,8 @@ class LocalPatchProvider:
                 parts = _parts(request["path"])
                 with self._directories(parts) as (_, directory):
                     source = self._snapshot(directory, parts[-1], limit=max(
-                        self._max_source_bytes, self._max_result_bytes)).source(request["path"])
+                        self._max_source_bytes, self._max_result_bytes),
+                        cancellable=False).source(request["path"])
                 state = ("expected" if source["revision"] == result.get("new_revision") else
                          "original" if source["revision"] == request["revision"]
                          and source["identity"] == request["identity"] else "other")
