@@ -267,6 +267,114 @@ def test_configured_limits_leave_target_bytes_unchanged(file, limits, changes, c
     assert_clean(file, b"red\r\ngreen\nred")
 
 
+@pytest.mark.parametrize("method,character", [
+    ("preview_edit", "\U0001f680"),
+    ("apply_edit", "a"),
+])
+def test_oversized_replacement_encoding_has_bounded_peak_in_fresh_process(tmp_path, method, character):
+    script = r'''
+import json
+import sys
+import tracemalloc
+from plaino.patch_tools import LocalPatchProvider
+
+provider = LocalPatchProvider(sys.argv[1], max_result_bytes=16)
+replacement = sys.argv[3] * 2_000_000
+tracemalloc.start()
+before, _ = tracemalloc.get_traced_memory()
+result = getattr(provider, sys.argv[2])(
+    operation_id="oversized-preview", path="absent.txt", identity="1:1",
+    revision="sha256:" + "0" * 64,
+    edits=[dict(start=0, end=0, expected="", replacement=replacement)])
+_, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+print(json.dumps(dict(result=result, peak_additional=peak - before,
+                      readback=provider.readback_edit("oversized-preview"))))
+'''
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    process = subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path), method, character],
+                             capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    assert process.returncode == 0, process.stderr
+    observed = json.loads(process.stdout)
+    assert observed["result"]["status"] == "rejected"
+    assert observed["result"]["error"]["code"] == "source_too_large"
+    assert observed["peak_additional"] < 512 * 1024, observed
+    assert observed["readback"]["error"]["code"] == "operation_unknown"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("changes", [
+    [edit(replacement="\U0001f680" * 20_000)],
+    [edit(replacement="a" * 20_000)],
+    [edit(0, 0, "", "\U0001f680\U0001f680"), edit(1, 1, "", "abcdef"), edit(2, 2, "", "\U0001f680")],
+])
+def test_replacement_overflow_rejects_before_copy_filesystem_or_attempt(file, monkeypatch, changes):
+    provider = LocalPatchProvider(file.parent, max_result_bytes=16, max_operations=1)
+    arguments = request(provider, edits=changes)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("oversized request must reject before copying or filesystem preparation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("plaino.patch_tools.deepcopy", forbidden)
+        for boundary in ("_directories", "_writer", "_stage"):
+            patch.setattr(provider, boundary, forbidden)
+        for method in (provider.preview_edit, provider.apply_edit):
+            result = method(**arguments)
+            assert result["status"] == "rejected"
+            assert result["error"]["code"] == "source_too_large"
+            assert provider.readback_edit(arguments["operation_id"])["error"]["code"] == "operation_unknown"
+    assert_clean(file, b"red\r\ngreen\nred")
+    # Admission rejection neither consumes the ID nor fills retained-attempt capacity.
+    assert provider.apply_edit(**request(provider))["status"] == "applied"
+    assert_clean(file, b"blue\r\ngreen\nred")
+
+
+def test_invalid_encoding_precedes_overflow_within_each_edit_but_not_across_edits(file):
+    provider = LocalPatchProvider(file.parent, max_result_bytes=16)
+    for replacement in ("\ud800", "\U0001f680" * 20_000 + "\udfff"):
+        arguments = request(provider, edits=[edit(replacement=replacement)])
+        for method in (provider.preview_edit, provider.apply_edit):
+            result = method(**arguments)
+            assert result == {"status": "rejected", "error": {
+                "code": "invalid_encoding",
+                "message": "Source and replacement text must be valid UTF-8 without normalization."}}
+        assert provider.readback_edit(arguments["operation_id"])["error"]["code"] == "operation_unknown"
+        assert_clean(file, b"red\r\ngreen\nred")
+    # Finish validating the current edit's expected text before reporting its overflow.
+    arguments = request(provider, edits=[edit(expected="\ud800", replacement="x" * 17)])
+    for method in (provider.preview_edit, provider.apply_edit):
+        assert method(**arguments)["error"]["code"] == "invalid_encoding"
+    # A complete overflowing edit rejects before examining a later invalid edit.
+    arguments = request(provider, edits=[edit(replacement="x" * 17), edit(replacement="\ud800")])
+    for method in (provider.preview_edit, provider.apply_edit):
+        assert method(**arguments)["error"]["code"] == "source_too_large"
+    assert_clean(file, b"red\r\ngreen\nred")
+
+
+def test_exact_utf8_replacement_allowance_preserves_literal_bytes(file):
+    replacement = "\ufeffA\r\n\ne\u0301\U0001f680"
+    expected = b"\xef\xbb\xbfA\r\n\ne\xcc\x81\xf0\x9f\x9a\x80"
+    # Cross multiple accounting chunks; expected bytes are an independent literal oracle.
+    replacement *= 5_000
+    expected *= 5_000
+    arguments = request(LocalPatchProvider(file.parent), edits=[edit(0, 14, "red\r\ngreen\nred", replacement)])
+    too_small = LocalPatchProvider(file.parent, max_result_bytes=len(expected) - 1)
+    for method in (too_small.preview_edit, too_small.apply_edit):
+        assert method(**arguments)["error"]["code"] == "source_too_large"
+    assert too_small.readback_edit(arguments["operation_id"])["error"]["code"] == "operation_unknown"
+    assert_clean(file, b"red\r\ngreen\nred")
+    exact = LocalPatchProvider(file.parent, max_result_bytes=len(expected))
+    assert exact.preview_edit(**arguments)["text"].encode("utf-8") == expected
+    assert_clean(file, b"red\r\ngreen\nred")
+    applied = exact.apply_edit(**arguments)
+    assert applied["status"] == "applied"
+    assert applied["new_revision"] == revision(expected)
+    assert exact.readback_edit(arguments["operation_id"])["observed_state"] == "expected"
+    assert_clean(file, expected)
+
+
 def test_non_utf8_and_missing_sources_fail_visibly(tmp_path):
     file = tmp_path / "notes.txt"
     file.write_bytes(b"\xff\xfe")

@@ -39,6 +39,16 @@ def _revision(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def _utf8_size(text: str) -> int:
+    # Each slice and its strict UTF-8 encoding use at most 16 KiB of payload.
+    # Validate the entire edit even after overflow so a later surrogate still
+    # reports invalid_encoding, as complete encoding did before chunking.
+    total = 0
+    for start in range(0, len(text), 4096):
+        total += len(text[start:start + 4096].encode("utf-8"))
+    return total
+
+
 def _identity(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
@@ -267,7 +277,7 @@ class LocalPatchProvider:
             if len(edit["expected"]) > self._max_source_bytes:
                 raise _Rejected("source_too_large")
             try:
-                replacement_bytes += len(edit["replacement"].encode("utf-8"))
+                replacement_bytes += _utf8_size(edit["replacement"])
                 edit["expected"].encode("utf-8")
             except UnicodeEncodeError:
                 raise _Rejected("invalid_encoding") from None

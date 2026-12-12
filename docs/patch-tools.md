@@ -58,6 +58,24 @@ than truncating it. Preview returns the complete proposed text, old/new byte
 revisions, ordered `edits`, and empty `applied_edits`; it writes nothing and does
 not reserve the source or consume the operation ID.
 
+Preview and apply count aggregate replacement bytes with strict UTF-8 encoding
+in fixed 4096-character chunks, using less than 64 KiB of encoding scratch
+independently of replacement length. An oversized replacement aggregate returns
+`source_too_large` before copying request containers, looking up the target,
+creating a stage or writer lock, or retaining an attempt. After shape and
+expected-length checks, the complete current edit is encoding-validated before
+replacement overflow is reported: a surrogate anywhere in its replacement (even
+after an oversized valid prefix) or its expected text returns payload-free
+`invalid_encoding`. A complete overflowing edit rejects
+without examining later edits. No text is normalized, truncated or retried.
+
+This bounds replacement-encoding scratch at request admission, not total process
+memory or validation time. Caller-owned strings, upstream JSON parsing/registry
+validation, expected-text encoding, admitted request copies, source snapshots,
+complete result construction and retained attempt evidence are outside this
+scratch guarantee. Complete results still undergo their byte-limit check after
+source and range validation; source/revision preconditions are unchanged.
+
 ## Publication and concurrency
 
 Apply validates request shape and scope, obtains a cooperating writer lock,
@@ -127,8 +145,9 @@ remain evidence, not proof of application. An observed conflicting revision is
 included if available. Cleanup failure after possible publication is also
 reported conservatively as unknown.
 
-Operation IDs are distinct from registry call IDs. An apply attempt consumes its
-operation ID for the provider instance's lifetime, including failed attempts.
+Operation IDs are distinct from registry call IDs. An admitted apply attempt
+consumes its operation ID for the provider instance's lifetime, including failed
+attempts after admission. Request-admission rejections do not consume the ID.
 Replay is rejected as `operation_consumed`; different inputs under the same ID
 return `operation_conflict`. An unresolved unknown attempt fences **all** further
 apply operations in that provider with `readback_required`, including attempts
@@ -207,8 +226,11 @@ python -B -m pytest tests/test_patch_tools.py -q -o pythonpath=src
 
 The suite uses literal byte fixtures and real file publication/readback. It covers
 revision and identity conflicts, ambiguous ranges, root boundaries, UTF-8 and
-mixed newlines, stage failures, preparation/publication races, lost publication
-acknowledgement, readback failures, process-shared lock contention and the
+mixed newlines, exact replacement-byte allowances, aggregate admission overflow,
+late-surrogate diagnostics and fresh-process allocation regressions for oversized
+supplementary and ASCII replacements. It also covers stage failures,
+preparation/publication races, lost publication acknowledgement, readback
+failures, process-shared lock contention and the
 uncontrolled final-check gap. A real Windows read-only fixture checks repeated
 rejection, unchanged bytes and permissions, and absence of leaked staging files;
 that platform-specific test is skipped on other operating systems.
