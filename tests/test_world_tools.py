@@ -10,6 +10,7 @@ from functools import partial
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -17,14 +18,17 @@ import pytest
 
 from plaino.file_tools import ScopedFiles
 from plaino.grant_store import GrantStore
+from plaino.responses import ResponsesClient
 from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tool_permissions import PermissionProposal, grant_permission
 from plaino.tools import ObservationError
 from plaino.world_tools import (
     GrantSelection, WorldDispatchError, WorldPreconditionError, WorldTool, WorldTools,
     _capture,
 )
+from test_streaming_store import events, round_provider, tool_call, tool_stream
 
 
 def schema(**properties):
@@ -43,6 +47,12 @@ def refusal(code):
 
 def file_revision(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def publication_counts(path):
+    with sqlite3.connect(path) as connection:
+        return (connection.execute("SELECT count(*) FROM events WHERE kind = 'published'").fetchone()[0],
+                connection.execute("SELECT count(*) FROM messages WHERE role = 'assistant'").fetchone()[0])
 
 
 class LocalProviders:
@@ -1104,3 +1114,311 @@ def test_type_error_inside_partial_provider_keeps_effect_unknown_after_reopen(ha
     assert model.requests == []
     assert entered == ["new\n"]
     assert (h.root / "note.txt").read_bytes() == b"new\n"
+
+
+def test_world_grant_continues_live_stream_with_pinned_evidence_and_atomic_publication(harness):
+    h = harness
+    raw = "prefix caf\u00e9 suffix".encode("utf-8")
+    (h.root / "note.txt").write_bytes(raw)
+    revision = file_revision(raw)
+    arguments = {"path": "note.txt", "revision": revision, "start": 7, "end": 11, "max_bytes": 5}
+    item = tool_call("read-1", "read_file", json.dumps(arguments, separators=(",", ":")))
+    entered = []
+
+    def read(**values):
+        with TurnStore(h.db, read_only=True) as independent:
+            turn, = independent.recover("chat")
+            marker, = [e for e in turn["effects"] if e["tool_call"]["type"] == "stream_publication"]
+            assert marker["status"] == "unknown"
+            assert independent.messages("chat") == []
+            original, = [e for e in turn["effects"] if e["tool_call"] == item]
+            assert original["status"] == "unknown"
+            admission, = [e for e in turn["effects"] if e["tool_call"]["type"] == "world_admission"]
+            assert admission["status"] == "observed"
+            assert admission["result"]["evidence"]["arguments"] == arguments
+            receipt = GrantStore(h.grants.db_path).get_receipt(original["effect_id"], "read-1")
+            assert (receipt.grant.grant_id, receipt.grant.consumed_at) == (grant_id, 110)
+        entered.append(values)
+        return h.providers.files.read_file(**values)
+
+    selected = WorldTool("read_file", "Read a pinned passage",
+                         schema(path="string", revision="string", start="integer", end="integer", max_bytes="integer"),
+                         "read", "pinned-files-v1:" + str(h.root), lambda **values: None, read)
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=[selected],
+                         select_grant=lambda call: h.selected[call["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    grant_id = h.permit(item)
+    first, last = tool_stream(item), events("final-response", "Selected caf\u00e9.")
+    expected_evidence = {"kind": "evidence", "source": {
+        "path": "note.txt", "revision": revision, "encoding": "utf-8", "bytes": 19, "characters": 18},
+        "start": 7, "end": 11, "text": "caf\u00e9", "selected_bytes": 5}
+    expected_output = {"type": "function_call_output", "call_id": "read-1",
+                       "output": json.dumps(expected_evidence, separators=(",", ":"))}
+    with round_provider(first, last) as (base, requests):
+        class CheckPublicationOwner:
+            def stream(self, payload):
+                with TurnStore(h.db, read_only=True) as independent:
+                    turn, = independent.recover("chat")
+                    marker, = [e for e in turn["effects"]
+                               if e["tool_call"]["type"] == "stream_publication"]
+                    assert marker["status"] == "unknown"
+                    assert independent.messages("chat") == []
+                return ResponsesClient(base, timeout=3).stream(payload)
+
+        durable = DurableStreamingTurnRunner(CheckPublicationOwner(), h.store, tools=h.tools,
+                                             tool_observations=h.observations)
+        with h.tools.bind_stream(durable):
+            result = durable.run("chat", "Select the pinned word", model="fixture",
+                                 instructions="Use only the selected passage.")
+        assert requests == [
+            {"model": "fixture", "stream": True, "input": [{"role": "user", "content": "Select the pinned word"}],
+             "instructions": "Use only the selected passage.", "tools": h.tools.specifications()},
+            {"model": "fixture", "stream": True, "previous_response_id": "tool-response",
+             "input": [expected_output], "instructions": "Use only the selected passage.",
+             "tools": h.tools.specifications()},
+        ]
+    assert entered == [arguments]
+    assert result.publication["messages"] == [
+        {"role": "user", "content": "Select the pinned word"},
+        {"role": "assistant", "content": "Selected caf\u00e9."}]
+    h.reopen()
+    turn, = h.store.recover("chat")
+    original, = [e for e in turn["effects"] if e["tool_call"] == item]
+    assert original["status"] == "observed"
+    assert original["result"]["result"] == expected_output
+    receipt = h.grants.get_receipt(original["effect_id"], "read-1")
+    assert (receipt.grant.grant_id, receipt.revision, receipt.grant.consumed_at) == (grant_id, 2, 110)
+    admission, = [e for e in turn["effects"] if e["tool_call"]["type"] == "world_admission"]
+    assert admission["result"]["evidence"] == admission["tool_call"]["arguments"]
+    assert admission["result"]["evidence"]["arguments"] == arguments
+    assert admission["result"]["evidence"]["claim"]["attempt_id"] == original["effect_id"]
+    models = [e for e in turn["effects"] if e["tool_call"]["type"] == "model_request"]
+    assert [e["result"]["raw_evidence"] for e in models] == [first, last]
+    marker, = [e for e in turn["effects"] if e["tool_call"]["type"] == "stream_publication"]
+    assert admission["result"]["evidence"]["active_publication"] == {
+        "turn_id": turn["turn_id"], "effect_id": marker["effect_id"],
+        "model_effect_id": models[0]["effect_id"]}
+    assert marker["result"] == {"type": "stream_publication_recorded"}
+    assert turn["status"] == "published"
+    assert publication_counts(h.db) == (1, 1)
+
+
+def test_unbound_world_stream_preserves_baseline_reconciliation_failure(harness):
+    # Discriminates on the pinned baseline too: the completed first SSE proposes
+    # an approved UTF-8 read, but its owner's publication obligation is unknown.
+    h = harness
+    (h.root / "note.txt").write_bytes("caf\u00e9".encode("utf-8"))
+    item = tool_call("inspect-1", "inspect", '{"path":"note.txt"}')
+    grant_id = h.permit(item)
+    with round_provider(tool_stream(item)) as (base, requests):
+        durable = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), h.store, tools=h.tools,
+                                             tool_observations=h.observations)
+        with pytest.raises(DurableStreamingTurnError) as caught:
+            durable.run("chat", "Inspect the selected passage")
+        assert isinstance(caught.value.__cause__, WorldDispatchError)
+        assert caught.value.__cause__.code == "needs_reconciliation"
+        assert len(requests) == 1
+    assert h.providers.executed == []
+    h.reopen()
+    turn, = h.store.recover("chat")
+    assert turn["effects"][0]["result"]["raw_evidence"] == tool_stream(item)
+    assert turn["effects"][1]["tool_call"]["type"] == "stream_publication"
+    assert turn["effects"][1]["status"] == "unknown"
+    assert h.grants.get(grant_id).revision == 1
+
+
+@pytest.mark.parametrize("boundary", [
+    "model", "tool", "admission", "foreign_marker", "duplicate_marker",
+    "malformed_marker", "wrong_model_link", "wrong_initial", "settled_marker", "abandoned_stream",
+])
+def test_live_stream_binding_rejects_unowned_or_unknown_evidence_before_consumption(tmp_path, boundary):
+    class InterferedStore(TurnStore):
+        def record_attempt(self, turn_id, effect_id, item):
+            if item.get("type") == "model_request" and boundary == "wrong_initial":
+                item = {**item, "arguments": {**item["arguments"], "instructions": "unbound authority"}}
+            if item.get("type") == "stream_publication":
+                if boundary == "malformed_marker":
+                    item = {**item, "name": "pretend.publication"}
+                elif boundary == "wrong_model_link":
+                    item = {**item, "arguments": {"model_effect_id": "not-the-initial-model"}}
+            result = super().record_attempt(turn_id, effect_id, item)
+            if item.get("type") == "stream_publication" and boundary == "settled_marker":
+                self.record_observation(turn_id, effect_id, {"type": "premature"})
+            if item.get("type") != "function_call":
+                return result
+            if boundary in ("model", "tool", "admission"):
+                kind = {"model": "model_request", "tool": "function_call", "admission": "world_admission"}[boundary]
+                super().record_attempt(turn_id, "other-effect", {
+                    "type": kind, "name": "other", "call_id": "other-call", "arguments": {}})
+            elif boundary == "duplicate_marker":
+                super().record_attempt(turn_id, "duplicate", {
+                    "type": "stream_publication", "name": "stream.publish",
+                    "call_id": "duplicate", "arguments": {}})
+            elif boundary == "foreign_marker":
+                self.begin_turn("chat", "earlier", {"schema": "plaino.streaming.proposal/1", "request": {}})
+                super().record_attempt("earlier", "foreign", {
+                    "type": "stream_publication", "name": "stream.publish",
+                    "call_id": "earlier:publication", "arguments": {"model_effect_id": "other-model"}})
+            return result
+
+    h = Harness(tmp_path, store_type=InterferedStore)
+    try:
+        if boundary == "abandoned_stream":
+            h.store.begin_turn("chat", "earlier", {"schema": "plaino.streaming.proposal/1", "request": {}})
+            h.store.record_attempt("earlier", "foreign", {
+                "type": "stream_publication", "name": "stream.publish",
+                "call_id": "earlier:publication", "arguments": {"model_effect_id": "other-model"}})
+            h.store.record_observation("earlier", "foreign", {"type": "not-a-publication"})
+        item = tool_call("inspect-1", "inspect", '{"path":"note.txt"}')
+        grant_id = h.permit(item)
+        with round_provider(tool_stream(item)) as (base, requests):
+            durable = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), h.store, tools=h.tools,
+                                                 tool_observations=h.observations)
+            with h.tools.bind_stream(durable), pytest.raises(DurableStreamingTurnError) as caught:
+                durable.run("chat", "Inspect the approved source")
+            if boundary == "abandoned_stream":
+                assert caught.value.code == "needs_reconciliation"
+                assert requests == []
+            else:
+                assert isinstance(caught.value.__cause__, WorldDispatchError)
+                assert caught.value.__cause__.code == "needs_reconciliation"
+                assert len(requests) == 1
+        assert h.providers.executed == []
+        h.reopen()
+        assert h.grants.get(grant_id).revision == 1
+        if boundary == "abandoned_stream":
+            assert caught.value.effect_id is None
+            retained, = h.store.recover("chat")
+            assert retained["turn_id"] == "earlier"
+            assert [e["effect_id"] for e in retained["effects"]] == ["foreign"]
+        else:
+            assert h.grants.get_receipt(caught.value.effect_id, "inspect-1") is None
+        assert h.store.messages("chat") == []
+        assert h.store.recover("chat")[0]["response"] is None
+    finally:
+        h.store.close()
+
+
+@pytest.mark.parametrize("failure", ["lost_ack", "admission_write"])
+def test_authorized_stream_failure_reopens_with_original_evidence_and_no_replay(harness, failure):
+    h = harness
+    effects = h.root / "effects.txt"
+
+    def append(value):
+        with effects.open("a", encoding="utf-8") as output:
+            output.write(value + "\n")
+        raise TimeoutError("acknowledgement lost after file consequence")
+
+    selected = WorldTool("append", "Append an approved value", schema(value="string"), "write",
+                         "append-v1:" + str(h.root), lambda **values: None, append)
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=[selected],
+                         select_grant=lambda call: h.selected[call["call_id"]],
+                         observations=h.observations, clock=lambda: 110)
+    item = tool_call("append-1", "append", '{"value":"approved"}')
+    grant_id = h.permit(item)
+    if failure == "admission_write":
+        # Real transaction rollback, after the separate grant claim committed.
+        h.store._connection.executescript("""
+            CREATE TRIGGER reject_admission BEFORE INSERT ON events
+            WHEN NEW.kind = 'attempt' AND json_extract(NEW.payload_json, '$.type') = 'world_admission'
+            BEGIN SELECT RAISE(ABORT, 'injected admission persistence failure'); END;
+        """)
+    with round_provider(tool_stream(item), events("later", "New deliberate answer")) as (base, requests):
+        durable = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), h.store, tools=h.tools,
+                                             tool_observations=h.observations)
+        with h.tools.bind_stream(durable), pytest.raises(DurableStreamingTurnError) as caught:
+            durable.run("chat", "Append exactly once")
+        assert caught.value.code == "needs_reconciliation"
+        assert len(requests) == 1
+        h.reopen()
+        # Explicitly recompose the same public binding on the reopened store.
+        h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=[selected],
+                             select_grant=lambda call: GrantSelection(grant_id, 2),
+                             observations=h.observations, clock=lambda: 110)
+        durable = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), h.store, tools=h.tools,
+                                             tool_observations=h.observations)
+        turn, = durable.recover("chat")
+        original, = [e for e in turn["effects"] if e["tool_call"] == item]
+        marker, = [e for e in turn["effects"] if e["tool_call"]["type"] == "stream_publication"]
+        assert original["status"] == marker["status"] == "unknown"
+        assert turn["effects"][0]["result"]["raw_evidence"] == tool_stream(item)
+        assert h.store.messages("chat") == []
+        receipt = h.grants.get_receipt(original["effect_id"], "append-1")
+        assert (receipt.grant.grant_id, receipt.revision) == (grant_id, 2)
+        admissions = [e for e in turn["effects"] if e["tool_call"]["type"] == "world_admission"]
+        assert len(admissions) == (1 if failure == "lost_ack" else 0)
+        if admissions:
+            assert admissions[0]["status"] == "observed"
+            assert admissions[0]["result"]["evidence"]["arguments"] == {"value": "approved"}
+        count = effects.read_text(encoding="utf-8").splitlines() if effects.exists() else []
+        assert count == (["approved"] if failure == "lost_ack" else [])
+        with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+            h.tools.dispatch(item)
+        with h.tools.bind_stream(durable):
+            with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+                h.tools.dispatch(item)
+            with pytest.raises(DurableStreamingTurnError, match="reconciliation"):
+                durable.run("chat", "Try again")
+        ordinary = FixtureModel(item)
+        with pytest.raises(TurnError, match="reconciliation"):
+            h.runner(ordinary).run("chat", "Try ordinary chat")
+        assert ordinary.requests == []
+        assert len(requests) == 1
+        durable.reconcile("chat", turn["turn_id"], {
+            "file_readback": count, "provider_readback": "first response completed; no continuation sent",
+            "local_readback": "no publication", "decision": "Do not replay; allow deliberate new work"})
+        assert durable.recover("chat")[0]["status"] == "reconciled"
+        assert h.store.recover("chat")[0]["response"] is None
+        assert len(requests) == 1
+        with h.tools.bind_stream(durable):
+            durable.run("chat", "Give a new answer")
+        assert len(requests) == 2
+        assert (effects.read_text(encoding="utf-8").splitlines() if effects.exists() else []) == count
+        assert publication_counts(h.db) == (1, 1)
+
+
+def test_stream_binding_requires_shared_owner_and_expires_after_exit(harness):
+    h = harness
+    # Construction/entry validation has no network, grant or provider effects.
+    client = ResponsesClient("http://127.0.0.1:1", timeout=1)
+    with TurnStore(h.db) as other_store:
+        mismatched = [
+            DurableStreamingTurnRunner(client, other_store, tools=h.tools, tool_observations=h.observations),
+            DurableStreamingTurnRunner(client, h.store, tools=h.tools, tool_observations=ToolObservations()),
+            DurableStreamingTurnRunner(client, h.store, tool_observations=h.observations),
+        ]
+        for runner in mismatched:
+            with pytest.raises(ValueError, match="must share"):
+                with h.tools.bind_stream(runner):
+                    pytest.fail("mismatched binding entered")
+    durable = DurableStreamingTurnRunner(client, h.store, tools=h.tools, tool_observations=h.observations)
+    with h.tools.bind_stream(durable):
+        with pytest.raises(WorldDispatchError, match="dispatch_in_progress"):
+            with h.tools.bind_stream(durable):
+                pytest.fail("nested binding entered")
+    assert h.store.recover("chat") == []
+    assert h.providers.executed == []
+    # A valid marker and completed response retained by the owner cannot supply
+    # live authorization after its context exits, including in the same process.
+    item = tool_call("inspect-1", "inspect", '{"path":"note.txt"}')
+    grant_id = h.permit(item)
+    with h.tools.bind_stream(durable):
+        request = {"model": "fixture", "stream": True, "input": [], "tools": h.tools.specifications()}
+        h.store.begin_turn("chat", "turn", {"schema": "plaino.streaming.proposal/1", "request": request})
+        h.store.record_attempt("turn", "model", {"type": "model_request", "name": "responses.stream",
+                               "call_id": "turn:model:0", "arguments": request})
+        h.store.record_attempt("turn", "publication", {"type": "stream_publication", "name": "stream.publish",
+                               "call_id": "turn:publication", "arguments": {"model_effect_id": "model"}})
+        h.store.record_observation("turn", "model", {
+            "schema": "plaino.streaming.observation/1", "status": "completed", "terminal_status": "completed",
+            "raw_evidence": tool_stream(item)})
+        h.store.record_attempt("turn", "inspect", item)
+    before = h.store.recover("chat")
+    with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+        h.tools.dispatch(item)
+    with h.tools.bind_stream(durable):
+        with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+            h.tools.dispatch(item)
+    assert h.grants.get(grant_id).revision == 1
+    assert h.store.recover("chat") == before
+    assert h.providers.executed == []
