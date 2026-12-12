@@ -1173,6 +1173,341 @@ def test_empty_or_unmatched_lexical_query_has_no_hits(corpus, text):
     assert result.metrics.provider_exhausted
 
 
+class OriginalArchive:
+    """A separate iterable/iterator pair with guarded pulls and retained ownership."""
+
+    def __init__(self, rows, cleanup=lambda: None, *, acquisition_error=None):
+        self.acquisitions = self.pulls = self.closes = 0
+        self.rows = tuple(rows)
+        self.acquisition_error = acquisition_error
+        owner = self
+
+        class Reader:
+            def __iter__(self):
+                pytest.fail("the acquired original iterator must not be reacquired")
+
+            def __next__(self):
+                offset = owner.pulls
+                owner.pulls += 1
+                if offset >= len(owner.rows):
+                    raise StopIteration
+                value = owner.rows[offset]
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+
+            def close(self):
+                owner.closes += 1
+                return cleanup()
+
+        self.reader = Reader()
+
+    def __iter__(self):
+        self.acquisitions += 1
+        if self.acquisition_error is not None:
+            raise self.acquisition_error
+        return self.reader
+
+    def close(self):
+        pytest.fail("only the acquired original iterator is owned")
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+def test_original_generator_releases_reader_before_record_overflow_reaches_caller(tmp_path, operation):
+    path = tmp_path / "original.txt"
+    path.write_text("Falcon café 🙂", encoding="utf-8")
+    readers = []
+    consumed = []
+
+    def originals():
+        with path.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            consumed.append("first")
+            yield record("note", reader.read())
+            consumed.append("guarded tail")
+            pytest.fail("overflow must not drain originals")
+
+    retained = originals()  # Keep alive: neither GC nor caller teardown may release it.
+    limits = replace(LIMITS, max_records=0)
+    try:
+        with pytest.raises(ValueError, match="^archive exceeds max_records$"):
+            if operation == "retrieve":
+                retrieve(retained, query(limits=limits), LexicalIndex())
+            else:
+                LexicalIndex().rebuild(retained, limits=limits)
+        assert len(readers) == 1 and readers[0].closed
+        assert consumed == ["first"]
+        path.unlink()
+    finally:
+        retained.close()  # Only fixture teardown, after the release assertion.
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+@pytest.mark.parametrize("ending", [
+    "exhausted", "empty", "records", "bytes", "invalid", "duplicate", "unicode", "iteration",
+])
+def test_original_iterator_is_acquired_and_closed_once_without_draining(operation, ending):
+    original = record("note", "Falcon café 🙂", "old")
+    primary = OSError("original reader failed")
+    guarded = AssertionError("must not pull after rejection")
+    rows, limits, expected_pulls, message = {
+        "exhausted": ((original,), LIMITS, 2, None),
+        "empty": ((), LIMITS, 1, None),
+        "records": ((original, guarded), replace(LIMITS, max_records=0), 1, "max_records"),
+        "bytes": ((original, guarded), replace(LIMITS, max_archive_bytes=0), 1, "max_archive_bytes"),
+        "invalid": ((object(), guarded), LIMITS, 1, "Record values"),
+        "duplicate": ((original, original, guarded), LIMITS, 2, "duplicate archive"),
+        "unicode": ((record("bad", "\ud800"), guarded), LIMITS, 1, "Unicode scalar"),
+        "iteration": ((original, primary, guarded), LIMITS, 2, "original reader failed"),
+    }[ending]
+    archive = OriginalArchive(rows, lambda: 17)  # Ordinary synchronous return is allowed.
+    index = LexicalIndex()
+    index.rebuild((original,), limits=LIMITS)
+    provider = CandidateLifecycle((claim(original),))
+
+    def consume():
+        if operation == "rebuild":
+            return index.rebuild(archive, limits=limits)
+        return retrieve(archive, query(limits=limits), provider)
+
+    if message is not None:
+        with pytest.raises((ValueError, TypeError, OSError), match=message) as caught:
+            consume()
+        if ending == "iteration":
+            assert caught.value is primary
+        assert (provider.searches, provider.iters, provider.pulls, provider.closes) == (0, 0, 0, 0)
+        assert retrieve((original,), query(), index).passages == (
+            Passage(original.source, 0, 13, "Falcon café 🙂"),)
+    else:
+        result = consume()
+        if operation == "retrieve":
+            assert result.passages == (() if ending == "empty" else (
+                Passage(original.source, 0, 13, "Falcon café 🙂"),))
+        else:
+            assert retrieve((original,), query(), index).passages == (() if ending == "empty" else (
+                Passage(original.source, 0, 13, "Falcon café 🙂"),))
+    assert (archive.acquisitions, archive.pulls, archive.closes) == (1, expected_pulls, 1)
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+def test_original_iterator_acquisition_failure_does_not_close_iterable(operation):
+    failure = OSError("archive acquisition failed")
+    archive = OriginalArchive((), acquisition_error=failure)
+    provider = CandidateLifecycle(())
+    with pytest.raises(OSError) as caught:
+        if operation == "retrieve":
+            retrieve(archive, query(), provider)
+        else:
+            LexicalIndex().rebuild(archive, limits=LIMITS)
+    assert caught.value is failure
+    assert (archive.acquisitions, archive.pulls, archive.closes) == (1, 0, 0)
+    assert provider.searches == provider.iters == provider.pulls == provider.closes == 0
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+@pytest.mark.parametrize("admission_failure", [False, True])
+def test_original_cleanup_failure_blocks_search_and_publication(operation, admission_failure):
+    original = record("old", "Falcon historical evidence")
+    replacement = record("new", "Falcon replacement")
+    primary = LookupError("original iteration failed")
+    cleanup = OSError("original cleanup failed")
+
+    def close():
+        raise cleanup
+
+    rows = (replacement, primary) if admission_failure else (replacement,)
+    archive = OriginalArchive(rows, close)
+    index = LexicalIndex()
+    index.rebuild((original,), limits=LIMITS)
+    provider = CandidateLifecycle((claim(replacement),))
+    published = []
+    with pytest.raises((LookupError, OSError)) as caught:
+        if operation == "retrieve":
+            published.append(retrieve(archive, query(), provider))
+        else:
+            index.rebuild(archive, limits=LIMITS)
+    assert caught.value is (primary if admission_failure else cleanup)
+    assert caught.value.__cause__ is (cleanup if admission_failure else None)
+    assert published == []
+    assert (archive.acquisitions, archive.pulls, archive.closes) == (1, 2, 1)
+    assert provider.searches == provider.iters == provider.pulls == provider.closes == 0
+    assert retrieve((original,), query(), index).passages == (
+        Passage(original.source, 0, 26, "Falcon historical evidence"),)
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+@pytest.mark.parametrize("kind,wrapped,admission_failure", [
+    ("coroutine", False, False), ("generator", False, True),
+    ("async_generator", False, False), ("awaitable", False, True),
+    ("coroutine", True, True), ("generator", True, False),
+    ("async_generator", True, True), ("awaitable", True, False),
+])
+def test_original_deferred_cleanup_is_rejected_without_running_work(
+    operation, kind, wrapped, admission_failure, capsys,
+):
+    original = record("PRIVATE_ORIGINAL_ID_814", "PRIVATE_ORIGINAL_TEXT_814 Falcon")
+    previous = record("previous", "Falcon historical evidence")
+    primary = LookupError("PRIVATE_ORIGINAL_FAILURE_814")
+    deferred = DeferredCleanup(kind, wrapped)
+    rows = (original, primary) if admission_failure else (original,)
+    archive = OriginalArchive(rows, deferred)
+    provider = CandidateLifecycle((claim(original),))
+    index = LexicalIndex()
+    index.rebuild((previous,), limits=LIMITS)
+    published = []
+    try:
+        with warnings.catch_warnings(record=True) as observed:
+            warnings.simplefilter("always")
+            with pytest.raises((LookupError, TypeError)) as caught:
+                if operation == "retrieve":
+                    published.append(retrieve(archive, query(), provider))
+                else:
+                    index.rebuild(archive, limits=LIMITS)
+            error = caught.value
+            cleanup = error.__cause__ if admission_failure else error
+            assert type(cleanup) is TypeError
+            assert str(cleanup) == "original iterator cleanup must be synchronous"
+            assert cleanup.__suppress_context__ is True
+            assert cleanup.__cause__ is None
+            if admission_failure:
+                assert error is primary
+            diagnostic = "".join(traceback.format_exception(cleanup))
+            captured = capsys.readouterr()
+            assert "PRIVATE_ORIGINAL_" not in diagnostic + captured.out + captured.err
+            assert published == []
+            assert (archive.acquisitions, archive.pulls, archive.closes) == (1, 2, 1)
+            assert provider.searches == provider.iters == provider.pulls == provider.closes == 0
+            assert deferred.entries == deferred.awaits == deferred.disposals == 0
+            assert deferred.wrappers == int(wrapped)
+            value = deferred.returned[0]
+            if kind == "coroutine":
+                assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+            elif kind == "generator":
+                assert inspect.getgeneratorstate(value) == inspect.GEN_CLOSED
+            elif kind == "async_generator":
+                assert value.ag_frame is not None
+            assert retrieve((previous,), query(), index).passages == (
+                Passage(previous.source, 0, 26, "Falcon historical evidence"),)
+            # Collect disposed fresh objects only after the observable lifecycle assertions.
+            del value
+            deferred.dispose()
+            traceback.clear_frames(cleanup.__traceback__)
+            gc.collect()
+            assert not [item for item in observed if "was never awaited" in str(item.message)]
+    finally:
+        deferred.dispose()
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator"])
+def test_original_direct_native_deferred_close_never_enters_body(kind):
+    entries = []
+
+    async def coroutine_close():
+        entries.append("coroutine")
+
+    def generator_close():
+        entries.append("generator")
+        yield
+
+    async def async_generator_close():
+        entries.append("async_generator")
+        yield
+
+    original = record("note", "Falcon")
+    archive = OriginalArchive((original,))
+    # Install native deferred functions directly, with no synchronous wrapper.
+    archive.reader.close = {
+        "coroutine": coroutine_close, "generator": generator_close,
+        "async_generator": async_generator_close,
+    }[kind]
+    provider = CandidateLifecycle((claim(original),))
+    with warnings.catch_warnings(record=True) as observed:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="^original iterator cleanup must be synchronous$") as caught:
+            retrieve(archive, query(), provider)
+        assert entries == []
+        assert (archive.acquisitions, archive.pulls) == (1, 2)
+        assert provider.searches == provider.iters == provider.pulls == provider.closes == 0
+        # Release the retained failure frames; the native bodies own no resources.
+        # Object-state and explicit disposal assertions use DeferredCleanup above.
+        traceback.clear_frames(caught.value.__traceback__)
+        gc.collect()
+        assert entries == []
+        assert not [item for item in observed if "was never awaited" in str(item.message)]
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+def test_original_deferred_cleanup_leaves_external_reader_for_explicit_teardown(tmp_path, operation):
+    path = tmp_path / "unfinished-original.txt"
+    path.write_text("Falcon café", encoding="utf-8")
+    handle = path.open(encoding="utf-8")
+    entered = []
+    returned = []
+
+    async def release():
+        entered.append("body")
+        handle.close()
+
+    def close():
+        returned.append(release())
+        return returned[-1]
+
+    archive = OriginalArchive((record("note", handle.read()),), close)
+    try:
+        with pytest.raises(TypeError, match="^original iterator cleanup must be synchronous$"):
+            if operation == "retrieve":
+                retrieve(archive, query(), CandidateLifecycle(()))
+            else:
+                LexicalIndex().rebuild(archive, limits=LIMITS)
+        assert entered == []
+        assert not handle.closed
+        assert (archive.acquisitions, archive.pulls, archive.closes) == (1, 2, 1)
+        assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+    finally:
+        for value in returned:
+            value.close()
+        handle.close()  # Rejection cannot release resources outside a deferred body.
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "rebuild"])
+def test_successful_original_reader_release_precedes_pinned_unicode_search(tmp_path, operation):
+    text = "Préface 🙂\n\nFalcon café only."
+    path = tmp_path / "original.txt"
+    path.write_text(text, encoding="utf-8")
+    source = Source("history", "literal/../café", "original-🙂", "system")
+    original = Record(source, text)
+    handle = path.open(encoding="utf-8")
+    archive = OriginalArchive((Record(source, handle.read()),), handle.close)
+    index = LexicalIndex()
+    deliberate = query(text="falcon café", policy="pinned", pins=(source,), scopes=("history",))
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    class AfterRelease:
+        def search(self, query):
+            assert handle.closed
+            assert archive.closes == 1
+            return index.search(query)
+
+    try:
+        if operation == "rebuild":
+            index.rebuild(archive, limits=LIMITS)
+            assert handle.closed
+            originals = (original,)  # A tuple iterator also proves no-close compatibility.
+        else:
+            index.rebuild((original,), limits=LIMITS)
+            originals = archive
+        result = retrieve(originals, deliberate, AfterRelease())
+        assert result.hits == (RetrievalHit(
+            Passage(Source("history", "literal/../café", "original-🙂", "system"),
+                    11, 28, "Falcon café only."),
+            digest, 1.0, ("café", "falcon"), 1.0, False, True),)
+        assert result.passages[0].source is source
+        assert (archive.acquisitions, archive.pulls, archive.closes) == (1, 2, 1)
+        path.unlink()
+    finally:
+        handle.close()
+
+
 def test_failed_rebuild_preserves_index_and_duplicate_originals_fail():
     original = record("policy", "Falcon rollout timeout.")
     index = LexicalIndex()

@@ -174,29 +174,46 @@ def _snapshot(
 ) -> dict[tuple[str, str, str], tuple[Record, str]]:
     originals = {}
     size = 0
-    for index, record in enumerate(records):
-        if index >= limits.max_records:
-            raise ValueError("archive exceeds max_records")
-        if not isinstance(record, Record):
-            raise TypeError("archive must contain Record values")
-        _source(record.source)
-        identity = _identity(record.source)
-        if identity in originals:
-            raise ValueError("duplicate archive revision identity")
-        digest = hashlib.sha256()
-        source = record.source
-        for field in (source.scope, source.key, source.revision, source.role, record.text):
-            if len(field) > limits.max_archive_bytes - size:
-                raise ValueError("archive exceeds max_archive_bytes")
-            _text(field)
-            for start in range(0, len(field), 4096):
-                encoded = field[start:start + 4096].encode("utf-8")
-                size += len(encoded)
-                if size > limits.max_archive_bytes:
+    iterator = iter(records)
+    primary = None
+    try:
+        while True:
+            try:
+                record = next(iterator)
+            except StopIteration:
+                break
+            if len(originals) >= limits.max_records:
+                raise ValueError("archive exceeds max_records")
+            if not isinstance(record, Record):
+                raise TypeError("archive must contain Record values")
+            _source(record.source)
+            identity = _identity(record.source)
+            if identity in originals:
+                raise ValueError("duplicate archive revision identity")
+            digest = hashlib.sha256()
+            source = record.source
+            for field in (source.scope, source.key, source.revision, source.role, record.text):
+                if len(field) > limits.max_archive_bytes - size:
                     raise ValueError("archive exceeds max_archive_bytes")
-        for start in range(0, len(record.text), 4096):
-            digest.update(record.text[start:start + 4096].encode("utf-8"))
-        originals[identity] = record, digest.hexdigest()
+                _text(field)
+                for start in range(0, len(field), 4096):
+                    encoded = field[start:start + 4096].encode("utf-8")
+                    size += len(encoded)
+                    if size > limits.max_archive_bytes:
+                        raise ValueError("archive exceeds max_archive_bytes")
+            for start in range(0, len(record.text), 4096):
+                digest.update(record.text[start:start + 4096].encode("utf-8"))
+            originals[identity] = record, digest.hexdigest()
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            _close_iterator(iterator, "original")
+        except BaseException as cleanup:
+            if primary is not None:
+                raise primary from cleanup
+            raise
     return originals
 
 
@@ -274,7 +291,7 @@ class RetrievalResult:
         return tuple(hit.passage for hit in self.hits)
 
 
-def _close_candidates(iterator: Iterator[Candidate]) -> None:
+def _close_iterator(iterator: Iterator[object], kind: Literal["original", "candidate"]) -> None:
     close = getattr(iterator, "close", None)
     if close is None:
         return
@@ -287,7 +304,7 @@ def _close_candidates(iterator: Iterator[Candidate]) -> None:
             result.close()
         elif inspect.isgenerator(result) and inspect.getgeneratorstate(result) == inspect.GEN_CREATED:
             result.close()
-        raise TypeError("candidate iterator cleanup must be synchronous") from None
+        raise TypeError(f"{kind} iterator cleanup must be synchronous") from None
 
 
 def retrieve(
@@ -331,7 +348,7 @@ def retrieve(
             raise
         finally:
             try:
-                _close_candidates(iterator)
+                _close_iterator(iterator, "candidate")
             except BaseException as cleanup:
                 if primary is not None:
                     raise primary from cleanup
