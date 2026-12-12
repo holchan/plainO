@@ -118,7 +118,7 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
     turns = store.recover("chat")
 ```
 
-Read-only stores support `messages`, `events` and `recover` with their normal
+Read-only stores support `messages`, `events`, `recover` and `export_transcript` with their normal
 detached return values and ordering. These APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
@@ -134,3 +134,86 @@ reconciliation using the original evidence and independent external outcome
 checks. Recovery IDs are local locators, not grants or provider completion
 claims. The CLI guide includes an executable offline interruption-to-inspection
 example with no external dispatch.
+
+## Export original session evidence
+
+`export_transcript(session_id, path, *, limits, include_hashes=False)` explicitly
+exports one existing session through the versioned [transcript API](transcript.md).
+It returns the evidence record count only after atomic destination replacement.
+An unknown session raises `KeyError`; an existing empty session exports a
+header-only archive. The parent directory must already exist.
+
+This executable offline example creates saved state, reopens it read-only, and
+exports/imports original evidence without executing a tool:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.store import TurnStore
+from plaino.transcript import Limits, import_jsonl
+
+limits = Limits(max_records=100, max_bytes=100_000, max_record_bytes=10_000)
+with TemporaryDirectory() as directory:
+    database = Path(directory) / "conversation.sqlite"
+    archive = Path(directory) / "originals.jsonl"
+    with TurnStore(database) as store:
+        store.create_session("chat")
+        store.append_user_message("chat", "Q")
+        store.begin_turn("chat", "turn-1", {"input": "Q"})
+        store.record_attempt("turn-1", "effect-1", {
+            "call_id": "call-1", "name": "lookup", "arguments": {},
+        })
+    with TurnStore(database, read_only=True) as store:
+        assert store.export_transcript(
+            "chat", archive, limits=limits, include_hashes=True,
+        ) == 3
+        evidence = import_jsonl(archive, limits=limits)
+        assert evidence[0].content == {
+            "message_id": 1, "session_id": "chat", "content": "Q",
+        }
+        assert evidence[-1].state == "attempt"
+        assert evidence[-1].content["effect_id"] == "effect-1"
+        assert store.recover("chat")[0]["status"] == "needs_reconciliation"
+```
+
+The fixed grouping is all canonical messages in `message_id` order, then all
+original events in `event_id` order. There is no inferred total chronology
+between these tables. Message records use identity `message:<message_id>`, kind
+`message`, their original role, source ID as `order`, and state `recorded`.
+Their content contains `message_id`, `session_id` and the exact original content
+string. Assistant provider receipts remain strings, without expansion into
+replacement messages. Event records use identity `event:<event_id>`, kind
+`event`, role `store` (the recording source), source ID as `order`, and their
+original kind as `state`. Content contains `event_id`, `session_id`, nullable
+`turn_id`/`effect_id`, and the complete decoded payload object as `data`.
+These identities are stable within the source database, not globally unique
+across unrelated databases. JSON whitespace/key ordering in event payloads is
+not retained; JSON values and strings, including Unicode and CR/LF, are retained.
+
+Both groups come from one SQLite read snapshot. Export closes its owned cursor
+and snapshot on exhaustion, early iterator finalization or failure, before
+destination replacement. It uses an existing caller transaction without ending
+it; that caller's snapshot can include its own local changes. Otherwise export
+reads committed state, and concurrent publications cannot split their message
+and event records across snapshots. This read can delay writers in rollback
+journal mode; export does not change the journal mode or reserve a writer.
+
+Records are traversed incrementally under the required transcript record,
+total-byte and line-byte budgets. Overflow never truncates a session. At most
+one source row is decoded at a time (plus the exporter's bounded identity set);
+a single stored row and its JSON decoding can still require proportional memory.
+Selected text and event JSON pass the same strict stored-evidence admission as
+the other read APIs. Malformed evidence, budget overflow, staging/write/flush,
+iterator-cleanup or replacement failures propagate without a success count,
+preserve prior destination bytes, and remove staging files. A destination naming
+the source database, including a same-file alias, is rejected before replacement.
+Callers must coordinate concurrent filesystem path changes and archive writers.
+
+Export does not reconcile unknown attempts, fabricate observations, publish
+responses, include derived recovery statuses/current instructions, or send model
+or tool work. An unresolved effect remains an original `attempt` event with no
+invented observation. Import returns inert evidence; it does not install active
+state or grant authority. An archive is not a database backup or an external
+outcome check. Original evidence may contain sensitive values: select and protect
+the archive deliberately; lossless export does not redact it.

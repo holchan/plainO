@@ -12,6 +12,307 @@ from pathlib import Path
 import pytest
 
 from plaino.store import TurnStore
+from plaino.transcript import Evidence, Limits, TranscriptError, import_jsonl
+
+
+EXPORT_LIMITS = Limits(max_records=100, max_bytes=100_000, max_record_bytes=10_000)
+
+
+@pytest.fixture
+def export_database(tmp_path):
+    path = tmp_path / "originals.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.append_user_message("chat", "Q")
+        store.begin_turn("chat", "t1", {"input": "Q", "extra": [None, True, 3]})
+        store.record_attempt("t1", "e1", tool_call())
+        store.record_observation("t1", "e1", {"output": "found\r\nline\rline\n", "extra": {"n": 1.5}})
+        store.publish_turn("t1", {"output": [{"text": "caf\u00e9 e\u0301 \U0001f680\r\n"}], "provider": "receipt"})
+        store.begin_turn("chat", "t2", {"input": "later"})
+        store.record_attempt("t2", "e2", tool_call("later-call"))
+        store.create_session("other")
+        store.append_user_message("other", "excluded")
+        store.begin_turn("other", "other-turn", {"private": "excluded"})
+    return path
+
+
+def test_export_reopened_session_preserves_every_original_and_recovery(export_database, tmp_path):
+    path = export_database
+    before = raw_database_snapshot(path)
+    destination = tmp_path / "archive.jsonl"
+    with closing(sqlite3.connect(path)) as sql:
+        messages = sql.execute(
+            "SELECT message_id, session_id, role, content FROM messages WHERE session_id = 'chat' ORDER BY message_id"
+        ).fetchall()
+        events = sql.execute(
+            "SELECT event_id, session_id, turn_id, effect_id, kind, payload_json "
+            "FROM events WHERE session_id = 'chat' ORDER BY event_id"
+        ).fetchall()
+    # Independent literal oracle for the canonical receipt, including combining
+    # and supplementary code points and the original embedded CR/LF spelling.
+    assert messages == [(1, "chat", "user", "Q"), (2, "chat", "assistant",
+        '{"output":[{"text":"caf\u00e9 e\u0301 \U0001f680\\r\\n"}],"provider":"receipt"}')]
+    with TurnStore(path, read_only=True) as store:
+        recovery = store.recover("chat")
+        assert recovery[1]["status"] == "needs_reconciliation"
+        assert store.export_transcript("chat", destination, limits=EXPORT_LIMITS, include_hashes=True) == 8
+        restored = import_jsonl(destination, limits=EXPORT_LIMITS)
+        expected = [Evidence(f"message:{mid}", "message", role, mid, "recorded",
+                             {"message_id": mid, "session_id": sid, "content": content})
+                    for mid, sid, role, content in messages]
+        expected += [Evidence(f"event:{eid}", "event", "store", eid, kind,
+                              {"event_id": eid, "session_id": sid, "turn_id": tid,
+                               "effect_id": effect, "data": json.loads(payload)})
+                     for eid, sid, tid, effect, kind, payload in events]
+        assert len(restored) == len(expected)
+        for record, original in zip(restored, expected, strict=True):
+            assert record.sha256 is not None
+            assert Evidence(record.identity, record.kind, record.role, record.order,
+                            record.state, record.content) == original
+        assert restored[4].content["data"] == {"output": "found\r\nline\rline\n", "extra": {"n": 1.5}}
+        assert [record.state for record in restored[2:]] == [
+            "proposal", "attempt", "observation", "published", "proposal", "attempt"]
+        assert [record.content["effect_id"] for record in restored[2:]] == [None, "e1", "e1", None, None, "e2"]
+        assert store.recover("chat") == recovery
+        assert not store._connection.in_transaction
+    assert raw_database_snapshot(path) == before
+
+
+def test_export_empty_and_unknown_sessions(export_database, tmp_path):
+    with TurnStore(export_database) as store:
+        store.create_session("empty")
+    destination = tmp_path / "archive.jsonl"
+    with TurnStore(export_database, read_only=True) as store:
+        assert store.export_transcript("empty", destination, limits=EXPORT_LIMITS) == 0
+        assert import_jsonl(destination, limits=EXPORT_LIMITS) == ()
+        before = destination.read_bytes()
+        with pytest.raises(KeyError, match="unknown session_id"):
+            store.export_transcript("missing", destination, limits=EXPORT_LIMITS)
+        assert destination.read_bytes() == before
+        assert not store._connection.in_transaction
+    assert not list(tmp_path.glob(".transcript-*"))
+
+
+@pytest.mark.parametrize("limits", [Limits(1, 100_000, 10_000), Limits(100, 250, 10_000),
+                                   Limits(100, 100_000, 180)], ids=["count", "bytes", "line"])
+def test_export_limits_stop_traversal_and_preserve_destination(export_database, tmp_path, limits):
+    # An invalid late event must never be reached after the earlier overflow.
+    with closing(sqlite3.connect(export_database)) as sql:
+        sql.execute("UPDATE events SET payload_json = '{' WHERE event_id = 6")
+        sql.commit()
+    before = raw_database_snapshot(export_database)
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"previous archive")
+    with TurnStore(export_database, read_only=True) as store:
+        with pytest.raises(TranscriptError, match="max_"):
+            store.export_transcript("chat", destination, limits=limits)
+        assert not store._connection.in_transaction
+    assert destination.read_bytes() == b"previous archive"
+    assert raw_database_snapshot(export_database) == before
+    assert not list(tmp_path.glob(".transcript-*"))
+
+
+@pytest.mark.parametrize("table,column,value", [
+    ("messages", "content", sqlite3.Binary(b"not text")),
+    ("events", "payload_json", '{"nested":{"x":1,"x":2}}'),
+    ("events", "payload_json", '{"value":"\\ud800"}'),
+    ("events", "payload_json", '{"value":1e999}'),
+    ("events", "kind", sqlite3.Binary(b"attempt")),
+])
+def test_export_rejects_malformed_selected_evidence(export_database, tmp_path, table, column, value):
+    with closing(sqlite3.connect(export_database)) as sql:
+        sql.execute("PRAGMA ignore_check_constraints = ON")
+        sql.execute(f"UPDATE {table} SET {column} = ? WHERE session_id = 'chat'", (value,))
+        sql.commit()
+    before = raw_database_snapshot(export_database)
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"keep")
+    with TurnStore(export_database, read_only=True) as store:
+        with pytest.raises(ValueError, match="invalid stored turn"):
+            store.export_transcript("chat", destination, limits=EXPORT_LIMITS)
+        assert not store._connection.in_transaction
+        # The other session remains independently exportable.
+        assert store.export_transcript("other", tmp_path / "other.jsonl", limits=EXPORT_LIMITS) == 2
+    assert destination.read_bytes() == b"keep"
+    assert raw_database_snapshot(export_database) == before
+    assert not list(tmp_path.glob(".transcript-*"))
+
+
+@pytest.mark.parametrize("failure", ["staging", "write", "replace", "iterator-close"])
+def test_export_destination_failures_release_snapshot(export_database, tmp_path, monkeypatch, failure):
+    import plaino.store as store_module
+    import plaino.transcript as transcript
+
+    before = raw_database_snapshot(export_database)
+    destination = tmp_path / "archive.jsonl"
+    destination.write_bytes(b"keep")
+    with TurnStore(export_database, read_only=True) as store:
+        recovery = store.recover("chat")
+        with monkeypatch.context() as patch:
+            def fail(*args, **kwargs):
+                raise OSError("injected destination failure")
+
+            if failure == "staging":
+                patch.setattr(transcript.tempfile, "NamedTemporaryFile", fail)
+            elif failure == "write":
+                patch.setattr(transcript.os, "fsync", fail)
+            elif failure == "replace":
+                def fail_replace(*args):
+                    assert not store._connection.in_transaction
+                    fail()
+                patch.setattr(transcript.os, "replace", fail_replace)
+            else:
+                # Exercise early iterator finalization with a live cursor/snapshot.
+                def close_early(records, *args, **kwargs):
+                    assert next(records).content["content"] == "Q"
+                    assert store._connection.in_transaction
+                    records.close()
+                    fail()
+                patch.setattr(store_module, "export_jsonl", close_early)
+            with pytest.raises(OSError, match="injected destination failure"):
+                store.export_transcript("chat", destination, limits=EXPORT_LIMITS)
+        assert not store._connection.in_transaction
+        assert store.recover("chat") == recovery
+        # In rollback journal mode a leaked read cursor would block this writer.
+        with closing(sqlite3.connect(export_database, timeout=0)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            writer.rollback()
+    assert destination.read_bytes() == b"keep"
+    assert raw_database_snapshot(export_database) == before
+    assert not list(tmp_path.glob(".transcript-*"))
+
+
+def test_export_rejects_source_file_and_same_file_alias(export_database, tmp_path):
+    alias = tmp_path / "alias.sqlite"
+    os.link(export_database, alias)
+    before = raw_database_snapshot(export_database)
+    with TurnStore(export_database, read_only=True) as store:
+        for destination in (export_database, alias):
+            with pytest.raises(ValueError, match="source database"):
+                store.export_transcript("chat", destination, limits=EXPORT_LIMITS)
+        assert not store._connection.in_transaction
+    assert alias.read_bytes() == export_database.read_bytes()
+    assert raw_database_snapshot(export_database) == before
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_export_preserves_caller_savepoint_and_pending_changes(export_database, tmp_path, overflow):
+    before = raw_database_snapshot(export_database)
+    with TurnStore(export_database) as store:
+        store._connection.execute("SAVEPOINT plaino_export")
+        store._connection.execute("INSERT INTO sessions VALUES ('caller-owned')")
+        if overflow:
+            with pytest.raises(TranscriptError):
+                store.export_transcript("chat", tmp_path / "archive.jsonl", limits=Limits(0, 1000, 1000))
+        else:
+            assert store.export_transcript("chat", tmp_path / "archive.jsonl", limits=EXPORT_LIMITS) == 8
+        assert store._connection.in_transaction
+        assert store._connection.execute("SELECT 1 FROM sessions WHERE session_id = 'caller-owned'").fetchone()
+        assert raw_database_snapshot(export_database) == before
+        store._connection.execute("ROLLBACK TO plaino_export")
+        assert store._connection.in_transaction
+        store._connection.rollback()
+    assert raw_database_snapshot(export_database) == before
+
+
+def test_export_atomic_publication_cannot_split_messages_and_events(export_database, tmp_path):
+    with TurnStore(export_database) as setup:
+        setup._connection.execute("PRAGMA journal_mode = WAL")
+    at_events = threading.Event()
+    published = threading.Event()
+    errors = []
+
+    def append_and_publish():
+        try:
+            assert at_events.wait(10)
+            with TurnStore(export_database) as writer:
+                writer.append_user_message("chat", "concurrent")
+                writer.record_observation("t2", "e2", {"output": "now known"})
+                writer.publish_turn("t2", {"output": "new response"})
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            published.set()
+
+    worker = threading.Thread(target=append_and_publish)
+    worker.start()
+    with TurnStore(export_database, read_only=True) as reader:
+        boundaries = []
+        def pause_before_events(sql):
+            if "FROM events WHERE session_id" in sql:
+                boundaries.append(sql)
+                at_events.set()
+                if not published.wait(10):
+                    errors.append(AssertionError("writer did not finish"))
+        reader._connection.set_trace_callback(pause_before_events)
+        try:
+            old_path = tmp_path / "old.jsonl"
+            assert reader.export_transcript("chat", old_path, limits=EXPORT_LIMITS) == 8
+        finally:
+            reader._connection.set_trace_callback(None)
+            at_events.set()
+            worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert not errors
+        assert len(boundaries) == 1
+        old = import_jsonl(old_path, limits=EXPORT_LIMITS)
+        assert [item.content["content"] for item in old if item.kind == "message"][0] == "Q"
+        assert len([item for item in old if item.kind == "message"]) == 2
+        assert [item.state for item in old if item.kind == "event"] == [
+            "proposal", "attempt", "observation", "published", "proposal", "attempt"]
+        new_path = tmp_path / "new.jsonl"
+        assert reader.export_transcript("chat", new_path, limits=EXPORT_LIMITS) == 12
+        new = import_jsonl(new_path, limits=EXPORT_LIMITS)
+        assert [item.content["content"] for item in new if item.kind == "message"][2:] == [
+            "concurrent", '{"output":"new response"}']
+        assert [item.state for item in new if item.kind == "event"][-2:] == ["observation", "published"]
+        assert not reader._connection.in_transaction
+
+
+def test_export_from_isolated_installed_wheel(export_database, tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+    wheels.mkdir()
+    built = subprocess.run(
+        [sys.executable, "-B", "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
+         "--wheel-dir", str(wheels), str(root)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=90,
+    )
+    assert built.returncode == 0, built.stdout + built.stderr
+    wheel, = wheels.glob("*.whl")
+    installed = subprocess.run(
+        [sys.executable, "-B", "-m", "pip", "install", "--no-deps", "--no-compile",
+         "--target", str(target), str(wheel)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=90,
+    )
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    script = r'''
+import pathlib, sys
+target, database, archive = map(pathlib.Path, sys.argv[1:])
+sys.path.insert(0, str(target))
+import plaino.store
+assert pathlib.Path(plaino.store.__file__).is_relative_to(target)
+from plaino.store import TurnStore
+from plaino.transcript import Limits, import_jsonl
+limits = Limits(100, 100_000, 10_000)
+with TurnStore(database, read_only=True) as store:
+    assert store.export_transcript('chat', archive, limits=limits) == 8
+    evidence = import_jsonl(archive, limits=limits)
+    assert evidence[0].content == {'message_id': 1, 'session_id': 'chat', 'content': 'Q'}
+    assert evidence[1].content['content'] == '{"output":[{"text":"caf\u00e9 e\u0301 \U0001f680\\r\\n"}],"provider":"receipt"}'
+    assert evidence[-1].state == 'attempt'
+    assert evidence[-1].content['effect_id'] == 'e2'
+    assert store.recover('chat')[1]['status'] == 'needs_reconciliation'
+print('installed wheel export/import passed')
+'''
+    before = raw_database_snapshot(export_database)
+    smoke = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(target), str(export_database), str(tmp_path / "wheel.jsonl")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert smoke.returncode == 0, smoke.stdout + smoke.stderr
+    assert smoke.stdout.strip() == "installed wheel export/import passed"
+    assert raw_database_snapshot(export_database) == before
 
 
 def tool_call(call_id="call-1"):
