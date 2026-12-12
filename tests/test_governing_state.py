@@ -30,6 +30,205 @@ def whole(original):
     return select(original, start=0, end=len(original.text))
 
 
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_scopes_rediscovers_exact_projects_before_explicit_inspection(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    originals = []
+    for revision, text in enumerate(("Use Python 3.13", "Use Python 3.14")):
+        original = record(text, scope="project", revision=str(revision))
+        archive(store, original, proposal_id=f"python-{revision}", key="python")
+        store.adopt("project", f"python-{revision}", expected_revision=revision,
+                    decision=decision(scope="project"), current_record=original)
+        originals.append(original)
+    pending = record("Consider this rule.", scope="pending")
+    archive(store, pending)
+    retired = record("Use the retired rule.", scope="retired")
+    archive(store, retired)
+    store.adopt("retired", "suggestion-1", expected_revision=0,
+                decision=decision(scope="retired"), current_record=retired)
+    store.revoke("retired", "storage", expected_revision=1,
+                 decision=decision("Remove this rule.", scope="retired"))
+    for scope in ("Project", "e\u0301", "\u00e9", "\ue000", "\U00010000", " padded\x00scope "):
+        archive(store, record("Unaccepted original.", scope=scope))
+    expected = (" padded\x00scope ", "Project", "e\u0301", "pending", "project", "retired",
+                "\u00e9", "\ue000", "\U00010000")
+    allowance = sum(len(scope.encode("utf-8")) for scope in expected)
+    before = stored_text_snapshot(path), path.read_bytes()
+    del store
+    for reader in (GoverningStore(path), GoverningStore(path, read_only=True)):
+        assert reader.load("unseen") == Authority("unseen")
+        assert reader.scopes(max_scopes=len(expected), max_metadata_bytes=allowance) == expected
+        assert reader.load("pending") == Authority("pending")
+        assert reader.proposal("pending", "suggestion-1").original_record == pending
+        project = reader.load("project")
+        assert project.revision == 2
+        assert project.instructions == (whole(originals[1]),)
+        assert tuple(item.original_record for item in reader.proposals("project")) == tuple(originals)
+        assert tuple(change.proposal.passage for change in project.history) == tuple(map(whole, originals))
+        assert reader.load("retired").revision == 2
+        assert reader.load("retired").instructions == ()
+        for count, size, message in (
+            (len(expected) - 1, allowance, "scopes exceeds max_scopes"),
+            (len(expected), allowance - 1, "scopes exceeds max_metadata_bytes"),
+        ):
+            result = None
+            with pytest.raises(ValueError) as failure:
+                result = reader.scopes(max_scopes=count, max_metadata_bytes=size)
+            assert failure.value.args == (message,)
+            assert result is None
+        assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+def test_scopes_requires_explicit_strict_limits_before_database_access(tmp_path, monkeypatch):
+    path = tmp_path / "limits.sqlite"
+    store = GoverningStore(path)
+    reader = GoverningStore(path, read_only=True)
+    assert reader.scopes(max_scopes=0, max_metadata_bytes=0) == ()
+    assert store.scopes(max_scopes=0, max_metadata_bytes=0) == ()
+
+    def forbidden_connection(*args, **kwargs):
+        pytest.fail("invalid discovery limits accessed SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden_connection)
+    for target in (store, reader):
+        for missing in ({}, {"max_scopes": 0}, {"max_metadata_bytes": 0}):
+            with pytest.raises(TypeError):
+                target.scopes(**missing)
+        for name in ("max_scopes", "max_metadata_bytes"):
+            for invalid in (True, False, -1, 1.0, "1", None):
+                limits = {"max_scopes": 0, "max_metadata_bytes": 0, name: invalid}
+                with pytest.raises(ValueError) as failure:
+                    target.scopes(**limits)
+                assert failure.value.args == (f"{name} must be a nonnegative integer",)
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_scopes_reads_only_identity_metadata_even_with_large_malformed_bodies(
+    tmp_path, monkeypatch, capsys, encoding,
+):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    original = record("Keep local.|" + "private-body-marker" * 30_000, scope="pending")
+    candidate = propose(store.load("pending"), "storage", select(original, start=0, end=11))
+    store.record_proposal("candidate", candidate, original_record=original)
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE plaino_governing_proposals SET passage = ?", ("{private-body-marker",))
+        # A change-only identity must also be found, without interpreting its history.
+        connection.execute("INSERT INTO plaino_governing_changes VALUES (?, 1, ?, ?, NULL)",
+                           ("changes-only", "storage", "{private-body-marker"))
+    before = stored_text_snapshot(path), path.read_bytes()
+    readers = (store, GoverningStore(path, read_only=True))
+    connect = sqlite3.connect
+    reads, transactions = [], []
+
+    def metadata_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+
+        def authorize(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ:
+                reads.append((table, column))
+                if column in ("passage", "original_record", "decision"):
+                    return sqlite3.SQLITE_DENY
+            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        connection.set_trace_callback(transactions.append)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", metadata_connection)
+        for reader in readers:
+            assert reader.scopes(max_scopes=2, max_metadata_bytes=20) == ("changes-only", "pending")
+    assert ("plaino_governing_proposals", "scope") in reads
+    assert ("plaino_governing_changes", "scope") in reads
+    assert transactions.count("BEGIN") == transactions.count("COMMIT") == 2
+    for reader in readers:
+        assert_json_rejection(lambda: reader.proposal("pending", "candidate"), capsys)
+        assert_json_rejection(lambda: reader.load("changes-only"), capsys)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le"])
+def test_scopes_rejects_invalid_stored_identities_without_payloads_or_repairs(
+    tmp_path, encoding,
+):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    archive(store, record("Original.", scope="valid"))
+    reader = GoverningStore(path, read_only=True)
+    cases = [(b"private-unicode-marker", False), (" \t\n", False)]
+    if encoding == "UTF-8":
+        # SQLite converts BLOB->TEXT bindings through UTF-8. In a UTF-16
+        # database that conversion replaces malformed input before storage.
+        cases.append((b"private-unicode-marker\xed\xa0\x80", True))
+    for table in ("plaino_governing_proposals", "plaino_governing_changes"):
+        for value, cast in cases:
+            with closing(sqlite3.connect(path)) as connection, connection:
+                if table == "plaino_governing_changes":
+                    connection.execute("INSERT INTO plaino_governing_changes "
+                                       "VALUES ('valid', 1, 'storage', '{}', NULL)")
+                expression = "CAST(? AS TEXT)" if cast else "?"
+                connection.execute(f"UPDATE {table} SET scope = {expression}", (value,))
+            before = stored_text_snapshot(path), path.read_bytes()
+            for target in (store, reader):
+                assert_payload_free_rejection(
+                    lambda: target.scopes(max_scopes=10, max_metadata_bytes=1000),
+                    "invalid stored governing scope",
+                )
+            assert (stored_text_snapshot(path), path.read_bytes()) == before
+            with closing(sqlite3.connect(path)) as connection, connection:
+                if table == "plaino_governing_changes":
+                    connection.execute("DELETE FROM plaino_governing_changes")
+                else:
+                    connection.execute("UPDATE plaino_governing_proposals SET scope = 'valid'")
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_scopes_uses_one_snapshot_when_a_writer_commits_during_enumeration(
+    tmp_path, monkeypatch, read_only,
+):
+    path = encoded_database(tmp_path, "UTF-8")
+    store = GoverningStore(path)
+    archive(store, record("Original.", scope="first"))
+    reader = GoverningStore(path, read_only=read_only)
+    connect = sqlite3.connect
+    with closing(connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        committed = []
+
+        class InterleavingCursor(sqlite3.Cursor):
+            def __next__(self):
+                row = super().__next__()
+                if not committed:
+                    assert self.connection.in_transaction
+                    with writer:
+                        writer.execute("INSERT INTO plaino_governing_proposals "
+                                       "SELECT 'late-proposal', proposal_id, authority_revision, "
+                                       "instruction_key, passage, original_record "
+                                       "FROM plaino_governing_proposals")
+                        writer.execute("INSERT INTO plaino_governing_changes "
+                                       "VALUES ('late-change', 1, 'storage', '{}', NULL)")
+                    committed.append(True)
+                return row
+
+        class InterleavingConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                return self.cursor(factory=InterleavingCursor).execute(sql, parameters)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(
+                *args, **kwargs, factory=InterleavingConnection,
+            ))
+            assert reader.scopes(max_scopes=3, max_metadata_bytes=100) == ("first",)
+        assert committed == [True]
+        assert reader.scopes(max_scopes=3, max_metadata_bytes=100) == (
+            "first", "late-change", "late-proposal",
+        )
+
+
 def encoded_database(tmp_path, encoding):
     path = tmp_path / "encoded.sqlite"
     # Establish the file encoding independently, before the store owns tables.
@@ -2455,6 +2654,8 @@ def test_read_only_preserves_exact_identities_with_nocase_columns_and_binary_key
         ]
     before = stored_text_snapshot(path), path.read_bytes()
     reader = GoverningStore(path, read_only=True)
+    assert reader.scopes(max_scopes=2, max_metadata_bytes=18) == ("Catalogue", "catalogue")
+    assert store.scopes(max_scopes=2, max_metadata_bytes=18) == ("Catalogue", "catalogue")
     evidence = reader.proposals("catalogue")
     assert [(item.proposal_id, item.original_record) for item in evidence] == [
         ("Proposal", originals[0]), ("proposal", originals[1]),
