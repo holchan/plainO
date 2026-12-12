@@ -12,26 +12,13 @@ import time
 from plaino.grant_store import GrantConflict, GrantStore
 from plaino.session import ToolObservations, TurnStore
 from plaino.tool_permissions import PermissionProposal, authorize
-from plaino.tools import ToolRegistry, _signature_target
+from plaino.tools import ToolRegistry, _json_value, _signature_target
 
 
 def _capture(value):
-    def validate(item):
-        if type(item) is dict:
-            if any(type(key) is not str for key in item):
-                raise ValueError("object keys must be strings")
-            for key, child in item.items():
-                validate(key)
-                validate(child)
-        elif type(item) is list:
-            for child in item:
-                validate(child)
-        elif type(item) is str:
-            if any(0xD800 <= ord(char) <= 0xDFFF for char in item):
-                raise ValueError("strings must contain Unicode scalar values")
-        elif type(item) not in (int, float, bool, type(None)):
-            raise ValueError("unsupported JSON value")
-    validate(value)
+    # Charge every serialized occurrence before copying can expand shared input.
+    # Use the registry's finite depth/node limits and active-path cycle check.
+    _json_value(value)
     return json.loads(json.dumps(value, allow_nan=False))
 
 

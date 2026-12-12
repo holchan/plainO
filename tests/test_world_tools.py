@@ -23,6 +23,7 @@ from plaino.tool_permissions import PermissionProposal, grant_permission
 from plaino.tools import ObservationError
 from plaino.world_tools import (
     GrantSelection, WorldDispatchError, WorldPreconditionError, WorldTool, WorldTools,
+    _capture,
 )
 
 
@@ -196,6 +197,258 @@ def harness(tmp_path):
         yield value
     finally:
         value.store.close()
+
+
+def test_deep_dispatch_is_rejected_before_accessing_a_store():
+    # Pinned reproducer: the old capture recurses through 1200 dictionaries
+    # and raises RecursionError before it can access this absent store.
+    world = WorldTools(session_id="chat", store=None, grants=None, tools=[],
+                       select_grant=lambda item: None, observations=ToolObservations())
+    item = {"PRIVATE_PAYLOAD": None}
+    for _ in range(1200):
+        item = {"nested": item}
+    with pytest.raises(ValueError) as failure:
+        world.dispatch(item)
+    assert str(failure.value) == "JSON value exceeds maximum depth"
+
+
+def test_capture_has_inclusive_depth_limits_for_scalars_containers_and_keys():
+    for leaf, wrappers in ((None, 64), ([], 64), ({}, 64), ({"leaf": None}, 63)):
+        # Root is depth zero. The nonempty dict needs room for key/value at 64.
+        value = leaf
+        for _ in range(wrappers):
+            value = [value]
+        assert _capture(value) == value
+        with pytest.raises(ValueError) as failure:
+            _capture([value])
+        assert str(failure.value) == "JSON value exceeds maximum depth"
+
+
+def test_capture_counts_keys_and_repeated_shared_occurrences_at_exact_node_limit():
+    # A compact binary DAG with 16 levels expands to 131071 occurrences.
+    # Root + two keys + DAG + tail list + 68925 nulls = 200000 nodes.
+    shared = None
+    for _ in range(16):
+        shared = [shared, shared]
+    value = {"left": shared, "right": [None] * 68925}
+    captured = _capture(value)
+    assert len(captured["right"]) == 68925
+    assert captured["left"][0] == captured["left"][1]
+    assert captured["left"][0] is not captured["left"][1]
+    value["right"].append(None)
+    with pytest.raises(ValueError) as failure:
+        _capture(value)
+    assert str(failure.value) == "JSON value exceeds maximum node count"
+
+
+def hostile_snapshot(shape):
+    marker = "PRIVATE_PAYLOAD"
+    if shape == "nodes":
+        return [marker] * 200000, "JSON value exceeds maximum node count"
+    if shape == "depth":
+        value = marker
+        for _ in range(65):
+            value = [value]
+        return value, "JSON value exceeds maximum depth"
+    if shape == "shared-binary":
+        value = marker
+        # Just 40 distinct containers, but far too many serialized occurrences.
+        for _ in range(40):
+            value = [value, value]
+        return value, "JSON value exceeds maximum node count"
+    value = {marker: None} if shape == "dict-cycle" else [marker]
+    if type(value) is dict:
+        value[marker] = value
+    else:
+        value.append(value)
+    return value, "JSON value contains a cycle"
+
+
+@pytest.mark.parametrize("shape", ["nodes", "depth", "shared-binary", "dict-cycle", "list-cycle"])
+def test_hostile_proposals_and_envelopes_leave_authority_and_evidence_untouched(harness, monkeypatch, shape):
+    h = harness
+    item = call("inspect", {"path": "note.txt"})
+    grant_id = h.permit(item)
+    entries = []
+
+    def preflight(**arguments):
+        entries.append("preflight")
+
+    def select(item):
+        entries.append("grant-selector")
+        return h.selected[item["call_id"]]
+
+    def provider(**arguments):
+        entries.append("provider")
+
+    class Observations(ToolObservations):
+        def __call__(self, event):
+            entries.append("observer")
+            return super().__call__(event)
+
+    h.observations = Observations()
+    selected = replace(h.providers.tools()[1], preflight=preflight, execute=provider)
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=[selected],
+                         select_grant=select, observations=h.observations, clock=lambda: 110)
+    h.store.begin_turn("chat", "turn-1", {})
+    h.store.record_attempt("turn-1", "effect-1", item)
+    events, recovery = h.store.events("chat"), h.store.recover("chat")
+    grant = h.grants.get(grant_id)
+    payload, category = hostile_snapshot(shape)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("hostile input reached serialization or copying")
+
+    # Reject the whole envelope, even non-protocol metadata, before a store read
+    # or registry observation. No exponential expansion is allocated by a test.
+    with monkeypatch.context() as guard:
+        guard.setattr("plaino.world_tools.json.dumps", forbidden)
+        guard.setattr("plaino.world_tools.deepcopy", forbidden)
+        for submit in (lambda: h.tools.proposal("inspect", {"path": payload}),
+                       lambda: h.tools.dispatch({**item, "metadata": payload})):
+            with pytest.raises(ValueError) as failure:
+                submit()
+            assert str(failure.value) == category
+    assert entries == []
+    assert h.observations.events() == []
+    assert h.providers.executed == []
+    assert h.store.events("chat") == events
+    assert h.store.recover("chat") == recovery
+    assert h.grants.get(grant_id) == grant
+    assert h.grants.get_receipt("effect-1", "call-1") is None
+    h.reopen()
+    assert h.store.events("chat") == events
+    assert h.store.recover("chat") == recovery
+    assert h.grants.get(grant_id) == grant
+    assert grant.revision == 1 and grant.grant.consumed_at is None
+    assert h.grants.get_receipt("effect-1", "call-1") is None
+    assert (h.root / "note.txt").read_bytes() == b"old\n"
+
+
+@pytest.mark.parametrize("shape", ["nodes", "depth", "shared-binary", "dict-cycle", "list-cycle"])
+def test_hostile_selected_schema_is_rejected_during_idle_construction(harness, monkeypatch, shape):
+    h = harness
+    payload, category = hostile_snapshot(shape)
+    # enum permits arbitrary JSON values, so the registry's schema vocabulary
+    # does not independently reject an otherwise bounded version of this input.
+    selected = replace(h.providers.tools()[1], parameters={"type": "object", "enum": [payload]})
+    events = h.store.events("chat")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("schema reached serialization, copying or a callback")
+
+    dumps = json.dumps
+
+    def serialize(value, **kwargs):
+        # Construction first captures its small session identity.
+        if type(value) is str and value == "chat":
+            return dumps(value, **kwargs)
+        forbidden()
+
+    with monkeypatch.context() as guard:
+        guard.setattr("plaino.world_tools.json.dumps", serialize)
+        guard.setattr("plaino.world_tools.deepcopy", forbidden)
+        with pytest.raises(ValueError) as failure:
+            WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                       tools=[replace(selected, preflight=forbidden, execute=forbidden)],
+                       select_grant=forbidden, observations=h.observations)
+        assert str(failure.value) == category
+    assert h.providers.executed == []
+    assert h.observations.events() == []
+    h.reopen()
+    assert h.store.events("chat") == events
+    assert h.store.recover("chat") == []
+
+
+def test_shared_unicode_values_are_detached_without_changing_exact_scope(harness):
+    h = harness
+    shared = [{"text": "caf\u00e9 \U0001f642", "values": [1, 1.0, True, None]}, []]
+    arguments = {"left": shared, "right": shared}
+    captured = _capture(arguments)
+    assert captured == arguments
+    assert captured["left"] is not captured["right"]
+    captured["left"][0]["values"].append("detached")
+    assert captured["right"][0]["values"] == [1, 1.0, True, None]
+    assert shared[0]["values"] == [1, 1.0, True, None]
+
+    # Shared schema fragments also become independent owned occurrences.
+    fragment = {"type": "string"}
+    parameters = {"type": "object", "properties": {"left": fragment, "right": fragment}}
+    selected = WorldTool("collect", "Collect", parameters, "read", "snapshot-v1",
+                         lambda **values: None, lambda **values: None)
+    world = WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=[selected],
+                       select_grant=lambda item: None, observations=h.observations)
+    fragment["type"] = "integer"
+    spec = world.specifications()[0]["parameters"]
+    assert spec == {"type": "object", "properties": {
+        "left": {"type": "string"}, "right": {"type": "string"}}}
+    assert spec["properties"]["left"] is not spec["properties"]["right"]
+
+    # Independently authored canonical bytes pin the existing digest format,
+    # including ASCII escapes and the distinct JSON spellings 1, 1.0 and true.
+    canonical = (
+        '{"arguments":{"left":[{"text":"caf\\u00e9 \\ud83d\\ude42","values":[1,1.0,true,null]},[]],'
+        '"right":[{"text":"caf\\u00e9 \\ud83d\\ude42","values":[1,1.0,true,null]},[]]},'
+        '"binding":"snapshot-v1","effect":"read","name":"collect",'
+        '"parameters":{"properties":{"left":{"type":"string"},"right":{"type":"string"}},'
+        '"type":"object"},"schema":"plaino.world.scope/1"}'
+    )
+    assert world.proposal("collect", arguments) == PermissionProposal(
+        "chat", "collect@sha256:" + hashlib.sha256(canonical.encode("ascii")).hexdigest(), "read")
+    assert len({world.proposal("collect", {"value": value}).tool_name for value in (1, 1.0, True)}) == 3
+
+
+@pytest.mark.parametrize("limit", ["depth", "node count"])
+def test_public_snapshots_budget_the_entire_schema_scope_and_envelope(harness, limit):
+    h = harness
+
+    def payload(wrappers, leaves):
+        if limit == "node count":
+            return [None] * leaves
+        value = None
+        for _ in range(wrappers):
+            value = [value]
+        return value
+
+    # Schema root, type key/value, enum key/list, object, payload key/list:
+    # 8 nodes plus 199992 leaves. Payload is at depth 3; 61 wrappers reach 64.
+    parameters = {"type": "object", "enum": [{"payload": payload(61, 199992)}]}
+    selected = WorldTool("collect", "Collect", parameters, "read", "snapshot-v1",
+                         lambda **values: None, lambda **values: None)
+
+    def compose(tool):
+        return WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=[tool],
+                          select_grant=lambda item: None, observations=h.observations)
+
+    assert compose(selected).specifications()[0]["parameters"] == parameters
+    world = compose(replace(selected, parameters={"type": "object"}))
+    # Scope: root + 6 keys + 4 string values + 3 parameter-schema nodes
+    # + arguments object/key/list = 17; arguments payload starts at depth 2.
+    arguments = {"payload": payload(62, 199983)}
+    assert isinstance(world.proposal("collect", arguments), PermissionProposal)
+    # Four protocol keys and their values + envelope root + metadata key/list
+    # = 11 nodes. Metadata starts at depth 1.
+    envelope = {**call("collect", {}), "metadata": payload(63, 199989)}
+    with pytest.raises(WorldDispatchError, match="missing_owned_attempt"):
+        world.dispatch(envelope)
+
+    # Add exactly one occurrence or one level to each accepted complete value.
+    def exceed(value):
+        return value + [None] if limit == "node count" else [value]
+
+    parameters["enum"][0]["payload"] = exceed(parameters["enum"][0]["payload"])
+    arguments["payload"] = exceed(arguments["payload"])
+    envelope["metadata"] = exceed(envelope["metadata"])
+    for submit in (lambda: compose(selected), lambda: world.proposal("collect", arguments),
+                   lambda: world.dispatch(envelope)):
+        with pytest.raises(ValueError) as failure:
+            submit()
+        assert str(failure.value) == "JSON value exceeds maximum " + limit
+    assert h.observations.events() == []
+    assert h.providers.executed == []
+    h.reopen()
+    assert h.store.events("chat") == []
+    assert h.store.recover("chat") == []
 
 
 @pytest.mark.parametrize("case,expected", [
