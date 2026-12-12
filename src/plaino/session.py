@@ -679,15 +679,20 @@ class TurnRunner:
                         event for event in self.tool_observations.events()[cursor:]
                         if event.get("phase") in ("completed", "failed")
                     ]
-                    if (len(terminal) != 1
-                            or terminal[0].get("call", {}).get("call_id") != call["call_id"]
-                            or terminal[0].get("result") != observation
-                            or type(terminal[0].get("handler_started")) is not bool
-                            or (terminal[0]["phase"] == "completed" and not terminal[0]["handler_started"])):
+                    if len(terminal) != 1:
                         raise TurnError("dispatch requires a correlated terminal observation",
                                         code="needs_reconciliation")
                     dispatch = terminal[0]
-                    if dispatch["phase"] == "failed" and dispatch["handler_started"]:
+                    observed_call = dispatch.get("call")
+                    correlated = (
+                        isinstance(observed_call, dict)
+                        and all(observed_call.get(key) == call[key]
+                                for key in ("call_id", "name", "arguments"))
+                        and dispatch.get("result") == observation
+                        and type(dispatch.get("handler_started")) is bool
+                        and (dispatch["phase"] != "completed" or dispatch["handler_started"])
+                    )
+                    if not correlated or (dispatch["phase"] == "failed" and dispatch["handler_started"]):
                         # Keep the terminal fact without settling the original
                         # effect. Both stores recover its unobserved attempt.
                         pending = {"effect_id": effect_id, "result": observation,
@@ -699,7 +704,7 @@ class TurnRunner:
                                 "effect_id": effect_id, "observation": dispatch},
                         })
                         self.store.record_observation(turn_id, evidence_id, _snapshot(dispatch))
-                        raise TurnError("handler started but dispatch failed; reconcile effects",
+                        raise TurnError("dispatch outcome requires caller-owned reconciliation",
                                         code="needs_reconciliation")
                     self.store.record_observation(turn_id, effect_id, _snapshot(observation))
                     pending = None

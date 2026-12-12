@@ -393,6 +393,21 @@ actual consequences and supply valid reconciliation evidence through the store,
 as before. These semantics apply to the default memory store and to composition
 with the SQLite store, including after reopen.
 
+Before settling a tool attempt or sending its output to the model, the runner
+requires exactly one terminal dispatch event whose executable `call_id`, `name`
+and `arguments` match the captured proposal and whose result matches the returned
+`function_call_output`. Argument strings must match exactly: `{"order":42}` and
+`{"order": 42}` differ even though they decode to the same JSON. Unrelated provider
+metadata, such as item IDs, is excluded from call correlation. Matching completed
+events require `handler_started=true`; matching failed events with
+`handler_started=false`, such as a host denial before handler entry, may continue.
+
+A mismatched terminal call stops with `TurnError.code == "needs_reconciliation"`
+before any remaining dispatch, model continuation or publication. The original
+attempt remains unknown. The available terminal event is retained as separate
+dispatch evidence, as described below, and in `pending_observation.dispatch`;
+neither its returned output nor its completed phase settles the proposed effect.
+
 If the registry reports `phase="failed", handler_started=true` (including
 `handler_error` and `invalid_result`), the turn stops with
 `TurnError.code == "needs_reconciliation"`. No remaining batch calls, model
@@ -403,8 +418,9 @@ API, as an attempt with `type="dispatch_observation"`,
 `name="tools.dispatch.observation"`, a distinct internal call ID and
 `arguments={"effect_id": original_effect_id, "observation": terminal_event}`;
 its observation is that terminal event. This evidence record performs no external
-dispatch. SQLite recovery therefore retains both the failed dispatch fact and an
-unknown original effect, with turn status `needs_reconciliation` after reopen.
+dispatch. SQLite recovery therefore retains both the mismatched or failed dispatch
+fact and an unknown original effect, with turn status `needs_reconciliation` after
+reopen.
 
 Before any new run, ordered store events fence admission if any earlier attempt
 in the session lacks an observation. This also blocks changed-ID retries using a

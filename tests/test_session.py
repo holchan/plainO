@@ -2022,6 +2022,122 @@ def test_mismatched_dispatch_correlation_is_observed_but_never_continued():
     assert len(client.requests) == 1
 
 
+@pytest.mark.parametrize("changed", [
+    {"name": "another_lookup"},
+    {"arguments": '{"order":43}'},
+    {"arguments": '{"order": 42}'},
+], ids=["different-name", "different-arguments", "same-json-different-spelling"])
+def test_terminal_call_mismatch_stays_unknown_across_sqlite_reopen(tmp_path, changed):
+    from plaino.store import TurnStore
+
+    path, effects, observations = tmp_path / "dispatch.sqlite", [], ToolObservations()
+
+    def observe(event):
+        if event["phase"] == "completed":
+            event["call"].update(changed)
+        observations(event)
+
+    def lookup(order):
+        effects.append(order)
+        return {"status": "shipped"}
+
+    tools = ToolRegistry(observe=observe)
+    tools.register("lookup", "Look up an order", {"type": "object"}, lookup)
+    proposed = call("lookup-1", arguments='{"order":42}')
+    original = response("r1", proposed, message("Unpublished provider text"))
+    client = Client(original, response("r2", message("Would continue on call ID alone")))
+    with TurnStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(client, tools, store, tool_observations=observations).run(
+                "support", "Where is order 42?")
+        assert caught.value.code == "needs_reconciliation"
+        assert caught.value.result.telemetry["status"] == "needs_reconciliation"
+        assert caught.value.result.responses == (original,)
+        assert caught.value.result.messages == ()
+        assert len(client.requests) == 1
+        assert effects == [42]
+        assert store.messages("support") == []
+        terminal = observations.events()[-1]
+        pending = caught.value.pending_observation
+        assert pending == {"effect_id": attempts(store, "lookup")[0]["effect_id"],
+                           "result": terminal["result"], "dispatch": terminal,
+                           "needs_reconciliation": True}
+        retained = events(store)
+
+    with TurnStore(path) as reopened:
+        assert events(reopened) == retained
+        recovered = reopened.recover("support")[0]
+        assert recovered["status"] == "needs_reconciliation"
+        assert recovered["response"] is None
+        model, attempted, evidence = recovered["effects"]
+        assert model["result"] == {"type": "model_response", "response": original}
+        assert attempted["tool_call"] == proposed
+        assert attempted["status"] == "unknown" and attempted["result"] is None
+        assert attempted["effect_id"] == pending["effect_id"]
+        assert evidence["tool_call"]["type"] == "dispatch_observation"
+        assert evidence["tool_call"]["arguments"] == {
+            "effect_id": attempted["effect_id"], "observation": terminal}
+        assert evidence["status"] == "observed" and evidence["result"] == terminal
+        assert reopened.messages("support") == []
+
+        successor = Client(response("r3", call("lookup-2")), response("r4", message("Shipped")))
+        fresh_tools = registry(lookup)
+        with pytest.raises(TurnError) as retried:
+            runner(successor, fresh_tools, reopened).run("support", "Try a new call ID")
+        assert retried.value.code == "needs_reconciliation"
+        assert successor.requests == []
+        assert effects == [42]
+        assert events(reopened) == retained
+        assert reopened.messages("support") == []
+
+        reopened.record_observation(recovered["turn_id"], attempted["effect_id"],
+                                    {"reconciled": True, "order": 42, "status": "shipped"})
+        result = runner(successor, fresh_tools, reopened).run("support", "Deliberately look up again")
+        assert result.telemetry["status"] == "completed"
+        assert len(successor.requests) == 2
+        assert effects == [42, 42]
+
+
+def test_matching_executable_fields_allow_metadata_changes_and_host_denial():
+    observations, effects, dispatched = ToolObservations(), [], []
+
+    class HostRegistry:
+        def specifications(self):
+            return registry().specifications()
+
+        def dispatch(self, proposed):
+            dispatched.append(deepcopy(proposed))
+            denied = proposed["call_id"] == "denied"
+            if denied:
+                output = '{"error":{"code":"host_denied"}}'
+            else:
+                effects.append(json.loads(proposed["arguments"])["order"])
+                output = '{"status":"shipped"}'
+            result = {"type": "function_call_output", "call_id": proposed["call_id"], "output": output}
+            observed_call = {key: proposed[key] for key in ("call_id", "name", "arguments")}
+            observed_call.update(id="host-item", status="host-metadata", metadata={"host": True})
+            observations({"phase": "failed" if denied else "completed", "call": observed_call,
+                          "result": result, "handler_started": not denied})
+            return result
+
+    proposed = [call("lookup-1"), call("denied", arguments='{"order":43}')]
+    client = Client(response("r1", *proposed), response("r2", message("Order 42 shipped; order 43 denied.")))
+    store = MemoryTurnStore()
+    result = TurnRunner(client, HostRegistry(), store, tool_observations=observations).run(
+        "support", "Look up both orders")
+    assert dispatched == proposed
+    assert effects == [42]
+    assert len(client.requests) == 2
+    assert client.requests[1]["input"] == [
+        {"type": "function_call_output", "call_id": "lookup-1", "output": '{"status":"shipped"}'},
+        {"type": "function_call_output", "call_id": "denied", "output": '{"error":{"code":"host_denied"}}'},
+    ]
+    assert result.telemetry["status"] == "completed"
+    assert events(store)[-1]["type"] == "published"
+    assert len(store.messages("support")) == 1
+
+
 def test_real_prerequisite_http_registry_and_sqlite_roundtrip(tmp_path):
     ResponsesClient = pytest.importorskip("plaino.responses", reason="prerequisite not in this checkout").ResponsesClient
     Store = pytest.importorskip("plaino.store", reason="prerequisite not in this checkout").TurnStore
