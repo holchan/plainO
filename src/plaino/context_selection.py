@@ -1,9 +1,42 @@
 """Select pinned source ranges from caller-supplied context records."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+import inspect
+from typing import TypeVar
 
 from .context import Passage, Record, select
+
+_Entry = TypeVar("_Entry")
+
+
+@contextmanager
+def _acquired_iterator(values: Iterable[_Entry]) -> Iterator[Iterator[_Entry]]:
+    iterator = iter(values)
+    primary: BaseException | None = None
+    try:
+        yield iterator
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                returned = close()
+                if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+                        or inspect.isasyncgen(returned)):
+                    # Dispose only an unstarted native coroutine. Closing
+                    # suspended work could execute caller-owned finalizers.
+                    if (inspect.iscoroutine(returned)
+                            and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
+                        returned.close()
+                    raise TypeError("selection iterator cleanup must be synchronous") from None
+        except BaseException as cleanup_error:
+            if primary is not None:
+                raise primary from cleanup_error
+            raise
 
 
 def _scalar_text(name: str, value: str) -> None:
@@ -69,6 +102,9 @@ def select_records(
     Validate selected provenance before inspecting its body, even for empty ranges.
     Invalid limits fail before opening either input. Count overflow consumes
     only the first excess entry; any failure raises without a partial result.
+    Each acquired iterator's optional synchronous close runs before continuing
+    or returning. Source admission and release precede opening selections.
+    A cleanup failure is raised, or chained as the original failure's cause.
     """
     for name, value in (
         ("max_records", max_records),
@@ -80,54 +116,68 @@ def select_records(
 
     by_identity: dict[tuple[str, str, str], Record] = {}
     revisions_by_source: dict[tuple[str, str], set[str]] = {}
-    for index, record in enumerate(records):
-        if index >= max_records:
-            raise ValueError("source scan exceeds max_records; supply fewer records")
-        if not isinstance(record, Record):
-            raise TypeError("records must contain Record values")
-        source = record.source
-        source_identity = (source.scope, source.key)
-        identity = (*source_identity, source.revision)
-        if identity in by_identity:
-            raise ValueError("duplicate record identity makes source selection ambiguous")
-        by_identity[identity] = record
-        revisions_by_source.setdefault(source_identity, set()).add(source.revision)
+    with _acquired_iterator(records) as record_iterator:
+        count = 0
+        while True:
+            try:
+                record = next(record_iterator)
+            except StopIteration:
+                break
+            if count >= max_records:
+                raise ValueError("source scan exceeds max_records; supply fewer records")
+            count += 1
+            if not isinstance(record, Record):
+                raise TypeError("records must contain Record values")
+            source = record.source
+            source_identity = (source.scope, source.key)
+            identity = (*source_identity, source.revision)
+            if identity in by_identity:
+                raise ValueError("duplicate record identity makes source selection ambiguous")
+            by_identity[identity] = record
+            revisions_by_source.setdefault(source_identity, set()).add(source.revision)
 
     passages: list[Passage] = []
     selected_bytes = 0
-    for index, selection in enumerate(selections):
-        if index >= max_selections:
-            raise ValueError("selection exceeds max_selections; select fewer passages")
-        if not isinstance(selection, RecordSelection):
-            raise TypeError("selections must contain RecordSelection values")
-        source_identity = (selection.scope, selection.key)
-        record = by_identity.get((*source_identity, selection.revision))
-        if record is None:
-            revisions = revisions_by_source.get(source_identity)
-            if revisions is None:
-                raise MissingSourceError("no caller-supplied record matches the requested scope and key")
-            raise StaleSourceError("requested pinned revision is unavailable")
-        for name in ("scope", "key", "revision", "role"):
-            _scalar_text(f"source {name}", getattr(record.source, name))
-        # Every valid UTF-8 character needs at least one byte. Reject obvious
-        # overflow before range validation or encoding allocates bytes.
-        remaining = max_selected_bytes - selected_bytes
-        if selection.end - selection.start > remaining:
-            raise ValueError("selection exceeds max_selected_bytes; select less text")
-        if not 0 <= selection.start <= selection.end <= len(record.text):
-            raise ValueError("selection must satisfy 0 <= start <= end <= text length")
-        try:
-            # Each 4096-character slice and its strict encoding need at most
-            # 16 KiB of payload apiece, keeping counting scratch below 64 KiB.
-            # Finish admission even after byte overflow: an invalid tail must
-            # retain precedence over the byte-limit diagnostic.
-            for offset in range(selection.start, selection.end, 4096):
-                chunk_end = min(offset + 4096, selection.end)
-                selected_bytes += len(record.text[offset:chunk_end].encode("utf-8", errors="strict"))
-        except UnicodeEncodeError:
-            # The encoding exception retains selected text in its repr.
-            raise ValueError("selected text must be valid UTF-8") from None
-        if selected_bytes > max_selected_bytes:
-            raise ValueError("selection exceeds max_selected_bytes; select less text")
-        passages.append(select(record, start=selection.start, end=selection.end))
+    with _acquired_iterator(selections) as selection_iterator:
+        count = 0
+        while True:
+            try:
+                selection = next(selection_iterator)
+            except StopIteration:
+                break
+            if count >= max_selections:
+                raise ValueError("selection exceeds max_selections; select fewer passages")
+            count += 1
+            if not isinstance(selection, RecordSelection):
+                raise TypeError("selections must contain RecordSelection values")
+            source_identity = (selection.scope, selection.key)
+            record = by_identity.get((*source_identity, selection.revision))
+            if record is None:
+                revisions = revisions_by_source.get(source_identity)
+                if revisions is None:
+                    raise MissingSourceError("no caller-supplied record matches the requested scope and key")
+                raise StaleSourceError("requested pinned revision is unavailable")
+            for name in ("scope", "key", "revision", "role"):
+                _scalar_text(f"source {name}", getattr(record.source, name))
+            # Every valid UTF-8 character needs at least one byte. Reject obvious
+            # overflow before range validation or encoding allocates bytes.
+            remaining = max_selected_bytes - selected_bytes
+            if selection.end - selection.start > remaining:
+                raise ValueError("selection exceeds max_selected_bytes; select less text")
+            if not 0 <= selection.start <= selection.end <= len(record.text):
+                raise ValueError("selection must satisfy 0 <= start <= end <= text length")
+            try:
+                # Each 4096-character slice and its strict encoding need at most
+                # 16 KiB of payload apiece, keeping counting scratch below 64 KiB.
+                # Finish admission even after byte overflow: an invalid tail must
+                # retain precedence over the byte-limit diagnostic.
+                for offset in range(selection.start, selection.end, 4096):
+                    chunk_end = min(offset + 4096, selection.end)
+                    selected_bytes += len(record.text[offset:chunk_end].encode("utf-8", errors="strict"))
+            except UnicodeEncodeError:
+                # The encoding exception retains selected text in its repr.
+                raise ValueError("selected text must be valid UTF-8") from None
+            if selected_bytes > max_selected_bytes:
+                raise ValueError("selection exceeds max_selected_bytes; select less text")
+            passages.append(select(record, start=selection.start, end=selection.end))
     return tuple(passages)

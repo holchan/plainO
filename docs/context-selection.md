@@ -76,6 +76,28 @@ input is opened. Callers may explicitly choose other finite limits. Counters are
   Empty ranges cost zero bytes; unselected text is neither copied nor charged.
   Source metadata and later provider framing are excluded.
 
+After validating limits, `select_records` acquires `iter(records)` exactly once
+and calls that iterator's optional `close()` exactly once on exhaustion or
+failure. Only after the source snapshot is admitted and released does it acquire
+`iter(selections)`, also exactly once, and finalize that acquired iterator before
+returning or raising. Iterable wrappers are not closed in place of their
+iterators. Lists and tuples need no cleanup method. A generator that opens a
+reader in a `with` block can therefore release it before the caller receives a
+result or rejection, even if the caller retains the generator. Cleanup does not
+consume further entries or undo entries already consumed.
+
+Cleanup must finish synchronously. A cleanup-only exception propagates and no
+passage tuple is published. If admission or iteration also failed, that exact
+original exception object remains primary and the cleanup exception becomes its
+explicit cause. Source admission or cleanup failure leaves selections unopened.
+Coroutine, generator, async-generator and custom-awaitable cleanup returns raise
+`TypeError("selection iterator cleanup must be synchronous")`; they are never
+awaited, advanced, scheduled or retried. An unstarted native coroutine is closed
+without executing its body to prevent an unawaited warning. Other returned work,
+including suspended coroutines and generators, remains caller-owned and is not
+closed by the selector. Cleanup exceptions are caller-owned diagnostics and are
+not sanitized by this API.
+
 Count overflow raises `ValueError` upon receiving the first excess entry:
 at most `max_records + 1` records or `max_selections + 1` selection entries are
 consumed. The excess entry is not indexed or materialized, and nothing after it
