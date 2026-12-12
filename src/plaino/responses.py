@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 MAX_DIRECT_BODY_BYTES = 8 * 1024 * 1024
@@ -164,7 +164,7 @@ def _validate_object_keys(value, ancestors):
         ancestors.remove(identity)
 
 
-def _response(value):
+def _response(value, *, inspection=False):
     if not isinstance(value, dict):
         raise ResponsesProtocolError("Expected a JSON response object")
     if "error" in value and value["error"] is not None:
@@ -172,9 +172,9 @@ def _response(value):
     if not isinstance(value.get("id"), str) or not value["id"]:
         raise ResponsesProtocolError("Response is missing its id")
     status = value.get("status")
-    if status in ("failed", "cancelled"):
+    if status in ("failed", "cancelled") and not inspection:
         raise ResponsesProviderError(response=value)
-    if status not in ("completed", "incomplete", "queued", "in_progress"):
+    if status not in ("completed", "incomplete", "queued", "in_progress", "failed", "cancelled"):
         raise ResponsesProtocolError("Response has an unsupported status")
     if not isinstance(value.get("output"), list):
         raise ResponsesProtocolError("Response output must be an array")
@@ -251,18 +251,25 @@ class ResponsesClient:
 
     @contextmanager
     def _post(self, body, stream):
+        # Preserve the existing submission boundary for injected transports.
+        with self._request("POST", self._path, body=body, stream=stream) as response:
+            yield response
+
+    @contextmanager
+    def _request(self, method, path, *, body=None, stream=False):
         connection_type = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
         connection = connection_type(self._host, self._port, timeout=self._timeout)
         connection.response_class = _ResponsesHTTPResponse
         response = None
         headers = {
-            "Content-Type": "application/json",
             "Accept": "text/event-stream" if stream else "application/json",
         }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         if self._api_key is not None:
             headers["Authorization"] = "Bearer " + self._api_key
         try:
-            connection.request("POST", self._path, body=body, headers=headers)
+            connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             if not 200 <= response.status < 300:
                 raise ResponsesHTTPError(response.status, response.read(65536))
@@ -283,24 +290,45 @@ class ResponsesClient:
                 response.close()
             connection.close()
 
-    def create(self, payload: dict) -> dict:
-        """POST once with stream=false and return the validated provider object."""
-        body = self._body(payload, False)
-        with self._post(body, False) as response:
-            # One extra byte detects overflow without waiting for the whole body.
-            raw = response.read(MAX_DIRECT_BODY_BYTES + 1)
-            if len(raw) > MAX_DIRECT_BODY_BYTES:
-                raise ResponsesProtocolError(f"Responses body exceeds the {MAX_DIRECT_BODY_BYTES}-byte limit")
-            # Unlike read(), read(n) does not raise on a short Content-Length body.
-            if response.length not in (None, 0):
-                raise http.client.IncompleteRead(raw)
+    @staticmethod
+    def _direct_response(response):
+        # One extra byte detects overflow without waiting for the whole body.
+        raw = response.read(MAX_DIRECT_BODY_BYTES + 1)
+        if len(raw) > MAX_DIRECT_BODY_BYTES:
+            raise ResponsesProtocolError(f"Responses body exceeds the {MAX_DIRECT_BODY_BYTES}-byte limit")
+        # Unlike read(), read(n) does not raise on a short Content-Length body.
+        if response.length not in (None, 0):
+            raise http.client.IncompleteRead(raw)
         try:
             value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant,
                                parse_float=_finite_float, object_pairs_hook=_unique_members)
             _validate_direct_strings(value)
         except (ValueError, UnicodeError, RecursionError):
             raise ResponsesProtocolError("Expected a UTF-8 JSON response") from None
-        return _response(value)
+        return value
+
+    def create(self, payload: dict) -> dict:
+        """POST once with stream=false and return the validated provider object."""
+        body = self._body(payload, False)
+        with self._post(body, False) as response:
+            return _response(self._direct_response(response))
+
+    def retrieve(self, response_id: str) -> dict:
+        """GET one known outcome, without polling, resubmission or settlement."""
+        if not isinstance(response_id, str) or not response_id.strip():
+            raise ValueError("response_id must be a nonblank Unicode scalar string") from None
+        try:
+            segment = quote(response_id, safe="", encoding="utf-8", errors="strict")
+        except UnicodeError:
+            raise ValueError("response_id must be a nonblank Unicode scalar string") from None
+        # Even identities consisting solely of dots remain one literal segment.
+        if segment in (".", ".."):
+            segment = segment.replace(".", "%2E")
+        with self._request("GET", self._path + "/" + segment) as response:
+            value = _response(self._direct_response(response), inspection=True)
+        if value["id"] != response_id:
+            raise ResponsesProtocolError("Inspection response identity mismatch")
+        return value
 
     def stream(self, payload: dict) -> Iterator[dict]:
         """Lazily POST once; close this iterator to release a suspended stream."""

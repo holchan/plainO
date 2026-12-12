@@ -97,10 +97,11 @@ nonempty `id`, supported `status`, and array `output`. Additional provider field
 are preserved, including observed model, tool proposals and usage. Statuses
 `completed`, `incomplete`, `queued` and `in_progress` are returned unchanged;
 callers must inspect status before claiming completion. There is no automatic
-polling of queued responses. `failed`, `cancelled`, or a non-null top-level
-`error` raises `ResponsesProviderError`.
+polling of queued responses. For submission, `failed`, `cancelled`, or a non-null
+top-level `error` raises `ResponsesProviderError`. Inspection also accepts terminal
+failure/cancellation status objects as described below.
 
-`create` has a fixed successful-body budget of **8 MiB (8,388,608 bytes)**,
+`create` and `retrieve` have a fixed successful-body budget of **8 MiB (8,388,608 bytes)**,
 defined by `plaino.responses.MAX_DIRECT_BODY_BYTES`; there is no constructor or
 environment setting. The budget counts body bytes before UTF-8 decoding, after
 HTTP transfer framing is removed. A valid JSON body exactly at the limit is
@@ -109,7 +110,7 @@ of `Content-Length`, including chunked responses and responses without a declare
 length. Overflow raises `ResponsesProtocolError` while reading, without waiting
 for the remaining body or returning a partial response.
 
-For both `create` and `stream`, each encountered complete HTTP transfer chunk-size
+For `create`, `retrieve` and `stream`, each encountered complete HTTP transfer chunk-size
 line must end in CRLF. A bare LF raises
 `ResponsesProtocolError("Invalid HTTP chunk-size line ending")` before interpreting
 the size token or reading that chunk's data or trailers. This includes positive
@@ -184,7 +185,7 @@ including names equal after JSON escape decoding. It also rejects `NaN`,
 `Infinity`, `-Infinity` and numeric literals such as `1e400` that overflow to a
 non-finite float. Finite numbers and additional provider fields are preserved.
 Strict wire UTF-8 decoding alone does not reject ASCII JSON escapes such as
-`\ud800`. After JSON decoding, `create` validates every decoded string and object
+`\ud800`. After JSON decoding, `create` and `retrieve` validate every decoded string and object
 key as Unicode scalar text, including nested arrays, unknown extension fields
 and provider-error bodies. Lone high or low surrogates raise
 `ResponsesProtocolError("Expected a UTF-8 JSON response")` before envelope or
@@ -226,6 +227,57 @@ that evidence or the API key.
 There are no automatic retries, even after rate limits or a lost acknowledgement.
 An exception is not proof that a submitted model turn had no remote effect.
 Reconcile against available provider evidence before deliberately resubmitting.
+
+## Inspect a known response after interruption
+
+If an interrupted submission or stream yielded a response ID, deliberately read
+the provider's retained outcome with `retrieve(response_id: str) -> dict`. This
+method immediately sends exactly one GET to the configured Responses collection
+path plus one percent-encoded identity segment. It sends configured authentication
+and `Accept: application/json`, with no body or model request. Construction stays
+idle. The ID must be a nonblank Unicode scalar string; invalid IDs fail locally
+before connection construction. Slashes, query/fragment delimiters, percent signs
+and Unicode inside an ID are encoded as segment contents, preserving the endpoint
+and origin. Returned `id` must equal the literal requested ID.
+
+Use the existing public provider adapter by explicitly injecting the operation:
+
+```python
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.responses import ResponsesClient
+
+# A fresh client can inspect an ID retained from an earlier interrupted stream.
+client = ResponsesClient("https://provider.example/v1", api_key="YOUR_API_KEY")
+provider = ResponsesProvider(
+    client,
+    capabilities=ProviderCapabilities(outcome_inspection=True),
+    inspect=client.retrieve,
+)
+observation = provider.inspect_response("resp_known")  # One GET; no resubmission.
+print(observation["status"])
+```
+
+The example declares only inspection support. Declare other adapter capabilities
+explicitly if also using it for model turns. Readback preserves the literal model,
+output, usage and additional provider fields. `queued` and `in_progress` remain
+nonterminal observations. A later read requires another explicit call; there is
+no polling, retry, cancellation or replay. Unlike `create`, inspection returns
+valid `failed` and `cancelled` status objects when their top-level `error` is absent
+or null. A non-null top-level API `error` still raises `ResponsesProviderError`
+with the decoded evidence. The same response shape rules, strict UTF-8 JSON,
+duplicate-member, finite-number and decoded scalar checks apply, as do the direct
+body limit, overflow detection and all consumed HTTP framing checks described
+above. Mismatched IDs and malformed bodies raise `ResponsesProtocolError`;
+truncated HTTP bodies raise `ResponsesTransportError`. Non-success HTTP statuses
+retain the existing `ResponsesHTTPError` and bounded body evidence. Each path
+releases the response and connection without returning a partial observation.
+
+Inspection requires a known ID and provider-retained response. An unknown ID or
+an unavailable/deleted response cannot be reconstructed by this client; a failed
+GET does not recover the missing outcome or justify resubmission. GET evidence
+does not publish a TurnStore answer, settle attempted effects, consume permission
+or adopt governing state. The host owns retaining observations and explicit local
+reconciliation. Even a terminal readback is not remote exactly-once proof.
 
 ## Streaming and cancellation
 
@@ -279,6 +331,24 @@ on `PYTHONPATH`:
 ```powershell
 python -m pytest tests/test_responses.py tests/test_streaming.py tests/test_streaming_turn.py -q -o pythonpath=src
 ```
+
+The focused transport and provider adapter checks are:
+
+```powershell
+python -B -m pytest tests/test_responses.py -q -o pythonpath=src
+python -B -m pytest tests/test_providers.py -q -o pythonpath=src
+```
+
+Response inspection tests capture GET methods, exact encoded targets and absent
+request bodies over ephemeral loopback HTTP. They interrupt a real SSE stream,
+reopen its durable state, inspect pending then completed evidence through the
+unchanged provider adapter using a fresh client, and assert no resubmission or
+local state changes. They also exercise terminal failure/cancellation, identity
+mismatch, strict JSON admission, body bounds and invalid/interrupted HTTP framing.
+An installed-wheel smoke test builds without network dependencies or build
+isolation, installs only into a private temporary target, and inspects through
+the adapter outside the checkout with source imports disabled. This deterministic
+evidence does not establish live-service readback compatibility or availability.
 
 The tests use an explicit provider simulation on real ephemeral loopback HTTP
 sockets. They verify headers, payloads, status/error handling, no redirects or
