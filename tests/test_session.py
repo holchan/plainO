@@ -163,6 +163,11 @@ def message(text):
     return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
 
 
+def custom_call(text="exact input"):
+    return {"type": "custom_tool_call", "id": "custom-item", "call_id": "custom-1",
+            "name": "custom", "input": text}
+
+
 def registry(handler=lambda order: {"order": order, "status": "shipped"}):
     observations = ToolObservations()
     tools = ToolRegistry(observe=observations)
@@ -1631,10 +1636,132 @@ def test_tool_round_limit_precedes_call_batch_preflight(message_store, rejection
     assert message_store.messages("support") == []
 
 
+@pytest.mark.parametrize("with_message", [False, True])
+def test_custom_tool_proposal_without_registry_never_publishes(message_store, with_message):
+    raw = response("rejected", custom_call(),
+                   *([message("Not a finished answer")] if with_message else []))
+    original = deepcopy(raw)
+    client = Client(raw)
+    with pytest.raises(TurnError) as caught:
+        TurnRunner(client, store=message_store).run("support", "Hi")
+
+    failure = caught.value
+    assert failure.code == "unsupported_tool"
+    assert str(failure) == "custom tool proposals are not supported"
+    assert failure.__cause__ is None
+    assert failure.pending_observation is None
+    assert failure.result.telemetry["status"] == "failed"
+    assert failure.result.telemetry["tool_calls"] == 0
+    assert failure.result.responses == (original,)
+    assert failure.result.output == tuple(original["output"])
+    assert failure.result.messages == ()
+    assert len(client.requests) == 1
+    assert [event["type"] for event in events(message_store)] == ["proposal", "attempt", "observation"]
+    assert events(message_store)[-1]["data"] == {"type": "model_response", "response": original}
+    assert message_store.messages("support") == []
+    assert raw == original
+
+
+@pytest.mark.parametrize("custom_first", [True, False])
+def test_custom_tool_proposal_rejects_entire_batch_before_function_dispatch(message_store, custom_first):
+    custom = custom_call("exact input: caf\u00e9 e\u0301 \U0001f680\n")
+    text = message("Not a finished answer")
+    items = [custom, text, call()] if custom_first else [call(), text, custom]
+    raw = response("rejected", *items)
+    original = deepcopy(raw)
+    effects = []
+    tools = registry(lambda order: effects.append(order) or "shipped")
+    client = Client(raw)
+    with pytest.raises(TurnError) as caught:
+        runner(client, tools, message_store).run("support", "lookup")
+
+    assert caught.value.code == "unsupported_tool"
+    assert str(caught.value) == "custom tool proposals are not supported"
+    assert caught.value.result.responses == (original,)
+    assert caught.value.result.messages == ()
+    assert caught.value.result.telemetry["tool_calls"] == 0
+    assert effects == []
+    assert tools.observations.events() == []
+    assert len(client.requests) == 1
+    assert "previous_response_id" not in client.requests[0]
+    retained = events(message_store)
+    assert [event["type"] for event in retained] == ["proposal", "attempt", "observation"]
+    assert retained[1]["data"]["type"] == "model_request"
+    assert retained[2]["effect_id"] == retained[1]["effect_id"]
+    assert retained[2]["data"] == {"type": "model_response", "response": original}
+    assert message_store.messages("support") == []
+    assert raw == original
+    raw["output"].clear()
+    caught.value.result.responses[0]["output"].clear()
+    assert events(message_store)[-1]["data"] == {"type": "model_response", "response": original}
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_custom_tool_rejection_over_http_retains_sqlite_evidence_and_prepared_fence(tmp_path, prepared):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    path = tmp_path / "custom-proposal.sqlite"
+    raw = response("rejected", call(), message("Not a finished answer"),
+                   custom_call("exact input: caf\u00e9 e\u0301 \U0001f680\n"))
+    original = deepcopy(raw)
+    effects = []
+    tools = registry(lambda order: effects.append(order) or "shipped")
+    context, authority = prepared_drafts()
+    kwargs = {"prepared_context": context, "authority": authority} if prepared else {}
+    user_input = "Where do drafts go?" if prepared else "lookup"
+    initial = expected_drafts() if prepared else {
+        "model": "example-model", "input": [{"role": "user", "content": user_input}]}
+    initial["tools"] = tools.specifications()
+    proposal = {"schema": "plaino.session.proposal/1", "request": initial,
+                "context": expected_drafts_basis()} if prepared else initial
+    with direct_provider(raw) as (base, requests):
+        with TurnStore(path) as store:
+            store.create_session("support")
+            with pytest.raises(TurnError) as caught:
+                runner(ResponsesClient(base, timeout=3), tools, store).run(
+                    "support", user_input, model="example-model", **kwargs)
+            assert caught.value.code == "unsupported_tool"
+            assert caught.value.result.responses == (original,)
+            assert caught.value.result.messages == ()
+        assert requests == [{**initial, "stream": False}]
+    assert effects == []
+    assert tools.observations.events() == []
+    assert raw == original
+    raw["output"].clear()
+    caught.value.result.responses[0]["output"].clear()
+
+    with TurnStore(path) as reopened:
+        assert reopened.messages("support") == []
+        retained = events(reopened)
+        assert [event["type"] for event in retained] == ["proposal", "attempt", "observation"]
+        assert retained[0]["data"] == proposal
+        assert retained[1]["data"]["type"] == "model_request"
+        assert retained[1]["data"]["arguments"] == initial
+        assert retained[2]["data"] == {"type": "model_response", "response": original}
+        recovered, = reopened.recover("support")
+        assert recovered["response"] is None
+        assert recovered["request"] == proposal
+        effect, = recovered["effects"]
+        assert effect["tool_call"] == retained[1]["data"]
+        assert effect["status"] == "observed"
+        assert effect["result"] == {"type": "model_response", "response": original}
+        assert events(reopened) == retained  # Inspection does not reconcile or publish.
+        if prepared:
+            followup = Client(response("never-sent", message("Never published")))
+            with pytest.raises(TurnError) as fenced:
+                TurnRunner(followup, store=reopened).run("support", "Continue")
+            assert fenced.value.code == "needs_reconciliation"
+            assert followup.requests == []
+            assert events(reopened) == retained
+
+
 def test_non_function_items_do_not_dispatch_and_no_registry_is_implicit():
     client = Client(response("r1", {"type": "reasoning", "summary": [], "name": "lookup"}, message("Hello")))
     result = runner(client).run("support", "Hi")
     assert result.telemetry["tool_calls"] == 0
+    assert result.messages == ({"role": "user", "content": "Hi"},
+                               {"role": "assistant", "content": "Hello"})
     with pytest.raises(TurnError) as caught:
         runner(Client(response("r2", call()))).run("support", "lookup")
     assert caught.value.code == "missing_tools"

@@ -279,7 +279,23 @@ observations, compose a callback that calls the bridge and your observer
 synchronously. Do not change registry private state. Serialize access to a
 bridge/registry/runner pair; it is not an observer subscription or concurrent router.
 
-After retaining a completed response observation, the runner preflights every
+After retaining a completed response observation, the runner rejects any
+`custom_tool_call` output with the fixed, payload-free
+`TurnError("custom tool proposals are not supported", code="unsupported_tool")`.
+Its result has `telemetry.status="failed"` and no published messages. This applies
+with or without a registry or accompanying assistant text. The whole batch is
+rejected before any function call in it can dispatch, regardless of item order;
+there is no continuation, automatic retry or custom-tool execution. Ordinary
+reasoning items and supported function-call continuation remain usable.
+
+The original proposal, model-request attempt and complete model-response
+observation remain retained, including custom call identities and exact input.
+The custom proposal is never recorded as an attempted effect. SQLite retains
+this evidence across reopen, with no published event or canonical assistant
+receipt. An unpublished prepared-context turn keeps its existing reconciliation
+fence; rejection does not reconcile it or establish remote completion.
+
+For supported calls, the runner preflights every
 function-call envelope and call ID in that response before recording any tool
 attempt or dispatching its first call. Missing, blank or nonstring `call_id` or
 name, nonstring arguments, and explicitly noncompleted call statuses stop the
@@ -571,6 +587,15 @@ submission tests require the actual client, registry and SQLite store and use
 loopback HTTP, complete request oracles, independent effect counts and reopened
 JSON evidence. They cover correction, omission, empty strings, session isolation,
 tool continuation, ambiguous-request fences and explicit reconciliation.
+
+Custom-tool rejection tests require the real client and SQLite store, using
+loopback HTTP and reopened evidence to verify no dispatch, continuation or
+publication. They make no live-provider or custom-tool execution claim. Run them
+with the complete session suite:
+
+```text
+python -m pytest tests/test_session.py -q -o pythonpath=src
+```
 
 Prepared-context verification pins complete provider input and durable source
 provenance, exercises attempt-persistence crashes for both runners, interrupted

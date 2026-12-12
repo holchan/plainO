@@ -643,6 +643,8 @@ class TurnRunner:
                                       ("incomplete", "queued", "in_progress") else "invalid_response")
                     raise TurnError("provider response is not completed; inspect retained evidence",
                                     code="unfinished_response")
+                if any(item.get("type") == "custom_tool_call" for item in response["output"]):
+                    raise TurnError("custom tool proposals are not supported", code="unsupported_tool")
                 _validate_messages(response["output"])
                 check_cancel()
                 calls = [item for item in response["output"] if item.get("type") == "function_call"]
