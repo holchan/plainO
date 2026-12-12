@@ -103,6 +103,29 @@ def _stored_json(encoded: str) -> dict[str, Any]:
         raise ValueError("invalid stored turn JSON") from None
 
 
+def _compact_json_bytes(value: Any) -> int:
+    """Count an admitted JSON envelope without recursive container encoding."""
+    size = 0
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            # Braces, one colon per member, and commas between members.
+            size += 2 + len(item) + max(0, len(item) - 1)
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            size += 2 + max(0, len(item) - 1)
+            pending.extend(item)
+        else:
+            # Keep Python's scalar spelling/escaping while avoiding an encoder
+            # nesting limit below the existing stored JSON decoder's limit.
+            size += len(json.dumps(
+                item, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+            ).encode("utf-8", errors="strict"))
+    return size
+
+
 class TurnStore:
     """Persist sessions, proposed turns, effect attempts, and published results.
 
@@ -292,6 +315,121 @@ class TurnStore:
                 }
                 for row in rows
             ]
+
+    def message_page(
+        self, session_id: str, *, limit: int, max_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Read bounded original messages; reuse upper_id to exclude appends.
+
+        The byte budget counts compact UTF-8 JSON for each complete returned
+        row envelope. Overflow fails the whole page, never a successful prefix.
+        See docs/store.md for continuation and snapshot semantics.
+        """
+        return self._page(
+            "messages", session_id, limit=limit, max_bytes=max_bytes,
+            after_id=after_id, upper_id=upper_id,
+        )
+
+    def event_page(
+        self, session_id: str, *, limit: int, max_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Read bounded original events, without deriving effect outcomes.
+
+        Arguments and page envelopes match :meth:`message_page`. Only selected
+        rows undergo text/JSON admission; continuation reads identities alone.
+        """
+        return self._page(
+            "events", session_id, limit=limit, max_bytes=max_bytes,
+            after_id=after_id, upper_id=upper_id,
+        )
+
+    def _page(
+        self, table: str, session_id: str, *, limit: int, max_bytes: int,
+        after_id: int, upper_id: int | None,
+    ) -> dict[str, Any]:
+        session_id = _identifier("session_id", session_id)
+        for name, value, minimum in (
+            ("limit", limit, 1), ("max_bytes", max_bytes, 0), ("after_id", after_id, 0),
+            ("upper_id", 0 if upper_id is None else upper_id, 0),
+        ):
+            if type(value) is not int or value < minimum:
+                qualifier = "positive" if minimum else "nonnegative"
+                raise ValueError(f"{name} must be a {qualifier} integer")
+
+        if table == "messages":
+            identity = "message_id"
+            columns = (
+                "message_id, CAST(role AS BLOB) AS role, typeof(role) AS role_type, "
+                "CAST(content AS BLOB) AS content, typeof(content) AS content_type"
+            )
+        else:
+            identity = "event_id"
+            columns = (
+                "event_id, CAST(turn_id AS BLOB) AS turn_id, typeof(turn_id) AS turn_id_type, "
+                "CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
+                "CAST(kind AS BLOB) AS kind, typeof(kind) AS kind_type, "
+                "CAST(payload_json AS BLOB) AS payload_json, typeof(payload_json) AS payload_json_type"
+            )
+
+        owns_snapshot = not self._connection.in_transaction
+        if owns_snapshot:
+            with closing(self._connection.execute("SAVEPOINT plaino_page")):
+                pass
+        try:
+            with closing(self._connection.cursor()) as cursor:
+                if upper_id is None:
+                    cursor.execute(
+                        f"SELECT COALESCE(MAX({identity}), 0) FROM {table} WHERE session_id = ?",
+                        (session_id,),
+                    )
+                    upper_id = cursor.fetchone()[0]
+                # SQLite integer bindings are signed 64-bit; larger caller
+                # bounds/limits have the same meaning at the maximum row ID.
+                sqlite_max = 2**63 - 1
+                cursor.execute(
+                    f"SELECT {columns} FROM {table} "
+                    f"WHERE session_id = ? AND {identity} > ? AND {identity} <= ? "
+                    f"ORDER BY {identity} LIMIT ?",
+                    (session_id, min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
+                )
+                result = []
+                size = 0
+                for row in cursor:
+                    if table == "messages":
+                        value = {
+                            "id": row[identity], "role": _stored_text(row, "role", self._text_encoding),
+                            "content": _stored_text(row, "content", self._text_encoding),
+                        }
+                    else:
+                        value = {
+                            "id": row[identity],
+                            "turn_id": _stored_text(row, "turn_id", self._text_encoding, nullable=True),
+                            "effect_id": _stored_text(row, "effect_id", self._text_encoding, nullable=True),
+                            "type": _stored_text(row, "kind", self._text_encoding),
+                            "data": _stored_json(_stored_text(row, "payload_json", self._text_encoding)),
+                        }
+                    size += _compact_json_bytes(value)
+                    if size > max_bytes:
+                        raise ValueError("page exceeds max_bytes")
+                    result.append(value)
+                last_id = result[-1]["id"] if result else after_id
+                cursor.execute(
+                    f"SELECT {identity} FROM {table} "
+                    f"WHERE session_id = ? AND {identity} > ? AND {identity} <= ? "
+                    f"ORDER BY {identity} LIMIT 1",
+                    (session_id, min(last_id, sqlite_max), min(upper_id, sqlite_max)),
+                )
+                exhausted = cursor.fetchone() is None
+                return {
+                    "rows": result, "upper_id": upper_id,
+                    "next_after_id": None if exhausted else last_id, "exhausted": exhausted,
+                }
+        finally:
+            if owns_snapshot:
+                with closing(self._connection.execute("RELEASE SAVEPOINT plaino_page")):
+                    pass
 
     def export_transcript(
         self, session_id: str, path: str | Path, *, limits: Limits,
