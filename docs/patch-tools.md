@@ -55,8 +55,8 @@ it. Other encodings and non-scalar replacement text fail visibly. Default limits
 are 1 MiB source, 1 MiB complete result, 128 edits and 1024 retained attempts;
 the constructor accepts positive integer overrides. Limits reject work rather
 than truncating it. Preview returns the complete proposed text, old/new byte
-revisions, ordered `edits`, and empty `applied_edits`; it writes nothing and does
-not reserve the source or consume the operation ID.
+revisions, source `identity`, ordered `edits`, and empty `applied_edits`; it writes
+nothing and does not reserve the source or consume the operation ID.
 
 Preview and apply count aggregate replacement bytes with strict UTF-8 encoding
 in fixed 4096-character chunks, using less than 64 KiB of encoding scratch
@@ -174,9 +174,75 @@ Attempt records and fences are in memory only, bounded without eviction. At
 capacity, new work returns `operation_limit`. A new process/provider cannot
 read back a prior instance's operation (`operation_unknown`) and must not be used
 to bypass reconciliation. Callers needing restart recovery must persist the exact
-request, planned revisions and attempted/outcome evidence before dispatch, then
-inspect current files and reconcile before potentially duplicating an effect.
+request, complete preview and attempted/outcome evidence before dispatch, then
+compare current files and reconcile before potentially duplicating an effect.
 No durable idempotency ledger or exactly-once guarantee is supplied.
+
+## Compare a retained plan after restart
+
+Call `fresh_provider.compare_edit(request, preview)` deliberately after reopening
+caller-retained JSON evidence. This local public API is separate from the four
+registered tools and does not require an in-memory attempt. `readback_edit` on a
+fresh provider still returns `operation_unknown` before and after comparison.
+Retained inputs are assertions, not authenticated provider history: even a
+consistent request and preview do not prove that preview or apply ever occurred.
+
+`request` must contain exactly `operation_id`, `path`, `identity`, `revision` and
+`edits`, with the same schema as `apply_edit`. `preview` must be the complete
+`preview_edit` result: `status: "preview"`, matching `operation_id`, `path` and
+source `identity`, `old_revision`, `new_revision`, ordered `edits`, literal `text`,
+`applied_edits: []` and `requires_readback: false`. Previews retained before the
+source-identity field was introduced are unsupported and return `invalid_plan`;
+the caller must reconcile those older records manually, without fabricating pins.
+
+Before opening directories or files, comparison applies the provider's finite
+path, operation, identity, revision, edit-count and UTF-8 admission limits. File
+identities are at most 128 characters. It checks preview/request bindings, the
+planned SHA-256 against the complete literal result text, and the original
+SHA-256 by undoing the literal replacements in memory at their original offsets.
+Ranges and overlap rules still apply. Original and planned bytes must fit their
+respective configured limits. No normalization or newline conversion occurs.
+Malformed/inconsistent evidence returns `rejected` with fixed `invalid_plan` or
+the existing admission diagnostic; no caller payload appears in diagnostics.
+
+After admission, comparison reuses the pinned-root, ordinary-path and bounded
+UTF-8 snapshot checks. Current reads are limited to the larger of the source and
+result byte limits. Success returns this detached JSON-valued schema:
+
+```text
+{
+  "status": "comparison",
+  "operation_id": "<retained operation>", "path": "<root-relative path>",
+  "original_identity": "<retained device:inode>",
+  "old_revision": "sha256:<original bytes hash>",
+  "new_revision": "sha256:<planned bytes hash>",
+  "observed_state": "expected | original | other",
+  "source": {"path": "...", "identity": "<current device:inode>",
+             "revision": "sha256:<current bytes hash>", "encoding": "utf-8",
+             "bytes": 0, "characters": 0}
+}
+```
+
+`expected` means current bytes match the planned revision, regardless of identity.
+Otherwise `original` requires **both** the original identity and revision;
+replacement with identical original bytes is `other`. All other revisions are
+`other`. For a no-op plan, original and planned hashes coincide: `expected` takes
+precedence even if identity also matches. It makes no claim that an edit occurred.
+Matching planned bytes never proves this operation caused them.
+
+Missing files, unsafe paths/reparse points, changed roots, invalid source UTF-8,
+oversized current files and read races return `unknown`, the `operation_id` and
+a fixed `error` diagnostic, without a classification. Admission errors and
+observation failures never truncate or retry. Returned evidence and caller
+inputs are independent of provider state.
+
+Comparison acquires no writer lock, stages or writes nothing, and leaves even
+an abandoned writer lock intact. It does not adopt a plan, consume an operation
+ID or grant, restore an attempt, change original unknown evidence, or clear an
+existing provider continuation fence. Pass the observation to the current
+recovery owner for an explicit decision against current authority. In particular,
+it never records durable settlement or releases a durable unknown-effect fence.
+The caller owns retention and serialization; observations can become stale.
 
 ## Explicit registration and replacement
 
@@ -238,3 +304,11 @@ Real `ToolRegistry` tests cover explicit dispatch,
 no-effect registration and a second scripted provider. That fixture establishes
 protocol substitution, not real-model editing competence or another backend's
 filesystem guarantees.
+
+Restart comparison tests reopen retained JSON in a fresh interpreter after one
+lost acknowledgement, independently check Unicode/newline byte hashes, reject
+filesystem writes through an audit hook, and confirm the existing durable
+unknown-effect record remains unresolved. Separate real files cover original,
+replaced identity, third revision, independently matching planned bytes and
+no-op classification. Admission, missing/oversized/invalid UTF-8 files, stale
+roots and directory-link safety are also exercised.
