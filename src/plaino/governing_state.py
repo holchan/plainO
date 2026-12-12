@@ -379,6 +379,52 @@ class GoverningStore:
         with self._transaction() as connection:
             return self._load(connection, scope)
 
+    def scopes(self, *, max_scopes: int, max_metadata_bytes: int) -> tuple[str, ...]:
+        """Discover retained projects without reading bodies or changing authority.
+
+        Return every exact identity in Unicode scalar order from one snapshot.
+        Limits count unique identities and their strict UTF-8 bytes; exceeding
+        either allowance raises without returning a partial result.
+        """
+        for name, limit in (("max_scopes", max_scopes),
+                            ("max_metadata_bytes", max_metadata_bytes)):
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+
+        scopes = []
+        size = 0
+        with self._transaction() as connection:
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[
+                            connection.execute("PRAGMA encoding").fetchone()[0]]
+            # Raw bytes preserve exact identities independently of column
+            # collations and expose malformed UTF-16 before SQLite replaces it.
+            with closing(connection.execute("""
+                SELECT typeof(scope), CAST(scope AS BLOB)
+                FROM plaino_governing_proposals
+                UNION
+                SELECT typeof(scope), CAST(scope AS BLOB)
+                FROM plaino_governing_changes
+            """)) as rows:
+                for storage, encoded in rows:
+                    if storage != b"text":
+                        raise ValueError("invalid stored governing scope") from None
+                    try:
+                        scope = encoded.decode(encoding, errors="strict")
+                    except UnicodeDecodeError:
+                        raise ValueError("invalid stored governing scope") from None
+                    if not scope.strip() or (encoding != "utf-8" and
+                                            ("\ufffe" in scope or "\uffff" in scope)):
+                        raise ValueError("invalid stored governing scope") from None
+                    if len(scopes) >= max_scopes:
+                        raise ValueError("scopes exceeds max_scopes")
+                    size += len(scope.encode("utf-8", errors="strict"))
+                    if size > max_metadata_bytes:
+                        raise ValueError("scopes exceeds max_metadata_bytes")
+                    scopes.append(scope)
+        # SQLite BINARY ordering uses the file encoding, not scalar order.
+        return tuple(sorted(scopes))
+
     def record_proposal(
         self, proposal_id: str, proposal: Proposal, *, original_record: Record,
     ) -> ProposalEvidence:

@@ -45,8 +45,15 @@ with TemporaryDirectory() as directory:
     assert accepted.instructions[0].source.role == "assistant"
 
     reopened = GoverningStore(path, read_only=True)
-    assert reopened.load("catalogue") == accepted
-    context = assemble("catalogue", instructions=accepted.instructions,
+    projects = reopened.scopes(max_scopes=10, max_metadata_bytes=1024)
+    assert projects == ("catalogue",)
+    # Deliberately choose a discovered project before inspecting rules/evidence.
+    chosen = "catalogue"
+    current = reopened.load(chosen)
+    original = reopened.proposal(chosen, "suggestion-1").original_record
+    assert current == accepted
+    assert original == suggestion
+    context = assemble(chosen, instructions=current.instructions,
                        selected=[whole(suggestion)], max_items=2, max_bytes=100)
     assert [item.kind for item in context] == ["instruction", "evidence"]
 
@@ -107,6 +114,25 @@ with TemporaryDirectory() as directory:
 - `load(scope) -> Authority` returns a consistent immutable snapshot. An unseen
   scope has revision zero and empty history. Instructions are derived from
   accepted history, never from all stored proposals.
+- `scopes(*, max_scopes, max_metadata_bytes) -> tuple[str, ...]` discovers the
+  exact project identities retained in proposals or change history, including
+  proposal-only and fully revoked projects. Merely loading an unseen scope
+  does not retain it. Both limits are required nonnegative integers; `bool` is
+  rejected before database access. Limits count unique identities and only
+  their strict UTF-8 bytes, independently of the database encoding. Exact
+  allowances succeed; exceeding either raises the fixed payload-free
+  `ValueError("scopes exceeds max_scopes")` or
+  `ValueError("scopes exceeds max_metadata_bytes")`, without a partial result.
+  An empty archive accepts zero allowances. The complete tuple uses ascending
+  Unicode scalar order, preserving case, combining sequences and whitespace
+  without normalization. Non-TEXT, blank or malformed Unicode identities raise
+  `ValueError("invalid stored governing scope")`; UTF-16 identities unsupported
+  by `load` also fail this way. Discovery uses one read snapshot on writable or
+  read-only stores and reads no passage, original record or decision bodies.
+  It creates no project state and changes no authority. Discovery does not
+  validate retained bodies: deliberate `load`, `proposal` or `proposals`
+  inspection retains its normal validation and may fail on corrupt evidence.
+  Later inspection can observe a newer revision if another writer commits.
 - `record_proposal(proposal_id, proposal, original_record=...) -> ProposalEvidence`
   records the pure `Proposal` and its full original `Record`, including text
   outside the selected passage. The record must exactly match the proposal's
