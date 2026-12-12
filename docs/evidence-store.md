@@ -45,6 +45,58 @@ apply final context budgets when assembling context. The archive does not
 authenticate source claims, select relevant history, decide authority, send
 context, call a model or dispatch effects.
 
+## Browse pins before selecting original text
+
+Use `sources` when you know the allowed archive scope but have not chosen a key
+or revision. It returns source metadata under explicit pin and byte allowances,
+without scanning or loading original bodies. Then deliberately select a bounded
+quote from a discovered pin and prepare it as evidence:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.context import Record, Source, assemble
+from plaino.context_request import prepare_context_request
+from plaino.evidence_store import EvidenceStore
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "evidence.sqlite"
+    writer = EvidenceStore(path, allowed_scopes=["earlier-chat", "private"])
+    writer.archive([
+        Record(Source("earlier-chat", "storage-notes", "10", "assistant"),
+               "idea|Publish drafts?|tail"),
+        Record(Source("earlier-chat", "storage-notes", "2", "user"),
+               "Keep drafts private."),
+        Record(Source("private", "other-note", "1", "user"), "Private observation."),
+    ])
+
+    # Reopen with deliberately narrower scope policy; no known key is needed.
+    reader = EvidenceStore(path, allowed_scopes=["earlier-chat"])
+    pins = reader.sources("earlier-chat", max_sources=2, max_metadata_bytes=100)
+    assert [(pin.key, pin.revision) for pin in pins] == [
+        ("storage-notes", "10"), ("storage-notes", "2"),
+    ]
+    # Here the caller chooses the older assistant observation explicitly.
+    quote = reader.select(pins[0], start=5, end=20, max_selected_bytes=15)
+    context = assemble("current-chat", selected=[quote], max_items=1, max_bytes=15)
+    request = prepare_context_request(
+        "current-chat", context, model="example", max_items=1, max_bytes=1000,
+    )
+    assert request.payload["instructions"] == ""
+    assert quote.text == "Publish drafts?"
+    assert quote.source.role == "assistant"
+```
+
+Browsing does not rank pins, choose current revisions, validate original bodies
+or promote historical requests into governing instructions. An admitted pin can
+still have a malformed original; the bounded `select` validates the entire body
+when it is actually acquired. Binary ordering is deterministic, not chronology.
+Selection, current authority and provider submission remain caller decisions.
+`prepare_context_request` preserves the complete evidence envelope and original
+provenance; it performs no provider request. Metadata, selected-text and final
+request byte allowances are separate boundaries.
+
 ## Rebuild a scoped retrieval index
 
 `records` enumerates every original in one explicitly allowed scope without
@@ -146,6 +198,25 @@ another canonical store. The derived index can be discarded and rebuilt.
   for that allowed source without loading original text. An unseen source
   returns `()`. Binary revision ordering provides deterministic output, not
   chronology: revision strings are opaque and there is no implicit latest pin.
+- `sources(scope, *, max_sources, max_metadata_bytes) -> tuple[Source, ...]`
+  browses all pins in exactly one allowed scope through one SQLite snapshot,
+  in binary source-key then opaque-revision order. It reads only source fields;
+  it never projects or incrementally scans `original_text`. An empty allowed
+  scope returns `()`, including with zero allowances. Both required limits must
+  be nonnegative integers excluding `bool`, checked before database access.
+  Each pin counts once, including multiple revisions. Metadata bytes count
+  strict UTF-8 encodings of scope, key, revision and origin role, including
+  repeated fields, independently of file encoding. An exact fit succeeds;
+  the first excess raises `ValueError("sources exceeds max_sources")` or
+  `ValueError("sources exceeds max_metadata_bytes")` without publishing a prefix.
+  Before loading each admitted pin, incremental reads validate and measure its
+  four nonblank TEXT fields with fixed-size scratch. Malformed metadata uses
+  the payload-free `invalid stored evidence record` error, taking precedence
+  over byte overflow in that row. Pin overflow stops before validating the
+  excess pin; no later rows are admitted after any excess. Rejected large labels
+  are never materialized whole. These limits bound retained UTF-8 metadata,
+  not Python object overhead, SQLite's native cache, validation I/O or time.
+  Unlike `records`, this operation does not attest original-body validity.
 - `records(scope, *, max_records, max_archive_bytes) -> tuple[Record, ...]`
   reads all originals for exactly one allowed scope through one SQLite read
   snapshot. An empty allowed scope returns `()`, including with zero limits.
@@ -189,7 +260,7 @@ originals, character offsets and source pins without changing that encoding.
 SQLite replaces U+FFFE and U+FFFF with U+FFFD when converting UTF-8 bindings to
 UTF-16. For UTF-16le and UTF-16be files, `archive` therefore rejects either scalar
 in any source field or original text with `ValueError`, rejecting the entire
-batch before any inserts. `get`, `select`, `revisions` and `records` also reject
+batch before any inserts. `get`, `select`, `revisions`, `sources` and `records` also reject
 those scalars in requested pins or scopes before lookup so distinct identities
 cannot alias.
 Scope denial still precedes lookup validation. UTF-8 files preserve both scalars
@@ -208,7 +279,7 @@ payload-free archive diagnostics.
 | `MissingSourceError` (`LookupError`) | No archived record has this allowed scope and key. Archive an original explicitly or correct the reference. |
 | `StaleSourceError` (`LookupError`) | The source exists, but the requested revision is unavailable. Inspect `revisions` and deliberately select a pin; nothing automatically advances it. |
 | `SourceConflictError` (`ValueError`) | A pinned identity has different original text or role, or lookup requests a mismatched role. Preserve the existing original and use the correct identity or a distinct revision. |
-| `ValueError` | Invalid labels, Unicode, ranges, limits, stored cells or unsupported schema version. An excess names `max_selected_bytes`, `max_records` or `max_archive_bytes`; deliberately choose larger finite limits if appropriate. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
+| `ValueError` | Invalid labels, Unicode, ranges, limits, stored cells or unsupported schema version. An excess names `max_selected_bytes`, `max_sources`, `max_metadata_bytes`, `max_records` or `max_archive_bytes`; deliberately choose larger finite limits if appropriate. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
 | `sqlite3.Error` | SQLite rejected the operation, for example because of locking, storage failure or an incompatible schema. The batch rolls back; resolve the underlying cause before retrying. |
 
 Missing and stale errors are the existing classes from
@@ -248,7 +319,7 @@ coordinated rewriting by another database writer.
 From the checkout root with the project's configured Python environment:
 
 ```powershell
-python -B -m pytest tests/test_evidence_store.py tests/test_retrieval.py -q -o pythonpath=src
+python -B -m pytest tests/test_evidence_store.py -q -o pythonpath=src
 ```
 
 Tests use real SQLite files, child-process writer exit and fresh-process readback,
@@ -283,3 +354,10 @@ and unchanged archive rows and shared owners. A coordinated real WAL commit
 between provenance read and body validation verifies a single read snapshot.
 Composition checks assert the literal evidence envelope and original provenance
 through `assemble` and `prepare_context_request`.
+Metadata browsing checks forbid body access at both SQLite query and incremental
+BLOB boundaries, reopen a multi-megabyte archive below 512 KiB incremental Python
+allocation, reject oversized labels with bounded scratch, and distinguish valid
+pins from malformed bodies that fail upon bounded selection. Fresh-process
+reopen and an isolated installed-wheel run exercise browse/select/request
+composition. Exact repeated metadata accounting, snapshot consistency, scope
+denial and unchanged stored rows are checked independently.
