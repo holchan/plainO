@@ -62,6 +62,48 @@ Invalid admission creates no proposal, attempt or observation and leaves prior
 history intact. Empty text, whitespace, controls, supplementary characters,
 combining sequences and literal backslash-u text retain their exact spelling.
 
+## Reported detailed usage
+
+Construct `DurableStreamingTurnRunner(client, store, include_usage_details=True)`
+to retain reported `total_tokens` and `reasoning_tokens` alongside `input_tokens`,
+`output_tokens` and `cached_tokens`. This keyword-only option requires an exact
+`bool`; other values raise `TypeError("include_usage_details must be a bool")`
+before access to injected boundaries. The default `False` preserves the existing
+proposal, request and three-counter telemetry shapes and ignores detailed fields.
+Enabling it records `include_usage_details: true` in the proposal and applies to
+every response, including tool continuation. It adds no provider request field.
+
+Inspect the retained measurements after closing and reopening SQLite:
+
+```python
+with TurnStore("conversation.sqlite") as store:
+    turn = store.recover("chat")[-1]
+    print(turn["request"].get("include_usage_details", False))
+    if turn["response"] is not None:
+        print(turn["response"]["telemetry"]["usage"])
+        for effect in turn["effects"]:
+            observation = effect["result"]
+            if effect["tool_call"]["type"] == "model_request" and observation is not None:
+                print(observation["response_id"], observation["telemetry"]["usage"])
+```
+
+With tools enabled, publication `rounds[i]["stream"]["telemetry"]["usage"]`
+also retains each response's counters; publication `telemetry["usage"]` sums
+each counter only when every round reports it. Missing or null values make only
+that aggregate counter `None`; explicit zeros remain zero. Without tools, the
+publication contains the single response's telemetry. `total_tokens` is never
+computed from input/output counts. These are provider-reported measurements,
+not estimates, independently verified consumption or billing guarantees.
+Returned telemetry is detached from durable evidence. Telemetry admits only the
+five supported counters, not arbitrary usage metadata or response content;
+original provider events remain separate evidence.
+
+In enabled mode, invalid detailed counts or a nonmapping `output_tokens_details`
+fail existing stream telemetry admission. The owned stream closes, admitted
+partial evidence is retained and no canonical answer is published. The model
+attempt remains unknown after reopen and fences successors until explicit
+caller-established reconciliation; no automatic retry or settlement occurs.
+
 ## Explicit tool continuation
 
 Supply both a dispatch boundary and its caller-owned `ToolObservations` bridge

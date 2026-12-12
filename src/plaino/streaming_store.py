@@ -124,7 +124,10 @@ class DurableStreamingTurnRunner:
 
     def __init__(self, client, store: TurnStore, *, tools=None, tool_observations=None, limits=None,
                  max_request_chars=1_000_000, max_stored_chars=8_000_000,
-                 clock=time.monotonic):
+                 clock=time.monotonic, include_usage_details: bool = False):
+        if type(include_usage_details) is not bool:
+            raise TypeError("include_usage_details must be a bool")
+        self.include_usage_details = include_usage_details
         if not callable(getattr(client, "stream", None)):
             raise TypeError("client must provide stream(payload)")
         if not isinstance(store, TurnStore):
@@ -363,6 +366,8 @@ class DurableStreamingTurnRunner:
         request = _snapshot(request, self.max_request_chars)
         current_instructions = request.get("instructions")
         proposal = {"schema": _PROPOSAL, "request": request, "limits": asdict(self.limits)}
+        if self.include_usage_details:
+            proposal["include_usage_details"] = True
         if context is not None:
             proposal["context"] = context
         if self.tools is not None:
@@ -392,6 +397,7 @@ class DurableStreamingTurnRunner:
                     _check_cancellation(cancellation)
                 stream = StreamingTurn(self.client, request, turn=turn_id, origin=effect_id,
                                        limits=self.limits, clock=self.clock, cancellation=cancellation,
+                                       include_usage_details=self.include_usage_details,
                                        on_output=on_output)
                 result = stream.run()
                 observation = self._observation(result)
