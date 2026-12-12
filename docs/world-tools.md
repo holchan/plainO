@@ -40,6 +40,25 @@ from model specifications and cannot be dispatched. Construction and
 `specifications()` do not invoke providers. Definitions are captured independently
 of caller-owned schema dictionaries. There is no automatic provider fallback.
 
+JSON snapshots use the registry's inclusive limits: maximum depth 64 (root at
+depth zero) and 200,000 node occurrences. The root, dictionary keys and values,
+list elements, and empty containers each count; a shared subtree pays for every
+occurrence and is detached independently on capture. Active-path cycles are
+rejected. These checks precede serialization or recursive copying of selected
+schemas, complete exact-call proposal scopes (including schema and arguments),
+and complete dispatch envelopes (including metadata). Ordinary Unicode scalar
+strings, exact JSON values and the scope digest encoding remain unchanged.
+
+Rejected snapshots raise payload-free `ValueError` messages:
+`JSON value exceeds maximum depth`, `JSON value exceeds maximum node count`, or
+`JSON value contains a cycle`. Construction rejects invalid selected schemas
+while idle. Proposal and envelope rejection perform no preflight, grant
+selection/consumption, registry observation or provider execution and append no
+admission evidence. Existing owner records are preserved; rejection does not
+settle or reconcile an outstanding effect. The structural limits do not impose
+a byte limit on individual strings; parsed call arguments also remain subject
+to the registry's JSON/schema/signature admission.
+
 Registry admission checks the provider's effective Python signature before
 preflight, grant selection or consumption, including `partial` subclasses with
 an overridden `__call__` and bindings on outer partials. A schema-valid call with
@@ -219,6 +238,10 @@ Signature regressions check missing/extra arguments, overridden partial
 invocation and outer defaults through `TurnRunner`, unused denied grants,
 settlement after reopen, and a provider `TypeError` after a real file write that
 keeps the original effect unknown and prevents replay.
+Snapshot regressions cover the pre-store 1,200-level dispatch failure, inclusive
+depth/node accounting over complete schemas/scopes/envelopes, compact shared
+graphs rejected before expansion, cycles, unused grants and unchanged evidence
+after SQLite reopen, and Unicode/exact-value scope digest compatibility.
 Fixture-provider evidence establishes composition protocol behavior, not live
 model competence or production provider conformance. Production adapters require
 their own root/revision/process qualification, followed by combined installed
