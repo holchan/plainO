@@ -152,12 +152,16 @@ to the payload at preparation time; reprepare after changing inputs.
 text, including required effect facts. Applicable governing instructions,
 required effect facts, recent conversation and current input must fit together
 before optional evidence is examined. Internally, effect facts use the planner's
-required-message reservation; their evidence kind is restored before wire
-preparation. The text and its order are unchanged. This reuses the existing
-budget algorithm without promoting facts to governing instructions.
+required-message reservation with temporary session-local user-role copies of
+the exact final evidence envelope strings. Their original scopes and roles remain
+inside those envelopes. The fixed envelope text overhead is excluded from passage
+byte accounting, and tokenizer callbacks receive the original concatenated passage
+text in its original order; effect facts never
+become governing instructions or ordinary conversation messages in the result.
 
 Optional evidence may be omitted whole for `byte_limit`, `item_limit` or
-`token_limit`, visible in `plan.omitted` with its exact original passage and
+`token_limit`, or `request_byte_limit` when its complete wire representation does
+not fit, visible in `plan.omitted` with its exact original passage and
 priority. `max_candidates` bounds the optional scan independently; its default
 uses `max_items`, as in `plan_context`. Required input and candidate overflow
 raise without returning a partial result.
@@ -166,9 +170,24 @@ Optional `max_tokens` requires a caller-supplied `tokenizer`. The existing
 planner measures concatenated passage text in final order; this is not a count
 of provider framing or actual billed usage. `max_request_bytes` independently
 bounds the entire compact UTF-8 request JSON through `prepare_context_request`.
-Evidence envelopes and JSON escaping can make the wire limit fail even when text
-fits. That failure raises; it does not start another omission algorithm, remove
-required state or submit a smaller fallback request.
+Before opening `selected`, preparation validates the complete required request,
+including instruction separators, original effect evidence envelopes, recent
+messages and current input. The existing planner's wire admission then measures
+the same envelope layout against both request capacity and input safety limits. Evidence
+envelopes, provenance labels and JSON escaping therefore count when considering
+each optional quote. A quote that does not fit is omitted whole, and lower-priority
+quotes are still considered; admitted quotes retain caller order. Item, text-byte
+and token limits retain their existing precedence before the wire limit. Tokenizer
+inputs contain raw passage text, without instruction separators or envelopes.
+
+Required wire overflow raises before optional iteration, even with a zero-byte
+allowance. Invalid provenance, malformed inputs and request safety-limit failures
+remain errors; only optional complete-request capacity overflow is an omission.
+Invalid planner limits or tokenizer configuration reject before required-effect
+or recent-message iterators are consumed.
+For example, with empty authority, model `m` and current user text `Q`, the compact
+required payload occupies 102 UTF-8 bytes. A 102-byte allowance retains that exact
+request and records an optional archive quote as `request_byte_limit`.
 
 The revision check validates the supplied snapshot against the explicit binding,
 not against a database secretly reread during preparation. Load current authority
@@ -182,7 +201,7 @@ actual effect. A prepared request is neither submission nor effect authorization
 From the repository root in the configured Python dependency environment:
 
 ```text
-python -B -m pytest tests/test_conversation_context.py -q -o pythonpath=src
+python -B -m pytest tests/test_conversation_context.py tests/test_context_budget.py tests/test_context_request.py -q -o pythonpath=src
 ```
 
 Tests use public APIs, literal expected payloads, exact source ranges and real

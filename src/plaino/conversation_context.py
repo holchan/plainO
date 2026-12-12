@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from .authority import Authority
-from .context import ContextItem, Passage
+from .context import ContextItem, Passage, assemble
 from .context_budget import ContextPlan, OptionalEvidence, plan_context
 from .context_request import PreparedContextRequest, prepare_context_request
 
@@ -80,10 +80,11 @@ def prepare_conversation_context(
     History is caller-selected, chronological and required, with current_input
     appended last. No archive, store, provider or tool is consulted or changed.
 
-    Text/item/token admission belongs to plan_context. The independent wire
-    limit belongs to prepare_context_request and includes JSON framing. Original
-    source scopes survive the explicit project-to-session instruction binding in
-    the returned plan and provenance; local origin labels never enter the wire.
+    Text/item/token and optional wire admission belong to plan_context. The wire
+    limit includes final evidence framing through prepare_context_request.
+    Original source scopes survive the explicit project-to-session instruction
+    binding in the returned plan and provenance; local origin labels never enter
+    the wire.
     """
     if not isinstance(binding, ConversationBinding):
         raise TypeError("binding must be a ConversationBinding")
@@ -94,21 +95,34 @@ def prepare_conversation_context(
     if authority.revision != binding.authority_revision:
         raise ValueError("authority revision must match the explicit binding")
     _message(current_input, binding.session_scope, current=True)
+    # Validate planner configuration before consuming caller-owned iterators.
+    for name, value in (("max_candidates", max_candidates), ("max_tokens", max_tokens)):
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"{name} must be a nonnegative integer")
+    if max_tokens is not None and tokenizer is None:
+        raise ValueError("max_tokens requires a tokenizer callback")
+    if tokenizer is not None and not callable(tokenizer):
+        raise TypeError("tokenizer must be callable")
+    # Validate the wire configuration and empty framing before opening inputs.
+    prepare_context_request(
+        binding.session_scope, (), model=model, max_items=max_items, max_bytes=max_request_bytes,
+    )
 
     effects: list[Passage] = []
     history: list[Passage] = []
 
     def required_messages():
         # The planner reserves required passages through its messages input.
-        # Restore effect evidence kinds before preparing the wire request.
-        # Their order and text are unchanged, including for tokenizer accounting.
+        # Temporary user-role copies are only planner reservations, never output.
+        # Original effect roles/scopes remain in their final evidence envelopes.
         for passage in required_effects:
             if not isinstance(passage, Passage):
                 raise TypeError("required effects must contain Passage values")
             if passage.source.scope not in (binding.project_scope, binding.session_scope):
                 raise ValueError("required effect scope must match the bound project or session")
             effects.append(passage)
-            yield _in_scope(passage, binding.session_scope)
+            local = _in_scope(passage, binding.session_scope)
+            yield replace(local, source=replace(local.source, role="user"))
         for passage in recent:
             _message(passage, binding.session_scope)
             history.append(passage)
@@ -116,12 +130,49 @@ def prepare_conversation_context(
         yield current_input
 
     governing = authority.instructions
-    budget = plan_context(
+    required = assemble(
         binding.session_scope,
         instructions=(_in_scope(passage, binding.session_scope) for passage in governing),
-        selected=selected, messages=required_messages(),
-        max_items=max_items, max_bytes=max_bytes, max_candidates=max_candidates,
-        max_tokens=max_tokens, tokenizer=tokenizer,
+        messages=required_messages(), max_items=max_items, max_bytes=max_bytes,
+    )
+    required_items = (
+        tuple(item for item in required if item.kind == "instruction")
+        + tuple(ContextItem("evidence", passage) for passage in effects)
+        + tuple(ContextItem("message", passage) for passage in history)
+        + (ContextItem("message", current_input),)
+    )
+    required_request = prepare_context_request(
+        binding.session_scope, required_items, model=model,
+        max_items=max_items, max_bytes=max_request_bytes,
+    )
+    # Reserve the actual envelope strings as user messages. Their wire layout
+    # matches evidence, so the builder enforces both request and input safety
+    # limits against the final representation, including original provenance.
+    required_texts = tuple(message["content"][0]["text"]
+                           for message in required_request.payload["input"])
+    raw_messages = tuple(item.passage for item in required if item.kind == "message")
+    reservations = tuple(
+        replace(passage, start=0, end=len(text), text=text)
+        for passage, text in zip(raw_messages, required_texts, strict=True)
+    )
+    text_overhead = sum(len(text.encode("utf-8")) - len(passage.text.encode("utf-8"))
+                        for passage, text in zip(raw_messages, required_texts, strict=True))
+    raw_suffix = "".join(passage.text for passage in raw_messages)
+    wire_suffix = "".join(required_texts)
+
+    def count_raw_tokens(text: str) -> int:
+        # Required messages are always the final suffix. Restore raw effect
+        # text without searching/replacing matching text in optional evidence.
+        return tokenizer(text[:len(text) - len(wire_suffix)] + raw_suffix)
+
+    budget = plan_context(
+        binding.session_scope,
+        instructions=(item.passage for item in required if item.kind == "instruction"),
+        selected=selected,
+        messages=reservations,
+        max_items=max_items, max_bytes=max_bytes + text_overhead, max_candidates=max_candidates,
+        max_tokens=max_tokens, tokenizer=count_raw_tokens if tokenizer is not None else None,
+        model=model, max_request_bytes=max_request_bytes,
     )
     evidence = tuple(item for item in budget.items if item.kind == "evidence")
     items = (
@@ -146,7 +197,10 @@ def prepare_conversation_context(
         + ("required_effect",) * len(effects) + ("recent",) * len(history)
         + ("current_input",)
     )
-    return PreparedConversationContext(binding, request, replace(budget, items=items), origins)
+    return PreparedConversationContext(
+        binding, request, replace(budget, items=items, text_bytes=budget.text_bytes - text_overhead),
+        origins,
+    )
 
 
 __all__ = [
