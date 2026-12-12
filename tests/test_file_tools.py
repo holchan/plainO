@@ -11,7 +11,9 @@ from threading import Event
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Record, Source, assemble, select
+import plaino.file_tools as file_tools
 from plaino.file_tools import ScopedFiles, register_file_tools
 
 
@@ -34,6 +36,320 @@ def registry():
 
     events = []
     return ToolRegistry(observe=events.append), events
+
+
+@pytest.fixture
+def acquisition_trace(monkeypatch):
+    acquired, closed, reads = [], [], []
+    boundary = "_windows_open" if os.name == "nt" else "open"
+    owner = file_tools if os.name == "nt" else os
+    real_open, real_close, real_read = getattr(owner, boundary), os.close, os.read
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        acquired.append(fd)
+        return fd
+
+    def track_close(fd):
+        real_close(fd)
+        closed.append(fd)
+
+    def track_read(fd, size):
+        chunk = real_read(fd, size)
+        reads.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(owner, boundary, track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "read", track_read)
+    return acquired, closed, reads
+
+
+def test_cancellation_validation_precedes_root_access_and_registration(tmp_path, registry, monkeypatch):
+    tools, events = registry
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid cancellation reached root access or registration")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", forbidden)
+        patch.setattr(Path, "stat", forbidden)
+        patch.setattr(tools, "register_many", forbidden)
+        for invalid in (False, "cancel", object()):
+            for configure in (lambda: ScopedFiles(tmp_path, cancellation=invalid),
+                              lambda: register_file_tools(tools, allowed_root=tmp_path, cancellation=invalid)):
+                with pytest.raises(TypeError) as raised:
+                    configure()
+                assert str(raised.value) == "cancellation must be a CancellationToken or None"
+    assert tools.specifications() == [] and events == []
+
+
+def test_cancelled_configuration_and_specifications_do_not_checkpoint(tmp_path, registry, monkeypatch):
+    from plaino.tools import ToolRegistry
+
+    tools, events = registry
+    baseline = ToolRegistry()
+    register_file_tools(baseline, allowed_root=tmp_path, cancellation=None)
+    token = CancellationToken(turn_id="configuration")
+    token.request("literal stop reason")
+    before = token.snapshot()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("configuration/specifications checkpointed or read contents")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(token, "checkpoint", forbidden)
+        patch.setattr(os, "read", forbidden)
+        ScopedFiles(tmp_path, cancellation=token)
+        register_file_tools(tools, allowed_root=tmp_path, cancellation=token)
+        assert tools.specifications() == baseline.specifications()
+    assert token.snapshot() == before and events == []
+    assert inspect.signature(ScopedFiles).parameters["cancellation"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert inspect.signature(register_file_tools).parameters["cancellation"].kind == inspect.Parameter.KEYWORD_ONLY
+
+
+@pytest.mark.parametrize("method", ["inspect_file", "read_file"])
+def test_requested_cancellation_opens_and_reads_nothing(tmp_path, acquisition_trace, method):
+    raw = b"A\xc3\xa9\xf0\x9f\x99\x82\r\nZ"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    token = CancellationToken(turn_id="selected-turn")
+    token.request(" stop exactly \u00e9 ")
+    before = token.snapshot()
+    files = ScopedFiles(tmp_path, cancellation=token)
+    arguments = ("notes.txt",) if method == "inspect_file" else ("notes.txt", revision(raw), 1, 3, 6)
+    with pytest.raises(CancellationRequested) as raised:
+        getattr(files, method)(*arguments)
+    assert (raised.value.reason, raised.value.turn_id, str(raised.value)) == (
+        " stop exactly \u00e9 ", "selected-turn", " stop exactly \u00e9 ",
+    )
+    assert acquisition_trace == ([], [], [])
+    assert token.snapshot() == before
+    fresh = CancellationToken()
+    assert ScopedFiles(tmp_path, cancellation=fresh).read_file("notes.txt", revision(raw), 1, 3, 6) == {
+        "kind": "evidence", "source": {"path": "notes.txt", "revision": revision(raw),
+                                     "encoding": "utf-8", "bytes": 10, "characters": 6},
+        "start": 1, "end": 3, "text": "\u00e9\U0001f642", "selected_bytes": 6,
+    }
+    assert not fresh.requested
+    assert file.read_bytes() == raw
+
+
+@pytest.mark.parametrize("acquired_before_request", [1, 2, 3])
+def test_cancellation_stops_before_next_component_or_read(tmp_path, monkeypatch, acquisition_trace,
+                                                        acquired_before_request):
+    folder = tmp_path / "selected"
+    folder.mkdir()
+    (folder / "notes.txt").write_bytes(b"original")
+    token = CancellationToken()
+    files = ScopedFiles(tmp_path, cancellation=token)
+    acquired, closed, reads = acquisition_trace
+    owner = file_tools if os.name == "nt" else os
+    boundary = "_windows_open" if os.name == "nt" else "open"
+    real_open = getattr(owner, boundary)
+
+    def request_after_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        if len(acquired) == acquired_before_request:
+            token.request("stop acquiring")
+        return fd
+
+    monkeypatch.setattr(owner, boundary, request_after_open)
+    with pytest.raises(CancellationRequested, match="stop acquiring"):
+        files.inspect_file("selected/notes.txt")
+    assert len(acquired) == acquired_before_request
+    assert closed == acquired[::-1] and reads == []
+    folder.rename(tmp_path / "released")
+
+
+@pytest.mark.parametrize("method", ["inspect_file", "read_file"])
+@pytest.mark.parametrize("request_at_eof", [False, True])
+def test_cancelled_real_read_releases_all_handles_before_decode_or_hash(
+    tmp_path, monkeypatch, acquisition_trace, method, request_at_eof,
+):
+    raw = b"\xc3\xa9" * 40000
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    expected_revision = revision(raw)
+    token = CancellationToken(turn_id="read-turn")
+    files = ScopedFiles(tmp_path, cancellation=token)
+    acquired, closed, reads = acquisition_trace
+    real_read = os.read
+
+    def request_after_read(fd, size):
+        chunk = real_read(fd, size)
+        if not request_at_eof or not chunk:
+            token.request("stop after native read")
+        return chunk
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cancelled acquisition proceeded to whole-source decoding or hashing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", request_after_read)
+        patch.setattr(file_tools, "bytes", forbidden, raising=False)
+        patch.setattr(hashlib, "sha256", forbidden)
+        arguments = ("notes.txt",) if method == "inspect_file" else ("notes.txt", expected_revision, 0, 1, 2)
+        with pytest.raises(CancellationRequested) as raised:
+            getattr(files, method)(*arguments)
+    assert (raised.value.reason, raised.value.turn_id) == ("stop after native read", "read-turn")
+    assert reads == ([raw[:65536], raw[65536:], b""] if request_at_eof else [raw[:65536]])
+    assert len(acquired) == 2 and closed == acquired[::-1]
+    for fd in acquired:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    # Retain files and the exception traceback: cleanup must not depend on GC.
+    file.rename(tmp_path / "original.txt")
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_bytes(raw)
+    replacement.replace(file)
+    assert file.read_bytes() == raw
+    assert ScopedFiles(tmp_path).read_file("notes.txt", expected_revision, 0, 1, 2)["text"] == "\u00e9"
+
+
+def test_cancellation_after_decode_prevents_hashing(tmp_path, monkeypatch):
+    (tmp_path / "notes.txt").write_bytes(b"original")
+    token = CancellationToken()
+    files = ScopedFiles(tmp_path, cancellation=token)
+    decoded = []
+
+    class SourceBytes(bytes):
+        def decode(self, *args, **kwargs):
+            text = super().decode(*args, **kwargs)
+            decoded.append(text)
+            token.request("stop after decode")
+            return text
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cancelled decode proceeded to hashing")
+
+    monkeypatch.setattr(file_tools, "bytes", SourceBytes, raising=False)
+    monkeypatch.setattr(hashlib, "sha256", forbidden)
+    with pytest.raises(CancellationRequested, match="stop after decode"):
+        files.inspect_file("notes.txt")
+    assert decoded == ["original"]
+
+
+@pytest.mark.parametrize("method", ["inspect_file", "read_file"])
+def test_cancellation_during_hash_prevents_completed_result(tmp_path, monkeypatch, method):
+    raw = b"original"
+    (tmp_path / "notes.txt").write_bytes(raw)
+    expected_revision = revision(raw)
+    token = CancellationToken()
+    files = ScopedFiles(tmp_path, cancellation=token)
+    real_hash = hashlib.sha256
+    hashed = []
+
+    def request_after_hash(data):
+        result = real_hash(data)
+        hashed.append(data)
+        token.request("stop after hash")
+        return result
+
+    monkeypatch.setattr(hashlib, "sha256", request_after_hash)
+    arguments = ("notes.txt",) if method == "inspect_file" else ("notes.txt", expected_revision, 0, 1, 1)
+    with pytest.raises(CancellationRequested, match="stop after hash"):
+        getattr(files, method)(*arguments)
+    assert hashed == [raw]
+
+
+def test_cancellation_during_final_selection_slice_prevents_evidence(tmp_path, monkeypatch):
+    raw = b"original"
+    (tmp_path / "notes.txt").write_bytes(raw)
+    token = CancellationToken()
+    files = ScopedFiles(tmp_path, cancellation=token)
+    real_snapshot = files._snapshot
+    slices = []
+
+    class SelectedText(str):
+        def __getitem__(self, key):
+            result = super().__getitem__(key)
+            if isinstance(key, slice):
+                slices.append(result)
+                token.request("stop before evidence return")
+            return result
+
+    def snapshot(parts):
+        data, text = real_snapshot(parts)
+        return data, SelectedText(text)
+
+    monkeypatch.setattr(files, "_snapshot", snapshot)
+    with pytest.raises(CancellationRequested, match="stop before evidence return"):
+        files.read_file("notes.txt", revision(raw), 0, 1, 1)
+    assert slices == ["o"]
+
+
+def test_cancellation_between_selection_chunks_stops_counting(tmp_path, monkeypatch):
+    raw = b"a" * 9000
+    (tmp_path / "notes.txt").write_bytes(raw)
+    token = CancellationToken()
+    files = ScopedFiles(tmp_path, cancellation=token)
+    real_snapshot = files._snapshot
+    slices = []
+
+    class CountingText(str):
+        def __getitem__(self, key):
+            result = super().__getitem__(key)
+            if isinstance(key, slice):
+                slices.append((key.start, key.stop))
+                return CountingText(result)
+            return result
+
+        def encode(self, *args, **kwargs):
+            result = super().encode(*args, **kwargs)
+            token.request("stop counting")
+            return result
+
+    def snapshot(parts):
+        data, text = real_snapshot(parts)
+        return data, CountingText(text)
+
+    monkeypatch.setattr(files, "_snapshot", snapshot)
+    with pytest.raises(CancellationRequested, match="stop counting"):
+        files.read_file("notes.txt", revision(raw), 0, 9000, 9000)
+    assert slices == [(0, 4096)]
+    assert (tmp_path / "notes.txt").read_bytes() == raw
+
+
+@pytest.mark.parametrize("method", ["inspect_file", "read_file"])
+def test_registered_cancellation_is_correlated_failure_and_consumes_call_id(
+    tmp_path, registry, monkeypatch, method,
+):
+    tools, events = registry
+    raw = b"original \xc3\xa9"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    token = CancellationToken(turn_id="registered-turn")
+    files = register_file_tools(tools, allowed_root=tmp_path, cancellation=token)
+    arguments = {"path": "notes.txt"}
+    if method == "read_file":
+        arguments.update(revision=revision(raw), start=0, end=1, max_bytes=1)
+    real_read = os.read
+    reads = []
+
+    def request_after_read(fd, size):
+        chunk = real_read(fd, size)
+        reads.append(chunk)
+        token.request("registered stop")
+        return chunk
+
+    monkeypatch.setattr(os, "read", request_after_read)
+    error = {"error": {"code": "handler_error",
+                       "message": "Handler raised an exception; effects may have occurred.",
+                       "exception_type": "CancellationRequested"}}
+    assert dispatch(tools, method, "original-call", **arguments) == error
+    assert [event["phase"] for event in events] == ["attempted", "failed"]
+    assert events[-1]["handler_started"] is True
+    assert events[-1]["result"]["call_id"] == "original-call"
+    assert json.loads(events[-1]["result"]["output"]) == error
+    assert dispatch(tools, method, "original-call", **arguments)["error"]["code"] == "duplicate_call"
+    assert dispatch(tools, method, "deliberate-new-call", **arguments) == error
+    assert reads == [raw]
+    assert all(event["phase"] != "completed" for event in events)
+    assert token.reason == "registered stop" and not token.snapshot().stopped
+    assert file.read_bytes() == raw
+    file.rename(tmp_path / "released.txt")
+    assert isinstance(files, ScopedFiles)
 
 
 def test_registration_and_proposal_do_not_read_scan_or_mutate(tmp_path, registry, monkeypatch):
@@ -827,9 +1143,10 @@ def test_open_components_cannot_be_redirected_to_outside_text(tmp_path, monkeypa
 
 def test_documented_example_executes_with_real_registry(tmp_path, registry, monkeypatch):
     guide = Path(__file__).resolve().parents[1] / "docs" / "file-tools.md"
-    example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    exec(compile(example, str(guide), "exec"), {})
+    for block in guide.read_text(encoding="utf-8").split("```python\n")[1:]:
+        example = block.split("```", 1)[0]
+        exec(compile(example, str(guide), "exec"), {"root": tmp_path})
 
 
 def test_installed_wheel_file_api_runs_outside_checkout_without_registry_import(tmp_path):

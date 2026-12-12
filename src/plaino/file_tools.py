@@ -8,6 +8,8 @@ import re
 import stat
 from typing import TYPE_CHECKING
 
+from plaino.cancellation import CancellationToken
+
 if TYPE_CHECKING:
     from plaino.tools import ToolRegistry
 
@@ -88,7 +90,9 @@ class ScopedFiles:
     """
 
     def __init__(self, allowed_root: str | Path, *, max_source_bytes: int = 1048576,
-                 max_read_bytes: int = 65536):
+                 max_read_bytes: int = 65536, cancellation: CancellationToken | None = None):
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
         try:
             _integer(max_source_bytes, "max_source_bytes", 1)
             _integer(max_read_bytes, "max_read_bytes", 1)
@@ -100,10 +104,16 @@ class ScopedFiles:
         self._root_identity = _identity(root_info)
         self._max_source_bytes = max_source_bytes
         self._max_read_bytes = max_read_bytes
+        self._cancellation = cancellation
+
+    def _checkpoint(self) -> None:
+        if self._cancellation is not None:
+            self._cancellation.checkpoint()
 
     @contextmanager
     def _open(self, parts: tuple[str, ...]):
         with ExitStack() as stack:
+            self._checkpoint()
             if os.name == "nt":
                 current = self._root
                 fd = _windows_open(current, directory=True)
@@ -114,6 +124,7 @@ class ScopedFiles:
             if _identity(os.fstat(fd)) != self._root_identity:
                 raise _FileError("source_changed", "Allowed root changed; configure a new scope.")
             for index, part in enumerate(parts):
+                self._checkpoint()
                 directory = index < len(parts) - 1
                 if os.name == "nt":
                     current = current / part
@@ -139,6 +150,7 @@ class ScopedFiles:
             # Bounded even if a POSIX writer extends the source after fstat.
             data = bytearray()
             while len(data) <= self._max_source_bytes:
+                self._checkpoint()
                 chunk = os.read(fd, min(65536, self._max_source_bytes + 1 - len(data)))
                 if not chunk:
                     break
@@ -154,6 +166,7 @@ class ScopedFiles:
                     raise _FileError("source_changed", "Source changed during inspection; inspect again.")
             # Windows handles already deny replacement and writes. Path stat can
             # report a different legacy ctime than fstat on supported Python builds.
+        self._checkpoint()
         raw = bytes(data)
         try:
             text = raw.decode("utf-8")
@@ -176,8 +189,10 @@ class ScopedFiles:
                 if max_bytes > self._max_read_bytes:
                     raise _FileError("read_too_large", "max_bytes exceeds the configured max_read_bytes.")
             raw, text = self._snapshot(parts)
+            self._checkpoint()
             source = {"path": "/".join(parts), "revision": "sha256:" + hashlib.sha256(raw).hexdigest(),
                       "encoding": "utf-8", "bytes": len(raw), "characters": len(text)}
+            self._checkpoint()
             if selection is None:
                 return {"kind": "file_metadata", "source": source}
             if revision != source["revision"]:
@@ -192,6 +207,7 @@ class ScopedFiles:
                 raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
             selected_bytes = 0
             if end - start <= 4096:
+                self._checkpoint()
                 # Do not copy the whole selection even when it fits one chunk.
                 for index in range(start, end):
                     scalar = ord(text[index])
@@ -200,11 +216,14 @@ class ScopedFiles:
                         raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
             else:
                 for offset in range(start, end, 4096):
+                    self._checkpoint()
                     selected_bytes += len(text[offset:min(offset + 4096, end)].encode("utf-8"))
                     if selected_bytes > max_bytes:
                         raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
-            return {"kind": "evidence", "source": source, "start": start, "end": end,
-                    "text": text[start:end], "selected_bytes": selected_bytes}
+            result = {"kind": "evidence", "source": source, "start": start, "end": end,
+                      "text": text[start:end], "selected_bytes": selected_bytes}
+            self._checkpoint()
+            return result
         except _FileError as error:
             return {"error": {"code": error.code, "message": error.message}}
         except FileNotFoundError:
@@ -223,9 +242,11 @@ class ScopedFiles:
 
 
 def register_file_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
-                        max_source_bytes: int = 1048576, max_read_bytes: int = 65536) -> ScopedFiles:
+                        max_source_bytes: int = 1048576, max_read_bytes: int = 65536,
+                        cancellation: CancellationToken | None = None) -> ScopedFiles:
     """Register inspect_file/read_file together, leaving definitions intact on failure."""
-    files = ScopedFiles(allowed_root, max_source_bytes=max_source_bytes, max_read_bytes=max_read_bytes)
+    files = ScopedFiles(allowed_root, max_source_bytes=max_source_bytes, max_read_bytes=max_read_bytes,
+                        cancellation=cancellation)
     path = {"type": "string", "description": "Exact root-relative path with forward slashes; no traversal or links."}
     registry.register_many([
         ("inspect_file", "Inspect one selected UTF-8 file's size, character count and revision; no text authority.", {

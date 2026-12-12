@@ -48,7 +48,8 @@ with TemporaryDirectory() as directory:
 ## API and selection
 
 `register_file_tools(registry, *, allowed_root, max_source_bytes=1048576,
-max_read_bytes=65536)` returns the `ScopedFiles` instance used by the handlers.
+max_read_bytes=65536, cancellation=None)` returns the `ScopedFiles` instance used
+by the handlers.
 Both limits must be positive integers. An invalid or missing root raises a
 sanitized `ValueError`. The two fixed names must be available. Registration uses
 one public `registry.register_many` batch: both tools become available together.
@@ -58,7 +59,8 @@ also install neither tool. Concurrent overlapping registrations have one complet
 winner; specifications cannot expose a partially installed file-tool batch.
 Registration performs no content reads, and handlers run only on explicit dispatch.
 
-`ScopedFiles(allowed_root, *, max_source_bytes=1048576, max_read_bytes=65536)`
+`ScopedFiles(allowed_root, *, max_source_bytes=1048576, max_read_bytes=65536,
+cancellation=None)`
 also works directly, with these methods returning JSON-compatible dictionaries:
 
 | Method | Required arguments | Result |
@@ -103,6 +105,54 @@ This scratch bound excludes original acquisition buffers and decoded source,
 caller-owned storage, admitted result text, registry observations/output encoding
 and total process memory. It does not avoid whole-source reading, decoding or
 revision hashing, retain a source cache, or change the output limits above.
+
+## Cooperative cancellation
+
+Both configuration APIs accept an optional caller-owned
+`plaino.cancellation.CancellationToken`. Any other value raises
+`TypeError("cancellation must be a CancellationToken or None")` before root
+resolution/stat or registry registration. Construction, registration and
+specifications never checkpoint or change the token, even if already requested.
+With `None`, tool definitions, method arguments, outputs and file errors are
+unchanged. The token is configuration, not an advertised tool argument.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+from plaino.file_tools import ScopedFiles
+
+token = CancellationToken(turn_id="selected-read")
+files = ScopedFiles(root, cancellation=token)  # an existing allowed directory
+token.request("stop selected acquisition")
+try:
+    files.inspect_file("notes.txt")
+except CancellationRequested as error:
+    assert error.reason == "stop selected acquisition"
+    assert error.turn_id == "selected-read"
+```
+
+After argument validation, handlers checkpoint before opening the root, before
+acquiring each descendant component, before each source `os.read`, after source
+acquisition before decoding, before hashing, between selection-count chunks of at
+most 4,096 characters, and before returning metadata or evidence. A request
+already present on a valid call raises before any acquisition handle opens or
+contents are read. Once a checkpoint observes cancellation, no metadata, partial
+text or completed evidence is returned; all acquired handles close during
+unwinding, including on Windows where open handles deny replacement.
+
+Direct methods propagate `CancellationRequested` with the literal first reason
+and `turn_id`. For registered tools, pass the same token to
+`register_file_tools(..., cancellation=token)`. Explicit dispatch instead returns
+the registry's correlated `function_call_output` with the original `call_id`,
+`handler_error` and `exception_type: "CancellationRequested"`. Observations are
+`attempted` then `failed`, with no `completed` evidence observation. The call ID
+remains consumed. Neither API retries, resets the token, records `mark_stopped`,
+nor creates another execution owner. Use a new uncancelled scope and, through
+the registry, a new call ID for deliberate subsequent acquisition.
+
+Cancellation is cooperative: a single blocking native read, whole-source decode
+or hash already in progress is not preempted. A request may race with a return
+after the final checkpoint. This capability establishes no remote-stop fact;
+the caller owns any independent stop observations or effect reconciliation.
 
 ## Paths and operating-system boundary
 
