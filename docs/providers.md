@@ -298,8 +298,11 @@ than fabricated assistant prose. The raw native reply is retained under
 | `unknown` | `unknown` for inspection; unresolved error for submission |
 
 Protocol v1 defines `done` as completion of all supplied segments. Only then
-does a text message acquire `status: "completed"`; other native states give it
-`status: "incomplete"`. Unrecognized state strings are protocol errors. Usage
+does each text message or function call acquire `status: "completed"`; other
+native states give each item `status: "incomplete"`. This item status is added
+only to the normalized output. Native evidence, item/call identities, function
+names and argument strings (including Unicode and whitespace) remain unchanged.
+Unrecognized state strings are protocol errors. Usage
 maps `read`/`written`/`reused` to input/output/cached tokens. Missing token fields
 remain unknown. Failed/cancelled creates raise the existing
 `ResponsesProviderError` with normalized response and original native evidence.
@@ -343,7 +346,8 @@ Neither operation publishes or settles an existing effect automatically.
 From the repository root, with the configured Python test environment:
 
 ```powershell
-python -B -m pytest tests/test_providers.py -q -o pythonpath=src
+python -m pytest tests/test_providers.py -q -o pythonpath=src
+python -m pytest tests/test_streaming_store.py -q -o pythonpath=src
 ```
 
 The tests exercise two complete shapes: loopback Responses HTTP/SSE and an
@@ -355,6 +359,24 @@ resource cleanup. No credentials, live service or model competence is tested.
 Multi-item fixture streaming establishes deterministic protocol conformance,
 not real-provider support or a model's ability to produce correct tool calls
 and answers.
+
+The fixture durable-tool scenario explicitly supplies a `ToolRegistry` and
+`ToolObservations` to the existing `DurableStreamingTurnRunner`. A native `done`
+call (`r1`, item `i1`, correlation `c1`, `lookup`, `{}`) dispatches once. Its only
+continuation input is the correlated tool result, with parent `r1` and the same
+governing instructions and function definitions. Two native `events` requests
+and no `submit` calls produce the final literal `total=42`. Reopened SQLite
+retains one publication, canonical prompt/answer history and original native
+evidence and identities. An isolated wheel test repeats this composition from
+outside the checkout with imports restricted to a temporary installation target.
+
+A native `limited` call is explicitly incomplete: it dispatches nothing, sends
+no continuation and publishes no messages. A handler that fails after a
+consequence likewise causes no automatic resubmission or publication. Both
+scenarios retain evidence and the existing runner's reconciliation fence after
+SQLite reopen, even with a fresh registry. Explicit caller-established
+reconciliation clears that fence without replaying or publishing the old turn.
+These are deterministic fixture protocol checks, not live-provider compatibility.
 
 For an explicitly configured real Responses provider, first confirm its actual
 instruction, tool, continuation, streaming and usage support. The following is
