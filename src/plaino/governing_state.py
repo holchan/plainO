@@ -39,6 +39,15 @@ class ProposalEvidence:
     original_record: Record
 
 
+@dataclass(frozen=True, slots=True)
+class ProposalSummary:
+    """Metadata for selecting an archived proposal, without its original body."""
+
+    proposal_id: str
+    instruction_key: str
+    authority_revision: int
+
+
 def _unicode(value: str) -> None:
     # Check scalars directly so an encoding exception cannot retain or display
     # caller text in a formatted exception chain.
@@ -472,6 +481,60 @@ class GoverningStore:
                 WHERE scope COLLATE BINARY = ? ORDER BY rowid
             """, (scope,)).fetchall()
             return tuple(self._proposal(connection, scope, _stored_text(*row)) for row in ids)
+
+    def proposal_summaries(
+        self, scope: str, *, max_proposals: int, max_metadata_bytes: int,
+    ) -> tuple[ProposalSummary, ...]:
+        """Discover one scope's proposal metadata in recording order.
+
+        Admit summaries incrementally from one read snapshot. Limits count
+        summaries and strict UTF-8 bytes of IDs and keys; overflow returns no
+        partial catalogue. Discovery validates neither bodies nor eligibility
+        for adoption. Use proposal() to deliberately inspect one original.
+        """
+        for name, limit in (("max_proposals", max_proposals),
+                            ("max_metadata_bytes", max_metadata_bytes)):
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        _name("scope", scope)
+        summaries = []
+        size = 0
+        with self._transaction() as connection:
+            _check_encoding(connection, (scope,))
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[
+                            connection.execute("PRAGMA encoding").fetchone()[0]]
+            # Read file-encoding bytes to reject malformed Unicode before
+            # SQLite's text conversion can replace it. Never select bodies.
+            with closing(connection.execute("""
+                SELECT typeof(proposal_id), CAST(proposal_id AS BLOB),
+                       typeof(instruction_key), CAST(instruction_key AS BLOB),
+                       typeof(authority_revision), authority_revision
+                FROM plaino_governing_proposals
+                WHERE scope COLLATE BINARY = ? ORDER BY rowid
+            """, (scope,))) as rows:
+                for id_type, id_bytes, key_type, key_bytes, revision_type, revision in rows:
+                    if len(summaries) >= max_proposals:
+                        raise ValueError("proposal_summaries exceeds max_proposals")
+                    if (id_type != b"text" or key_type != b"text" or
+                            revision_type != b"integer" or type(revision) is not int or revision < 0):
+                        raise ValueError("invalid stored governing proposal metadata") from None
+                    try:
+                        proposal_id = id_bytes.decode(encoding, errors="strict")
+                        key = key_bytes.decode(encoding, errors="strict")
+                    except UnicodeDecodeError:
+                        raise ValueError("invalid stored governing proposal metadata") from None
+                    if (not proposal_id.strip() or not key.strip() or
+                            (encoding != "utf-8" and any(
+                                "\ufffe" in value or "\uffff" in value for value in (proposal_id, key)
+                            ))):
+                        raise ValueError("invalid stored governing proposal metadata") from None
+                    size += len(proposal_id.encode("utf-8", errors="strict"))
+                    size += len(key.encode("utf-8", errors="strict"))
+                    if size > max_metadata_bytes:
+                        raise ValueError("proposal_summaries exceeds max_metadata_bytes")
+                    summaries.append(ProposalSummary(proposal_id, key, revision))
+        return tuple(summaries)
 
     @staticmethod
     def _check_revision(authority: Authority, expected_revision: int) -> None:
