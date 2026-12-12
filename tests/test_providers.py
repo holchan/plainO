@@ -1101,16 +1101,58 @@ def test_lost_acknowledgement_remains_unknown_and_fences_reopened_retry(shape, t
     replies = [None] if shape == "responses" else [ResponsesTransportError("Lost fixture acknowledgement")]
     path = tmp_path / "unknown.sqlite"
     with provider_shape(shape, replies) as (provider, requests):
+        operations = []
+        inspected = {"id": "turn-1", "status": "in_progress", "evidence": {"quote": "exact Unicode"}}
+        if shape == "responses":
+            lookups = iter([
+                {"id": "turn-1", "evidence": {"count": float("nan")}}, inspected,
+            ])
+
+            def lookup(identity):
+                operations.append(("inspect", identity))
+                return next(lookups)
+
+            def cancel(identity):
+                operations.append(("cancel", identity))
+                return {"accepted": True, "state": "working"}
+
+            provider = ResponsesProvider(provider, capabilities=replace(
+                CAPABILITIES, cancellation=True, outcome_inspection=True), cancel=cancel, inspect=lookup)
         with TurnStore(path) as store:
             store.create_session("s")
             with pytest.raises(TurnError) as caught:
                 TurnRunner(provider, store=store).run("s", "Question")
             assert caught.value.result.telemetry["status"] == "unknown"
+            original = store.recover("s")
+            if shape == "responses":
+                with pytest.raises(ResponsesProtocolError, match="^Invalid provider remote operation evidence$"):
+                    provider.inspect_response("turn-1")
+                assert store.recover("s") == original
         with TurnStore(path) as store:
             with pytest.raises(TurnError) as caught:
                 TurnRunner(provider, store=store).run("s", "Do not duplicate")
             assert caught.value.code == "needs_reconciliation"
             assert store.messages("s") == []
+            if shape == "responses":
+                assert store.recover("s") == original
+                assert original[0]["effects"][0]["status"] == "unknown"
+                assert original[0]["effects"][0]["result"] is None
+                assert provider.cancel_response("turn-1") == {"accepted": True, "state": "working"}
+                with pytest.raises(TurnError) as blocked:
+                    TurnRunner(provider, store=store).run("s", "Acknowledgement is not quiescence")
+                assert blocked.value.code == "needs_reconciliation"
+                assert store.recover("s") == original
+                assert provider.inspect_response("turn-1") == inspected
+                assert store.recover("s") == original
+        # Even valid lookup evidence and a cancellation acknowledgement leave
+        # settlement to the caller, including across another SQLite reopen.
+        with TurnStore(path) as store:
+            with pytest.raises(TurnError) as caught:
+                TurnRunner(provider, store=store).run("s", "Still fenced")
+            assert caught.value.code == "needs_reconciliation"
+            assert store.recover("s") == original and store.messages("s") == []
+        if shape == "responses":
+            assert operations == [("inspect", "turn-1"), ("cancel", "turn-1"), ("inspect", "turn-1")]
         assert len(requests) == 1
 
 
@@ -1252,6 +1294,236 @@ def test_fixture_close_is_local_and_remote_acknowledgement_is_not_completion():
     assert len(service.requests) == 1  # Inspection never starts another model turn.
 
 
+def responses_remote_boundary(callback, *, lookup=None):
+    class CreateOnly:
+        def create(self, payload):
+            raise AssertionError("Remote evidence must not create a model turn")
+
+    return ResponsesProvider(CreateOnly(), capabilities=ProviderCapabilities(
+        cancellation=True, outcome_inspection=True), cancel=callback,
+        inspect=callback if lookup is None else lookup)
+
+
+def assert_remote_evidence_error(error):
+    assert type(error) is ResponsesProtocolError
+    assert str(error) == "Invalid provider remote operation evidence"
+    assert error.__suppress_context__
+    assert "fake-private" not in "".join(traceback.format_exception(error))
+
+
+def test_responses_remote_evidence_regression_from_pinned_baseline():
+    """248a6c544ccd8ff7f15881aa6fc5a8c69a330745 returned both unusable values."""
+    bodies, lookups = [], []
+
+    def cancel(identity):
+        bodies.append(identity)
+        yield {"id": identity, "accepted": True}
+
+    raw = {"id": "turn-1", "status": "in_progress", "evidence": {"count": float("nan")}}
+
+    def lookup(identity):
+        lookups.append(identity)
+        return raw
+
+    provider = responses_remote_boundary(cancel, lookup=lookup)
+    with pytest.raises(ResponsesProtocolError) as cancelled:
+        provider.cancel_response("turn-1")
+    with pytest.raises(ResponsesProtocolError) as inspected:
+        provider.inspect_response("turn-1")
+    assert_remote_evidence_error(cancelled.value)
+    assert_remote_evidence_error(inspected.value)
+    assert bodies == [] and lookups == ["turn-1"]
+    assert raw["evidence"]["count"] != raw["evidence"]["count"]  # Original NaN is untouched.
+
+
+@pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+def test_responses_remote_direct_deferred_callbacks_never_enter(operation, kind):
+    entries = []
+    identity = "fake-private-identity"
+
+    async def coroutine(identity):
+        entries.append(identity)
+
+    def generator(identity):
+        entries.append(identity)
+        yield {"id": identity}
+
+    async def async_generator(identity):
+        entries.append(identity)
+        yield {"id": identity}
+
+    callback = {"coroutine": coroutine, "generator": generator, "async-generator": async_generator}[kind]
+    provider = responses_remote_boundary(callback)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(ResponsesProtocolError) as caught:
+            getattr(provider, operation)(identity)
+        assert_remote_evidence_error(caught.value)
+        gc.collect()
+    assert entries == [] and recorded == []
+
+
+@pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
+def test_responses_remote_wrappers_run_once_without_entering_returned_work(operation):
+    entries, calls, owned = [], [], []
+    identity = "fake-private-identity"
+
+    async def coroutine():
+        entries.append("coroutine")
+
+    def generator():
+        entries.append("generator")
+        yield
+
+    async def async_generator():
+        entries.append("async-generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            entries.append("awaitable")
+            yield
+
+        def close(self):
+            raise AssertionError("Custom awaitable must remain caller-owned")
+
+    def callback(identity):
+        calls.append(identity)
+        value = next(values)
+        owned.append(value)
+        return value
+
+    provider = responses_remote_boundary(callback)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        values = iter([coroutine(), generator(), async_generator(), Awaitable(),
+                       None, ["fake-private-payload"], "fake-private-text", 42])
+        for _ in range(8):
+            with pytest.raises(ResponsesProtocolError) as caught:
+                getattr(provider, operation)(identity)
+            assert_remote_evidence_error(caught.value)
+        assert inspect.getcoroutinestate(owned[0]) == inspect.CORO_CLOSED
+        assert inspect.getgeneratorstate(owned[1]) == inspect.GEN_CREATED
+        assert entries == [] and calls == ["fake-private-identity"] * 8
+        owned.clear()
+        gc.collect()
+    assert recorded == []
+
+
+@pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+def test_responses_remote_rejection_does_not_finalize_started_work(operation, kind):
+    entries, releases, calls = [], [], []
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        entries.append("entered")
+        try:
+            await Pause()
+        finally:
+            releases.append("release")
+
+    def generator():
+        entries.append("entered")
+        try:
+            yield
+        finally:
+            releases.append("release")
+
+    async def async_generator():
+        entries.append("entered")
+        try:
+            yield
+        finally:
+            releases.append("release")
+
+    work = {"coroutine": coroutine, "generator": generator, "async-generator": async_generator}[kind]()
+    if kind == "async-generator":
+        with pytest.raises(StopIteration):
+            work.__anext__().send(None)
+    else:
+        work.send(None)
+
+    def callback(identity):
+        calls.append(identity)
+        return work
+
+    try:
+        with pytest.raises(ResponsesProtocolError) as caught:
+            getattr(responses_remote_boundary(callback), operation)("turn-1")
+        assert_remote_evidence_error(caught.value)
+        assert entries == ["entered"] and releases == [] and calls == ["turn-1"]
+    finally:
+        if kind == "async-generator":
+            with pytest.raises(StopIteration):
+                work.aclose().send(None)
+        else:
+            work.close()
+    assert releases == ["release"]
+
+
+@pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
+def test_responses_remote_success_is_detached_evidence_without_added_claims(operation):
+    raw = ({"accepted": True, "state": "working"} if operation == "cancel_response" else
+           {"id": "turn-1", "status": "in_progress"})
+    raw["evidence"] = {"quote": "exact Unicode e\u0301 \U0001f680", "values": [None, 0, False, 1.5]}
+    original = deepcopy(raw)
+    calls = []
+
+    def callback(identity):
+        calls.append(identity)
+        return raw
+
+    result = getattr(responses_remote_boundary(callback), operation)("turn-1")
+    assert result == original and result is not raw and calls == ["turn-1"]
+    result["evidence"]["values"].append("returned edit")
+    assert raw == original
+    raw["evidence"]["quote"] = "original edit"
+    assert result["evidence"]["quote"] == original["evidence"]["quote"]
+    if operation == "cancel_response":
+        assert set(result) == {"accepted", "state", "evidence"}
+
+
+@pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
+def test_responses_remote_invalid_json_never_becomes_usable_evidence(operation):
+    identity = "fake-private-identity"
+    cycle = []
+    cycle.append(cycle)
+    bad_values = [float("nan"), float("inf"), -float("inf"), "\ud800", {"\udfff": 1},
+                  {1: "fake-private-value"}, cycle]
+    calls = []
+
+    def callback(identity):
+        calls.append(identity)
+        return {"id": identity, "evidence": {"fake-private-field": next(values)}}
+
+    values = iter(bad_values)
+    provider = responses_remote_boundary(callback)
+    for _ in bad_values:
+        with pytest.raises(ResponsesProtocolError) as caught:
+            getattr(provider, operation)(identity)
+        assert_remote_evidence_error(caught.value)
+    assert calls == ["fake-private-identity"] * len(bad_values)
+
+
+@pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
+def test_responses_remote_callback_exception_remains_observable_without_retry(operation):
+    failure = RuntimeError("Injected protocol failure")
+    calls = []
+
+    def callback(identity):
+        calls.append(identity)
+        raise failure
+
+    with pytest.raises(RuntimeError) as caught:
+        getattr(responses_remote_boundary(callback), operation)("turn-1")
+    assert caught.value is failure and calls == ["turn-1"]
+
+
 def test_remote_operations_must_be_explicit_and_inspection_identity_must_match():
     client = type("Client", (), {"create": lambda self, payload: None})()
     with pytest.raises(ValueError):
@@ -1269,7 +1541,7 @@ def test_remote_operations_must_be_explicit_and_inspection_identity_must_match()
                                  inspect=lambda identity: responses_reply("wrong"))
     assert provider.cancel_response("t") == {"accepted": True}
     assert calls == ["t"]
-    with pytest.raises(ResponsesProtocolError):
+    with pytest.raises(ResponsesProtocolError, match="^Inspection response identity mismatch$"):
         provider.inspect_response("t")
     fixture = FixtureProvider(FixtureService([fixture_reply("wrong")]), capabilities=replace(
         CAPABILITIES, outcome_inspection=True))
