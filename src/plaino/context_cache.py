@@ -1,8 +1,9 @@
 """Optional caller-owned storage of derived context, never source authority."""
 
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+import inspect
 import json
 
 from .context import ContextItem, Passage, Source
@@ -129,6 +130,27 @@ def _entry_size(key: ContextKey, items: tuple[ContextItem, ...]) -> int:
     return size
 
 
+def _close_input(iterator: Iterator[ContextItem]) -> None:
+    close = getattr(iterator, "close", None)
+    if close is None:
+        return
+    for probe in (close, getattr(close, "__call__", None)):
+        if (inspect.iscoroutinefunction(probe) or inspect.isgeneratorfunction(probe)
+                or inspect.isasyncgenfunction(probe)):
+            raise TypeError("context cache input cleanup must be synchronous")
+    result = close()
+    if (inspect.isawaitable(result) or inspect.isgenerator(result)
+            or inspect.isasyncgen(result)):
+        # Dispose only fresh native work: closing suspended work can execute
+        # caller-owned finalizers. Never drive deferred cleanup to completion.
+        if ((inspect.iscoroutine(result)
+             and inspect.getcoroutinestate(result) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(result)
+                    and inspect.getgeneratorstate(result) == inspect.GEN_CREATED)):
+            result.close()
+        raise TypeError("context cache input cleanup must be synchronous") from None
+
+
 class ContextCache:
     """In-memory LRU cache; callers own currentness, synchronization and lifetime.
 
@@ -176,6 +198,9 @@ class ContextCache:
 
         Return False if disabled or this entry alone exceeds max_bytes; existing
         entries then remain unchanged. Invalid input raises before any mutation.
+        Release the acquired iterator with its optional synchronous close before
+        returning or mutating. Cleanup failure propagates, or becomes the cause
+        of an existing validation/iteration failure.
         """
         _key(key)
         expected = [
@@ -184,21 +209,35 @@ class ContextCache:
                                ("evidence", key.selected), ("message", key.messages))
             for ref in refs
         ]
-        items = []
-        for index, item in enumerate(context):
-            if index >= len(expected):
-                raise ValueError("context does not match key: too many items")
-            if not isinstance(item, ContextItem):
-                raise TypeError("context must contain ContextItem values")
-            actual = (item.kind, PassageRevision.from_passage(item.passage))
-            if actual != expected[index]:
-                raise ValueError("context does not match key: kind, source or range")
-            _scalar_text("context body", item.passage.text)
-            items.append(item)
-        if len(items) != len(expected):
-            raise ValueError("context does not match key: missing items")
-        snapshot = tuple(items)
-        size = _entry_size(key, snapshot)
+        iterator = iter(context)
+        try:
+            items = []
+            while True:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+                if len(items) >= len(expected):
+                    raise ValueError("context does not match key: too many items")
+                if not isinstance(item, ContextItem):
+                    raise TypeError("context must contain ContextItem values")
+                actual = (item.kind, PassageRevision.from_passage(item.passage))
+                if actual != expected[len(items)]:
+                    raise ValueError("context does not match key: kind, source or range")
+                _scalar_text("context body", item.passage.text)
+                items.append(item)
+            if len(items) != len(expected):
+                raise ValueError("context does not match key: missing items")
+            snapshot = tuple(items)
+            size = _entry_size(key, snapshot)
+        except BaseException as primary:
+            try:
+                _close_input(iterator)
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+        else:
+            _close_input(iterator)
         if self._max_entries == 0 or size > self._max_bytes:
             return False
 
