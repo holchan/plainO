@@ -104,8 +104,26 @@ their `function_call_output` can be sent to the next model round.
 validated before store or provider access. It bounds tool-bearing rounds, not
 calls: a completed batch may contain multiple calls, dispatched in advertised
 order. At most `max_tool_rounds + 1` streams run. Zero permits an ordinary final
-answer but dispatches nothing; a tool-bearing response stops with `tool_limit`.
+answer but dispatches nothing; a function-call response stops with `tool_limit`.
 Exhaustion never publishes a tool-bearing round as a successful conversation.
+
+Enabled continuation supports only `function_call` proposals and correlated
+`function_call_output` results. A `custom_tool_call` in any accepted completed
+terminal raises `DurableStreamingTurnError.code="unsupported_tool"` before any
+handler, continuation request or conversation publication. The whole batch is
+rejected, including an otherwise valid assistant message or function call in
+either item order. Reasoning and metadata items are not custom proposals. No
+custom tool execution dialect is supported. Without `tools`, the single-stream
+proposal-only path still retains custom proposals without dispatch.
+
+The completed model observation commits before this rejection, preserving the
+original terminal, raw/adapted evidence and exact custom `input` without treating
+it as function `arguments`. The model attempt stays observed, the publication
+attempt stays unresolved, and canonical history receives no messages. After
+SQLite reopen, recovery reports `needs_reconciliation` with `unknown="publication"`.
+Changed call identities cannot bypass this fence. Explicit caller-established
+reconciliation permits a deliberate new run; it never executes or publishes the
+rejected batch.
 
 Only calls in an accepted completed terminal response are considered. Argument
 deltas and previews never execute. The whole terminal message/call batch is
@@ -244,8 +262,8 @@ entire publication with `DurableStreamingTurnError.code="invalid_response"` and
 fixed, content-free diagnostics. Valid messages before or after a rejected item
 are not published as a successful subset. The adapter continues to own terminal
 message content validation; standalone stream adaptation remains a presentation
-primitive. Non-message output, empty output and tool-proposal-only responses
-remain supported without dispatch or continuation.
+primitive. Without `tools`, non-message output, empty output and
+tool-proposal-only responses remain supported without dispatch or continuation.
 
 The complete admitted observation, including the original completed response,
 commits **before** this publication check. A completed provider terminal can

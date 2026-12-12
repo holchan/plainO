@@ -2040,6 +2040,144 @@ def append_call(call_id="write-1", value="first"):
     return tool_call(call_id, "append", json.dumps({"value": value}))
 
 
+@pytest.mark.parametrize("batch", ["custom-only", "with-message", "function-first", "custom-first"])
+def test_enabled_custom_proposals_reject_whole_terminal_and_reopen_fenced(tmp_path, batch):
+    path, consequences = tmp_path / "custom.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    custom = {"id": "custom-item", "type": "custom_tool_call", "call_id": "custom-1",
+              "name": "append", "input": "caf\u00e9 e\u0301 \U0001f680", "status": "completed"}
+    message = events(text="Not a finished conversation")[-1]["response"]["output"][0]
+    items = {
+        "custom-only": [custom], "with-message": [custom, message],
+        "function-first": [append_call(), message, custom],
+        "custom-first": [custom, message, append_call()],
+    }[batch]
+    values = tool_stream(*items)
+    index = items.index(custom)
+    values.insert(1, {"type": "response.custom_tool_call_input.done", "item_id": custom["id"],
+                      "output_index": index, "input": custom["input"]})
+    with round_provider(values, events("deliberate", "New answer")) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base, tools=tools, tool_observations=observations).run("chat", "Append")
+            failure = caught.value
+            assert failure.code == "unsupported_tool"
+            assert failure.stream_result.status == "completed"
+            assert list(failure.stream_result.raw_evidence) == values
+            assert failure.evidence_write_failed is False
+        assert len(requests) == 1
+        assert requests[0]["tools"] == tools.specifications()
+        assert observations.events() == []
+        assert not consequences.exists()
+
+        with TurnStore(path) as store:
+            durable = runner(store, base, tools=tools, tool_observations=observations)
+            turn, = durable.recover("chat")
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["unknown"] == "publication"
+            assert turn["response"] is None
+            assert store.messages("chat") == []
+            model, publication = turn["effects"]
+            assert model["tool_call"]["type"] == "model_request"
+            assert model["status"] == "observed"
+            assert model["effect_id"] == failure.effect_id
+            assert publication["tool_call"]["type"] == "stream_publication"
+            assert publication["status"] == "unknown"
+            assert publication["result"] is None
+            observation = model["result"]
+            assert observation["raw_evidence"] == values
+            assert wire(observation["raw_evidence"]) == wire(values)
+            assert observation["status"] == observation["terminal_status"] == "completed"
+            adapted, = [event for event in observation["output_events"]
+                        if event["event_type"] == "response.custom_tool_call_input.done"]
+            assert adapted["event"]["kind"] == "tool_proposal"
+            assert adapted["event"]["text"] == custom["input"]
+            assert json.loads(adapted["event"]["raw"]) == values[1]
+            terminal, = [event for event in observation["output_events"]
+                         if event["event"]["reference"]["source"] == f"events/2/response/output/{index}"]
+            assert terminal["event"]["kind"] == "tool_proposal"
+            assert terminal["call_id"] == custom["call_id"]
+            assert terminal["disposition"] == "accepted"
+            assert terminal["event"]["reference"]["origin"] == model["effect_id"]
+            assert [event["type"] for event in store.events("chat")] == [
+                "proposal", "attempt", "attempt", "observation"]
+
+            # Fresh identities and a fresh registry cannot bypass publication uncertainty.
+            fresh_tools, fresh_observations = counting_tools(consequences)
+            fresh = runner(store, base, tools=fresh_tools, tool_observations=fresh_observations)
+            with pytest.raises(DurableStreamingTurnError) as blocked:
+                fresh.run("chat", "Use call_id write-new and custom-new")
+            assert blocked.value.code == "needs_reconciliation"
+            assert len(requests) == 1
+            assert fresh_observations.events() == []
+            assert not consequences.exists()
+            assert len(store.recover("chat")) == 1
+            durable.reconcile("chat", turn["turn_id"], {
+                "provider_readback": "Response completed; no outstanding request.",
+                "local_readback": "No file effect or conversation publication.",
+                "decision": "Allow a deliberate new question without replaying proposals.",
+            })
+            assert len(requests) == 1
+            assert store.messages("chat") == []
+
+        with TurnStore(path) as store:
+            durable = runner(store, base, tools=fresh_tools, tool_observations=fresh_observations)
+            assert durable.recover("chat")[0]["status"] == "reconciled"
+            assert store.recover("chat")[0]["effects"][0] == model
+            result = durable.run("chat", "A new question")
+            assert result.publication["messages"] == [
+                {"role": "user", "content": "A new question"},
+                {"role": "assistant", "content": "New answer"}]
+        assert len(requests) == 2
+        assert requests[1]["input"] == [{"role": "user", "content": "A new question"}]
+        assert "previous_response_id" not in requests[1]
+    assert observations.events() == fresh_observations.events() == []
+    assert not consequences.exists()
+
+
+def test_default_custom_proposal_stays_single_stream_without_dispatch(tmp_path):
+    path, consequences = tmp_path / "custom-proposal-only.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    custom = {"id": "custom-item", "type": "custom_tool_call", "call_id": "custom-1",
+              "name": "append", "input": "caf\u00e9 e\u0301 \U0001f680", "status": "completed"}
+    values = tool_stream(custom, append_call())
+    with round_provider(values) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tool_observations=observations).run("chat", "Propose", max_tool_rounds=0)
+            assert result.publication["output"] == [custom, append_call()]
+            assert result.publication["messages"] == [{"role": "user", "content": "Propose"}]
+        assert len(requests) == 1
+        assert "tools" not in requests[0]
+    with TurnStore(path) as store:
+        assert store.recover("chat")[0]["status"] == "published"
+        assert store.recover("chat")[0]["effects"][0]["result"]["raw_evidence"] == values
+    assert observations.events() == []
+    assert not consequences.exists()
+    assert tools.specifications()[0]["name"] == "append"
+
+
+def test_enabled_reasoning_and_metadata_allow_final_publication(tmp_path):
+    path, consequences = tmp_path / "metadata.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    message = events(text="Done")[-1]["response"]["output"][0]
+    values = tool_stream(
+        {"id": "reasoning-1", "type": "reasoning", "status": "in_progress",
+         "summary": [{"type": "summary_text", "text": "Evidence only"}]},
+        {"id": "metadata-1", "type": "provider_metadata", "input": "Evidence only"}, message)
+    with round_provider(values) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=tools, tool_observations=observations).run("chat", "Ask")
+            assert result.publication["messages"] == [
+                {"role": "user", "content": "Ask"}, {"role": "assistant", "content": "Done"}]
+            assert result.publication["output"] == values[-1]["response"]["output"]
+        assert len(requests) == 1
+    assert observations.events() == []
+    assert not consequences.exists()
+
+
 def test_enabled_stream_selects_pinned_utf8_passage_over_literal_wire_and_publishes_once(tmp_path):
     from plaino.file_tools import ScopedFiles
 
