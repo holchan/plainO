@@ -163,6 +163,7 @@ class ResponsesEventAdapter:
         self._output_items: dict[int, str] = {}
         self._call_items: dict[str, str] = {}
         self._item_types: dict[str, str] = {}
+        self._content_kinds: dict[tuple[str, int], str] = {}
 
     @property
     def response_status(self) -> str:
@@ -223,6 +224,7 @@ class ResponsesEventAdapter:
         pending_output_items: dict[int, str] = {}
         pending_call_items: dict[str, str] = {}
         pending_item_types: dict[str, str] = {}
+        pending_content_kinds: dict[tuple[str, int], str] = {}
 
         def correlate_type(identity: str, item_type: object) -> None:
             # Only recognized declarations and payload families supply types.
@@ -232,6 +234,13 @@ class ResponsesEventAdapter:
                 if previous is not None and previous != item_type:
                     raise ValueError("item type changed") from None
                 pending_item_types[identity] = item_type
+
+        def correlate_content(identity: str, index: int, content_kind: str) -> None:
+            position = (identity, index)
+            previous = pending_content_kinds.get(position, self._content_kinds.get(position))
+            if previous is not None and previous != content_kind:
+                raise ValueError("content part kind changed") from None
+            pending_content_kinds[position] = content_kind
 
         if item_id is not None:
             if call_id is not None:
@@ -276,6 +285,7 @@ class ResponsesEventAdapter:
                 raise ValueError("text event requires content_index")
             if event_type in _TEXT:
                 implied_type = "message"
+                correlate_content(item_id, content_index, event_type.split(".")[1])
             elif event_type.startswith("response.function_call_arguments."):
                 implied_type = "function_call"
             else:
@@ -369,6 +379,7 @@ class ResponsesEventAdapter:
                         continue
                     if not isinstance(part.get(field), str):
                         raise TypeError("assistant content requires a string payload")
+                    correlate_content(message_id, ci, part["type"])
                     result.append(occurrence(
                         f"{source}/response/output/{oi}/content/{ci}", "assistant",
                         part[field], status == message_status == "completed", item_id=message_id,
@@ -384,6 +395,7 @@ class ResponsesEventAdapter:
         self._output_items.update(pending_output_items)
         self._call_items.update(pending_call_items)
         self._item_types.update(pending_item_types)
+        self._content_kinds.update(pending_content_kinds)
         if terminal and self._terminal is None:
             self._terminal = event_type
             self._terminal_evidence = terminal_evidence

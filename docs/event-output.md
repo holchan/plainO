@@ -126,17 +126,33 @@ terminal type does not select assistant content. These correlations check item
 kinds, not answer correctness, tool effects or authority; preview text is not
 compared with the provider's terminal answer.
 
+Recognized `response.output_text.delta` / `.done` and `response.refusal.delta` /
+`.done` events also establish a content kind (`output_text` or `refusal`) for
+their `(item_id, content_index)` position. Recognized parts of assistant messages
+in the first accepted terminal snapshot check or establish the same correlation.
+A position cannot change from text to refusal or from refusal to text: either
+change raises the fixed, payload-free `ValueError("content part kind changed")`,
+with exception context suppressed. Different content indices and different items
+may use different kinds. Repeated same-kind evidence and changed wording remain
+valid, including empty strings and Unicode; no preview/terminal text comparison
+occurs. Empty delta and done payloads establish their declared content kind too;
+a later terminal may supply different wording but must keep that kind.
+Unknown content types, content-part telemetry and arbitrary extension
+fields do not establish or clear content kinds. Separate adapters own separate
+correlations.
+
 The first accepted terminal snapshot validates every output item against both
 earlier evidence and the other items in that snapshot, including items without
 assistant content.
 Duplicate IDs within its output list are rejected even when their contents
 match. Distinct items sharing a call ID reject the entire snapshot even when
 their output positions are otherwise valid. Item, index, call ownership and
-semantic type correlations are staged together and committed only after the
-whole event validates.
-An identity or semantic-type conflict raises `ValueError` before returning any
-source or derived occurrence; it consumes no occurrence number, character budget,
-item identity, output index, call ownership, semantic type or terminal status.
+semantic type and content-kind correlations are staged together and committed
+only after the whole event validates.
+An identity, semantic-type or content-kind conflict raises `ValueError` before
+returning any source or derived occurrence; it consumes no occurrence number,
+character budget, item identity, output index, call ownership, semantic type,
+content kind or terminal status.
 This includes a conflict after valid items and assistant content in the same
 terminal array: no prefix escapes. Valid subsequent events may reuse the rejected event's staged
 identities and exact remaining budget.
@@ -177,8 +193,8 @@ revalidated for item/content semantics or used to establish correlations; they
 remain raw evidence only. Recursive JSON, Unicode and budget validation still
 applies to the entire event, including those arrays.
 Late recognized nonterminal item and payload events must still agree with an
-established semantic type; they cannot change the accepted terminal or publish
-another assistant snapshot.
+established semantic type and content kind; they cannot change the accepted
+terminal or publish another assistant snapshot.
 
 ## Evidence and limits
 
@@ -318,6 +334,20 @@ available for deliberate valid reuse. Counted dictionary streams check exact
 prior raw/output evidence and deterministic telemetry, stop before a later
 terminal, and retain failure and cleanup when `raise_errors=True` rethrows the
 fixed error. Repeated run/close calls do not consume or retry the stream.
+Content-position regressions cover text/refusal changes in both directions across
+delta/done families and terminal snapshots, including rejection after valid
+terminal items and content. Subsequent valid evidence reuses staged item/call/type
+and content correlations with exact remaining budgets and publishes the literal
+terminal answer once. Terminal-only mixed parts, independent items/indices,
+changed wording, empty text, Unicode, exact source paths, opaque metadata,
+late/duplicate terminals and adapter isolation remain covered. A counted provider
+iterator through the real `StreamingTurn` stops at conflicting refusal evidence,
+retains the admitted text only, reports `malformed_event`, emits no completed
+answer and closes exactly once.
+CLI HTTP/subprocess checks use same-kind empty/done prefixes for successful
+terminal text and refusal rendering and durable publication. Separate conflicting
+refusal events and terminal snapshots retain the earlier preview without
+publication or automatic retry.
 Reasoning-family regressions reject a later assistant delta or terminal message
 under the same item identity, including after valid terminal items. They also
 reject reasoning evidence for established message items before and after a

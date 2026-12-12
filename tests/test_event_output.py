@@ -83,6 +83,271 @@ def assert_type_conflict(action):
     return failure.value
 
 
+def assert_content_kind_conflict(action):
+    with pytest.raises(ValueError) as failure:
+        action()
+    assert type(failure.value) is ValueError
+    assert failure.value.args == ("content part kind changed",)
+    assert failure.value.__cause__ is None
+    assert failure.value.__suppress_context__
+    return failure.value
+
+
+def content_evidence(kind, family="delta", text="Preview", *, item_id="msg_1",
+                     output_index=0, content_index=0):
+    field = "delta" if family == "delta" else {"output_text": "text", "refusal": "refusal"}[kind]
+    return {"type": f"response.{kind}.{family}", "response_id": "resp_1",
+            "item_id": item_id, "output_index": output_index,
+            "content_index": content_index, field: text}
+
+
+@pytest.mark.parametrize("first_kind,last_kind", [("output_text", "refusal"), ("refusal", "output_text")])
+@pytest.mark.parametrize("first_family", ["delta", "done"])
+@pytest.mark.parametrize("last_family", ["delta", "done"])
+def test_content_position_cannot_change_kind(first_kind, last_kind, first_family, last_family):
+    first = content_evidence(first_kind, first_family, "Answer", item_id="m")
+    bad = content_evidence(last_kind, last_family, "Refused", item_id="m")
+    first["response_id"] = bad["response_id"] = "r"
+    before = deepcopy([first, bad])
+    adapter = ResponsesEventAdapter("r")
+    earlier, = adapter.feed(first)
+    raw = earlier.event.raw
+    assert_content_kind_conflict(lambda: adapter.feed(bad))
+    assert [first, bad] == before
+    assert json.loads(earlier.event.raw) == before[0]
+    assert earlier.event.raw == raw and earlier.event.text == "Answer"
+    assert earlier.event.reference.source == "events/0"
+    assert not earlier.event.complete and readable((earlier,)).text == ""
+    assert adapter.response_status == "in_progress"
+    repeated, = adapter.feed(first)
+    assert repeated.event.reference.source == "events/1"
+    assert repeated.event.text == "Answer" and not repeated.event.complete
+
+
+@pytest.mark.parametrize("kind,other", [("output_text", "refusal"), ("refusal", "output_text")])
+@pytest.mark.parametrize("family", ["delta", "done"])
+def test_empty_content_evidence_establishes_kind_before_terminal(kind, other, family):
+    first = content_evidence(kind, family, "")
+    bad = terminal(text="Must not publish")
+    bad["response"]["output"][0]["content"] = [
+        {"type": other, {"output_text": "text", "refusal": "refusal"}[other]: "Must not publish"},
+    ]
+    final = terminal()
+    final["response"]["output"][0]["content"] = [
+        {"type": kind, {"output_text": "text", "refusal": "refusal"}[kind]: "Literal \U0001f680 e\u0301"},
+    ]
+    before = deepcopy([first, bad, final])
+    adapter = ResponsesEventAdapter("resp_1")
+    earlier, = adapter.feed(first)
+    assert earlier.event.text == "" and not earlier.event.complete
+    assert json.loads(earlier.event.raw) == before[0]
+    assert_content_kind_conflict(lambda: adapter.feed(bad))
+    assert adapter.response_status == "in_progress"
+    finished = adapter.feed(final)
+    assert finished[0].event.reference.source == "events/1"
+    assert finished[-1].event.reference.source == "events/1/response/output/0/content/0"
+    assert sum(output.event.complete for output in finished) == 1
+    assert readable((earlier,) + finished).text == "Assistant:\nLiteral \U0001f680 e\u0301"
+    assert [first, bad, final] == before
+    assert json.loads(earlier.event.raw) == before[0]
+
+
+@pytest.mark.parametrize("kind,other", [("output_text", "refusal"), ("refusal", "output_text")])
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "cancelled"])
+@pytest.mark.parametrize("boundary", ["events", "characters"])
+def test_terminal_content_conflict_rolls_back_prefix_correlations_and_exact_budgets(
+    kind, other, status, boundary,
+):
+    first = content_evidence(kind, text="Earlier \U0001f680 e\u0301", item_id="established", output_index=3)
+    bad = terminal(status, text="Rejected prefix")
+    bad["response"]["output"].extend([
+        {"id": "new_a", "type": "function_call", "call_id": "call_a"},
+        {"id": "new_b", "type": "custom_tool_call", "call_id": "call_b"},
+        {"id": "established", "type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": other, {"output_text": "text", "refusal": "refusal"}[other]: "Conflict"}]},
+    ])
+    bad_before = deepcopy(bad)
+    # Reuse every staged position, type, call and content kind differently.
+    reuse = [
+        content_evidence("refusal", "done", "New preview"),
+        item_evidence("reasoning", item_id="new_a", output_index=2, call_id="call_b"),
+        item_evidence("function_call", item_id="new_b", output_index=1, call_id="call_a"),
+    ]
+    final = terminal(text="Unused")
+    final["response"]["output"][0]["content"] = [{"type": "refusal", "refusal": "Literal \U0001f680 e\u0301 answer"}]
+    final["response"]["output"].extend([
+        {"id": "new_b", "type": "function_call"}, {"id": "new_a", "type": "reasoning"},
+        {"id": "established", "type": "message", "role": "assistant", "status": "incomplete",
+         "content": [{"type": kind, {"output_text": "text", "refusal": "refusal"}[kind]: "Changed wording"}]},
+    ])
+    valid = [first] + reuse + [final]
+    before = deepcopy(valid)
+    budget = sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":"))) for e in valid)
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(
+        max_events=len(valid) + (boundary == "characters"), max_total_chars=budget,
+    ))
+    earlier = adapter.feed(first)
+    earlier_raw = earlier[0].event.raw
+    assert_content_kind_conflict(lambda: adapter.feed(bad))
+    assert adapter.response_status == "in_progress"
+    assert bad == bad_before and earlier[0].event.raw == earlier_raw
+    assert json.loads(earlier_raw) == before[0]
+    outputs = earlier + tuple(o for e in valid[1:] for o in adapter.feed(e))
+    assert [(o.item_id, o.call_id, o.output_index) for o in outputs[1:4]] == [
+        ("msg_1", None, 0), ("new_a", "call_b", 2), ("new_b", "call_a", 1),
+    ]
+    assert [o.event.reference.source for o in outputs[4:]] == [
+        "events/4", "events/4/response/output/0", "events/4/response/output/0/content/0",
+        "events/4/response/output/1", "events/4/response/output/2", "events/4/response/output/3",
+        "events/4/response/output/3/content/0",
+    ]
+    assert [json.loads(o.event.raw) for o in outputs if o.event.raw is not None] == before
+    assert valid == before and adapter.response_status == "completed"
+    assert sum(o.event.complete for o in outputs) == 1
+    assert readable(outputs).text == "Assistant:\nLiteral \U0001f680 e\u0301 answer"
+    with pytest.raises(ValueError) as failure:
+        adapter.feed({"type": "new"})
+    assert failure.value.args == (("stream exceeds event budget" if boundary == "events"
+                                   else "stream exceeds total character budget"),)
+
+
+@pytest.mark.parametrize("terminal_only", [False, True])
+def test_content_kinds_are_independent_and_terminal_establishes_late_correlations(terminal_only):
+    positions = [("msg_1", 0, 0, "output_text", ""),
+                 ("msg_1", 0, 1, "refusal", "Refused \U0001f680 e\u0301"),
+                 ("msg_2", 1, 0, "refusal", "Other item")]
+    final = terminal(text="")
+    final["response"]["output"][0]["content"].extend([
+        {"type": "refusal", "refusal": positions[1][-1]},
+        {"type": "future_text", "text": "Opaque", "part": {"type": "refusal"}},
+    ])
+    final["response"]["output"].append({
+        "id": "msg_2", "type": "message", "role": "assistant", "status": "completed",
+        "content": [{"type": "refusal", "refusal": "Other item"}],
+    })
+    adapter = ResponsesEventAdapter("resp_1", origin="fixture", turn="turn-2")
+    fixtures = []
+    if not terminal_only:
+        for item_id, oi, ci, kind, text in positions:
+            for family in ("delta", "done"):
+                fixtures.append(content_evidence(kind, family, "Different preview \U0001f680",
+                                                 item_id=item_id, output_index=oi, content_index=ci))
+    fixtures.append(final)
+    before = deepcopy(fixtures)
+    outputs = tuple(o for e in fixtures for o in adapter.feed(e))
+    completed = [o for o in outputs if o.event.complete]
+    assert [(o.item_id, o.output_index, o.content_index, o.event.text) for o in completed] == [
+        (item_id, oi, ci, text) for item_id, oi, ci, kind, text in positions
+    ]
+    for output, (_, oi, ci, _, _) in zip(completed, positions):
+        assert output.event.reference == SourceRef(
+            "fixture", f"events/{len(fixtures) - 1}/response/output/{oi}/content/{ci}", "turn-2", 8,
+        )
+    assert readable(outputs).text == "Assistant:\n\n\nAssistant:\nRefused \U0001f680 e\u0301\n\nAssistant:\nOther item"
+    for item_id, oi, ci, kind, text in positions:
+        other = "refusal" if kind == "output_text" else "output_text"
+        for family in ("delta", "done"):
+            assert_content_kind_conflict(lambda: adapter.feed(content_evidence(
+                other, family, "Conflict", item_id=item_id, output_index=oi, content_index=ci,
+            )))
+            late, = adapter.feed(content_evidence(kind, family, "Changed wording", item_id=item_id,
+                                                  output_index=oi, content_index=ci))
+            assert late.disposition == "late" and not late.event.complete
+    duplicate = adapter.feed(final)
+    changed = deepcopy(final)
+    changed["response"]["output"][0]["content"] = [{"type": "refusal", "refusal": "Late"}]
+    changed["response"]["output"][1]["content"].append({"type": "refusal", "refusal": "Late new position"})
+    late_terminal = adapter.feed(changed)
+    assert duplicate[0].disposition == "duplicate" and late_terminal[0].disposition == "late"
+    assert len(duplicate) == len(late_terminal) == 1
+    # Unknown parts and ignored late snapshots do not establish content kinds.
+    for item_id, oi, ci in [("msg_1", 0, 2), ("msg_2", 1, 1)]:
+        assert adapter.feed(content_evidence("output_text", item_id=item_id, output_index=oi,
+                                             content_index=ci))[0].disposition == "late"
+    assert readable(outputs + duplicate + late_terminal).text == readable(outputs).text
+    assert fixtures == before
+    # Correlation belongs to one adapter, even for the same response and item IDs.
+    assert ResponsesEventAdapter("resp_1").feed(content_evidence("refusal"))[0].disposition == "accepted"
+
+
+@pytest.mark.parametrize("event_type", ["response.future", "response.content_part.added",
+                                        "response.content_part.done", "response.output_item.done"])
+def test_content_kinds_are_not_inferred_from_extension_fields(event_type):
+    fixture = {"type": event_type, "item_id": "msg_1", "output_index": 0, "content_index": 0,
+               "text": "Opaque", "refusal": "Opaque", "part": {"type": "refusal", "refusal": "Opaque"},
+               "item": {"id": "msg_1", "type": "message", "role": "assistant",
+                        "content": [{"type": "refusal", "refusal": "Opaque"}]}}
+    before = deepcopy(fixture)
+    adapter = ResponsesEventAdapter("resp_1")
+    first, = adapter.feed(fixture)
+    assert first.event.kind == "metadata" and first.event.text is None
+    adapter.feed(content_evidence("output_text"))
+    assert adapter.feed(fixture)[0].event.kind == "metadata"
+    finished = adapter.feed(terminal(text="Accepted"))
+    assert readable(finished).text == "Assistant:\nAccepted"
+    assert fixture == before and json.loads(first.event.raw) == before
+
+
+@pytest.mark.parametrize("family", ["delta", "done"])
+@pytest.mark.parametrize("raise_errors", [False, True])
+def test_streaming_turn_closes_once_on_content_kind_conflict(family, raise_errors):
+    fixtures = [delta("Admitted \U0001f680 e\u0301 preview"),
+                content_evidence("refusal", family, "private-refusal-marker"),
+                terminal(text="Must not be pulled")]
+    before = deepcopy(fixtures)
+
+    class DictionaryStream:
+        def __init__(self):
+            self.read_count = self.close_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            assert self.read_count < 2, "must stop before pulling the later terminal"
+            event = fixtures[self.read_count]
+            self.read_count += 1
+            return event
+
+        def close(self):
+            self.close_count += 1
+
+    class DictionaryClient:
+        def __init__(self):
+            self.stream_object = DictionaryStream()
+            self.payloads = []
+
+        def stream(self, payload):
+            self.payloads.append(payload)
+            return self.stream_object
+
+    client = DictionaryClient()
+    payload = {"model": "fixture-model", "input": "Explain labels"}
+    turn = StreamingTurn(client, payload, response_id="resp_1", origin="dictionary-stream", turn="turn-7")
+    if raise_errors:
+        error = assert_content_kind_conflict(lambda: turn.run(raise_errors=True))
+        assert "private-refusal-marker" not in "".join(traceback.format_exception(error))
+        result = turn.result
+    else:
+        result = turn.run()
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "malformed_event"
+    assert result.terminal_status is result.cleanup_error is None
+    assert result.raw_evidence == (before[0],)
+    earlier, = result.output_events
+    assert json.loads(earlier.event.raw) == before[0]
+    assert earlier.event.text == "Admitted \U0001f680 e\u0301 preview"
+    assert earlier.event.reference == SourceRef("dictionary-stream", "events/0", "turn-7", 3)
+    assert not earlier.event.complete and earlier.response_status == "in_progress"
+    assert readable(result.output_events).text == ""
+    assert result.telemetry["event_count"] == 1
+    assert result.telemetry["event_counts"] == {"response.output_text.delta": 1}
+    assert turn.run() is turn.run(raise_errors=True) is turn.close() is result
+    assert client.payloads == [payload]
+    assert client.stream_object.read_count == 2 and client.stream_object.close_count == 1
+    assert fixtures == before
+
+
 @pytest.mark.parametrize("old_type,new_type", _TYPE_CHANGES)
 @pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "cancelled"])
 def test_terminal_cannot_change_established_item_type(old_type, new_type, status):
@@ -155,6 +420,8 @@ def test_payload_families_cannot_change_each_others_implied_type(
             last_field: "Later evidence"}  # carry forward the output index
     if first_kind != last_kind:
         assert_type_conflict(lambda: adapter.feed(last))
+    elif first_kind == "message" and first_type.split(".")[1] != last_type.split(".")[1]:
+        assert_content_kind_conflict(lambda: adapter.feed(last))
     else:
         output, = adapter.feed(last)
         assert output.event.text == "Later evidence"
