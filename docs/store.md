@@ -118,8 +118,8 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
     turns = store.recover("chat")
 ```
 
-Read-only stores support `messages`, `events`, `recover` and `export_transcript` with their normal
-detached return values and ordering. These APIs include original payloads; use
+Read-only stores support `sessions`, `messages`, `events`, `recover` and `export_transcript` with their normal
+detached return values and ordering. Except for `sessions`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
 `append_user_message`, `begin_turn`, `record_attempt`, `record_observation`,
@@ -134,6 +134,55 @@ reconciliation using the original evidence and independent external outcome
 checks. Recovery IDs are local locators, not grants or provider completion
 claims. The CLI guide includes an executable offline interruption-to-inspection
 example with no external dispatch.
+
+## Rediscover saved conversations
+
+After deliberately selecting a database file, use
+`sessions(*, max_sessions, max_metadata_bytes) -> tuple[str, ...]` on a writable
+or read-only store to discover its exact conversation identities before loading
+history or recovery evidence:
+
+```python
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    identities = store.sessions(max_sessions=100, max_metadata_bytes=16_384)
+    # Present identities for deliberate selection, then read only that session.
+    if "chat" in identities:
+        history = store.messages("chat")
+        unresolved = store.recover("chat")
+```
+
+The catalogue reads only `sessions.session_id` in `sessions.rowid` insertion
+order. Empty sessions and sessions with only a user message are included.
+Identities retain their original spelling, including combining characters;
+there are no inferred titles or completion claims. Prompts, responses, grants,
+bindings and effect payloads are neither loaded nor returned. Malformed message
+or request evidence does not prevent discovery, but a later selected history
+or recovery read still applies its normal admission checks.
+
+Both limits are required nonnegative integers, excluding `bool`, validated
+before SQL access. `max_sessions` counts identities; `max_metadata_bytes` counts
+their strict UTF-8 bytes, regardless of the database's storage encoding.
+Exact allowances succeed. An empty database returns `()` even with zero limits;
+a zero count allows only an empty catalogue. The result is complete or an error:
+the first excess row raises `ValueError('sessions exceeds max_sessions')` or
+`ValueError('sessions exceeds max_metadata_bytes')`, with no partial tuple or
+silent truncation. Invalid limits raise `ValueError` naming the limit.
+
+Identities pass the existing raw TEXT/type/encoding admission before decoding;
+non-TEXT and malformed encoded identities raise
+`ValueError('invalid stored turn text')`. Empty or whitespace-only identities raise
+`ValueError('session_id must be a nonempty string')`. SQLite errors propagate.
+The owned cursor closes on success and failure. This single SELECT does not
+start a writer transaction or alter a caller-owned transaction's lifetime;
+without a surrounding caller transaction, later reads may see newer commits.
+The result is bounded, though one stored identity can require proportional
+memory before its byte budget is checked.
+
+The selected file is the trust boundary: identities are local locators, not
+authentication, authority, grants or evidence that an external effect completed.
+Catalogue discovery does not search other files, validate their payloads, create
+sessions, change schema, reconcile effects or execute model/tool work. Hosts own
+file selection, identity presentation and subsequent deliberate selection.
 
 ## Export original session evidence
 
