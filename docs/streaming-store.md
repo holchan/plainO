@@ -335,6 +335,31 @@ committed evidence.
 
 ## Unknown outcomes and reconciliation
 
+`runner.run(..., on_output=callback)` forwards the optional synchronous observer
+to every explicit model round. See [callback admission and failure semantics](streaming-turn.md#observe-admitted-output).
+The model attempt and local publication fence commit before stream construction,
+so an independent SQLite read inside the callback sees the matching unknown model
+attempt and no published assistant. Each output's `reference.origin` is that
+round's model effect ID; `reference.turn` is the durable turn ID. The callback is
+validated before proposal creation and is never serialized into a proposal.
+
+Callback delivery is ephemeral: evidence is retained through the existing model
+observation or stopped-stream diagnostic path, but delivery itself is neither
+journaled nor replayed by `recover` or `reconcile`. Callback mutations cannot
+alter raw/output evidence or the terminal publication. A completed conversation
+publishes only the terminal answer; preview deltas and intermediate tool-round
+messages never become a synthesized answer. Tool dispatch and continuation still
+belong to this runner; observing a tool proposal does not dispatch it again.
+
+Callback failure produces a failed stream with `error="output_callback_failure"`
+and stops the durable run with `DurableStreamingTurnError(code="stream_unknown")`.
+Process-control exceptions propagate after cleanup and best-effort evidence
+retention. The original model attempt and publication fence remain unresolved;
+no assistant is published, and a later run sends no request until explicit
+caller-evidenced reconciliation. Synchronous callback effects already performed
+are not rolled back or retried. Local stream closure makes no remote cancellation
+guarantee.
+
 A disconnect, missing terminal, malformed tail before completion, provider
 failure, cancellation, budget failure or process interruption does not settle
 the model attempt. Where possible, partial composition evidence is saved

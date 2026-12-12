@@ -125,6 +125,14 @@ def _validate_cancellation(token: object | None) -> None:
             raise TypeError("cancellation probes must be synchronous") from None
 
 
+def _validate_on_output(callback: object | None) -> None:
+    if callback is not None:
+        if not callable(callback):
+            raise TypeError("on_output must be callable or None") from None
+        if _is_deferred_probe(callback):
+            raise TypeError("on_output must be synchronous") from None
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class StreamingTurnLimits:
     """Finite admission budgets for one stream composition.
@@ -273,7 +281,9 @@ class StreamingTurn:
         clock: Callable[[], float] = time.monotonic,
         cancellation: object | None = None,
         include_usage_details: bool = False,
+        on_output: Callable[[OutputEvent], object] | None = None,
     ) -> None:
+        _validate_on_output(on_output)
         if not callable(getattr(client, "stream", None)):
             raise TypeError("client must provide stream(payload)")
         if type(payload) is not dict:
@@ -303,6 +313,8 @@ class StreamingTurn:
         self.turn = turn
         self.limits = limits
         self.cancellation = cancellation
+        self._on_output = on_output
+        self._observing = False
         self.telemetry = TurnTelemetry(clock=clock, include_usage_details=include_usage_details)
         self._stream = client.stream(copy.deepcopy(snapshot))
         if not callable(getattr(self._stream, "close", None)):
@@ -426,6 +438,21 @@ class StreamingTurn:
             self._terminal_status = kind.removeprefix("response.")
         elif kind in ("error", "response.failed", "response.cancelled"):
             self._provider_failure = kind
+        if self._on_output is not None:
+            for output in outputs:
+                self._observing = True
+                value = self._on_output(copy.deepcopy(output))
+                if (inspect.isawaitable(value) or inspect.isgenerator(value)
+                        or inspect.isasyncgen(value)):
+                    # Dispose unstarted native objects without running caller
+                    # bodies/finalizers. Other deferred resources stay caller-owned.
+                    if ((inspect.iscoroutine(value)
+                         and inspect.getcoroutinestate(value) == inspect.CORO_CREATED)
+                            or (inspect.isgenerator(value)
+                                and inspect.getgeneratorstate(value) == inspect.GEN_CREATED)):
+                        value.close()
+                    raise TypeError("on_output must be synchronous") from None
+                self._observing = False
 
     def _finish(self, status: str, error: str | None = None, *,
                 cleanup_error: str | None = None) -> StreamingTurnResult:
@@ -520,14 +547,19 @@ class StreamingTurn:
                 status, category = "failed", "provider_error"
         except BaseException as error:
             original_error = error
-            category = ("invalid_cancellation" if self._invalid_cancellation else
+            category = ("output_callback_failure" if self._observing else
+                        "invalid_cancellation" if self._invalid_cancellation else
                         "telemetry_failure" if self._measuring else _error_category(error))
-            if isinstance(error, ResponsesProviderError) and isinstance(error.event, dict):
+            if (not self._observing and isinstance(error, ResponsesProviderError)
+                    and isinstance(error.event, dict)):
                 try:
                     self._accept(error.event)
-                except Exception as evidence_error:
-                    category = ("telemetry_failure" if self._measuring
+                except BaseException as evidence_error:
+                    category = ("output_callback_failure" if self._observing else
+                                "telemetry_failure" if self._measuring
                                 else _error_category(evidence_error))
+                    if self._observing or not isinstance(evidence_error, Exception):
+                        original_error = evidence_error
             status = "cancelled" if category == "cancelled" else "failed"
         finally:
             close_error = self._release()

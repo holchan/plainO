@@ -78,6 +78,57 @@ dispatching them. Output text is a preview until the provider's completed
 terminal snapshot marks assistant content complete; deltas are not accumulated
 into a synthetic answer.
 
+## Observe admitted output
+
+Pass `on_output=callback` to `StreamingTurn` (or `compose_streamed_turn`) to
+present output while the stream is consumed:
+
+```python
+def show_output(output):
+    if output.event.text is not None:
+        print(output.event.text, flush=True)
+
+result = StreamingTurn(client, {"model": "YOUR_MODEL", "input": "Read the notes."},
+                       on_output=show_output).run()
+```
+
+Omission and `None` preserve the default behavior. The callback receives each
+newly admitted `OutputEvent` once, in adapter order, after the entire provider
+event passes adapter, telemetry and composition budgets, before the next provider
+pull. This includes metadata, previews and terminal content. Rejected events
+produce no callbacks. Each delivered value is a deep copy with its exact origin,
+turn, response/item identities and source/content locators. Mutating that copy,
+including nested references, cannot change retained evidence. Later response
+identity binding may update retained earlier outputs but never redelivers them;
+an earlier callback can therefore carry the `response` placeholder.
+
+Delivery is ephemeral presentation, not publication or a delivery journal.
+Previews never become accumulated answers. Repeated `run()` or `close()` does
+not replay callbacks. Callback runtime and any presentation retained by the
+host are caller-owned; use a fast synchronous callback. A callback can request
+cooperative cancellation through the supplied token to stop before another pull.
+Closing the local stream does not establish remote cancellation or quiescence.
+
+Before sampling the clock or accessing `client.stream`, construction rejects
+noncallables and recognizable coroutine, generator and async-generator callback
+definitions without invoking their bodies. A callback must finish synchronously;
+ordinary return values are ignored. Awaitables, coroutines, generators and async
+generators returned by an apparently synchronous callback are rejected without
+awaiting, scheduling or iterating them. Unstarted native coroutines/generators
+are closed without entering their bodies; started objects, custom awaitables and
+async generators remain caller-owned.
+
+A callback exception or deferred return stops delivery and consumption, closes
+the provider stream once, and records `status="failed"` with the fixed,
+payload-free `error="output_callback_failure"`. The whole admitted event remains
+in evidence, including outputs not yet delivered; delivery is never retried.
+An already admitted terminal and its telemetry retain their provider facts, but
+the turn's failed status prevents successful completion. `raise_errors=True`
+re-raises the original callback exception (or `TypeError("on_output must be
+synchronous")` for a deferred return) after cleanup. Process-control exceptions
+always propagate after cleanup. Arbitrary callback exceptions remain caller-owned
+diagnostics and can contain sensitive text; the retained failure category does not.
+
 Conflicting output-item identities are malformed events: an item cannot move
 between output indices, another item cannot reuse its index, and an accepted
 terminal snapshot cannot contain duplicate item IDs or contradict earlier

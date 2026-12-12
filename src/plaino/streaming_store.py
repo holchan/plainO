@@ -16,6 +16,7 @@ from .session import (
 from .store import TurnStore
 from .streaming_turn import (
     StreamingTurn, StreamingTurnLimits, StreamingTurnResult, _validate_cancellation,
+    _validate_on_output,
 )
 from .tools import ObservationError
 
@@ -329,7 +330,8 @@ class DurableStreamingTurnRunner:
 
     def run(self, session_id, user_input, *, model="gpt-4.1",
             instructions: str | None = None, prepared_context=None, authority=None,
-            cancellation=None, max_tool_rounds=8):
+            cancellation=None, max_tool_rounds=8, on_output=None):
+        _validate_on_output(on_output)
         if type(max_tool_rounds) is not int or max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must be a nonnegative integer")
         if instructions is not None:
@@ -389,7 +391,8 @@ class DurableStreamingTurnRunner:
                     _validate_cancellation(cancellation)
                     _check_cancellation(cancellation)
                 stream = StreamingTurn(self.client, request, turn=turn_id, origin=effect_id,
-                                       limits=self.limits, clock=self.clock, cancellation=cancellation)
+                                       limits=self.limits, clock=self.clock, cancellation=cancellation,
+                                       on_output=on_output)
                 result = stream.run()
                 observation = self._observation(result)
                 if result.status != "completed" or result.terminal_status != "completed":
