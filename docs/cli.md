@@ -265,6 +265,61 @@ wire bytes; overflow fails rather than dropping a rule. The durable runner
 independently bounds the entire request to 1,000,000 JSON characters and uses
 the stream limits listed above. No tool handlers or persisted grants are loaded.
 
+### Explicit file evidence
+
+Add `--evidence-root DIR` and repeat `--evidence PATH:START:END` to acquire
+selected local file ranges for each deliberate prompt in governed durable chat:
+
+```console
+python -m plaino.cli --durable-stream --state chat.sqlite3 --session-id notes --governing-state rules.sqlite3 --project-scope catalogue --evidence-root artifacts --evidence notes.txt:0:120 --evidence reports/result.txt:10:40 --max-evidence-bytes 4096 --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY "Compare these selected passages."
+```
+
+Create the UTF-8 files and choose ranges that exist before using this example.
+Paths are exact root-relative names with forward slashes, without traversal,
+absolute paths, wildcards or links. Offsets are half-open Python Unicode
+character indices, not lines, bytes or UTF-16 code units. No newline conversion,
+trimming or replacement decoding occurs. Empty ranges are allowed. At most 64
+selections are accepted; duplicates remain distinct occurrences in argument order.
+Evidence options require `--durable-stream`, `--state`, `--governing-state` and
+`--project-scope`; they cannot accompany inspection or reconciliation.
+
+The CLI uses [ScopedFiles](file-tools.md) directly to inspect and then read each
+range at prompt submission. Each whole source must be valid UTF-8 and fit
+`--max-evidence-source-bytes` (default 1,048,576 bytes). The sum of selected UTF-8
+bytes, including repeated ranges, must fit `--max-evidence-bytes` (default 65,536
+bytes). Both options require positive integers. A change between inspection and
+read, invalid path, invalid range, invalid encoding or acquisition overflow stops
+chat with exit code 1 before a new proposal, provider request or publication.
+Stderr reports:
+
+```text
+plaino: selected file evidence rejected; check root-relative paths, UTF-8, character ranges, byte limits and source revisions. No work sent; no automatic retry.
+```
+
+Review the file and offsets, then explicitly invoke chat again to acquire its
+current revision. A later prompt also acquires anew; no file snapshot is cached
+or restored from history. Changes after successful acquisition do not rewrite
+that submitted evidence. Help, blank input and EOF perform no acquisition.
+There is no directory scan, model tool dispatch, extra file store or rule adoption.
+
+Each acquired range becomes `OptionalEvidence`. The Responses input contains a
+JSON evidence envelope with the resolved root's file URI as source scope, exact
+relative path as source key, `sha256:` revision of all original file bytes,
+origin role `tool`, original character offsets and exact selected text. These
+fields and the `selected` origin survive in the durable proposal's prepared
+provenance. File contents remain evidence; current adopted project rules and
+explicit process instructions supply the separate `instructions` field.
+The full preparation, including omitted passages, is checked for transport
+credentials before durable evidence is written.
+
+Acquisition limits reject excessive selections without truncation. Independently,
+context preparation may omit an optional passage whole to fit item, passage-byte
+or complete-request limits; stderr reports the number omitted. Complete current
+rules, published conversation and new input remain required. Required overflow
+fails instead of dropping history or instructions. Only admitted passages enter
+the request and its retained provenance. Ordinary chat without evidence options
+keeps its existing behavior.
+
 This composition retains bounded sanitized stream events, telemetry, partial
 diagnostics and separate model/publication attempts. Original events are charged
 against limits before credential redaction. Provider-declared failures raised by
@@ -345,6 +400,10 @@ python examples/durable_chat.py --model YOUR_MODEL --base-url https://api.openai
 | `--durable-stream` | Use durable bounded streaming; requires `--state`. Also selects durable recovery inspection. |
 | `--governing-state FILE` | Existing governing database; requires `--project-scope` and `--durable-stream`. |
 | `--project-scope ID` | Explicit persisted project/session binding. |
+| `--evidence PATH:START:END` | Repeat up to 64 explicit root-relative character ranges in governed durable chat. |
+| `--evidence-root DIR` | Allowed root for selected evidence; required with `--evidence`. |
+| `--max-evidence-bytes BYTES` | Positive aggregate selected UTF-8 byte allowance per prompt; default `65536`. |
+| `--max-evidence-source-bytes BYTES` | Positive whole-source byte limit per selected file; default `1048576`. |
 | `--reconcile-turn ID` | Reconcile an identified streamed turn; requires `--state` and `--reconciliation`. |
 | `--reconciliation FILE` | Identified readback and operator authority JSON; no new chat work. |
 | `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
@@ -358,7 +417,8 @@ proposals are not replies. Diagnostics and terminal input prompts (`You> `)
 go to stderr. Piped input has no prompts. By default this command uses atomic
 `create` calls. With `--stream`, a composed streamed turn supplies the runner's
 response. Neither mode prints provider telemetry. The command
-registers no executable tools and provides no shell or filesystem execution.
+registers no executable tools. Explicit evidence options acquire only selected
+file ranges through `ScopedFiles`; the CLI provides no shell execution or file writes.
 Applications needing tools should explicitly register handlers and use
 `TurnRunner` directly.
 
@@ -545,6 +605,16 @@ duplicate submission or hidden tool dispatch. An isolated installed-wheel check
 executes the public-API example's help, preview and explicit send outside the
 checkout. These fixture-provider assertions establish protocol behavior, not
 real-model competence or authenticated readback.
+
+File-evidence cases use real temporary UTF-8 files, loopback Responses SSE and
+SQLite reopen. They check complete wire envelopes, full-source hashes, exact
+character ranges and retained origins across piped prompts, file changes and
+corrected-rule reentry. A controlled edit between real inspection and reading
+rejects the stale revision while preserving prior durable rows. Invalid paths,
+ranges, encoding, whole-source and aggregate selected-byte limits produce no new
+requests or turn evidence. A constrained real preparation budget omits optional
+evidence whole while retaining current rules and conversation. Help/EOF and
+unselected invalid files cause no acquisition.
 
 The checks explicitly report missing prerequisites as skipped. Those skips are
 pending required integration checks, not passed acceptance. No live provider
