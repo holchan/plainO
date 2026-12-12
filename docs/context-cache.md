@@ -95,7 +95,18 @@ values. Recheck material authority at a consequential boundary.
   directly supplied `ContextItem` values and when retention is disabled. Invalid
   input raises rather than returning the capacity-only result `False`. Iterator
   failures propagate; all validation and accounting finish before any cache
-  mutation. A failed replacement preserves its previous value and LRU position.
+  mutation. After successful iterator acquisition, its optional synchronous
+  `close()` runs exactly once before mutation, return or rejection, including
+  capacity rejection. The input container is not closed separately; invalid keys
+  and failed `iter(context)` calls do not close an unacquired input. Iterators
+  without `close` remain supported. A cleanup failure prevents retention. If
+  admission or iteration already failed, that same exception propagates with
+  the cleanup failure as its cause. Deferred cleanup definitions and results
+  (coroutines, generators, async generators or awaitables) are rejected with
+  `TypeError`; their deferred bodies are never driven. Only fresh native
+  coroutine/generator results are disposed synchronously; suspended work and
+  other deferred results remain caller-owned. A failed replacement preserves
+  its previous value, byte charge and LRU position.
   The cache cannot verify the text against an external original or validate the
   caller's instruction revision.
 - Successful insertion or replacement returns `True`, marks the entry most
@@ -158,7 +169,8 @@ python -m pytest tests/test_context_cache.py tests/test_context.py tests/test_co
 The tests use real `Source`, `Record`, `Passage`, `select` and `assemble` values.
 They cover stale and mismatched revisions, instruction corrections, independent
 scopes, changed/deleted caller-owned files, mutable containers, Unicode ranges
-and bytes, early key admission, payload-free invalid-body diagnostics, failed
+and bytes, early key admission, payload-free invalid-body diagnostics, acquired
+file-reader release, cleanup failures and deferred cleanup rejection, failed
 insertions, explicit invalidation and deterministic eviction. They also exercise
 cache-to-request composition and the documented example from an installed wheel
 in an isolated temporary target. Fresh interpreter processes measure accounting

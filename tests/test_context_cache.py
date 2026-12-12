@@ -546,6 +546,330 @@ def test_failing_and_unbounded_input_iterators_do_not_mutate_cache():
     assert cache.get(key) == context
 
 
+def test_excess_file_reader_is_released_before_rejection(tmp_path):
+    path = tmp_path / "message.txt"
+    path.write_text("Question?\nexcess\nunread\n", encoding="utf-8")
+    message = passage("Question?", scope="chat", key="question", role="user")
+    key = ContextKey.from_passages("chat", instruction_revision="1", messages=[message])
+    original = (ContextItem("message", message),)
+    cache = ContextCache(max_entries=2, max_bytes=1000)
+    b, c = entry(revision="b"), entry(revision="c")
+    assert cache.put(key, original)
+    assert cache.put(*b)
+    size = cache.size_bytes
+    opened, pulled = [], []
+
+    def read():
+        with path.open(encoding="utf-8") as stream:
+            opened.append(stream)
+            pulled.append(stream.readline())
+            yield ContextItem("message", replace(message, text=pulled[-1].rstrip("\n")))
+            pulled.append(stream.readline())
+            yield object()
+            pytest.fail("must not pull after the first excess occurrence")
+
+    reader = read()  # Retain the generator so garbage collection cannot release it.
+    try:
+        with pytest.raises(ValueError, match="too many items"):
+            cache.put(key, reader)
+        assert opened[0].closed
+        assert pulled == ["Question?\n", "excess\n"]
+        assert len(cache) == 2 and cache.size_bytes == size
+        assert cache.put(*c)
+        assert cache.get(key) is None  # Failed replacement did not refresh use.
+        assert cache.get(b[0]) == b[1]
+        assert cache.get(c[0]) == c[1]
+    finally:
+        reader.close()
+
+
+class InsertionReader:
+    def __init__(self, items, *, failure=None, cleanup=None):
+        self.items = iter(items)
+        self.failure = failure
+        self.cleanup = cleanup
+        self.close_calls = 0
+        self.next_calls = 0
+        self.primary = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.next_calls += 1
+        try:
+            return next(self.items)
+        except StopIteration:
+            if self.failure is not None:
+                raise self.failure
+            raise
+
+    def close(self):
+        self.close_calls += 1
+        self.primary = sys.exception()
+        if self.cleanup is not None:
+            return self.cleanup()
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "excess", "mismatch", "invalid-unicode", "wrong-type", "iteration",
+])
+def test_acquired_reader_closes_once_on_admission_failure(populated_cache, case):
+    cache, candidates, _, size = populated_cache
+    key, context = candidates[0]
+    failure = RuntimeError("reader interrupted")
+    invalid = replace(context[0], passage=replace(context[0].passage, text="x\ud800!!!"))
+    items, error, message, pulls = {
+        "missing": ([], ValueError, "missing items", 1),
+        "excess": ([context[0], object(), object()], ValueError, "too many items", 2),
+        "mismatch": ([replace(context[0], kind="message")], ValueError, "kind, source or range", 1),
+        "invalid-unicode": ([invalid], ValueError, "Unicode scalar", 1),
+        "wrong-type": ([object()], TypeError, "ContextItem", 1),
+        "iteration": ([context[0]], RuntimeError, "reader interrupted", 2),
+    }[case]
+    reader = InsertionReader(items, failure=failure if case == "iteration" else None)
+    with pytest.raises(error, match=message) as caught:
+        cache.put(key, reader)
+    assert reader.close_calls == 1 and reader.next_calls == pulls
+    assert caught.value is reader.primary
+    if case == "iteration":
+        assert caught.value is failure
+    assert len(cache) == 2 and cache.size_bytes == 2 * size
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+@pytest.mark.parametrize("limits, retained", [
+    (dict(max_entries=2, max_bytes=1000), True),
+    (dict(max_entries=0, max_bytes=1000), False),
+    (dict(max_entries=2, max_bytes=0), False),
+    (dict(max_entries=2, max_bytes=1), False),
+])
+def test_acquired_reader_closes_once_before_retention_or_capacity_return(limits, retained):
+    cache = ContextCache(**limits)
+    key, context = entry()
+
+    def before_mutation():
+        assert len(cache) == cache.size_bytes == 0
+        assert cache.get(key) is None
+
+    reader = InsertionReader(context, cleanup=before_mutation)
+    assert cache.put(key, reader) is retained
+    assert reader.close_calls == 1
+    assert reader.next_calls == 2
+    assert cache.get(key) == (context if retained else None)
+
+
+def test_reader_release_preserves_exact_unicode_groups_and_charge(tmp_path):
+    rule = passage("Garde café.", scope="chat", key="policy", revision="adopté-2", role="user")
+    quote = passage("証拠🙂", scope="archive", key="note", revision="保存-3")
+    message = passage("Où e\u0301?", scope="chat", key="question", revision="送信-4", role="user")
+    groups = dict(instructions=[rule], selected=[quote, quote], messages=[message])
+    key = ContextKey.from_passages("chat", instruction_revision="accepté-5", **groups)
+    expected = (
+        ContextItem("instruction", rule), ContextItem("evidence", quote),
+        ContextItem("evidence", quote), ContextItem("message", message),
+    )
+    wire = (
+        '["chat","accepté-5",[["instruction","chat","policy","adopté-2","user",0,11,"Garde café."],'
+        '["evidence","archive","note","保存-3","document",0,3,"証拠🙂"],'
+        '["evidence","archive","note","保存-3","document",0,3,"証拠🙂"],'
+        '["message","chat","question","送信-4","user",0,6,"Où e\u0301?"]]]'
+    ).encode("utf-8")
+    path = tmp_path / "passages.txt"
+    path.write_text("\n".join(item.passage.text for item in expected), encoding="utf-8")
+    opened = []
+
+    def read():
+        with path.open(encoding="utf-8") as stream:
+            opened.append(stream)
+            for item, line in zip(expected, stream):
+                yield replace(item, passage=replace(item.passage, text=line.rstrip("\n")))
+
+    reader = InsertionReader(read())
+    cache = ContextCache(max_entries=1, max_bytes=len(wire))
+    assert cache.put(key, reader) is True
+    assert reader.close_calls == 1 and opened[0].closed
+    assert cache.size_bytes == len(wire)
+    exact_key = ContextKey.from_passages("chat", instruction_revision="accepté-5", **groups)
+    result = cache.get(exact_key)
+    assert result == expected and isinstance(result, tuple)
+    assert cache.get(replace(exact_key, instruction_revision="accepté-6")) is None
+    assert cache.get(replace(exact_key, selected=exact_key.selected[:1])) is None
+
+
+def test_only_successfully_acquired_iterator_is_closed():
+    key, context = entry()
+    cache = ContextCache(max_entries=1, max_bytes=1000)
+    reader = InsertionReader(context)
+    acquisition_error = RuntimeError("cannot acquire reader")
+
+    class Input:
+        acquisitions = 0
+        fail = False
+
+        def __iter__(self):
+            self.acquisitions += 1
+            if self.fail:
+                raise acquisition_error
+            return reader
+
+        def close(self):
+            pytest.fail("the input container was not acquired")
+
+    values = Input()
+    with pytest.raises(TypeError, match="ContextKey"):
+        cache.put(None, values)
+    assert values.acquisitions == reader.close_calls == 0
+    values.fail = True
+    with pytest.raises(RuntimeError) as caught:
+        cache.put(key, values)
+    assert caught.value is acquisition_error
+    assert reader.close_calls == 0
+    values.fail = False
+    assert cache.put(key, values)
+    assert reader.close_calls == 1
+    # Ordinary iterators without close remain supported, including empty input.
+    assert cache.put(key, iter(context))
+    assert cache.put(ContextKey("chat", "empty"), iter(()))
+
+
+@pytest.mark.parametrize("primary_failure", [None, "admission", "iteration"])
+@pytest.mark.parametrize("observe_value", [False, True], ids=["lru", "previous-value"])
+def test_cleanup_failure_preserves_replacement_and_primary_exception(
+    populated_cache, primary_failure, observe_value,
+):
+    cache, candidates, expected, size = populated_cache
+    key, context = candidates[0]
+    cleanup_error = RuntimeError("reader release failed")
+    iteration_error = KeyboardInterrupt("reader interrupted")
+
+    def fail_cleanup():
+        assert cache.size_bytes == 2 * size and len(cache) == 2
+        raise cleanup_error
+
+    replacement = replace(context[0], passage=replace(context[0].passage, text="other"))
+    reader = InsertionReader(
+        [replacement, object()] if primary_failure == "admission" else [replacement],
+        failure=iteration_error if primary_failure == "iteration" else None,
+        cleanup=fail_cleanup,
+    )
+    with pytest.raises(BaseException) as caught:
+        cache.put(key, reader)
+    assert reader.close_calls == 1
+    if primary_failure is None:
+        assert caught.value is cleanup_error
+    else:
+        assert caught.value is reader.primary
+        assert caught.value.__cause__ is cleanup_error
+        if primary_failure == "iteration":
+            assert caught.value is iteration_error
+        else:
+            assert type(caught.value) is ValueError
+            assert str(caught.value) == "context does not match key: too many items"
+    assert cache.size_bytes == 2 * size and len(cache) == 2
+    if observe_value:
+        assert cache.get(key) == expected[0]
+        assert cache.get(candidates[1][0]) == expected[1]
+    else:
+        assert_next_insertion_evicts_a(populated_cache)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+@pytest.mark.parametrize("callable_object", [False, True], ids=["method", "callable-object"])
+def test_deferred_cleanup_definitions_are_rejected_without_entering_body(
+    populated_cache, kind, callable_object,
+):
+    cache, candidates, _, _ = populated_cache
+    entered = []
+
+    async def coroutine(self):
+        entered.append("coroutine")
+
+    def generator(self):
+        entered.append("generator")
+        yield
+
+    async def async_generator(self):
+        entered.append("async-generator")
+        yield
+
+    definition = {
+        "coroutine": coroutine, "generator": generator, "async-generator": async_generator,
+    }[kind]
+    if callable_object:
+        class Deferred:
+            __call__ = definition
+
+        close = Deferred()
+    else:
+        close = definition
+
+    class Reader(InsertionReader):
+        pass
+
+    Reader.close = close
+    reader = Reader(candidates[0][1])
+    with pytest.raises(TypeError, match="context cache input cleanup must be synchronous"):
+        cache.put(candidates[0][0], reader)
+    assert entered == []
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+def test_deferred_cleanup_results_are_rejected_without_running_them(populated_cache, kind):
+    cache, candidates, _, _ = populated_cache
+    entered = []
+
+    async def coroutine():
+        entered.append("coroutine")
+
+    def generator():
+        entered.append("generator")
+        yield
+
+    async def async_generator():
+        entered.append("async-generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            entered.append("awaitable")
+            yield
+
+    result = {
+        "coroutine": coroutine, "generator": generator,
+        "async-generator": async_generator, "awaitable": Awaitable,
+    }[kind]()
+    reader = InsertionReader(candidates[0][1], cleanup=lambda: result)
+    with pytest.raises(TypeError, match="context cache input cleanup must be synchronous"):
+        cache.put(candidates[0][0], reader)
+    assert reader.close_calls == 1
+    assert entered == []
+    assert_next_insertion_evicts_a(populated_cache)
+
+
+def test_suspended_cleanup_result_is_not_driven_or_closed(populated_cache):
+    cache, candidates, _, _ = populated_cache
+    finalized = []
+
+    def cleanup():
+        try:
+            yield
+        finally:
+            finalized.append(True)
+
+    result = cleanup()
+    next(result)
+    reader = InsertionReader(candidates[0][1], cleanup=lambda: result)
+    try:
+        with pytest.raises(TypeError, match="cleanup must be synchronous"):
+            cache.put(candidates[0][0], reader)
+        assert reader.close_calls == 1 and finalized == []
+        assert_next_insertion_evicts_a(populated_cache)
+    finally:
+        result.close()
+
+
 @pytest.fixture
 def populated_cache():
     cache = ContextCache(max_entries=2, max_bytes=1000)
