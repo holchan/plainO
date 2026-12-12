@@ -80,8 +80,10 @@ def _stored_text_chunks(db: sqlite3.Connection, column: str, rowid: int, encodin
             raise ValueError("invalid stored evidence record") from None
 
 
-def _stored_record_size(db: sqlite3.Connection, rowid: int, encoding: str) -> int:
-    """Validate and measure one original without materializing its fields.
+def _stored_fields_size(
+    db: sqlite3.Connection, rowid: int, encoding: str, columns: tuple[str, ...],
+) -> int:
+    """Validate and measure stored fields without materializing them.
 
     Incremental BLOB reads expose the file encoding, not SQLite's UTF-8 text
     interface. Decode strictly in fixed chunks and count re-encoded UTF-8 bytes.
@@ -89,7 +91,7 @@ def _stored_record_size(db: sqlite3.Connection, rowid: int, encoding: str) -> in
     precedence without allocating a rejected payload.
     """
     size = 0
-    for column in ("scope", "source_key", "revision", "role", "original_text"):
+    for column in columns:
         nonblank = False
         for text in _stored_text_chunks(db, column, rowid, encoding):
             size += len(text.encode("utf-8", errors="strict"))
@@ -345,7 +347,9 @@ class EvidenceStore:
                     raise ValueError("archive exceeds max_records")
                 if types != [b"text"] * 5:
                     raise ValueError("invalid stored evidence record")
-                size += _stored_record_size(db, rowid, encoding)
+                size += _stored_fields_size(db, rowid, encoding, (
+                    "scope", "source_key", "revision", "role", "original_text",
+                ))
                 if size > max_archive_bytes:
                     raise ValueError("archive exceeds max_archive_bytes")
                 row = db.execute(f"""
@@ -353,6 +357,52 @@ class EvidenceStore:
                 """, (rowid,)).fetchone()
                 originals.append(_record(row))
         return tuple(originals)
+
+    def sources(
+        self, scope: str, *, max_sources: int, max_metadata_bytes: int,
+    ) -> tuple[Source, ...]:
+        """Browse every pin in one allowed scope without reading original text.
+
+        Count pins and strict UTF-8 bytes of all four source fields, including
+        repeated metadata. Return the complete tuple in binary key/revision
+        order or raise without a prefix. Provenance does not attest body validity.
+        """
+        _name("scope", scope)
+        self._allow(scope)
+        for name, limit in (("max_sources", max_sources),
+                            ("max_metadata_bytes", max_metadata_bytes)):
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+
+        sources = []
+        size = 0
+        with self._transaction() as db:
+            _check_encoding(db, (scope,))
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[db.execute("PRAGMA encoding").fetchone()[0]]
+            # Cursor stepping may fetch ahead: project only row identity/types
+            # until incremental validation and byte admission have succeeded.
+            rows = db.execute("""
+                SELECT rowid, typeof(scope), typeof(source_key), typeof(revision), typeof(role)
+                FROM plaino_evidence_records WHERE scope = ?
+                ORDER BY source_key COLLATE BINARY, revision COLLATE BINARY
+            """, (scope,))
+            for rowid, *types in rows:
+                if len(sources) >= max_sources:
+                    raise ValueError("sources exceeds max_sources")
+                if types != [b"text"] * 4:
+                    raise ValueError("invalid stored evidence record")
+                size += _stored_fields_size(db, rowid, encoding, (
+                    "scope", "source_key", "revision", "role",
+                ))
+                if size > max_metadata_bytes:
+                    raise ValueError("sources exceeds max_metadata_bytes")
+                row = db.execute("""
+                    SELECT scope, source_key, revision, role
+                    FROM plaino_evidence_records WHERE rowid = ?
+                """, (rowid,)).fetchone()
+                sources.append(_record((*row, b"")).source)
+        return tuple(sources)
 
     def revisions(self, scope: str, key: str) -> tuple[Source, ...]:
         """List explicit revision pins without text, in binary revision order.
