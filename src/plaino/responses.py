@@ -11,6 +11,12 @@ from urllib.parse import urlsplit
 MAX_DIRECT_BODY_BYTES = 8 * 1024 * 1024
 """Maximum successful direct response body size, in bytes before UTF-8 decoding."""
 
+MAX_TRAILER_BYTES = 64 * 1024
+"""Maximum consumed trailer-section bytes, including all CRLFs and its blank line."""
+
+MAX_TRAILER_FIELDS = 100
+"""Maximum nonempty lines in a consumed HTTP trailer section."""
+
 
 class ResponsesError(Exception):
     """Base class for client failures; messages omit request and provider contents."""
@@ -78,6 +84,8 @@ class _ResponsesHTTPResponse(http.client.HTTPResponse):
     def _read_and_discard_trailer(self):
         # A zero chunk completes the body only after a CRLF-terminated trailer
         # section. Validate each encountered line before accepting its terminator.
+        total_bytes = 0
+        fields = 0
         while True:
             line = self.fp.readline(http.client._MAXLINE + 1)
             if len(line) > http.client._MAXLINE:
@@ -86,8 +94,14 @@ class _ResponsesHTTPResponse(http.client.HTTPResponse):
                 raise http.client.IncompleteRead(b"")
             if not line.endswith(b"\r\n"):
                 raise ResponsesProtocolError("Invalid HTTP trailer line ending")
+            total_bytes += len(line)
+            if total_bytes > MAX_TRAILER_BYTES:
+                raise ResponsesProtocolError("HTTP trailer section exceeds byte limit")
             if line == b"\r\n":
                 return
+            fields += 1
+            if fields > MAX_TRAILER_FIELDS:
+                raise ResponsesProtocolError("HTTP trailer section exceeds field limit")
 
 
 def _invalid_constant(value):
