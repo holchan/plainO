@@ -28,6 +28,25 @@ Only `selected` permits deliberate evidence from another scope. Repeated passage
 are retained and counted each time. Calling again starts from the supplied inputs;
 there is no global conversation, inherited batch or implicit archive selection.
 
+Assembly acquires each group with `iter` only when that group is reached, after
+validating the top-level scope and limits. It owns that exact acquired iterator
+for the call and invokes its optional synchronous `close()` once on exhaustion or
+rejection, before opening the next group or returning context. It does not close
+the iterable wrapper separately or acquire later groups after a failure. Retain
+original records separately; a fresh explicit call needs fresh readers when the
+previous ones have been consumed or closed.
+
+Iteration and admission errors remain the primary exception, with their identity
+preserved. If cleanup also fails, its exception is retained as the explicit
+`__cause__`. A cleanup-only failure propagates instead of returning a successful
+tuple; cleanup is never retried. A cleanup return that is awaitable, a generator
+or an async generator raises `TypeError` (`context iterator cleanup must be
+synchronous`). Assembly does not await or advance deferred work. It synchronously
+disposes only fresh native coroutine and generator returns without running their
+bodies. Other deferred returns, including suspended work and async generators,
+remain caller-owned; cleanup implementations must retain them for explicit
+disposal. Cleanup exceptions can contain caller-supplied diagnostics.
+
 Assembly admits only Unicode scalar text in its `scope` and every retained source's
 `scope`, `key`, `revision` and `role`. It checks the assembly scope before opening
 any group iterator, even for empty context. It checks source fields as each passage

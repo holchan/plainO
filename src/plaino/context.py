@@ -1,7 +1,8 @@
 """Explicit passage selection and bounded, provider-independent context assembly."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+import inspect
 from typing import Literal
 
 _Kind = Literal["instruction", "evidence", "message"]
@@ -108,6 +109,23 @@ def select(record: Record, *, start: int, end: int) -> Passage:
     return Passage(record.source, start, end, record.text[start:end])
 
 
+def _close_reader(reader: Iterator[Passage]) -> None:
+    close = getattr(reader, "close", None)
+    if close is None:
+        return
+    returned = close()
+    if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+            or inspect.isasyncgen(returned)):
+        # Fresh native objects can be disposed without running deferred bodies.
+        # Suspended work and other deferred objects remain caller-owned.
+        if ((inspect.iscoroutine(returned)
+             and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(returned)
+                    and inspect.getgeneratorstate(returned) == inspect.GEN_CREATED)):
+            returned.close()
+        raise TypeError("context iterator cleanup must be synchronous") from None
+
+
 def assemble(
     scope: str,
     *,
@@ -124,6 +142,8 @@ def assemble(
     of dropping or truncating content. Limits count items and UTF-8 text bytes,
     excluding metadata and any later provider framing. Scope and retained source
     fields must contain only Unicode scalar values; originals remain caller-owned.
+    Each acquired iterator's optional synchronous close runs before proceeding,
+    including on rejection. Cleanup failure prevents successful assembly.
     """
     if not isinstance(scope, str) or not scope.strip():
         raise ValueError("scope must be a nonempty string")
@@ -136,22 +156,36 @@ def assemble(
         ("instruction", instructions), ("evidence", selected), ("message", messages),
     )
     for kind, passages in groups:
-        for passage in passages:
-            if len(items) >= max_items:
-                raise ValueError("context exceeds max_items; select fewer passages")
-            if not isinstance(passage, Passage):
-                raise TypeError("context inputs must contain Passage values")
-            for name in ("scope", "key", "revision", "role"):
-                _scalar_text(f"source {name}", getattr(passage.source, name))
-            if kind != "evidence" and passage.source.scope != scope:
-                raise ValueError(f"{kind} scope must match the context scope")
-            # Reject obvious overflow before inspecting body Unicode. Otherwise
-            # validate the entire body even when a prefix exceeds the allowance.
-            remaining = max_bytes - text_bytes
-            if len(passage.text) > remaining:
-                raise ValueError("context exceeds max_bytes; select less text")
-            text_bytes += _utf8_size(passage.text)
-            if text_bytes > max_bytes:
-                raise ValueError("context exceeds max_bytes; select less text")
-            items.append(ContextItem(kind, passage))
+        reader = iter(passages)
+        try:
+            while True:
+                try:
+                    passage = next(reader)
+                except StopIteration:
+                    break
+                if len(items) >= max_items:
+                    raise ValueError("context exceeds max_items; select fewer passages")
+                if not isinstance(passage, Passage):
+                    raise TypeError("context inputs must contain Passage values")
+                for name in ("scope", "key", "revision", "role"):
+                    _scalar_text(f"source {name}", getattr(passage.source, name))
+                if kind != "evidence" and passage.source.scope != scope:
+                    raise ValueError(f"{kind} scope must match the context scope")
+                # Reject obvious overflow before inspecting body Unicode. Otherwise
+                # validate the entire body even when a prefix exceeds the allowance.
+                remaining = max_bytes - text_bytes
+                if len(passage.text) > remaining:
+                    raise ValueError("context exceeds max_bytes; select less text")
+                text_bytes += _utf8_size(passage.text)
+                if text_bytes > max_bytes:
+                    raise ValueError("context exceeds max_bytes; select less text")
+                items.append(ContextItem(kind, passage))
+        except BaseException as primary:
+            try:
+                _close_reader(reader)
+            except BaseException as cleanup_error:
+                raise primary from cleanup_error
+            raise
+        else:
+            _close_reader(reader)
     return tuple(items)
