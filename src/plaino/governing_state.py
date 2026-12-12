@@ -336,9 +336,13 @@ class GoverningStore:
         return _evidence(scope, proposal_id, revision, key, passage, original)
 
     @staticmethod
-    def _load(connection: sqlite3.Connection, scope: str) -> Authority:
+    def _load(
+        connection: sqlite3.Connection, scope: str, *, revision: int | None = None,
+    ) -> Authority:
         _check_encoding(connection, (scope,))
-        rows = connection.execute("""
+        prefix = "" if revision is None else "AND c.revision <= ?"
+        parameters = (scope,) if revision is None else (scope, revision)
+        rows = connection.execute(f"""
             SELECT c.revision, p.authority_revision,
                    typeof(c.instruction_key), c.instruction_key,
                    typeof(c.decision), c.decision,
@@ -351,8 +355,8 @@ class GoverningStore:
             LEFT JOIN plaino_governing_proposals AS p
               ON p.scope COLLATE BINARY = c.scope
              AND p.proposal_id COLLATE BINARY = c.proposal_id
-            WHERE c.scope COLLATE BINARY = ? ORDER BY c.revision
-        """, (scope,)).fetchall()
+            WHERE c.scope COLLATE BINARY = ? {prefix} ORDER BY c.revision
+        """, parameters).fetchall()
         admitted = []
         for revision, proposal_revision, *cells in rows:
             key = _stored_text(*cells[:2])
@@ -387,6 +391,25 @@ class GoverningStore:
         _name("scope", scope)
         with self._transaction() as connection:
             return self._load(connection, scope)
+
+    def load_revision(self, scope: str, revision: int) -> Authority:
+        """Inspect an exact accepted prefix without restoring current authority.
+
+        Only the selected prefix and its referenced evidence are validated, in
+        one read snapshot. Unavailable revisions raise KeyError. Reload current
+        authority with load(scope) before preparing later work.
+        """
+        _name("scope", scope)
+        if type(revision) is not int or revision < 0:
+            raise ValueError("revision must be a nonnegative integer")
+        # No accepted SQLite INTEGER revision can exceed this bound.
+        if revision > 2**63 - 1:
+            raise KeyError((scope, revision))
+        with self._transaction() as connection:
+            authority = self._load(connection, scope, revision=revision)
+            if authority.revision != revision:
+                raise KeyError((scope, revision))
+            return authority
 
     def scopes(self, *, max_scopes: int, max_metadata_bytes: int) -> tuple[str, ...]:
         """Discover retained projects without reading bodies or changing authority.
