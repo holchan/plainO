@@ -1,7 +1,7 @@
 # Optional procedural skills
 
-`plaino.skills` lists and acquires caller-selected procedural sources. Acquisition
-returns original `Record` values and provider-declared applicability; it does not
+`plaino.skills` lists, discovers and acquires caller-selected procedural sources.
+Acquisition returns original `Record` values and provider-declared applicability; it does not
 put them into context. The host chooses whether and which exact ranges are
 admissible guidance. Ordinary direct chat has no dependency on this API.
 
@@ -16,7 +16,7 @@ from plaino.context_selection import RecordSelection, select_records
 from plaino.context_request import prepare_context_request
 from plaino.skills import (
     MemorySkillProvider, Skill, SkillDescriptor, TranscriptSkillProvider,
-    acquire_skill, list_skills, skill_evidence,
+    acquire_skill, discover_skills, skill_evidence,
 )
 from plaino.transcript import Limits, export_jsonl
 
@@ -27,7 +27,8 @@ skill = Skill(SkillDescriptor("team-handbook", source, ("csv-total",)),
               original, (support,))
 provider = MemorySkillProvider("team-handbook", (skill,))
 
-descriptor, = list_skills(provider, scope="reporting")
+descriptor, = discover_skills(provider, scope="reporting", applicability="csv-total",
+                              max_scanned=10, max_skills=2, max_metadata_bytes=4096)
 acquired = acquire_skill(provider, descriptor, applicability="csv-total",
                          max_records=2, max_bytes=1024)
 assert acquired.record.text == "Read each amount and sum all rows."
@@ -77,6 +78,15 @@ pins fail as ambiguous, even with different roles. There is no latest-revision
 ordering or automatic search across providers/scopes. The caller explicitly picks
 a descriptor and provider, including when choosing alongside world-access tools.
 
+`discover_skills(provider, *, scope, applicability, max_scanned=100,
+max_skills=100, max_metadata_bytes=65536)` is an opt-in, metadata-only exact-tag
+filter over `provider.list(scope)`. It returns matching descriptors in catalogue
+order, preserving provider, source role, scope and opaque revision. For example,
+`drawing/r1` tagged `draw`, followed by `totals/r1` and `totals/r2` tagged
+`csv-total`, returns both totals pins with `max_scanned=3` and `max_skills=2`.
+It does not rank, choose a latest revision, read contents or activate procedures.
+The host explicitly chooses a returned descriptor for `acquire_skill`.
+
 `acquire_skill(provider, descriptor, *, applicability, max_records=100,
 max_bytes=1000000)` requires exact applicability tag membership before reading.
 Tags are provider declarations, not a semantic suitability judgment. A changed
@@ -96,10 +106,24 @@ their provider, source fields and applicability tags, including repetitions. It
 performs at most `max_skills + 1` iterator pulls, consumes at most one excess
 descriptor and returns no partial catalogue. It never calls `read`.
 
-Listing calls `provider.list(scope)` once and obtains its iterator once. Once
-obtained, that iterator belongs to the inspection: its optional synchronous
+Discovery additionally validates the applicability tag before any provider
+access. `max_scanned` independently bounds all inspected descriptors, while
+`max_skills` bounds only matches. Every scanned descriptor, including nonmatches,
+must have a valid descriptor type, matching provider and scope, a unique source
+pin and admitted metadata. Nonmatching metadata charges the same aggregate byte
+budget. Duplicate pins fail even when neither entry matches. Inspection continues
+past a full matching capacity to detect later matches or invalid entries; it
+never returns a successful prefix on overflow or failure. A complete inspection
+with no matches returns `()`, including with `max_skills=0`. A nonempty catalogue
+with `max_scanned=0` fails at its first entry. Discovery performs at most
+`max_scanned + 1` pulls and stops at the first excess scan entry. These limits
+apply to the catalogue, not an adapter's internal retrieval: the transcript
+adapter still loads its dedicated archive under its separate transcript limits.
+
+Listing and discovery call `provider.list(scope)` once and obtain its iterator
+once. Once obtained, that iterator belongs to the inspection: its optional synchronous
 `close()` is called exactly once after exhaustion or any inspection failure,
-before `list_skills` returns or raises. Iterators without `close` remain supported.
+before either operation returns or raises. Iterators without `close` remain supported.
 Only the obtained iterator is closed; a separate iterable wrapper and the
 caller-owned provider are not closed. If listing or iterator acquisition fails,
 the original failure propagates without inventing an acquired iterator or
@@ -115,7 +139,7 @@ activation. A caller may deliberately list again after rejection, then explicitl
 acquire a selected descriptor through the separate API.
 
 If `close()` returns a coroutine, generator, async generator or custom awaitable,
-listing raises `TypeError("skill catalogue cleanup must be synchronous")` instead
+inspection raises `TypeError("skill catalogue cleanup must be synchronous")` instead
 of publishing a catalogue. This also applies to a synchronous wrapper returning
 deferred work. Listing does not await, advance, schedule or retry that work; an
 unstarted native coroutine is disposed of without running its body to prevent an
@@ -148,7 +172,8 @@ Inspect the catalogue and explicitly choose a new pin; acquisition never retries
 or substitutes a correction. Ambiguous pins, encoding and budget errors raise
 `ValueError`; malformed typed inputs raise `TypeError`. Provider/I/O failures
 propagate without a success-shaped result. Retry deliberately with fresh inputs
-after addressing the failure. No archive is modified by listing or acquisition.
+after addressing the failure. No archive is modified by listing, discovery or
+acquisition.
 
 ## Archives and authority
 
@@ -178,13 +203,25 @@ leaves current instructions unchanged.
 From the repository root run:
 
 ```text
-python -B -m pytest tests/test_skills.py tests/test_retrieval.py -q -o pythonpath=src
+python -B -m pytest tests/test_skills.py -q -o pythonpath=src
 ```
+
+The broader skills/retrieval check is
+`python -B -m pytest tests/test_skills.py tests/test_retrieval.py -q -o pythonpath=src`.
 
 Tests exercise the memory and real JSONL providers with applicable, inapplicable,
 old, corrected and missing pins; independent archive fixtures, reopen and changed
 archives; bounded Unicode contents; hostile authority claims; explicit evidence
 admission; and the executable example above.
+
+Discovery checks independently count matching descriptors, scan pulls, content
+reads and real file-handle release. They cover exact tags, distinct revisions,
+nonmatching Unicode metadata, invalid configuration before provider access,
+overflow without a successful prefix, duplicate/nonmatching invalid entries,
+iteration/cleanup failures and deferred cleanup. A real exported and reopened
+transcript retains old and corrected applicable pins; explicit acquisition and
+request preparation preserve the literal old procedure as evidence without
+changing current instructions. Removing the selected pin fails without fallback.
 
 Deterministic custom-provider tests retain file-backed catalogue iterators and
 count listing, iteration, pulls, close and content reads independently. They
