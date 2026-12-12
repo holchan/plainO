@@ -2541,3 +2541,424 @@ def test_product_instructed_failures_preserve_evidence_and_recovery_boundaries(
         assert saved_state_snapshot(state) == before
     assert KEY.encode() not in state.read_bytes()
     assert "private-marker" not in json.dumps(rows)
+
+
+def adopt_cli_rule(path, text, *, source_key="storage", source_revision=None):
+    from plaino.authority import propose
+    from plaino.context import Record, Source, select
+    from plaino.governing_state import GoverningStore
+
+    store = GoverningStore(path)
+    authority = store.load("catalogue")
+    revision = str(authority.revision + 1)
+    record = Record(Source("catalogue", source_key, source_revision or revision, "user"), text)
+    decision = Record(Source("catalogue", "approval", revision, "user"), "Adopt this rule.")
+    store.record_proposal(revision, propose(authority, "storage", select(record, start=0, end=len(text))),
+                          original_record=record)
+    store.adopt("catalogue", revision, expected_revision=authority.revision,
+                decision=select(decision, start=0, end=len(decision.text)), current_record=record)
+
+
+def assert_governing_basis(proposal, session, revision, rule, request, history_count=0):
+    context = proposal["context"]
+    assert context["schema"] == "plaino.conversation.submission/1"
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": session,
+                                  "authority_revision": revision}
+    assert context["request"] == {k: v for k, v in request.items() if k != "stream"}
+    assert context["origins"] == ["governing", *(["recent"] * history_count), "current_input"]
+    assert context["provenance"][0] == {
+        "item_index": 0, "kind": "instruction",
+        "source": {"scope": "catalogue", "key": "storage", "revision": str(revision), "role": "user"},
+        "start": 0, "end": len(rule), "request_path": ["instructions"],
+        "request_start": 0, "request_end": len(rule),
+    }
+    assert context["provenance"][-1]["source"]["scope"] == session
+    assert context["provenance"][-1]["request_path"] == ["input", history_count, "content", 0, "text"]
+
+
+@pytest.mark.parametrize("location", ["instructions", "source_key", "source_revision"])
+def test_product_durable_rejects_credentials_before_submission_writes(command, provider, tmp_path, location):
+    # Quotes/backslashes are valid transport credentials. JSON-encoded searches
+    # miss them; source identities are retained locally without entering the wire.
+    credential = 'cli-fixture-"quoted"\\credential'
+    state, governing = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
+    text = "Keep drafts local."
+    metadata = {} if location == "instructions" else {location: credential}
+    adopt_cli_rule(governing, text + credential if location == "instructions" else text, **metadata)
+    options = ["--durable-stream", "--state", state, "--governing-state", governing,
+               "--project-scope", "catalogue", "Question?"]
+
+    rejected = command(*options, credential=credential, inject=False)
+    assert (rejected.returncode, rejected.stdout, rejected.stderr) == (
+        1, "", "plaino: stream failed; displayed text is partial. Check provider availability and local state. "
+        "No automatic retry.\n",
+    )
+    assert credential not in rejected.stdout + rejected.stderr
+    assert provider[1] == []
+    # Read every durable evidence table independently:
+    # transport rejection after attempt persistence is already too late.
+    with sqlite3.connect(state) as connection:
+        for table in ("turns", "effects", "events", "messages"):
+            assert connection.execute(f"SELECT * FROM {table}").fetchall() == []
+    before = saved_state_snapshot(state)
+    reopened = command(*options, credential=credential, inject=False)
+    assert (reopened.returncode, reopened.stdout, reopened.stderr) == (
+        rejected.returncode, rejected.stdout, rejected.stderr,
+    )
+    assert saved_state_snapshot(state) == before and provider[1] == []
+
+
+def test_product_durable_governing_chat_reloads_rules_and_binds_sessions(command, provider, tmp_path):
+    state, governing = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
+    adopt_cli_rule(governing, "Keep drafts private.")
+    options = ["--durable-stream", "--state", state, "--governing-state", governing,
+               "--project-scope", "catalogue"]
+
+    # Correction occurs while the first request is being answered, before the
+    # next piped line. This is a wire-value oracle, not a model competence claim.
+    def correct(handler):
+        adopt_cli_rule(governing, "Corrected: keep drafts local.")
+        sse_reply(sse_wire(stream_events("First answer.")))(handler)
+
+    provider[2].extend([correct, sse_reply(sse_wire(stream_events("Second answer."))),
+                        sse_reply(sse_wire(stream_events("Reopened."))),
+                        sse_reply(sse_wire(stream_events("Separate.")))])
+    first = command(*options, "--session-id", "notes", input="First?\nSecond?\n", inject=False)
+    reopened = command(*options, "--session-id", "notes", "Again?", inject=False)
+    separate = command(*options, "--session-id", "other", "Separate?", inject=False)
+    assert [(r.returncode, r.stdout, r.stderr) for r in (first, reopened, separate)] == [
+        (0, "First answer.\nSecond answer.\n", ""), (0, "Reopened.\n", ""), (0, "Separate.\n", ""),
+    ]
+    expected = [
+        {"model": "fixture-model", "stream": True, "instructions": "Keep drafts private.",
+         "input": [{"role": "user", "content": "First?"}]},
+        {"model": "fixture-model", "stream": True, "instructions": "Corrected: keep drafts local.",
+         "input": [{"role": "user", "content": "First?"},
+                   {"role": "assistant", "content": "First answer."},
+                   {"role": "user", "content": "Second?"}]},
+        {"model": "fixture-model", "stream": True, "instructions": "Corrected: keep drafts local.",
+         "input": [{"role": "user", "content": "First?"},
+                   {"role": "assistant", "content": "First answer."},
+                   {"role": "user", "content": "Second?"},
+                   {"role": "assistant", "content": "Second answer."},
+                   {"role": "user", "content": "Again?"}]},
+        {"model": "fixture-model", "stream": True, "instructions": "Corrected: keep drafts local.",
+         "input": [{"role": "user", "content": "Separate?"}]},
+    ]
+    for request in expected:
+        for message in request["input"]:
+            message["content"] = [{"type": "input_text", "text": message["content"]}]
+    assert [post["body"] for post in provider[1]] == expected
+    with sqlite3.connect(state) as connection:
+        proposals = [json.loads(row[0]) for row in connection.execute(
+            "SELECT request_json FROM turns ORDER BY rowid"
+        )]
+        assert [p["request"] for p in proposals] == expected
+        for proposal, session, revision, request, count in zip(
+            proposals, ("notes", "notes", "notes", "other"), (1, 2, 2, 2), expected, (0, 2, 4, 0), strict=True,
+        ):
+            assert_governing_basis(proposal, session, revision, request["instructions"], request, count)
+        assert connection.execute("SELECT session_id, project_scope FROM plaino_cli_bindings ORDER BY session_id").fetchall() == [
+            ("notes", "catalogue"), ("other", "catalogue"),
+        ]
+        assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (8,)
+        assert connection.execute("SELECT COUNT(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+    before = saved_state_snapshot(state)
+    for extra in (["--durable-stream"], [], ["--durable-stream", "--governing-state", governing,
+                                           "--project-scope", "another-project"]):
+        rejected = command("--state", state, "--session-id", "notes", *extra, "Do not send", inject=False)
+        assert rejected.returncode == 1 and rejected.stdout == ""
+        assert saved_state_snapshot(state) == before
+    assert len(provider[1]) == 4
+
+
+def test_product_durable_partial_reentry_requires_identified_reconciliation(command, provider, tmp_path):
+    state, governing = tmp_path / "partial.sqlite", tmp_path / "rules.sqlite"
+    adopt_cli_rule(governing, "Rule A.")
+    options = ["--durable-stream", "--state", state, "--governing-state", governing,
+               "--project-scope", "catalogue"]
+    provider[2].append(sse_reply(sse_wire(stream_events("Partial text.")[:-1])))
+    stopped = command(*options, input="First?\nNever send\n", inject=False)
+    assert (stopped.returncode, stopped.stdout) == (1, "Partial text.")
+    assert "displayed text is partial" in stopped.stderr
+    before = saved_state_snapshot(state)
+    assert before[1]["messages"] == []
+    with sqlite3.connect(state) as connection:
+        rows = connection.execute("SELECT effect_id, tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
+    assert len(rows) == 3 and rows[0][2] is rows[1][2] is None
+    partial = json.loads(rows[2][1])["arguments"]["observation"]
+    assert partial["status"] != "completed" and partial["terminal_status"] is None
+    assert partial["raw_evidence"] == stream_events("Partial text.")[:-1]
+    original_request = {"model": "fixture-model", "stream": True, "instructions": "Rule A.",
+                        "input": [{"role": "user", "content": [{"type": "input_text", "text": "First?"}]}]}
+    with sqlite3.connect(state) as connection:
+        original_proposal = json.loads(connection.execute("SELECT request_json FROM turns").fetchone()[0])
+    assert_governing_basis(original_proposal, "chat", 1, "Rule A.", original_request)
+    assert [p["body"] for p in provider[1]] == [original_request]
+    inspection = command("--state-status", "--durable-stream", "--state", state,
+                         credential=None, inject=False)
+    assert inspection.returncode == 0 and inspection.stderr == ""
+    turn, = json.loads(inspection.stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    assert [e["status"] for e in turn["effects"]] == ["unknown", "unknown", "observed"]
+    adopt_cli_rule(governing, "Corrected rule B.")
+    blocked = command(*options, "Do not duplicate", inject=False)
+    assert blocked.returncode == 1 and blocked.stdout == ""
+    assert "retained outcomes require inspection" in blocked.stderr
+    assert turn["turn_id"] in blocked.stderr and rows[0][0] in blocked.stderr
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+    evidence = {
+        "session_id": "chat", "turn_id": turn["turn_id"],
+        "effect_ids": [rows[0][0], rows[1][0]],
+        "provider": {"status": "cancelled", "response_id": "resp_fixture", "readback_id": "lookup-17"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "local-operator", "decision": "allow_new_turn"},
+    }
+    path = tmp_path / "readback.json"
+    for change in ({"effect_ids": ["wrong-effect"]}, {"authority": {}},
+                   {"provider": {"status": "in_progress", "response_id": "resp_fixture", "readback_id": "r"}},
+                   {"provider": {"status": "cancelled", "response_id": "wrong-response", "readback_id": "r"}}):
+        path.write_text(json.dumps({**evidence, **change}), encoding="utf-8")
+        rejected = command("--state", state, "--reconcile-turn", turn["turn_id"],
+                           "--reconciliation", path, credential=None, inject=False)
+        assert rejected.returncode == 1 and rejected.stdout == ""
+        assert saved_state_snapshot(state) == before
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    reconciled = command("--state", state, "--reconcile-turn", turn["turn_id"],
+                         "--reconciliation", path, credential=None, inject=False)
+    assert reconciled.returncode == 0 and reconciled.stderr == ""
+    assert json.loads(reconciled.stdout)["turns"][0]["status"] == "reconciled"
+    assert len(provider[1]) == 1
+    with sqlite3.connect(state) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (4,)
+        assert connection.execute("SELECT COUNT(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        marker = json.loads(connection.execute("SELECT result_json FROM effects ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+        assert marker["evidence"] == evidence
+    provider[2].append(sse_reply(sse_wire(stream_events("Deliberate answer."))))
+    deliberate = command(*options, "New deliberate question?", inject=False)
+    assert (deliberate.returncode, deliberate.stdout, deliberate.stderr) == (0, "Deliberate answer.\n", "")
+    assert len(provider[1]) == 2
+    assert provider[1][1]["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": "Corrected rule B.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "New deliberate question?"}]}],
+    }
+    with sqlite3.connect(state) as connection:
+        proposals = [json.loads(r[0]) for r in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
+        assert proposals[0] == original_proposal
+        assert_governing_basis(proposals[1], "chat", 2, "Corrected rule B.", provider[1][1]["body"])
+        assert connection.execute("SELECT COUNT(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("instructions", ["Use brief answers.", "", " \t "])
+def test_product_durable_process_instructions_keep_project_and_history_ownership(command, provider, tmp_path, instructions):
+    from plaino.governing_state import GoverningStore
+
+    governing, state = tmp_path / "rules.sqlite", tmp_path / "chat.sqlite"
+    adopt_cli_rule(governing, "Keep drafts private.")
+    options = ["--durable-stream", "--state", state, "--governing-state", governing,
+               "--project-scope", "catalogue"]
+    provider[2].extend(sse_reply(sse_wire(stream_events(text))) for text in ("One.", "Two.", "Three."))
+    first = command(*options, "--instructions", instructions, input="First?\nSecond?\n", inject=False)
+    reopened = command(*options, "Third?", inject=False)
+    assert (first.returncode, first.stdout, first.stderr) == (0, "One.\nTwo.\n", "")
+    assert (reopened.returncode, reopened.stdout, reopened.stderr) == (0, "Three.\n", "")
+    requests = [p["body"] for p in provider[1]]
+    assert [r["instructions"] for r in requests] == [
+        "Keep drafts private.\n\n" + instructions, "Keep drafts private.\n\n" + instructions, "Keep drafts private.",
+    ]
+    assert requests[2]["input"] == [
+        {"role": role, "content": [{"type": "input_text", "text": text}]}
+        for role, text in (("user", "First?"), ("assistant", "One."), ("user", "Second?"),
+                           ("assistant", "Two."), ("user", "Third?"))
+    ]
+    assert GoverningStore(governing).load("catalogue").revision == 1
+    with sqlite3.connect(state) as connection:
+        contexts = [json.loads(r[0])["context"] for r in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
+        assert [c["binding"]["authority_revision"] for c in contexts] == [1, 1, 1]
+        assert contexts[0]["provenance"][1]["source"] == {
+            "scope": "catalogue", "key": "cli-process-instructions", "revision": "process", "role": "user",
+        }
+        assert contexts[0]["origins"] == ["governing", "governing", "current_input"]
+        assert_governing_basis({"context": contexts[2]}, "chat", 1, "Keep drafts private.", requests[2], 4)
+        assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (6,)
+
+
+def test_product_durable_terminal_fallback_and_secret_fragments(command, provider, tmp_path):
+    state = tmp_path / "redacted-stream.sqlite"
+    provider[2].extend([
+        sse_reply(sse_wire(stream_events("Echo " + KEY[:9], KEY[9:] + " safe."))),
+        sse_reply(sse_wire([{"type": "response.completed", "response": completed("Terminal only.")}])),
+    ])
+    result = command("--durable-stream", "--state", state, input="One?\nTwo?\n", inject=False)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, "Echo [redacted] safe.\nTerminal only.\n", "",
+    )
+    assert len(provider[1]) == 2 and KEY.encode() not in state.read_bytes()
+    assert provider[1][1]["body"]["input"] == [
+        {"role": "user", "content": "One?"}, {"role": "assistant", "content": "Echo [redacted] safe."},
+        {"role": "user", "content": "Two?"},
+    ]
+
+
+@pytest.mark.parametrize("kind", ["response.failed", "response.cancelled", "error"])
+def test_product_durable_provider_failure_redacts_reopened_evidence(command, provider, tmp_path, kind):
+    state = tmp_path / "provider-failure.sqlite"
+    created = {"type": "response.created", "response": {"id": "resp_failure", "status": "in_progress"}}
+    failure = {"type": kind, "error": {"message": "echo " + KEY}}
+    if kind != "error":
+        failure["response"] = {"id": "resp_failure", "status": kind.split(".")[1],
+                               "output": [], "error": {"message": "echo " + KEY}}
+    provider[2].append(sse_reply(sse_wire([created, failure])))
+    stopped = command("--durable-stream", "--state", state, input="Question?\nNever send\n", inject=False)
+    assert (stopped.returncode, stopped.stdout) == (1, "")
+    assert "displayed text is partial" in stopped.stderr
+    assert [p["body"] for p in provider[1]] == [{
+        "model": "fixture-model", "stream": True, "input": [{"role": "user", "content": "Question?"}],
+    }]
+    before = saved_state_snapshot(state)
+    rows = before[1]
+    assert len(rows["turns"]) == 1 and rows["turns"][0][-1] is None and rows["messages"] == []
+    with sqlite3.connect(state) as connection:
+        effects = connection.execute("SELECT tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
+    assert len(effects) == 3 and effects[0][1] is effects[1][1] is None
+    observation = json.loads(effects[2][0])["arguments"]["observation"]
+    expected = {"type": kind, "error": {"message": "echo [redacted]"}}
+    if kind != "error":
+        expected["response"] = {"id": "resp_failure", "status": kind.split(".")[1],
+                                "output": [], "error": {"message": "echo [redacted]"}}
+    assert observation["status"] == "failed" and observation["error"] == "provider_error"
+    assert observation["raw_evidence"] == [created, expected]
+    assert KEY not in json.dumps(rows) and KEY.encode() not in state.read_bytes()
+    blocked = command("--durable-stream", "--state", state, "Do not retry", inject=False)
+    assert blocked.returncode == 1 and blocked.stdout == ""
+    assert "retained outcomes require inspection" in blocked.stderr
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+
+@pytest.mark.parametrize("rejection", ["collision", "original-budget"])
+def test_product_durable_provider_failure_rejects_unadmitted_evidence(
+    command, provider, tmp_path, rejection,
+):
+    state = tmp_path / "rejected-failure.sqlite"
+    created = {"type": "response.created", "response": {"id": "resp_failure", "status": "in_progress"}}
+    failure = {"type": "response.failed", "response": {
+        "id": "resp_failure", "status": "failed", "output": [], "error": {"message": "echo " + KEY},
+    }}
+    failure["metadata"] = ({KEY: "private-marker", "[redacted]": "other"} if rejection == "collision"
+                           else {"echo": KEY * 4000})
+    provider[2].append(sse_reply(sse_wire([created, failure])))
+    stopped = command("--durable-stream", "--state", state, input="Question?\nNever send\n", inject=False)
+    assert (stopped.returncode, stopped.stdout) == (1, "")
+    assert "displayed text is partial" in stopped.stderr
+    before = saved_state_snapshot(state)
+    with sqlite3.connect(state) as connection:
+        effects = connection.execute("SELECT tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
+    assert len(effects) == 3 and effects[0][1] is effects[1][1] is None
+    observation = json.loads(effects[2][0])["arguments"]["observation"]
+    assert observation["status"] == "failed" and observation["error"] == "malformed_event"
+    assert observation["raw_evidence"] == [created]
+    assert before[1]["messages"] == [] and before[1]["turns"][0][-1] is None
+    assert KEY not in json.dumps(before[1]) and KEY.encode() not in state.read_bytes()
+    assert "private-marker" not in json.dumps(before[1])
+    blocked = command("--durable-stream", "--state", state, "Do not retry", inject=False)
+    assert blocked.returncode == 1 and blocked.stdout == ""
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+
+@pytest.mark.parametrize("kind,with_message", [("function_call", False), ("function_call", True),
+                                             ("custom_tool_call", True)])
+def test_product_durable_rejects_tool_proposal_before_publication(command, provider, tmp_path, kind, with_message):
+    state = tmp_path / "tool-proposal.sqlite"
+    response = completed("Unfinished answer.")
+    if not with_message:
+        response["output"] = []
+    response["output"].append({"id": "tool_fixture", "type": kind, "call_id": "call_fixture",
+                               "name": "never_dispatch", **({"arguments": "{}"} if kind == "function_call"
+                                                            else {"input": "Inspect this."})})
+    provider[2].append(sse_reply(sse_wire([{"type": "response.completed", "response": response}])))
+    stopped = command("--durable-stream", "--state", state, input="Question?\nNever send\n", inject=False)
+    assert (stopped.returncode, stopped.stdout) == (1, "")
+    assert "displayed text is partial" in stopped.stderr
+    assert [p["body"] for p in provider[1]] == [{
+        "model": "fixture-model", "stream": True, "input": [{"role": "user", "content": "Question?"}],
+    }]
+    before = saved_state_snapshot(state)
+    with sqlite3.connect(state) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+        calls = [json.loads(row[0])["type"] for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
+    assert calls == ["model_request", "stream_publication", "stream_evidence"]
+    inspection = command("--state-status", "--durable-stream", "--state", state, credential=None, inject=False)
+    assert inspection.returncode == 0 and inspection.stderr == ""
+    turn, = json.loads(inspection.stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    blocked = command("--durable-stream", "--state", state, "Do not retry", inject=False)
+    assert blocked.returncode == 1 and blocked.stdout == ""
+    assert turn["turn_id"] in blocked.stderr
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+
+def test_durable_help_eof_and_validation_do_not_load_grants_or_send(
+    monkeypatch, capsys, tmp_path, forbid_credential_lookup,
+):
+    monkeypatch.setitem(sys.modules, "plaino.grant_store", None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    state = tmp_path / "absent.sqlite"
+    args = ["--model", "unused", "--base-url", "http://127.0.0.1:1/v1",
+            "--durable-stream", "--state", str(state)]
+    assert main(args, components=lambda state: pytest.fail("constructed runtime")) == 0
+    with pytest.raises(SystemExit) as help_exit:
+        main([*args, "--help"])
+    assert help_exit.value.code == 0
+    assert not state.exists()
+    capsys.readouterr()
+
+
+def test_product_installed_durable_example_previews_without_work_and_sends_explicitly(
+    installed_cli, provider, tmp_path,
+):
+    destination, target = installed_cli
+    governing, state = tmp_path / "governing.sqlite", tmp_path / "example.sqlite"
+    adopt_cli_rule(governing, "Keep drafts private.")
+    # Execute the example itself with installed modules and isolated Python,
+    # outside the checkout. No import of the source package is possible here.
+    example = tmp_path / "durable_chat.py"
+    example.write_bytes((ROOT / "examples" / "durable_chat.py").read_bytes())
+    bootstrap = (
+        "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
+        "runpy.run_path(" + repr(str(example)) + ",run_name='__main__')"
+    )
+    args = [sys.executable, "-I", "-S", "-c", bootstrap, "Where do drafts go?",
+            "--model", "fixture-model", "--base-url", provider[0],
+            "--state", str(state), "--session-id", "notes",
+            "--governing-state", str(governing), "--project-scope", "catalogue",
+            "--api-key-env", "CHAT_KEY"]
+    for extra in (["--help"], []):
+        preview = subprocess.run([*args, *extra], cwd=destination, capture_output=True,
+                                 env={k: v for k, v in os.environ.items() if k != "CHAT_KEY"}, timeout=10)
+        assert preview.returncode == 0 and preview.stderr == b""
+        if not extra:
+            assert json.loads(preview.stdout) == {
+                "project": "catalogue", "session": "notes", "authority_revision": 1,
+                "preview": {"model": "fixture-model", "instructions": "Keep drafts private.",
+                            "input": [{"role": "user", "content": [
+                                {"type": "input_text", "text": "Where do drafts go?"},
+                            ]}]},
+            }
+    assert not state.exists() and provider[1] == []
+    provider[2].append(sse_reply(sse_wire(stream_events("Local answer."))))
+    sent = subprocess.run([*args, "--send"], cwd=destination, capture_output=True,
+                          env={**os.environ, "CHAT_KEY": KEY}, timeout=10)
+    assert sent.returncode == 0 and sent.stderr == b""
+    assert sent.stdout.decode().replace("\r\n", "\n") == "Local answer.\n"
+    assert [p["body"] for p in provider[1]] == [{
+        "model": "fixture-model", "stream": True, "instructions": "Keep drafts private.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Where do drafts go?"}]}],
+    }]
+    with sqlite3.connect(state) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (2,)
+        proposal = json.loads(connection.execute("SELECT request_json FROM turns").fetchone()[0])
+        assert_governing_basis(proposal, "notes", 1, "Keep drafts private.", provider[1][0]["body"])

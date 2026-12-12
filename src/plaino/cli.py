@@ -7,6 +7,7 @@ from copy import deepcopy
 import json
 import math
 import os
+from pathlib import Path
 import re
 import sqlite3
 import sys
@@ -87,6 +88,13 @@ def _parser() -> argparse.ArgumentParser:
                         metavar="BYTES", help="positive UTF-8 byte limit per new prompt (default: 1048576)")
     parser.add_argument("--stream", action="store_true",
                         help="opt in to bounded streaming assistant text previews")
+    parser.add_argument("--durable-stream", action="store_true",
+                        help="retain bounded stream evidence and recovery fences; requires --state")
+    parser.add_argument("--governing-state", metavar="FILE",
+                        help="persisted GoverningStore; requires --project-scope and --durable-stream")
+    parser.add_argument("--project-scope", metavar="ID", help="project authority bound to this session")
+    parser.add_argument("--reconcile-turn", metavar="ID", help="explicitly reconcile one durable streamed turn")
+    parser.add_argument("--reconciliation", metavar="FILE", help="identified readback and authority JSON")
     parser.add_argument("--instructions", metavar="TEXT",
                         help="current instructions for every prompt in this process (not conversation history)")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
@@ -368,7 +376,8 @@ def _reply_text(response, *, allow_empty=False) -> str:
         raise ValueError("turn did not produce a completed response")
     output = response.get("output")
     if not isinstance(output, list) or any(
-        isinstance(item, dict) and item.get("type") == "function_call" for item in output
+        isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call")
+        for item in output
     ):
         raise ValueError("turn did not finish tool progression")
     parts = []
@@ -408,12 +417,273 @@ def _streaming_component():
     return StreamingTurn
 
 
-def _state_status(path: str, session_id: str) -> int:
+class _DurableReplyClient(_StreamingReplyClient):
+    """Redact admitted stream evidence before the durable runner retains it."""
+
+    def __init__(self, client, secret):
+        super().__init__(client, secret, None)
+
+    def stream(self, payload):
+        from plaino.event_output import EventOutputLimits, ResponsesEventAdapter
+        from plaino.responses import ResponsesProviderError
+        from plaino.streaming_turn import StreamingTurnLimits
+
+        if _redact(payload, self.secret) != payload:
+            raise ValueError("credential found in model input")
+        limits = StreamingTurnLimits()
+        # Charge original evidence before redaction can shorten it. The durable
+        # runner independently validates the sanitized events it actually owns.
+        event_limits = EventOutputLimits(
+            max_events=limits.max_events, max_event_chars=limits.max_event_chars,
+            max_total_chars=limits.max_raw_evidence_chars,
+            max_depth=limits.max_depth, max_nodes=limits.max_nodes,
+        )
+        adapter = None
+        identity = None
+        originals = []
+        output_count = output_chars = 0
+
+        def admit(event):
+            nonlocal adapter, identity, output_count, output_chars
+            response = event.get("response")
+            discovered = (response.get("id") if isinstance(response, dict) else None) or event.get("response_id")
+            if adapter is None or (identity is None and discovered is not None):
+                identity = discovered
+                adapter = ResponsesEventAdapter(identity or "response", limits=event_limits)
+                for original in originals:
+                    adapter.feed(original)
+            outputs = adapter.feed(event)
+            originals.append(event)
+            output_count += len(outputs)
+            output_chars += sum(len(item.event.text or "") for item in outputs)
+            if output_count > limits.max_output_events or output_chars > limits.max_output_chars:
+                raise ValueError("original stream exceeds output budget")
+
+        self.pending = ""
+        self.preview_received = False
+        events = self.client.stream(payload)
+        try:
+            for event in events:
+                admit(event)
+                safe = _safe_redact(event, self.secret)
+                if event["type"] == "response.completed":
+                    # This CLI has no tool continuation owner. Reject unfinished
+                    # proposals before the runner can publish a successful turn.
+                    _reply_text(safe["response"], allow_empty=True)
+                delta = event["type"] in ("response.output_text.delta", "response.refusal.delta")
+                if delta:
+                    safe["delta"] = self._text(event["delta"])
+                yield safe
+                # Resuming establishes that the durable composition admitted it.
+                if delta:
+                    self.preview_received |= bool(event["delta"])
+                    print(safe["delta"], end="", flush=True)
+        except ResponsesProviderError as error:
+            # The transport raises rather than yields failed/cancelled/error
+            # events. Charge that original event too, then sanitize all fields
+            # atomically before StreamingTurn can retain exception evidence.
+            if isinstance(error.event, dict):
+                admit(error.event)
+            replacements = {
+                field: _safe_redact(getattr(error, field), self.secret)
+                for field in ("response", "event") if isinstance(getattr(error, field), dict)
+            }
+            for field, evidence in replacements.items():
+                setattr(error, field, evidence)
+            raise
+        finally:
+            events.close()
+
+
+def _bind_project(path, session_id, governing_path, project_scope):
+    """CLI-owned immutable binding, separate from governing decisions/history."""
+    desired = ((str(Path(governing_path).resolve()), project_scope)
+               if governing_path is not None else None)
+    with sqlite3.connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plaino_cli_bindings'"
+        ).fetchone()
+        row = connection.execute(
+            "SELECT governing_path, project_scope FROM plaino_cli_bindings WHERE session_id=?",
+            (session_id,),
+        ).fetchone() if exists else None
+        if row is not None and row != desired:
+            raise ValueError("session binding differs; use the original project configuration")
+        if desired is not None and row is None:
+            # Do not reinterpret an existing unbound conversation as governed.
+            if connection.execute("SELECT 1 FROM turns WHERE session_id=?", (session_id,)).fetchone():
+                raise ValueError("choose a new session ID for this project binding")
+            connection.execute("""CREATE TABLE IF NOT EXISTS plaino_cli_bindings (
+                session_id TEXT PRIMARY KEY, governing_path TEXT NOT NULL, project_scope TEXT NOT NULL
+            )""")
+            connection.execute("INSERT INTO plaino_cli_bindings VALUES (?, ?, ?)",
+                               (session_id, *desired))
+
+
+def _contains_credential(value, secret):
+    """Inspect decoded submission strings, including mapping keys and tuples."""
+    if isinstance(value, str):
+        return secret in value
+    if isinstance(value, dict):
+        return any(_contains_credential(key, secret) or _contains_credential(item, secret)
+                   for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_credential(item, secret) for item in value)
+    return False
+
+
+def _submission_options(args, prompt, secret, store):
+    if args.governing_state is None:
+        return {"instructions": args.instructions}
+    from dataclasses import asdict
+    from plaino.context import Record, Source, select
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.governing_state import GoverningStore
+    from plaino.session import prepare_conversation_history
+
+    authority = GoverningStore(args.governing_state).load(args.project_scope)
+
+    def passage(scope, key, revision, role, text):
+        record = Record(Source(scope, key, revision, role), text)
+        return select(record, start=0, end=len(text))
+
+    if args.instructions is not None:
+        from dataclasses import dataclass
+        from plaino.authority import Authority
+        from plaino.context import Passage
+
+        @dataclass(frozen=True, kw_only=True)
+        class InvocationAuthority(Authority):
+            """Add explicit invocation instructions without adopting a project rule."""
+
+            process_instruction: Passage
+
+            @property
+            def instructions(self):
+                return super().instructions + (self.process_instruction,)
+
+        authority = InvocationAuthority(
+            scope=authority.scope, history=authority.history,
+            process_instruction=passage(args.project_scope, "cli-process-instructions", "process", "user",
+                                        args.instructions),
+        )
+    history = prepare_conversation_history(store.messages(args.session_id))
+    prepared = prepare_conversation_context(
+        ConversationBinding(args.project_scope, args.session_id, authority.revision),
+        authority=authority, current_input=passage(
+            args.session_id, "current-input", "current", "user", prompt,
+        ),
+        recent=tuple(passage(args.session_id, f"message-{i}", "published", m["role"], m["content"])
+                     for i, m in enumerate(history)),
+        model=args.model, max_items=256, max_bytes=1_000_000, max_request_bytes=2_000_000,
+    )
+    # Provenance and binding are retained even though they are not wire input.
+    # Inspect the complete preparation without JSON escaping or modifying it;
+    # the runner still owns public-contract validation and snapshot capture.
+    if _contains_credential(asdict(prepared), secret):
+        raise ValueError("credential found in governing input")
+    return {"prepared_context": prepared, "authority": authority}
+
+
+def _recovery_status(runner, session_id):
+    return {
+        "session_id": session_id,
+        "turns": [{
+            "turn_id": turn["turn_id"], "status": turn["status"],
+            "effects": [{key: effect[key] for key in ("effect_id", "call_id", "status")}
+                        for effect in turn["effects"]],
+        } for turn in runner.recover(session_id)],
+    }
+
+
+class _NoProvider:
+    def stream(self, payload):
+        raise RuntimeError("inspection and reconciliation cannot send work")
+
+
+def _reconcile(args):
+    """Require identified operator readback; never infer remote completion."""
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate reconciliation member")
+            value[key] = item
+        return value
+
+    def reject_constant(value):
+        raise ValueError("nonfinite reconciliation value")
+
+    try:
+        _configure_stdio()
+        with open(args.reconciliation, "rb") as source:
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("reconciliation exceeds 64 KiB")
+        evidence = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                              parse_constant=reject_constant)
+        # Inspect using a read-only connection first: rejected evidence must not
+        # initialize, migrate, repair or create saved state.
+        with TurnStore(args.state, read_only=True) as store:
+            runner = DurableStreamingTurnRunner(_NoProvider(), store)
+            turn = next(t for t in runner.recover(args.session_id)
+                        if t["turn_id"] == args.reconcile_turn)
+            unknown = [e["effect_id"] for e in turn["effects"] if e["status"] == "unknown"]
+            provider, authority = evidence["provider"], evidence["authority"]
+            if (evidence["session_id"] != args.session_id
+                    or evidence["turn_id"] != args.reconcile_turn
+                    or evidence["effect_ids"] != unknown
+                    or turn["status"] != "needs_reconciliation"
+                    or provider["status"] not in ("completed", "failed", "cancelled")
+                    or evidence["publication"] != {"status": "not_published"}
+                    or authority["decision"] != "allow_new_turn"
+                    or any(not isinstance(value, str) or not value.strip() for value in (
+                        provider["response_id"], provider["readback_id"], authority["actor"],
+                    ))
+                    or any(e["tool_call"].get("type") not in (
+                        "model_request", "stream_publication", "stream_evidence", "stream_reconciliation",
+                    ) for e in turn["effects"])):
+                raise ValueError("insufficient or mismatched readback")
+            for effect in turn["effects"]:
+                observation = (effect["tool_call"].get("arguments", {}).get("observation")
+                               if effect["tool_call"].get("type") == "stream_evidence"
+                               else effect["result"])
+                if isinstance(observation, dict) and observation.get("response_id") not in (
+                    None, provider["response_id"],
+                ):
+                    raise ValueError("readback identifies another response")
+        with TurnStore(args.state) as store:
+            runner = DurableStreamingTurnRunner(_NoProvider(), store)
+            # Recheck the exact unknown IDs at the write boundary.
+            current = next(t for t in runner.recover(args.session_id) if t["turn_id"] == args.reconcile_turn)
+            if [e["effect_id"] for e in current["effects"] if e["status"] == "unknown"] != unknown:
+                raise ValueError("recovery changed; inspect again")
+            runner.reconcile(args.session_id, args.reconcile_turn, evidence)
+            print(json.dumps(_recovery_status(runner, args.session_id), ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception:
+        print("plaino: reconciliation rejected or not fully recorded; inspect --state-status. "
+              "Supply matching IDs, terminal provider readback, unpublished local outcome and authority. "
+              "No automatic retry.", file=sys.stderr)
+        return 1
+
+
+def _state_status(path: str, session_id: str, *, durable=False) -> int:
     try:
         _configure_stdio()
         from plaino.store import TurnStore
 
         with TurnStore(path, read_only=True) as store:
+            if durable:
+                from plaino.streaming_store import DurableStreamingTurnRunner
+                print(json.dumps(_recovery_status(
+                    DurableStreamingTurnRunner(_NoProvider(), store), session_id,
+                ), ensure_ascii=False, allow_nan=False))
+                return 0
             turns = store.recover(session_id)
         status = {
             "session_id": session_id,
@@ -439,6 +709,24 @@ def main(argv=None, *, components=None) -> int:
     """
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.durable_stream and not args.state:
+        parser.error("--durable-stream requires --state")
+    if (args.governing_state is None) != (args.project_scope is None):
+        parser.error("--governing-state and --project-scope must be supplied together")
+    if args.governing_state is not None and (
+        not args.durable_stream or not args.project_scope.strip()
+        or not Path(args.governing_state).is_file()
+    ):
+        print("plaino: governing chat requires --durable-stream, an existing governing file "
+              "and a nonblank project scope.", file=sys.stderr)
+        return 2
+    if args.reconcile_turn is not None or args.reconciliation is not None:
+        if (not args.state or not args.session_id.strip() or not args.reconcile_turn
+                or not args.reconciliation or args.prompt is not None or args.state_status
+                or args.stream or args.durable_stream or args.instructions is not None
+                or args.governing_state is not None):
+            parser.error("reconciliation requires --state, --reconcile-turn and --reconciliation only")
+        return _reconcile(args)
     if args.state_status:
         if not args.state or not args.state.strip() or not args.session_id.strip():
             print("plaino: --state-status requires --state FILE and a nonblank session ID.", file=sys.stderr)
@@ -449,6 +737,10 @@ def main(argv=None, *, components=None) -> int:
         if args.instructions is not None:
             print("plaino: --state-status cannot be combined with --instructions.", file=sys.stderr)
             return 2
+        if args.governing_state is not None:
+            parser.error("--state-status cannot be combined with governing configuration")
+        if args.durable_stream:
+            return _state_status(args.state, args.session_id, durable=True)
         return _state_status(args.state, args.session_id)
     if args.instructions is not None:
         try:
@@ -477,14 +769,14 @@ def main(argv=None, *, components=None) -> int:
                         return 2
                     if any(secret in value for value in (
                         args.model, args.base_url, args.session_id, args.state or "", prompt,
-                        args.instructions or "",
+                        args.instructions or "", args.governing_state or "", args.project_scope or "",
                     )):
                         print("plaino: credential material is only accepted through the transport environment.",
                               file=sys.stderr)
                         return 2
                     stage = "components"
                     Client, Registry, Runner, Store = (components or _components)(args.state is not None)
-                    compose = _streaming_component() if args.stream else None
+                    compose = _streaming_component() if args.stream and not args.durable_stream else None
                     stage = "state"
                     store = Store(args.state) if args.state is not None else None
                     if store is not None:
@@ -496,16 +788,41 @@ def main(argv=None, *, components=None) -> int:
                             # Only an existing session is safe to continue.
                             if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
                                 raise
+                        if callable(getattr(store, "recover", None)):
+                            _bind_project(args.state, args.session_id, args.governing_state, args.project_scope)
                     stage = "configuration"
                     transport = Client(base_url=args.base_url, api_key=secret, timeout=args.timeout)
-                    client = (_StreamingReplyClient(transport, secret, compose) if args.stream
-                              else _ReplyClient(transport, secret))
-                    runner = Runner(client, tools=Registry(), store=store)
+                    if args.durable_stream:
+                        from plaino.streaming_store import DurableStreamingTurnRunner
+                        client = _DurableReplyClient(transport, secret)
+                        runner = DurableStreamingTurnRunner(client, store)
+                    else:
+                        client = (_StreamingReplyClient(transport, secret, compose) if args.stream
+                                  else _ReplyClient(transport, secret))
+                        runner = Runner(client, tools=Registry(), store=store)
                 if secret in prompt:
                     print("plaino: credential material cannot be sent as a prompt.", file=sys.stderr)
                     return 2
                 stage = "turn"
                 client.response = None
+                if args.durable_stream:
+                    status = _recovery_status(runner, args.session_id)
+                    if any(t["status"] not in ("published", "reconciled") for t in status["turns"]):
+                        print("plaino: retained outcomes require inspection; no work sent. "
+                              "Use --state-status --durable-stream, then explicit reconciliation.", file=sys.stderr)
+                        print(json.dumps(status, ensure_ascii=False, allow_nan=False), file=sys.stderr)
+                        return 1
+                    options = _submission_options(args, prompt, secret, store)
+                    result = runner.run(args.session_id, prompt, model=args.model, **options)
+                    if client.pending:
+                        print(client.pending, end="", flush=True)
+                        client.pending = ""
+                    text = "" if client.preview_received else "".join(
+                        m["content"] for m in result.publication["messages"] if m["role"] == "assistant"
+                    )
+                    print(text, flush=True)
+                    stage = "input"
+                    continue
                 try:
                     # Omission retains the original injected runner contract.
                     options = {} if args.instructions is None else {"instructions": args.instructions}
@@ -544,7 +861,7 @@ def main(argv=None, *, components=None) -> int:
             "components": "required runtime components are unavailable; install a complete plaino build.",
             "state": "local state operation failed; check the file and its permissions.",
             "turn": ("stream failed; displayed text is partial. Check provider availability and local state. "
-                     "No automatic retry." if args.stream else
+                     "No automatic retry." if args.stream or args.durable_stream else
                      "turn failed; check provider availability and local state. No automatic retry."),
             "output": "could not write the reply or close local state.",
         }
