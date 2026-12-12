@@ -15,6 +15,7 @@ from threading import Event
 import pytest
 
 from plaino.patch_tools import LocalPatchProvider, register_patch_tools
+from plaino.store import TurnStore
 from plaino.tools import ToolRegistry
 
 
@@ -59,9 +60,11 @@ def test_preview_then_explicit_apply_preserves_literal_bytes_and_returns_actual_
     preview = provider.preview_edit(**arguments)
     expected = b"blue\r\ngreen\namber"
     assert preview == dict(operation_id="change-1", path="notes.txt",
+                           identity=arguments["identity"],
                            old_revision=revision(b"red\r\ngreen\nred"), new_revision=revision(expected),
                            edits=[edits[1], edits[0]], applied_edits=[], requires_readback=False,
                            status="preview", text="blue\r\ngreen\namber")
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "original"
     assert file.stat().st_mtime_ns == original_stat.st_mtime_ns
     assert_clean(file, b"red\r\ngreen\nred")
     applied = provider.apply_edit(**arguments)
@@ -95,10 +98,14 @@ def test_utf8_bom_combining_characters_newlines_insertions_and_deletions(tmp_pat
     file.write_bytes(raw)
     provider = LocalPatchProvider(tmp_path)
     arguments = request(provider, edits=changes)
-    assert provider.preview_edit(**arguments)["text"].encode("utf-8") == expected
+    preview = provider.preview_edit(**arguments)
+    assert preview["text"].encode("utf-8") == expected
+    assert provider.compare_edit(arguments, preview)["observed_state"] == (
+        "expected" if raw == expected else "original")
     result = provider.apply_edit(**arguments)
     assert result["status"] == "applied"
     assert result["new_revision"] == revision(expected)
+    assert LocalPatchProvider(tmp_path).compare_edit(arguments, preview)["observed_state"] == "expected"
     assert_clean(file, expected)
 
 
@@ -181,8 +188,11 @@ def test_directory_links_cannot_select_an_outside_file(tmp_path):
     try:
         provider = LocalPatchProvider(root)
         arguments = request(LocalPatchProvider(outside))
+        preview = LocalPatchProvider(outside).preview_edit(**arguments)
         arguments["path"] = "link/notes.txt"
+        preview["path"] = arguments["path"]
         assert provider.inspect_edit_file(arguments["path"])["status"] == "rejected"
+        assert provider.compare_edit(arguments, preview)["status"] == "unknown"
         assert provider.apply_edit(**arguments)["status"] == "rejected"
         assert file.read_bytes() == b"red"
         assert sorted(p.name for p in root.iterdir()) == ["link"]
@@ -200,10 +210,12 @@ def test_root_identity_is_revalidated(tmp_path):
     file.write_bytes(b"red")
     provider = LocalPatchProvider(root)
     arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
     root.rename(tmp_path / "moved-root")
     root.mkdir()
     file.write_bytes(b"new root")
     assert provider.apply_edit(**arguments)["error"]["code"] == "root_changed"
+    assert provider.compare_edit(arguments, preview)["error"]["code"] == "root_changed"
     assert file.read_bytes() == b"new root"
     assert (tmp_path / "moved-root" / "notes.txt").read_bytes() == b"red"
 
@@ -469,6 +481,197 @@ def test_lost_replacement_ack_requires_readback_and_blocks_continuation(file, mo
     next_edits = [edit(0, 4, "blue", "amber")] if actual_replace else [edit(replacement="amber")]
     assert provider.apply_edit(**request(provider, "after-readback", edits=next_edits))["status"] == "applied"
     assert_clean(file, b"amber\r\ngreen\nred")
+
+
+def test_restart_comparison_reopens_json_without_writes_or_settling_unknown(file, monkeypatch):
+    original = b"red\r\ncaf\xc3\xa9 e\xcc\x81 \xf0\x9f\x9a\x80\nred"
+    expected = b"blue\r\ncaf\xc3\xa9 e\xcc\x81 \xf0\x9f\x9a\x80\nred"
+    file.write_bytes(original)
+    provider = LocalPatchProvider(file.parent)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+    retained = file.parent / "plan.json"
+    retained.write_text(json.dumps(dict(request=arguments, preview=preview), ensure_ascii=False), encoding="utf-8")
+    database = file.parent / "turns.sqlite"
+    with TurnStore(database) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn", {"request": arguments, "preview": preview})
+        store.record_attempt("turn", "effect", dict(call_id="apply", name="apply_edit", arguments=arguments))
+    replace = os.replace
+    publications = []
+
+    def lost_ack(*args, **kwargs):
+        publications.append(1)
+        replace(*args, **kwargs)
+        raise OSError("lost acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", lost_ack)
+        unknown = provider.apply_edit(**arguments)
+    assert unknown["status"] == "unknown"
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "expected"
+    assert provider.apply_edit(**{**arguments, "operation_id": "blocked"})["error"]["code"] == "readback_required"
+    assert provider.apply_edit(**arguments)["requires_readback"] is True
+    assert publications == [1]
+    del provider
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in file.parent.iterdir()}
+    script = r'''
+import json, os, sys
+from pathlib import Path
+from plaino.patch_tools import LocalPatchProvider
+from plaino.store import TurnStore
+
+def no_writes(event, args):
+    if event in {"os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.chmod", "os.truncate"}:
+        raise AssertionError("unexpected filesystem mutation: " + event)
+    if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+        raise AssertionError("unexpected writable open")
+
+sys.addaudithook(no_writes)
+root = Path(sys.argv[1])
+evidence = json.loads((root / "plan.json").read_text(encoding="utf-8"))
+provider = LocalPatchProvider(root)
+before = provider.readback_edit("change-1")
+comparison = provider.compare_edit(**evidence)
+with TurnStore(root / "turns.sqlite", read_only=True) as store:
+    recovery = store.recover("chat")
+print(json.dumps(dict(before=before, comparison=comparison,
+                     after=provider.readback_edit("change-1"), recovery=recovery)))
+'''
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    process = subprocess.run([sys.executable, "-B", "-c", script, str(file.parent)],
+                             capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    assert process.returncode == 0, process.stderr
+    observed = json.loads(process.stdout)
+    assert observed["before"]["error"]["code"] == observed["after"]["error"]["code"] == "operation_unknown"
+    comparison = observed["comparison"]
+    info = file.stat()
+    assert comparison == dict(status="comparison", operation_id="change-1", path="notes.txt",
+                              original_identity=arguments["identity"], old_revision=revision(original),
+                              new_revision=revision(expected), observed_state="expected",
+                              source=dict(path="notes.txt", identity=f"{info.st_dev}:{info.st_ino}",
+                                          revision=revision(expected), encoding="utf-8", bytes=len(expected),
+                                          characters=len("blue\r\ncaf\u00e9 e\u0301 \U0001f680\nred")))
+    assert file.read_bytes() == expected
+    assert observed["recovery"][0]["status"] == "needs_reconciliation"
+    assert observed["recovery"][0]["effects"][0]["status"] == "unknown"
+    with TurnStore(database, read_only=True) as store:
+        assert store.events("chat")[-1]["type"] == "attempt"
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in file.parent.iterdir()} == before
+
+
+def test_comparison_distinguishes_original_replacement_and_independent_planned_bytes(file):
+    provider = LocalPatchProvider(file.parent)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+    retained = deepcopy((arguments, preview))
+    fresh = LocalPatchProvider(file.parent)
+    assert fresh.compare_edit(arguments, preview)["observed_state"] == "original"
+    replacement = file.parent / "replacement"
+    replacement.write_bytes(file.read_bytes())
+    os.replace(replacement, file)
+    assert fresh.compare_edit(arguments, preview)["observed_state"] == "other"
+    file.write_bytes(b"third revision")
+    assert fresh.compare_edit(arguments, preview)["observed_state"] == "other"
+    # Another writer can produce planned bytes without this operation ever running.
+    file.write_bytes(b"blue\r\ngreen\nred")
+    observation = fresh.compare_edit(arguments, preview)
+    assert observation["observed_state"] == "expected"
+    observation["source"]["revision"] = "caller mutation"
+    assert fresh.compare_edit(arguments, preview)["source"]["revision"] == revision(file.read_bytes())
+    assert fresh.readback_edit("change-1")["error"]["code"] == "operation_unknown"
+    assert (arguments, preview) == retained
+    assert_clean(file, b"blue\r\ngreen\nred")
+
+
+def test_noop_comparison_prefers_expected_even_with_replaced_identity(file):
+    provider = LocalPatchProvider(file.parent)
+    arguments = request(provider, edits=[edit(replacement="red")])
+    preview = provider.preview_edit(**arguments)
+    assert preview["old_revision"] == preview["new_revision"] == revision(file.read_bytes())
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "expected"
+    replacement = file.parent / "replacement"
+    replacement.write_bytes(file.read_bytes())
+    os.replace(replacement, file)
+    compared = provider.compare_edit(arguments, preview)
+    assert compared["source"]["identity"] != arguments["identity"]
+    assert compared["observed_state"] == "expected"
+    assert_clean(file, b"red\r\ngreen\nred")
+
+
+def test_comparison_admits_retained_plan_before_filesystem_access(file, monkeypatch):
+    provider = LocalPatchProvider(file.parent)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+    cases = []
+    for field, value in (("operation_id", "different"), ("path", "other.txt"), ("identity", "1:2"),
+                         ("old_revision", revision(b"other")), ("new_revision", "sha256:bad"),
+                         ("new_revision", revision(b"wrong result")), ("status", "applied"),
+                         ("applied_edits", [edit()]), ("requires_readback", True),
+                         ("text", "not the pinned result")):
+        cases.append((arguments, {**preview, field: value}, {}, "invalid_plan"))
+    cases.extend([
+        ({**arguments, "identity": "1:" + "2" * 129}, preview, {}, "invalid_arguments"),
+        ({**arguments, "path": "../outside"}, preview, {}, "invalid_path"),
+        (arguments, {**preview, "text": "x\udfff"}, {}, "invalid_encoding"),
+        (arguments, {**preview, "text": "x" * 100}, {"max_result_bytes": 20}, "source_too_large"),
+        (arguments, preview, {"max_source_bytes": 5}, "source_too_large"),
+        (arguments, preview, {"max_result_bytes": 3}, "source_too_large"),
+        (arguments, {**preview, "edits": [edit(replacement="other")]}, {}, "invalid_plan"),
+        ({**arguments, "edits": [edit(expected="\ud800")]}, preview, {}, "invalid_encoding"),
+        ({**arguments, "edits": [edit(), edit()]}, preview, {"max_edits": 1}, "invalid_arguments"),
+        ({}, preview, {}, "invalid_plan"),
+        (arguments, None, {}, "invalid_plan"),
+        (arguments, {key: value for key, value in preview.items() if key != "identity"}, {}, "invalid_plan"),
+    ])
+    # Consistently changed bindings still need valid ranges and an original hash.
+    for changes, code in (([edit(-1, 3)], "invalid_range"),
+                          ([edit(), edit()], "overlapping_edits"),
+                          ([edit(expected="tan")], "invalid_plan")):
+        cases.append(({**arguments, "edits": changes}, {**preview, "edits": changes}, {}, code))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid retained plan must reject before filesystem access")
+
+    for retained_request, retained_preview, limits, code in cases:
+        before = deepcopy((retained_request, retained_preview))
+        fresh = LocalPatchProvider(file.parent, **limits)
+        monkeypatch.setattr(fresh, "_directories", forbidden)
+        assert fresh.compare_edit(retained_request, retained_preview)["error"]["code"] == code
+        assert (retained_request, retained_preview) == before
+        assert fresh.readback_edit("change-1")["error"]["code"] == "operation_unknown"
+    assert_clean(file, b"red\r\ngreen\nred")
+
+
+def test_comparison_uses_safe_bounded_reads_without_writer_or_stage(file, monkeypatch):
+    provider = LocalPatchProvider(file.parent, max_source_bytes=14, max_result_bytes=15)
+    arguments = request(provider)
+    preview = provider.preview_edit(**arguments)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("comparison must not enter a write boundary")
+
+    for boundary in ("_writer", "_stage", "_replace"):
+        monkeypatch.setattr(provider, boundary, forbidden)
+    lock = file.parent / ".plaino-patch.lock"
+    lock.mkdir()
+    assert provider.compare_edit(arguments, preview)["observed_state"] == "original"
+    assert lock.is_dir()  # no stale-lock adoption or removal
+    lock.rmdir()
+    for raw, code in ((b"x" * 16, "source_too_large"), (b"\xff", "invalid_encoding")):
+        file.write_bytes(raw)
+        observed = provider.compare_edit(arguments, preview)
+        assert observed["status"] == "unknown"
+        assert observed["error"]["code"] == code
+        assert_clean(file, raw)
+    file.unlink()
+    assert provider.compare_edit(arguments, preview)["error"]["code"] == "file_unavailable"
+    assert list(file.parent.iterdir()) == []
+    file.mkdir()
+    assert provider.compare_edit(arguments, preview)["error"]["code"] == "unsafe_path"
+    assert list(file.iterdir()) == []
+    file.rmdir()
 
 
 def test_failed_readback_keeps_unknown_until_real_read_succeeds(file, monkeypatch):

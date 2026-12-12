@@ -151,6 +151,7 @@ _MESSAGES = {
     "operation_conflict": "Operation ID is bound to different inputs; do not reuse it.",
     "operation_unknown": "No retained attempt exists for this operation. Inspect the file and reconcile caller-owned evidence.",
     "operation_limit": "Retained operation limit reached; reconcile and retain evidence before replacing the provider.",
+    "invalid_plan": "Supply a matching exact request and complete preview with valid original and planned byte revisions.",
 }
 
 
@@ -264,7 +265,8 @@ class LocalPatchProvider:
     def _request(self, operation_id, path, identity, revision, edits) -> dict:
         _parts(path)
         if (type(operation_id) is not str or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation_id) is None
-                or type(identity) is not str or re.fullmatch(r"[0-9]+:[0-9]+", identity) is None
+                or type(identity) is not str or len(identity) > 128
+                or re.fullmatch(r"[0-9]+:[0-9]+", identity) is None
                 or type(revision) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is None
                 or type(edits) is not list or not 1 <= len(edits) <= self._max_edits):
             raise _Rejected("invalid_arguments")
@@ -321,11 +323,97 @@ class LocalPatchProvider:
             with self._directories(parts) as (_, directory):
                 source = self._snapshot(directory, parts[-1], limit=self._max_source_bytes)
                 raw, result = self._prepare(request, source)
-            return {**result, "status": "preview", "text": raw.decode("utf-8")}
+            return {**result, "identity": request["identity"],
+                    "status": "preview", "text": raw.decode("utf-8")}
         except _Rejected as error:
             return _failure(error.code)
         except OSError:
             return _failure("file_unavailable")
+
+    def _retained_plan(self, request: dict, preview: dict) -> tuple[dict, str]:
+        if (type(request) is not dict
+                or set(request) != {"operation_id", "path", "identity", "revision", "edits"}
+                or type(preview) is not dict
+                or set(preview) != {"operation_id", "path", "identity", "old_revision", "new_revision",
+                                    "edits", "applied_edits", "requires_readback", "status", "text"}):
+            raise _Rejected("invalid_plan")
+        admitted = self._request(**request)
+        if (preview["status"] != "preview" or preview["requires_readback"] is not False
+                or type(preview["applied_edits"]) is not list or preview["applied_edits"]
+                or type(preview["text"]) is not str
+                or type(preview["new_revision"]) is not str
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", preview["new_revision"]) is None
+                or any(preview[key] != admitted[key] for key in ("operation_id", "path", "identity"))
+                or preview["old_revision"] != admitted["revision"]):
+            raise _Rejected("invalid_plan")
+        # Validate both containers before comparing them; neither is provider history.
+        pinned = self._request(admitted["operation_id"], admitted["path"], admitted["identity"],
+                               admitted["revision"], preview["edits"])
+        edits = sorted(admitted["edits"], key=lambda edit: (edit["start"], edit["end"]))
+        if pinned["edits"] != edits:
+            raise _Rejected("invalid_plan")
+        text = preview["text"]
+        try:
+            size = _utf8_size(text)
+        except UnicodeEncodeError:
+            raise _Rejected("invalid_encoding") from None
+        if size > self._max_result_bytes:
+            raise _Rejected("source_too_large")
+        if _revision(text.encode("utf-8")) != preview["new_revision"]:
+            raise _Rejected("invalid_plan")
+        # Invert the literal replacements using original offsets. This checks the
+        # old hash and complete plan without needing the old file on disk.
+        spans, original_cursor, result_cursor, previous_start = [], 0, 0, None
+        original_size = size
+        for edit in edits:
+            start, end = edit["start"], edit["end"]
+            if not 0 <= start <= end <= self._max_source_bytes or end - start != len(edit["expected"]):
+                raise _Rejected("invalid_range")
+            if start < original_cursor or start == previous_start:
+                raise _Rejected("overlapping_edits")
+            replacement = edit["replacement"]
+            replacement_start = result_cursor + start - original_cursor
+            replacement_end = replacement_start + len(replacement)
+            if replacement_end > len(text) or text[replacement_start:replacement_end] != replacement:
+                raise _Rejected("invalid_plan")
+            original_size += _utf8_size(edit["expected"]) - _utf8_size(replacement)
+            spans.append((result_cursor, replacement_start, edit["expected"]))
+            original_cursor, result_cursor, previous_start = end, replacement_end, start
+        if original_size > self._max_source_bytes:
+            raise _Rejected("source_too_large")
+        chunks = []
+        for start, end, expected in spans:
+            chunks.extend((text[start:end], expected))
+        chunks.append(text[result_cursor:])
+        if _revision("".join(chunks).encode("utf-8")) != admitted["revision"]:
+            raise _Rejected("invalid_plan")
+        return admitted, preview["new_revision"]
+
+    def compare_edit(self, request: dict, preview: dict) -> dict:
+        """Compare caller-retained evidence with current bytes, without adopting it.
+
+        Matching planned bytes take precedence for no-op plans. This observation
+        does not establish causality or reconcile any in-memory or durable fence.
+        """
+        try:
+            admitted, planned_revision = self._retained_plan(request, preview)
+        except _Rejected as error:
+            return _failure(error.code)
+        try:
+            parts = _parts(admitted["path"])
+            with self._directories(parts) as (_, directory):
+                source = self._snapshot(directory, parts[-1], limit=max(
+                    self._max_source_bytes, self._max_result_bytes)).source(admitted["path"])
+            state = ("expected" if source["revision"] == planned_revision else
+                     "original" if source["revision"] == admitted["revision"]
+                     and source["identity"] == admitted["identity"] else "other")
+            return {"status": "comparison", "operation_id": admitted["operation_id"],
+                    "path": admitted["path"], "original_identity": admitted["identity"],
+                    "old_revision": admitted["revision"], "new_revision": planned_revision,
+                    "observed_state": state, "source": source}
+        except (_Rejected, OSError) as error:
+            code = error.code if isinstance(error, _Rejected) else "file_unavailable"
+            return _failure(code, status="unknown", operation_id=admitted["operation_id"])
 
     @contextmanager
     def _stage(self, directory: _Directory, name: str, raw: bytes, mode: int):
