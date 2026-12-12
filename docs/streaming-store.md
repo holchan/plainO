@@ -1,8 +1,9 @@
 # Durable streamed turns
 
 `plaino.streaming_store.DurableStreamingTurnRunner` optionally composes
-`StreamingTurn` with the SQLite `TurnStore`. Calling `run` submits one explicit
-streamed model request. Construction and recovery do no network work. The
+`StreamingTurn` with the SQLite `TurnStore`. By default, `run` submits one explicit
+streamed model request. Hosts can enable bounded synchronous tool continuation.
+Construction and recovery do no network or tool work. The
 ordinary `TurnRunner` and direct chat command retain their existing behavior;
 this module does not add a CLI option or require durable storage for direct chat.
 
@@ -30,7 +31,7 @@ not provide a session lease. Different sessions can run concurrently using
 separate `TurnStore` connections. The caller owns connection lifetime.
 
 `run(session_id, user_input, *, model="gpt-4.1", instructions=None,
-prepared_context=None, authority=None, cancellation=None)` accepts optional
+prepared_context=None, authority=None, cancellation=None, max_tool_rounds=8)` accepts optional
 `instructions: str | None = None`.
 `None` preserves the default request shape exactly by omitting the field. A
 supplied string, including `""`, is sent exactly as the separate Responses
@@ -61,6 +62,111 @@ Invalid admission creates no proposal, attempt or observation and leaves prior
 history intact. Empty text, whitespace, controls, supplementary characters,
 combining sequences and literal backslash-u text retain their exact spelling.
 
+## Explicit tool continuation
+
+Supply both a dispatch boundary and its caller-owned `ToolObservations` bridge
+to opt in. Registration, recovery, preparing context and constructing the runner
+remain idle. A registry that is merely available elsewhere grants no execution
+authority. Without `tools`, even a tool-bearing response makes exactly one model
+request and dispatches nothing, preserving the default proposal-only behavior.
+
+```python
+from pathlib import Path
+from plaino.file_tools import register_file_tools
+from plaino.session import ToolObservations
+from plaino.tools import ToolRegistry
+
+observations = ToolObservations()
+tools = ToolRegistry(observe=observations)
+files = register_file_tools(tools, allowed_root=Path("documents"))
+# The host deliberately inspects an existing UTF-8 source to pin the selection.
+source = files.inspect_file("notes.txt")["source"]
+with TurnStore("conversation.sqlite") as store:  # existing "chat" session
+    runner = DurableStreamingTurnRunner(client, store, tools=tools,
+                                        tool_observations=observations)
+    result = runner.run(
+        "chat", f"Read notes.txt revision {source['revision']}, characters 7:11, max_bytes 5.",
+        model="YOUR_MODEL", instructions="Use only the selected passage as evidence.",
+        max_tool_rounds=2,
+    )
+```
+
+This example assumes `documents/notes.txt` contains `prefix café suffix`.
+The source and selection are evidence, not current instructions. See
+[file tools](file-tools.md) for explicit revision/range validation and failures.
+Supplying a registry delegates dispatch authorization to the host. A host can
+wrap its public `specifications()` and `dispatch(call)` APIs to enforce current
+permission. A model proposal never grants that permission. Host denials use the
+existing correlated failed dispatch observation with `handler_started=False`;
+their `function_call_output` can be sent to the next model round.
+
+`max_tool_rounds` must be a finite nonnegative integer (booleans are rejected),
+validated before store or provider access. It bounds tool-bearing rounds, not
+calls: a completed batch may contain multiple calls, dispatched in advertised
+order. At most `max_tool_rounds + 1` streams run. Zero permits an ordinary final
+answer but dispatches nothing; a tool-bearing response stops with `tool_limit`.
+Exhaustion never publishes a tool-bearing round as a successful conversation.
+
+Only calls in an accepted completed terminal response are considered. Argument
+deltas and previews never execute. The whole terminal message/call batch is
+preflighted before the first handler: malformed envelopes, duplicate call IDs
+within/across rounds, incomplete calls, missing explicit completed item statuses
+and missing observation wiring stop dispatch. The underlying stream adapter may
+reject invalid identities even earlier. Argument/schema and handler validation
+remain owned by the supplied dispatch API. Merely passing an unwired registry
+cannot authorize continuation: each returned output must match a newly observed
+terminal fact, exact call fields and `handler_started` flag. An unwired bridge
+can only be detected after dispatch; the admitted tool attempt remains unknown.
+
+Before each `StreamingTurn` construction the exact request has a committed
+`model_request` attempt, with call IDs `<turn_id>:model:0`, `:model:1`, etc.
+Before every dispatch the complete terminal call has its own stable effect ID
+and committed attempt. There is one continuation owner. Each next stream sends
+`previous_response_id` for the preceding response, precisely correlated
+`function_call_output` inputs, the invocation's captured instructions (including
+prepared-context instructions), requested model and detached tool definitions.
+No request or dispatch is retried automatically.
+
+Every round's model observation retains original terminal/raw/adapted evidence,
+response identity and telemetry. Attempts retain exact requests. The original
+prepared-context binding and source provenance stay in the same turn's proposal;
+continuations refer to that basis through their shared turn ID and preceding
+response. Enabled publications additionally contain `rounds`, each with `round`,
+`effect_id`, `request` and `stream`. Output source paths resolve against that
+round's `stream.raw_evidence`; the distinct effect `origin` prevents collisions
+between identical `events/0` paths in different rounds. `stream`, `effect_id` and
+the returned `stream_result` describe the final round. `responses` retains all
+accepted completed rounds; only the final round supplies canonical assistant text.
+
+Enabled telemetry contains `response_count`, `response_ids`, `tool_calls`, and
+per-round telemetry identified by round, effect and response ID. Aggregate usage
+sums only counters reported by every round; a missing counter produces `None`,
+not a partial total or estimate. Provider model/usage remain observed facts,
+separate from the requested model. The default single-stream telemetry shape is
+unchanged.
+
+Successful dispatch observations store `{result, dispatch}`, preserving both the
+correlated output and the terminal observation. Handler-started failures retain
+their terminal fact through a separate `dispatch_observation` diagnostic effect
+without settling the original call. Failed observation writes and observer
+exceptions likewise retain available detached diagnostics and leave original
+attempts ambiguous unless durable readback establishes a committed observation.
+Diagnostic persistence can itself fail; errors expose `evidence_write_failed`.
+
+Loss of the next stream preserves earlier tool observations and its own unknown
+model attempt. Cancellation is checked before each dispatch, between calls and
+inside the final publication transaction; it prevents not-yet-started consequences.
+Malformed later streams and exhaustion preserve earlier tool evidence. There is
+exactly one final atomic publication transaction, after all admitted rounds settle.
+No intermediate tool-bearing round enters canonical conversation history.
+
+All these stopped runs retain the existing cross-runner recovery fence, including
+fresh direct/streamed runners with changed call IDs. Reopen SQLite, inspect actual
+provider and handler consequences, then call `reconcile` with evidence-backed
+facts as described below. Reconciliation never executes a retained proposal,
+repeats a consequence, continues the old stream or publishes an old answer. Only
+a deliberate new `run` sends new work.
+
 ## Durable boundaries
 
 For complete scoped submission, pass `prepared_context=prepared` from
@@ -76,9 +182,9 @@ The complete prepared input replaces automatic history selection. Its exact
 evidence/required-fact/recent-message/current-input ordering is sent with
 `stream: true`; current instructions occupy `instructions`. The new user input
 is already included and is not appended again. `instructions` and
-`prepared_context` cannot be combined. The runner dispatches no tools and makes
-no continuation request. Later publication still adds only this turn's user and
-complete assistant text to canonical history.
+`prepared_context` cannot be combined. Without explicitly enabled tools the runner
+dispatches no tools and makes no continuation request. Later publication adds
+only this turn's user and complete assistant text to canonical history.
 
 The existing proposal retains an optional `context` member with schema
 `plaino.conversation.submission/1`, preserving the exact prepared request,
@@ -110,9 +216,9 @@ evidence across SQLite reopen. A stable model attempt follows, using
 `stream_publication` attempt uses `name="stream.publish"`,
 `call_id="<turn_id>:publication"` and the model effect ID in its arguments.
 All three commits finish before constructing `StreamingTurn`, including before
-an eager custom client's `stream` call. There is exactly one provider invocation
-and no request replay. These IDs identify local attempts; they are not provider
-idempotency guarantees.
+an eager custom client's `stream` call. With tools disabled there is exactly one
+provider invocation and no request replay. These IDs identify local attempts;
+they are not provider idempotency guarantees.
 
 An accepted completed terminal result is detached into a
 `plaino.streaming.observation/1` object. It retains `raw_evidence`, serialized
@@ -126,8 +232,8 @@ Publication uses the existing `plaino.session.turn/1` envelope, with `messages`,
 `responses`, `output`, `telemetry`, `requested_model`, `effect_id`, and the
 observation under `stream`. Provider model and usage remain original evidence,
 separate from the requested model. Only complete assistant content snapshots
-become conversation text. Deltas remain previews; tool proposals remain evidence
-and are never dispatched or followed by another model request. A completed model
+become conversation text. Deltas remain previews; without explicit tool opt-in,
+proposals remain evidence and are never dispatched or continued. A completed model
 response containing tool proposals does not establish their effects.
 
 Durable publication additionally requires **every** `type="message"` item in the
@@ -203,7 +309,7 @@ message view and other retained evidence. Coordinated rewriting to valid receipt
 contents is not detected. Database integrity and any recovery remain caller-owned.
 
 `DurableStreamingTurnResult` returns `turn_id`, `effect_id`, `stream_result`
-(the composition's `StreamingTurnResult`) and a detached `publication`. Source
+(the final composition's `StreamingTurnResult`) and a detached `publication`. Source
 references retain the effect ID as `origin`, the turn ID as `turn`, and paths
 such as `events/3/response/output/0/content/0`. These paths resolve against
 the retained observation's `raw_evidence` array. Returned mutations cannot alter
@@ -223,7 +329,7 @@ proposal and unknown attempt.
 `runner.recover(session_id)` is read-only. It returns the store's recovery rows
 and conservatively reports every unreconciled, unpublished streamed proposal
 as `needs_reconciliation`, even if its model observation committed. `unknown`
-is `model_or_evidence` when a model or diagnostic attempt lacks an observation,
+is `model_or_evidence` when a model, tool or diagnostic attempt lacks an observation,
 or `publication` when only publication remains unresolved. The unobserved local
 publication attempt preserves `needs_reconciliation` in plain `store.recover`
 and blocks ordinary `TurnRunner` admission too. Changing runners cannot authorize
@@ -258,9 +364,10 @@ A partial stream or failed publication retains the earlier request's exact
 instructions. Supplying a different rule cannot bypass its recovery fence.
 Reconciliation never resends the old rule or request, publishes the rejected
 answer, or settles tool effects automatically; the later invocation above owns
-its newly supplied instructions. Direct `TurnRunner` tool continuations resubmit
-the current invocation's instructions on each request, while this streamed runner
-continues to submit exactly one request and dispatches no tools.
+its newly supplied instructions. Both direct and explicitly enabled streamed
+tool continuations resubmit the current invocation's instructions on each request.
+The default streamed path continues to submit exactly one request and dispatches
+no tools.
 
 `reconcile` requires a nonempty JSON evidence object. Before any write or writer
 transaction, it validates every retained string and dictionary key as Unicode
@@ -362,6 +469,26 @@ The focused prepared-submission/recovery command is:
 ```text
 python -B -m pytest tests/test_session.py tests/test_streaming_store.py -q -o pythonpath=src
 ```
+
+For durable tool continuation, with `PYTHONPATH=src`, run:
+
+```text
+python -m pytest tests/test_streaming_store.py -q
+python -m pytest tests/test_session.py tests/test_streaming_turn.py -q
+```
+
+The enabled scenarios use deterministic loopback SSE and a real temporary UTF-8
+file, asserting literal POST bodies, pinned revision/range/text, actual handler
+invocations and final canonical messages. They reopen SQLite after an independently
+counted consequence, handler failure, failed observation persistence and loss of
+the next stream. Boundary hooks request cancellation without sleeps; later batch
+rejection, explicit reconciliation and cross-runner fences preserve prior facts.
+An installed-wheel scenario builds without dependencies/build isolation, installs
+into its own temporary target, then exercises the public opt-in API over HTTP
+outside the checkout under `python -I -S`. It never installs into the shared
+dependency environment. These fixtures establish neither live-provider
+compatibility nor model competence. Independent review and configured verification
+of the merged candidate remain separate gates.
 
 Run the required conversation compatibility suites with:
 

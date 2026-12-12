@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import hashlib
 import os
 from pathlib import Path
 import socket
@@ -18,7 +19,8 @@ import pytest
 
 from plaino.cancellation import CancellationToken
 from plaino.responses import ResponsesClient
-from plaino.session import TurnError, TurnRunner
+from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.tools import ToolRegistry
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner, _snapshot
 from plaino.streaming_turn import StreamingTurnLimits
@@ -1984,3 +1986,570 @@ with warnings.catch_warnings(record=True) as recorded:
         capture_output=True, timeout=30,
     )
     assert child.returncode == 0, child.stderr.decode("utf-8", "replace")
+
+
+def tool_call(call_id="read-1", name="read_file", arguments="{}", **changes):
+    return {"id": "item-" + call_id, "type": "function_call", "call_id": call_id,
+            "name": name, "arguments": arguments, "status": "completed", **changes}
+
+
+def tool_stream(*calls, identity="tool-response"):
+    terminal = events(identity)[-1]
+    terminal["response"]["output"] = list(calls)
+    return [events(identity)[0], terminal]
+
+
+@contextmanager
+def round_provider(*rounds):
+    """Real SSE, with a separate deterministic body for each request."""
+    pending = iter(rounds)
+
+    def respond(handler, request):
+        body = wire(next(pending))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.wfile.flush()
+
+    with provider(respond=respond) as connection:
+        yield connection
+
+
+def counting_tools(path, *, after_effect=None):
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+
+    def append(value):
+        # Independent observable world state, not a dispatch-success counter.
+        with path.open("a", encoding="utf-8") as destination:
+            destination.write(value + "\n")
+        if after_effect is not None:
+            after_effect()
+        return {"appended": value}
+
+    tools.register("append", "Append one value", {
+        "type": "object", "properties": {"value": {"type": "string"}},
+        "required": ["value"], "additionalProperties": False,
+    }, append)
+    return tools, observations
+
+
+def append_call(call_id="write-1", value="first"):
+    return tool_call(call_id, "append", json.dumps({"value": value}))
+
+
+def test_enabled_stream_selects_pinned_utf8_passage_over_literal_wire_and_publishes_once(tmp_path):
+    from plaino.file_tools import ScopedFiles
+
+    path = tmp_path / "continuation.sqlite"
+    raw = "prefix café suffix".encode("utf-8")
+    (tmp_path / "notes.txt").write_bytes(raw)
+    revision = "sha256:" + hashlib.sha256(raw).hexdigest()
+    selection = {"path": "notes.txt", "revision": revision, "start": 7, "end": 11, "max_bytes": 5}
+    call = tool_call(arguments=json.dumps(selection, separators=(",", ":")))
+    first = tool_stream(call)
+    # Previews, even a complete-looking argument value, have no execution meaning.
+    first.insert(1, {"type": "response.function_call_arguments.delta", "item_id": "item-read-1",
+                     "output_index": 0, "delta": call["arguments"]})
+    second = events("final-response", "Selected café.")
+    del second[-1]["response"]["usage"]  # Missing usage must not be invented.
+    observations = ToolObservations()
+    create_database(path)
+    actual_calls = []
+
+    class CountedFiles(ScopedFiles):
+        def read_file(self, **arguments):
+            with TurnStore(path) as independent:
+                attempted = independent.recover("chat")[0]["effects"][-1]
+                assert attempted["tool_call"] == call
+                assert attempted["status"] == "unknown"
+                assert independent.messages("chat") == []
+            actual_calls.append(arguments)
+            return super().read_file(**arguments)
+
+    # Reuse public file-tool definitions with an independently counted handler.
+    tools = ToolRegistry(observe=observations)
+    spec = next(spec for spec in register_specs(tmp_path) if spec["name"] == "read_file")
+    tools.register(spec["name"], spec["description"], spec["parameters"], CountedFiles(tmp_path).read_file)
+    definitions = tools.specifications()
+    expected_evidence = {"kind": "evidence", "source": {
+        "path": "notes.txt", "revision": revision, "encoding": "utf-8", "bytes": 19, "characters": 18},
+        "start": 7, "end": 11, "text": "café", "selected_bytes": 5}
+    expected_output = {"type": "function_call_output", "call_id": "read-1",
+                       "output": json.dumps(expected_evidence, ensure_ascii=True, separators=(",", ":"))}
+    with round_provider(first, second) as (base, requests):
+        class InspectAttempts:
+            def stream(self, payload):
+                with TurnStore(path) as independent:
+                    turn, = independent.recover("chat")
+                    model_attempts = [e for e in turn["effects"] if e["tool_call"]["type"] == "model_request"]
+                    assert model_attempts[-1]["tool_call"]["arguments"] == payload
+                    assert model_attempts[-1]["status"] == "unknown"
+                    assert independent.messages("chat") == []
+                return ResponsesClient(base, timeout=3).stream(payload)
+
+        with TurnStore(path) as store:
+            durable = DurableStreamingTurnRunner(InspectAttempts(), store, tools=tools,
+                                                 tool_observations=observations)
+            assert durable.recover("chat") == []
+            assert actual_calls == requests == []
+            result = durable.run("chat", "Select the pinned word", model="requested-model",
+                                 instructions="Use only the selected passage.", max_tool_rounds=1)
+            assert result.publication["messages"] == [
+                {"role": "user", "content": "Select the pinned word"},
+                {"role": "assistant", "content": "Selected café."}]
+        assert requests == [
+            {"model": "requested-model", "stream": True,
+             "instructions": "Use only the selected passage.", "tools": definitions,
+             "input": [{"role": "user", "content": "Select the pinned word"}]},
+            {"model": "requested-model", "stream": True, "previous_response_id": "tool-response",
+             "instructions": "Use only the selected passage.", "tools": definitions,
+             "input": [expected_output]},
+        ]
+    assert actual_calls == [selection]
+    assert json.loads(observations.events()[-1]["result"]["output"]) == expected_evidence
+    with TurnStore(path) as store:
+        turn, = store.recover("chat")
+        assert turn["status"] == "published"
+        assert len(store.messages("chat")) == 1
+        assert len([e for e in store.events("chat") if e["type"] == "published"]) == 1
+        model_effects = [e for e in turn["effects"] if e["tool_call"]["type"] == "model_request"]
+        assert [e["result"]["raw_evidence"] for e in model_effects] == [first, second]
+        assert [e["tool_call"]["arguments"] for e in model_effects] == requests
+        assert turn["response"]["responses"] == [first[-1]["response"], second[-1]["response"]]
+        assert turn["response"]["telemetry"]["response_count"] == 2
+        assert turn["response"]["telemetry"]["tool_calls"] == 1
+        assert turn["response"]["telemetry"]["usage"] == {
+            "input_tokens": None, "output_tokens": None, "cached_tokens": None}
+        for index, (effect, round_) in enumerate(zip(model_effects, turn["response"]["rounds"], strict=True)):
+            assert round_ == {"round": index, "effect_id": effect["effect_id"],
+                              "request": requests[index], "stream": effect["result"]}
+            assert {o["event"]["reference"]["origin"] for o in effect["result"]["output_events"]} == {effect["effect_id"]}
+            for output in effect["result"]["output_events"]:
+                reference = output["event"]["reference"]
+                assert reference["turn"] == turn["turn_id"]
+                assert reference["source"].startswith("events/")
+        # Only final text enters later ordinary history.
+        from test_session import Client, message, response
+        client = Client(response("next", message("Next")))
+        TurnRunner(client, store=store).run("chat", "Next")
+        assert client.requests[0]["input"] == [*result.publication["messages"], {"role": "user", "content": "Next"}]
+
+
+def register_specs(root):
+    from plaino.file_tools import register_file_tools
+    registry = ToolRegistry()
+    register_file_tools(registry, allowed_root=root)
+    return registry.specifications()
+
+
+def test_enabled_prepared_stream_carries_current_instructions_and_ordered_correlated_calls(tmp_path):
+    path, consequences = tmp_path / "prepared.sqlite", tmp_path / "effects.txt"
+    create_database(path, "support")
+    tools, observations = counting_tools(consequences)
+    prepared, authority = prepared_drafts()
+    calls = [append_call(), append_call("write-2", "second")]
+    first, final = tool_stream(*calls), events("final", "Done")
+    first[-1]["response"]["output"].insert(0, events(text="I will append.")[-1]["response"]["output"][0])
+    with round_provider(first, final) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=tools, tool_observations=observations).run(
+                "support", "Where do drafts go?", model="example-model", prepared_context=prepared,
+                authority=authority, max_tool_rounds=1)
+            assert result.publication["messages"] == [
+                {"role": "user", "content": "Where do drafts go?"}, {"role": "assistant", "content": "Done"}]
+        assert requests == [
+            {**expected_drafts(), "stream": True, "tools": tools.specifications()},
+            {"model": "example-model", "stream": True, "previous_response_id": "tool-response",
+             "instructions": expected_drafts()["instructions"], "tools": tools.specifications(),
+             "input": [
+                 {"type": "function_call_output", "call_id": "write-1", "output": '{"appended":"first"}'},
+                 {"type": "function_call_output", "call_id": "write-2", "output": '{"appended":"second"}'},
+             ]},
+        ]
+    assert consequences.read_text(encoding="utf-8") == "first\nsecond\n"
+    with TurnStore(path) as store:
+        turn, = store.recover("support")
+        assert turn["request"]["context"] == expected_drafts_basis()
+        assert [e["tool_call"] for e in turn["effects"] if e["tool_call"]["type"] == "function_call"] == calls
+        assert turn["response"]["telemetry"]["usage"] == {
+            "input_tokens": 42, "output_tokens": 8, "cached_tokens": 4}
+
+
+@pytest.mark.parametrize("invalid", [-1, True, 1.0, None, float("inf")])
+def test_enabled_round_limit_rejects_invalid_values_before_store_or_provider(tmp_path, invalid):
+    tools, observations = counting_tools(tmp_path / "effects.txt")
+    with TurnStore(tmp_path / "limit.sqlite") as store:
+        class Idle:
+            def stream(self, payload):
+                pytest.fail("invalid limit reached provider")
+        durable = DurableStreamingTurnRunner(Idle(), store, tools=tools, tool_observations=observations)
+        store.recover = lambda *args: pytest.fail("invalid limit reached recovery")
+        with pytest.raises(ValueError, match="max_tool_rounds"):
+            durable.run("chat", "Do work", max_tool_rounds=invalid)
+
+
+@pytest.mark.parametrize("mode", ["cancelled", "async-probe"])
+def test_enabled_cancellation_prevents_eager_initial_stream_without_running_async_probe(tmp_path, mode):
+    path, consequences = tmp_path / "eager.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    probes = []
+
+    async def asynchronous_probe():
+        probes.append("async probe ran")
+        return True
+
+    cancelled = threading.Event()
+    cancelled.set()
+
+    class EagerClient:
+        def stream(self, payload):
+            pytest.fail("cancelled or invalid scope reached eager provider construction")
+
+    with TurnStore(path) as store:
+        with pytest.raises(DurableStreamingTurnError) as caught:
+            DurableStreamingTurnRunner(EagerClient(), store, tools=tools, tool_observations=observations).run(
+                "chat", "Append", cancellation=cancelled if mode == "cancelled" else asynchronous_probe)
+        assert caught.value.code == ("cancelled" if mode == "cancelled" else "stream_unknown")
+        assert probes == []
+        assert not consequences.exists()
+    with TurnStore(path) as store:
+        assert store.recover("chat")[0]["effects"][0]["status"] == "unknown"
+        assert store.messages("chat") == []
+
+
+@pytest.mark.parametrize("defect,code", [
+    ("arguments", "invalid_call"), ("duplicate", "stream_unknown"),
+    ("unfinished-call", "invalid_call"), ("missing-status", "invalid_call"),
+    ("unfinished-message", "invalid_response"), ("missing-wiring", "missing_tool_observations"),
+    ("zero-limit", "tool_limit"),
+])
+def test_enabled_terminal_batch_rejects_before_first_handler(tmp_path, defect, code):
+    path, consequences = tmp_path / "preflight.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    first, last = append_call(), append_call("write-2", "second")
+    if defect == "arguments":
+        last["arguments"] = {}
+    elif defect == "duplicate":
+        last["call_id"] = first["call_id"]
+    elif defect == "unfinished-call":
+        last["status"] = "in_progress"
+    elif defect == "missing-status":
+        del last["status"]
+    elif defect == "unfinished-message":
+        last = events()[-1]["response"]["output"][0]
+        last["status"] = "incomplete"
+    values = tool_stream(first, last)
+    with round_provider(values) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base, tools=tools,
+                             tool_observations=None if defect == "missing-wiring" else observations)
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                durable.run("chat", "Do work", max_tool_rounds=0 if defect == "zero-limit" else 2)
+            assert caught.value.code == code
+        assert len(requests) == 1
+    assert not consequences.exists()
+    assert observations.events() == []
+    with TurnStore(path) as store:
+        turn, = store.recover("chat")
+        if defect == "duplicate":
+            # The stream adapter rejects one call identity claimed by two
+            # different items before the terminal can be accepted.
+            assert turn["effects"][0]["status"] == "unknown"
+            assert stream_diagnostics(turn)["raw_evidence"] == values[:1]
+            assert len(turn["effects"]) == 3
+        else:
+            assert turn["effects"][0]["result"]["raw_evidence"] == values
+            assert len(turn["effects"]) == 2
+        assert turn["response"] is None
+        assert store.messages("chat") == []
+
+
+@pytest.mark.parametrize("failure", ["handler", "tool-observation", "next-stream"])
+def test_enabled_unknown_consequence_reopens_and_fences_changed_ids_without_replay(tmp_path, failure):
+    path, consequences = tmp_path / "unknown.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+
+    def fail_handler():
+        raise RuntimeError("Effect happened before loss")
+
+    tools, observations = counting_tools(consequences, after_effect=fail_handler if failure == "handler" else None)
+    if failure == "tool-observation":
+        fail_write(path, "NEW.kind = 'observation' AND EXISTS (SELECT 1 FROM effects "
+                   "WHERE effect_id = NEW.effect_id AND json_extract(tool_call_json, '$.type') = 'function_call')")
+    first = tool_stream(append_call())
+    # Delivery ends after response.created, without a terminal; no retry follows.
+    with round_provider(first, [events("lost-response")[0]], events("deliberate", "New answer")) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base, tools=tools, tool_observations=observations)
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                durable.run("chat", "Append", max_tool_rounds=1)
+            assert caught.value.code == ("stream_unknown" if failure == "next-stream" else "needs_reconciliation")
+        assert len(requests) == (2 if failure == "next-stream" else 1)
+        assert consequences.read_text(encoding="utf-8") == "first\n"
+        with TurnStore(path) as store:
+            durable = runner(store, base, tools=tools, tool_observations=observations)
+            turn, = durable.recover("chat")
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["response"] is None
+            assert store.messages("chat") == []
+            effect = next(e for e in turn["effects"] if e["tool_call"]["type"] == "function_call")
+            if failure == "next-stream":
+                assert effect["status"] == "observed"
+                assert json.loads(effect["result"]["result"]["output"]) == {"appended": "first"}
+                assert turn["effects"][-2]["tool_call"]["type"] == "model_request"
+                assert turn["effects"][-2]["status"] == "unknown"
+            else:
+                assert effect["status"] == "unknown"
+                diagnostics = next(e for e in turn["effects"] if e["tool_call"]["type"] == "dispatch_observation")
+                assert diagnostics["result"]["dispatch"]["handler_started"] is True
+                assert diagnostics["result"]["dispatch"]["phase"] == ("failed" if failure == "handler" else "completed")
+            # A fresh registry with a new call identity cannot bypass either fence.
+            fresh_tools, fresh_observations = counting_tools(consequences)
+            fresh = runner(store, base, tools=fresh_tools, tool_observations=fresh_observations)
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                fresh.run("chat", "Use call_id write-new")
+            with pytest.raises(TurnError) as blocked:
+                TurnRunner(ResponsesClient(base), fresh_tools, store, tool_observations=fresh_observations).run(
+                    "chat", "Use another call ID")
+            assert blocked.value.code == "needs_reconciliation"
+            count = len(requests)
+            if failure == "tool-observation":
+                remove_write_failure(path)
+            durable.reconcile("chat", turn["turn_id"], {
+                "file_readback": "effects.txt contains exactly first\\n", "provider_lookup": "no outstanding request",
+                "decision": "Permit a deliberate new run; do not repeat the write.",
+            })
+            assert len(requests) == count
+            assert store.messages("chat") == []
+        # Use a new provider fixture so the deliberate run cannot consume a stale script round.
+    with round_provider(events("deliberate", "New answer")) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=tools, tool_observations=observations).run("chat", "Ask a new question")
+            assert result.publication["messages"][-1]["content"] == "New answer"
+            assert runner(store, base).recover("chat")[0]["status"] == "reconciled"
+        assert len(requests) == 1
+    assert consequences.read_text(encoding="utf-8") == "first\n"
+
+
+@pytest.mark.parametrize("point,expected_count,request_count", [
+    ("before-dispatch", 0, 1), ("between-calls", 1, 1),
+    ("before-next-stream", 2, 1), ("before-publication", 2, 2),
+])
+def test_enabled_cancellation_checks_each_consequence_boundary(tmp_path, point, expected_count, request_count):
+    path, consequences = tmp_path / "cancel-tools.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    token = threading.Event()
+
+    class BoundaryStore(TurnStore):
+        def record_observation(self, turn_id, effect_id, observation):
+            result = super().record_observation(turn_id, effect_id, observation)
+            if ((point == "before-dispatch" and observation.get("response_id") == "tool-response")
+                    or (point == "between-calls" and observation.get("result", {}).get("call_id") == "write-1")
+                    or (point == "before-next-stream" and observation.get("result", {}).get("call_id") == "write-2")
+                    or (point == "before-publication" and observation.get("response_id") == "final")):
+                token.set()
+            return result
+
+    with round_provider(tool_stream(append_call(), append_call("write-2", "second")), events("final", "Done")) as (base, requests):
+        with BoundaryStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base, tools=tools, tool_observations=observations).run("chat", "Append", cancellation=token)
+            assert caught.value.code == "cancelled"
+        assert len(requests) == request_count
+    assert (consequences.read_text(encoding="utf-8").splitlines() if consequences.exists() else []) == ["first", "second"][:expected_count]
+    with TurnStore(path) as store:
+        turn, = runner(store, "http://unused").recover("chat")
+        assert turn["status"] == "needs_reconciliation"
+        assert turn["response"] is None
+        assert store.messages("chat") == []
+
+
+@pytest.mark.parametrize("later,code", [("duplicate", "duplicate_call"), ("exhausted", "tool_limit"), ("malformed", "stream_unknown")])
+def test_enabled_later_rejection_preserves_earlier_effect_and_never_publishes(tmp_path, later, code):
+    path, consequences = tmp_path / "later.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    second = tool_stream(append_call("write-1" if later == "duplicate" else "write-2", "second"), identity="later")
+    if later == "malformed":
+        second[-1]["response"]["output"] = "invalid output"
+    with round_provider(tool_stream(append_call()), second) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base, tools=tools, tool_observations=observations).run(
+                    "chat", "Append", max_tool_rounds=1 if later == "exhausted" else 2)
+            assert caught.value.code == code
+        assert len(requests) == 2
+    assert consequences.read_text(encoding="utf-8") == "first\n"
+    with TurnStore(path) as store:
+        turn, = store.recover("chat")
+        tools_ = [e for e in turn["effects"] if e["tool_call"]["type"] == "function_call"]
+        assert len(tools_) == 1
+        assert tools_[0]["status"] == "observed"
+        assert tools_[0]["result"]["dispatch"]["phase"] == "completed"
+        assert turn["response"] is None
+        assert store.messages("chat") == []
+
+
+def test_enabled_host_denial_remains_failed_without_starting_handler(tmp_path):
+    path, consequences = tmp_path / "denial.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+
+    class HostBoundary:
+        def specifications(self):
+            return tools.specifications()
+
+        def dispatch(self, call):
+            outcome = {"type": "function_call_output", "call_id": call["call_id"],
+                       "output": '{"error":{"code":"permission_denied","message":"No current grant"}}'}
+            captured = {key: call[key] for key in ("call_id", "name", "arguments")}
+            observations({"phase": "attempted", "call": captured})
+            observations({"phase": "failed", "call": captured, "result": outcome, "handler_started": False})
+            return outcome
+
+    with round_provider(tool_stream(append_call()), events("denied-final", "Permission required.")) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=HostBoundary(), tool_observations=observations).run("chat", "Append")
+            assert result.publication["messages"][-1]["content"] == "Permission required."
+        assert requests[1]["input"] == [{
+            "type": "function_call_output", "call_id": "write-1",
+            "output": '{"error":{"code":"permission_denied","message":"No current grant"}}'}]
+    assert not consequences.exists()
+    with TurnStore(path) as store:
+        effect = next(e for e in store.recover("chat")[0]["effects"] if e["tool_call"]["type"] == "function_call")
+        assert effect["status"] == "observed"
+        assert effect["result"]["dispatch"]["handler_started"] is False
+
+
+def test_registry_registration_and_observation_bridge_do_not_enable_default_dispatch(tmp_path):
+    path, consequences = tmp_path / "proposal-only.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    assert not consequences.exists()
+    assert observations.events() == []
+    with round_provider(tool_stream(append_call())) as (base, requests):
+        with TurnStore(path) as store:
+            durable = runner(store, base, tool_observations=observations)
+            assert durable.recover("chat") == []
+            result = durable.run("chat", "Propose a write", max_tool_rounds=0)
+            assert result.publication["messages"] == [{"role": "user", "content": "Propose a write"}]
+            assert result.publication["output"] == [append_call()]
+        assert len(requests) == 1
+        assert "tools" not in requests[0]
+    assert not consequences.exists()
+    assert observations.events() == []
+    assert tools.specifications()[0]["name"] == "append"
+
+
+@pytest.mark.parametrize("fault", ["unwired", "wrong-output", "observer-failure"])
+def test_enabled_missing_terminal_fact_never_authorizes_continuation(tmp_path, fault):
+    path, consequences = tmp_path / "terminal-fact.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    bridge = ToolObservations()
+
+    def observe(event):
+        bridge(event)
+        if fault == "observer-failure" and event["phase"] == "completed":
+            raise OSError("Observation delivery failed after the consequence")
+
+    registry = ToolRegistry(observe=None if fault == "unwired" else observe)
+
+    def effect():
+        consequences.write_text("one consequence", encoding="utf-8")
+        return "done"
+
+    registry.register("effect", "Produce one observable consequence", {"type": "object"}, effect)
+
+    class Host:
+        def specifications(self):
+            return registry.specifications()
+
+        def dispatch(self, call):
+            outcome = registry.dispatch(call)
+            if fault == "wrong-output":
+                outcome["call_id"] = "unrelated-call"
+            return outcome
+
+    with round_provider(tool_stream(tool_call("effect-1", "effect"))) as (base, requests):
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                runner(store, base, tools=Host(), tool_observations=bridge).run("chat", "Try effect")
+            assert caught.value.code == "needs_reconciliation"
+            assert caught.value.evidence_write_failed is False
+        assert len(requests) == 1
+    assert consequences.read_text(encoding="utf-8") == "one consequence"
+    with TurnStore(path) as store:
+        turn, = store.recover("chat")
+        original = next(e for e in turn["effects"] if e["tool_call"]["type"] == "function_call")
+        assert original["status"] == "unknown"
+        diagnostic = next(e for e in turn["effects"] if e["tool_call"]["type"] == "dispatch_observation")
+        assert diagnostic["status"] == "observed"
+        assert store.messages("chat") == []
+
+
+def test_installed_wheel_opts_into_durable_tool_continuation_outside_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([str(arg) for arg in args], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target, wheel)
+    raw = "prefix café suffix".encode("utf-8")
+    (tmp_path / "notes.txt").write_bytes(raw)
+    selection = {"path": "notes.txt", "revision": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                 "start": 7, "end": 11, "max_bytes": 5}
+    probe = r'''
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.streaming_store as durable
+from plaino.file_tools import register_file_tools
+from plaino.responses import ResponsesClient
+from plaino.session import ToolObservations, prepare_conversation_history
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
+assert Path(durable.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+assert not Path.cwd().is_relative_to(Path(sys.argv[3]))
+observations = ToolObservations()
+tools = ToolRegistry(observe=observations)
+register_file_tools(tools, allowed_root=Path.cwd())
+with TurnStore('installed.sqlite') as store:
+    store.create_session('chat')
+    runner = durable.DurableStreamingTurnRunner(ResponsesClient(sys.argv[2], timeout=3), store,
+                                               tools=tools, tool_observations=observations)
+    result = runner.run('chat', 'Select the word', instructions='Use the pinned passage.', max_tool_rounds=1)
+    assert result.publication['messages'] == [
+        {'role': 'user', 'content': 'Select the word'}, {'role': 'assistant', 'content': 'Selected café.'}]
+assert len([event for event in observations.events() if event['phase'] == 'attempted']) == 1
+assert json.loads(observations.events()[-1]['result']['output'])['text'] == 'café'
+with TurnStore('installed.sqlite') as store:
+    assert store.recover('chat')[0]['status'] == 'published'
+    assert prepare_conversation_history(store.messages('chat')) == result.publication['messages']
+print(json.dumps(result.publication['telemetry']))
+'''
+    first = tool_stream(tool_call(arguments=json.dumps(selection)))
+    with round_provider(first, events("wheel-final", "Selected café.")) as (base, requests):
+        telemetry = json.loads(run(sys.executable, "-I", "-S", "-c", probe, target, base, root))
+        assert telemetry["response_count"] == 2
+        assert telemetry["tool_calls"] == 1
+        assert len(requests) == 2
+        assert requests[1]["previous_response_id"] == "tool-response"
+        assert requests[1]["instructions"] == "Use the pinned passage."
+        assert requests[1]["tools"] == requests[0]["tools"]
+        assert requests[1]["input"][0]["call_id"] == "read-1"
+        evidence = json.loads(requests[1]["input"][0]["output"])
+        assert evidence["source"]["revision"] == selection["revision"]
+        assert (evidence["start"], evidence["end"], evidence["text"]) == (7, 11, "café")
