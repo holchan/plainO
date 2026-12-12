@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,13 +17,13 @@ import pytest
 from plaino.authority import propose
 from plaino.context import ContextItem, Record, Source, select
 from plaino.context_cache import ContextCache, ContextKey
-from plaino.context_selection import StaleSourceError
+from plaino.context_selection import MissingSourceError, StaleSourceError
 from plaino.conversation_context import ConversationBinding
-from plaino.evidence_store import EvidenceStore, ScopeDeniedError
+from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
 from plaino.governing_state import GoverningStore, RevisionConflict
 from plaino.memory_context import MemoryContext
 from plaino.responses import ResponsesClient
-from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery
+from plaino.retrieval import Candidate, LexicalIndex, RetrievalLimits, RetrievalQuery
 from plaino.session import TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_turn import compose_streamed_turn
@@ -306,6 +307,219 @@ def test_archive_budgets_are_aggregate_across_explicit_scopes(saved):
         prepare(owner, acquisitions=(acquire(owner, query()),), max_candidates=1)
 
 
+class ObservedArchive(EvidenceStore):
+    """Observe public calls while retaining real SQLite reads and validation."""
+
+    def __init__(self, path, *, allowed_scopes):
+        super().__init__(path, allowed_scopes=allowed_scopes)
+        self.calls = []
+
+    def get(self, source):
+        self.calls.append(("get", source))
+        return super().get(source)
+
+    def records(self, scope, **limits):
+        self.calls.append(("records", scope))
+        return super().records(scope, **limits)
+
+
+class ClaimProvider:
+    def __init__(self, *claims):
+        self.claims = claims
+        self.queries = []
+
+    def search(self, request):
+        self.queries.append(request)
+        return self.claims
+
+    def rebuild(self, records, *, limits):
+        raise AssertionError("No implicit index rebuild")
+
+
+def claim(original, start=0, end=None):
+    return Candidate(original.source, start, len(original.text) if end is None else end,
+                     hashlib.sha256(original.text.encode("utf-8")).hexdigest(), 1)
+
+
+@pytest.fixture
+def selected_saved(tmp_path):
+    path = tmp_path / "selected.sqlite"
+    governing = GoverningStore(path)
+    accept(governing, "3.13", 0)
+    accept(governing, "3.14", 1)
+    old = record("chat-1", "discussion", "r1",
+                 "Préface 🙂\n\nUse Python 3.13\n\nRetired decision.", "assistant")
+    corrected = record("chat-1", "discussion", "r2", "Use Python 3.14")
+    unrelated = record("chat-1", "unrelated", "r1", "Other history. " * 1000)
+    EvidenceStore(path, allowed_scopes=("chat-1",)).archive((old, corrected, unrelated))
+    # Reopen both owners; acquisition must not enumerate the oversized scope.
+    archive = ObservedArchive(path, allowed_scopes=("chat-1",))
+    owner = MemoryContext(GoverningStore(path), archive)
+    return owner, old, corrected, unrelated
+
+
+def test_selective_reopen_prepares_literal_old_evidence_under_current_rules(selected_saved):
+    owner, old, corrected, unrelated = selected_saved
+    limits = replace(LIMITS, max_records=1, max_archive_bytes=76)
+    request = query("pinned", (old.source,), limits=limits)
+    provider = ClaimProvider(claim(old, 11, 26), claim(corrected), claim(unrelated))
+    acquired = owner.acquire_pinned(request, provider)
+    prepared = prepare(owner, acquisitions=(acquired,))
+    assert owner.archive.calls == [("get", Source("chat-1", "discussion", "r1", "assistant"))]
+    assert provider.queries == [request]
+    assert acquired.query == request
+    assert acquired.result.metrics.filtered_candidates == 2
+    assert acquired.result.metrics.context_bytes == 15
+    assert acquired.result.passages[0].text == "Use Python 3.13"
+    assert prepared.context.request.payload == {
+        "model": "fixture-model", "instructions": "Use Python 3.14",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text":
+                '{"kind":"evidence","source":{"scope":"chat-1","key":"discussion",'
+                '"revision":"r1","role":"assistant"},"start":11,"end":26,'
+                '"text":"Use Python 3.13"}'}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "What applies?"}]},
+        ],
+    }
+    provenance = prepared.context.request.provenance[1]
+    assert provenance.source == Source("chat-1", "discussion", "r1", "assistant")
+    assert (provenance.start, provenance.end) == (11, 26)
+    assert prepared.context.binding == BINDING
+    assert prepared.context.origins == ("governing", "selected", "current_input")
+    assert owner.governing.load("project").revision == 2
+    # Legacy acquire still accounts for the entire allowed scope.
+    with pytest.raises(ValueError, match="max_records"):
+        owner.acquire(request, provider)
+    assert provider.queries == [request]
+
+
+def test_selective_empty_pins_read_nothing_and_filter_provider_claims(selected_saved):
+    owner, old, _, _ = selected_saved
+    provider = ClaimProvider(claim(old))
+    for policy in ("pinned", "current"):
+        request = query(policy, limits=replace(LIMITS, max_records=0, max_archive_bytes=0))
+        acquired = owner.acquire_pinned(request, provider)
+        assert acquired.result.passages == ()
+        assert acquired.result.metrics.filtered_candidates == 1
+    assert owner.archive.calls == []
+
+
+def test_selective_admission_rejects_policy_scopes_and_count_before_reads(selected_saved):
+    owner, old, corrected, _ = selected_saved
+    provider = ClaimProvider(claim(old))
+    receipts = []
+    requests = (
+        (query(), ValueError, "pinned or current"),
+        (query("pinned", (old.source,), scopes=("chat-1", "private")),
+         ScopeDeniedError, "scope"),
+        (query("pinned", (old.source, corrected.source),
+               limits=replace(LIMITS, max_records=1)), ValueError, "max_records"),
+    )
+    initial = prepare(owner)
+    for request, error, message in requests:
+        with pytest.raises(error, match=message):
+            receipts.append(owner.acquire_pinned(request, provider))
+    with pytest.raises(TypeError, match="RetrievalQuery"):
+        owner.acquire_pinned(None, provider)
+    assert receipts == []
+    assert owner.archive.calls == []
+    assert provider.queries == []
+    assert prepare(owner) == initial
+    receipts.append(owner.acquire_pinned(query("pinned", (old.source,)), provider))
+    assert len(receipts) == 1
+    assert owner.archive.calls == [("get", old.source)]
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"revision": "missing"}, StaleSourceError),
+    ({"key": "missing"}, MissingSourceError),
+    ({"role": "user"}, SourceConflictError),
+])
+def test_selective_lookup_failure_never_substitutes_or_searches(selected_saved, change, error):
+    owner, old, _, _ = selected_saved
+    provider = ClaimProvider(claim(old))
+    pin = replace(old.source, **change)
+    receipts = []
+    initial = prepare(owner)
+    with pytest.raises(error):
+        receipts.append(owner.acquire_pinned(query("pinned", (pin,)), provider))
+    assert receipts == []
+    assert provider.queries == []
+    assert owner.archive.calls == [("get", pin)]
+    assert prepare(owner) == initial
+    acquired = owner.acquire_pinned(query("pinned", (old.source,)), provider)
+    assert acquired.result.passages == (whole(old),)
+    assert owner.archive.calls == [("get", pin), ("get", old.source)]
+    assert owner.governing.load("project").revision == 2
+
+
+def test_selective_bytes_include_all_five_utf8_fields_and_stop_after_overflow(selected_saved):
+    owner, old, corrected, unrelated = selected_saved
+    # Independent literal sizes: old = 6 + 10 + 2 + 9 + 49 = 76 UTF-8 bytes;
+    # corrected = 6 + 10 + 2 + 4 + 15 = 37. Both revisions count separately.
+    provider = ClaimProvider(claim(old), claim(corrected))
+    pins = (corrected.source, old.source, unrelated.source)
+    limits = replace(LIMITS, max_records=3, max_archive_bytes=112)
+    initial = prepare(owner)
+    receipts = []
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        receipts.append(owner.acquire_pinned(query("pinned", pins, limits=limits), provider))
+    assert receipts == []
+    assert owner.archive.calls == [("get", corrected.source), ("get", old.source)]
+    assert provider.queries == []
+    assert prepare(owner) == initial
+    exact = replace(limits, max_records=2, max_archive_bytes=113)
+    request = query("pinned", pins[:2], limits=exact)
+    acquired = owner.acquire_pinned(request, provider)
+    assert set(acquired.result.passages) == {whole(old), whole(corrected)}
+    assert owner.archive.calls[2:] == [("get", corrected.source), ("get", old.source)]
+    assert provider.queries == [request]
+    assert owner.governing.load("project").revision == 2
+
+
+def test_selective_current_pins_are_explicit_and_index_claims_remain_validated(selected_saved):
+    owner, old, corrected, _ = selected_saved
+    provider = ClaimProvider(claim(old), replace(claim(corrected), sha256="0" * 64),
+                             replace(claim(corrected), end=100), claim(corrected))
+    request = query("current", (corrected.source,),
+                    limits=replace(LIMITS, max_records=1, max_archive_bytes=37))
+    acquired = owner.acquire_pinned(request, provider)
+    assert acquired.result.passages == (whole(corrected),)
+    assert acquired.result.metrics.filtered_candidates == 1
+    assert acquired.result.metrics.stale_candidates == 2
+    assert owner.archive.calls == [("get", corrected.source)]
+    # An empty derived index stays empty; selecting originals does not rebuild it.
+    miss = owner.acquire_pinned(request, LexicalIndex())
+    assert miss.result.passages == ()
+    # A caller may deliberately declare an old pin current; labels infer nothing.
+    historical = owner.acquire_pinned(query("current", (old.source,)), ClaimProvider(claim(old)))
+    assert historical.result.passages == (whole(old),)
+    assert prepare(owner, acquisitions=(historical,)).context.request.payload["instructions"] == "Use Python 3.14"
+
+
+def test_selective_gets_can_observe_an_append_between_pins(selected_saved, tmp_path):
+    owner, old, _, _ = selected_saved
+    path = tmp_path / "selected.sqlite"
+    appended = record("chat-1", "later", "r1", "Use Python 3.15")
+    writer = EvidenceStore(path, allowed_scopes=("chat-1",))
+
+    class AppendingArchive(ObservedArchive):
+        def get(self, source):
+            original = super().get(source)
+            if source == old.source:
+                writer.archive((appended,))
+            return original
+
+    reader = AppendingArchive(path, allowed_scopes=("chat-1",))
+    owner = MemoryContext(owner.governing, reader)
+    provider = ClaimProvider(claim(old), claim(appended))
+    acquired = owner.acquire_pinned(query("pinned", (old.source, appended.source)), provider)
+    assert set(acquired.result.passages) == {whole(old), whole(appended)}
+    assert reader.calls == [("get", old.source), ("get", appended.source)]
+    assert writer.get(old.source) == old
+    assert owner.governing.load("project").revision == 2
+
+
 def test_crash_reopen_keeps_rules_evidence_and_unknown_effect_without_replay(saved):
     path, discussions = saved
     consequence = path.parent / "published.txt"
@@ -393,3 +607,61 @@ runpy.run_path(sys.argv[1], run_name="__main__")
         "start": 0, "end": 41, "text": "We discussed Python 3.13 for the project.",
     }
     assert observed["historical_source"] == evidence["source"]
+    selective_probe = '''
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.conversation_context import ConversationBinding
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+from plaino.memory_context import MemoryContext
+from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery
+import json, sys
+import plaino.memory_context
+assert Path(plaino.memory_context.__file__).is_relative_to(sys.prefix)
+def whole(record):
+    return select(record, start=0, end=len(record.text))
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "memory.sqlite"
+    governing = GoverningStore(path)
+    for revision, version in enumerate(("3.13", "3.14")):
+        rule = Record(Source("project", "python", str(revision), "user"), "Use Python " + version)
+        proposal = propose(governing.load("project"), "python", whole(rule))
+        governing.record_proposal(str(revision), proposal, original_record=rule)
+        decision = whole(Record(Source("project", "accept", str(revision), "user"), "Accept."))
+        governing.adopt("project", str(revision), expected_revision=revision,
+                        decision=decision, current_record=rule)
+    old = Record(Source("chat-1", "discussion", "r1", "assistant"), "Use Python 3.13")
+    corrected = Record(Source("chat-1", "discussion", "r2", "user"), "Use Python 3.14")
+    archive = EvidenceStore(path, allowed_scopes=("chat-1",))
+    archive.archive((old, corrected, Record(Source("chat-1", "noise", "r1", "user"), "x" * 10000)))
+    class Reader(EvidenceStore):
+        def get(self, source):
+            calls.append(source)
+            return super().get(source)
+        def records(self, *args, **kwargs):
+            raise AssertionError("Selective acquisition must not enumerate history")
+    calls = []
+    memory = MemoryContext(GoverningStore(path), Reader(path, allowed_scopes=("chat-1",)))
+    limits = RetrievalLimits(1, 42, 4, 1, 15)
+    index = LexicalIndex()
+    index.rebuild((old,), limits=limits)  # Explicit selected-only derived index.
+    query = RetrievalQuery("Python", ("chat-1",), "pinned", limits, (old.source,))
+    acquired = memory.acquire_pinned(query, index)
+    assert calls == [Source("chat-1", "discussion", "r1", "assistant")]
+    question = whole(Record(Source("chat-2", "question", "r1", "user"), "What applies?"))
+    prepared = memory.prepare(ConversationBinding("project", "chat-2", 2),
+        current_input=question, model="fixture-model", acquisitions=(acquired,),
+        max_items=3, max_bytes=1000, max_request_bytes=4000, max_candidates=1)
+    assert prepared.context.request.payload["instructions"] == "Use Python 3.14"
+    assert json.loads(prepared.context.request.payload["input"][0]["content"][0]["text"]) == {
+        "kind": "evidence", "source": {"scope": "chat-1", "key": "discussion",
+        "revision": "r1", "role": "assistant"}, "start": 0, "end": 15, "text": "Use Python 3.13"}
+    provenance = prepared.context.request.provenance[1]
+    assert provenance.source == Source("chat-1", "discussion", "r1", "assistant")
+    assert (provenance.start, provenance.end) == (0, 15)
+    assert GoverningStore(path).load("project").revision == 2
+print("Selective installed acquisition passed")
+'''
+    assert run(executable, "-I", "-B", "-c", selective_probe).strip() == "Selective installed acquisition passed"
