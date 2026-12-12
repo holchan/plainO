@@ -105,6 +105,23 @@ supplied chronologically. `current_input` is a separate session-local `Passage`
 whose origin role must be `user`. They are required, never truncated or silently
 deduplicated. The caller chooses the recent window and keeps the unsent current
 input separate from saved history. Preparation does not inspect other sessions.
+Preparation acquires each `required_effects` and `recent` iterator once, only
+when its group is reached, and closes that acquired iterator if it has `close()`.
+It releases each reader on exhaustion or rejection before returning or raising;
+rejected inputs are not drained. A separate iterable owner is never closed.
+If required effects fail, recent conversation is not opened; if required admission
+fails, optional evidence is not opened. Invalid configuration opens no readers.
+Keep unsent input and original authority separately so rejection can be corrected
+and retried with fresh readers.
+
+Reader cleanup must complete synchronously. A cleanup failure rejects preparation;
+if processing also failed, the exact processing exception remains primary and the
+cleanup error is its cause. Cleanup returning an awaitable, generator or async
+generator is rejected with `TypeError`, without running its deferred body or
+retrying cleanup. Fresh native coroutine and generator results are closed
+synchronously; arbitrary awaitables and async generators cannot be disposed of
+synchronously by this API.
+
 To use `TurnStore.messages(session_id)`, explicitly adapt the chosen rows to
 `Record`/`Passage` values with stable message identities and revisions. Assistant
 rows contain serialized response JSON: select the desired original text rather
@@ -207,7 +224,10 @@ python -B -m pytest tests/test_conversation_context.py tests/test_context_budget
 Tests use public APIs, literal expected payloads, exact source ranges and real
 SQLite reopen/readback for governing state, conversation and unknown effects.
 They exercise required-state overflow, optional omissions, scope isolation,
-detachment, request framing and direct chat. They do not call a real model or
+detachment, request framing and direct chat. Retained generators with real temporary
+file readers check immediate required-reader release on rejection and success;
+instrumented readers check acquisition, pull counts and cleanup failure handling.
+They do not call a real model or
 claim model competence, remote effect settlement or whole-product integration.
 
 The suite also builds a wheel offline, installs it without dependencies into a

@@ -1,4 +1,5 @@
 from copy import deepcopy
+import inspect
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,37 @@ def resolved_text(request, entry):
     for part in entry.request_path:
         value = value[part]
     return value[entry.request_start:entry.request_end]
+
+
+class RequiredReader:
+    def __init__(self, values=(), *, iteration_error=None, cleanup_error=None, cleanup=None):
+        self.values = iter(values)
+        self.iteration_error = iteration_error
+        self.cleanup_error = cleanup_error
+        self.cleanup = cleanup
+        self.acquisitions = 0
+        self.pulls = 0
+        self.closes = 0
+
+    def __iter__(self):
+        self.acquisitions += 1
+        return self
+
+    def __next__(self):
+        self.pulls += 1
+        try:
+            return next(self.values)
+        except StopIteration:
+            if self.iteration_error is not None:
+                raise self.iteration_error
+            raise
+
+    def close(self):
+        self.closes += 1
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+        if self.cleanup is not None:
+            return self.cleanup()
 
 
 def test_reopened_project_rules_govern_another_session_with_literal_payload(tmp_path):
@@ -569,6 +601,280 @@ def test_required_stream_is_bounded_and_does_not_open_recent_or_optional_on_over
     with pytest.raises(ValueError, match="max_items"):
         prepare(required_effects=facts(), recent=unavailable(), selected=unavailable(), max_items=2)
     assert visited == [0, 1]
+
+
+def test_rejected_governed_request_releases_retained_effect_file_reader(tmp_path):
+    path = tmp_path / "effect.txt"
+    path.write_text("UNKNOWN", encoding="utf-8")
+    readers = []
+
+    def facts():
+        with path.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            yield whole(record(reader.read(), key="effect", role="tool"))
+            raise AssertionError("rejected evidence must not be drained")
+
+    retained = facts()
+    authority = Authority("project")
+    current = whole(record("Q", scope="session", key="draft", revision="edit-2"))
+    with pytest.raises(ValueError, match="context exceeds max_items"):
+        prepare(authority=authority, current_input=current, required_effects=retained, max_items=0)
+
+    assert len(readers) == 1
+    assert readers[0].closed
+    assert authority == Authority("project")
+    assert current.text == "Q"
+
+
+def test_required_readers_are_acquired_once_without_closing_separate_iterable_owners():
+    class Owner:
+        def __init__(self, reader):
+            self.reader = reader
+            self.acquisitions = 0
+
+        def __iter__(self):
+            self.acquisitions += 1
+            return self.reader
+
+        def close(self):
+            raise AssertionError("only the acquired iterator is owned by preparation")
+
+    effects = RequiredReader((whole(record("UNKNOWN", role="tool")),))
+    recent = RequiredReader((whole(record("Earlier", scope="session")),))
+    effect_owner, recent_owner = Owner(effects), Owner(recent)
+    result = prepare(required_effects=effect_owner, recent=recent_owner)
+
+    assert result.origins == ("governing", "required_effect", "recent", "current_input")
+    assert (effect_owner.acquisitions, recent_owner.acquisitions) == (1, 1)
+    # iter(owner) already returns an iterator: do not reacquire it in a for loop.
+    assert (effects.acquisitions, recent.acquisitions) == (0, 0)
+    assert (effects.pulls, effects.closes, recent.pulls, recent.closes) == (2, 1, 2, 1)
+
+
+@pytest.mark.parametrize(("group", "invalid", "error", "diagnostic"), [
+    ("required_effects", object(), TypeError, "required effects must contain Passage"),
+    ("required_effects", whole(record("UNKNOWN", scope="foreign")), ValueError, "required effect scope"),
+    ("recent", object(), TypeError, "conversation inputs must contain Passage"),
+    ("recent", whole(record("Earlier", scope="foreign")), ValueError, "bound session"),
+    ("recent", whole(record("Rule", scope="session", role="system")), ValueError, "user or assistant"),
+])
+def test_invalid_required_passage_closes_its_reader_without_draining(group, invalid, error, diagnostic):
+    effects = RequiredReader()
+    recent = RequiredReader()
+    selected = RequiredReader()
+    rejected = RequiredReader((invalid, object()))
+    inputs = {"required_effects": effects, "recent": recent, "selected": selected, group: rejected}
+    with pytest.raises(error, match=diagnostic):
+        prepare(**inputs)
+
+    assert (rejected.acquisitions, rejected.pulls, rejected.closes) == (1, 1, 1)
+    assert (selected.acquisitions, selected.pulls, selected.closes) == (0, 0, 0)
+    if group == "required_effects":
+        assert (recent.acquisitions, recent.pulls, recent.closes) == (0, 0, 0)
+    else:
+        assert (effects.acquisitions, effects.pulls, effects.closes) == (1, 1, 1)
+
+
+def test_required_item_and_text_overflow_close_only_the_readers_reached():
+    fact = whole(record("UNKNOWN", role="tool"))
+    for limits in ({"max_items": 0}, {"max_bytes": 1}):
+        effects = RequiredReader((fact, object()))
+        recent, selected = RequiredReader(), RequiredReader()
+        with pytest.raises(ValueError, match="context exceeds max_"):
+            prepare(authority=Authority("project"), required_effects=effects,
+                    recent=recent, selected=selected, **limits)
+        assert (effects.acquisitions, effects.pulls, effects.closes) == (1, 1, 1)
+        assert (recent.acquisitions, recent.closes, selected.acquisitions) == (0, 0, 0)
+
+    effects = RequiredReader((fact,))
+    recent = RequiredReader((whole(record("Earlier", scope="session")), object()))
+    with pytest.raises(ValueError, match="context exceeds max_items"):
+        prepare(authority=Authority("project"), required_effects=effects, recent=recent, max_items=1)
+    assert (effects.acquisitions, effects.pulls, effects.closes) == (1, 2, 1)
+    assert (recent.acquisitions, recent.pulls, recent.closes) == (1, 1, 1)
+
+
+def test_required_wire_and_token_overflow_finalize_readers_before_optional_acquisition():
+    for limits in ({"max_request_bytes": 200}, {"max_tokens": 0, "tokenizer": len}):
+        effects = RequiredReader((whole(record("UNKNOWN", role="tool")),))
+        recent = RequiredReader((whole(record("Earlier", scope="session")),))
+        selected = RequiredReader()
+        with pytest.raises(ValueError, match="max_"):
+            prepare(required_effects=effects, recent=recent, selected=selected, **limits)
+        assert (effects.acquisitions, effects.pulls, effects.closes) == (1, 2, 1)
+        assert (recent.acquisitions, recent.pulls, recent.closes) == (1, 2, 1)
+        assert selected.acquisitions == 0
+
+
+def test_governing_rejection_and_invalid_configuration_do_not_acquire_readers():
+    configurations = (
+        {"max_items": -1}, {"max_bytes": -1}, {"max_request_bytes": -1},
+        {"max_candidates": -1}, {"max_tokens": 1}, {"tokenizer": False},
+        {"model": ""}, {"max_bytes": 0},
+    )
+    for options in configurations:
+        readers = [RequiredReader() for _ in range(3)]
+        # Call the public API directly so model validation is included.
+        limits = dict(model="example-model", max_items=20, max_bytes=1000, max_request_bytes=10_000)
+        limits.update(options)
+        with pytest.raises((TypeError, ValueError)):
+            prepare_conversation_context(
+                ConversationBinding("project", "session", 1), authority=accepted(),
+                current_input=whole(record("Q", scope="session")),
+                required_effects=readers[0], recent=readers[1], selected=readers[2], **limits,
+            )
+        assert [(r.acquisitions, r.pulls, r.closes) for r in readers] == [(0, 0, 0)] * 3
+
+
+@pytest.mark.parametrize("group", ["required_effects", "recent"])
+def test_iteration_failure_preserves_exact_error_and_closes_acquired_reader(group):
+    error = RuntimeError("reader failed")
+    effects, recent, selected = RequiredReader(), RequiredReader(), RequiredReader()
+    failed = RequiredReader(iteration_error=error)
+    inputs = {"required_effects": effects, "recent": recent, "selected": selected, group: failed}
+    with pytest.raises(RuntimeError) as caught:
+        prepare(**inputs)
+    assert caught.value is error
+    assert (failed.acquisitions, failed.pulls, failed.closes) == (1, 1, 1)
+    assert selected.acquisitions == 0
+    if group == "required_effects":
+        assert recent.acquisitions == 0
+    else:
+        assert effects.closes == 1
+
+
+@pytest.mark.parametrize("group", ["required_effects", "recent"])
+def test_cleanup_failure_rejects_preparation_without_retrying_or_opening_later_groups(group):
+    error = RuntimeError("cleanup failed")
+    effects, recent, selected = RequiredReader(), RequiredReader(), RequiredReader()
+    failed = RequiredReader(cleanup_error=error)
+    inputs = {"required_effects": effects, "recent": recent, "selected": selected, group: failed}
+    with pytest.raises(RuntimeError) as caught:
+        prepare(**inputs)
+    assert caught.value is error
+    assert (failed.acquisitions, failed.pulls, failed.closes) == (1, 1, 1)
+    assert selected.acquisitions == 0
+    if group == "required_effects":
+        assert recent.acquisitions == 0
+    else:
+        assert effects.closes == 1
+
+
+def test_processing_failure_remains_primary_with_exact_cleanup_cause():
+    processing = RuntimeError("iteration failed")
+    cleanup = OSError("reader release failed")
+    reader = RequiredReader(iteration_error=processing, cleanup_error=cleanup)
+    with pytest.raises(RuntimeError) as caught:
+        prepare(required_effects=reader)
+    assert caught.value is processing
+    assert caught.value.__cause__ is cleanup
+    assert reader.closes == 1
+
+    reader = RequiredReader((object(),), cleanup_error=cleanup)
+    with pytest.raises(TypeError, match="required effects must contain Passage") as caught:
+        prepare(required_effects=reader)
+    assert caught.value.__cause__ is cleanup
+    assert (reader.pulls, reader.closes) == (1, 1)
+
+
+def test_deferred_cleanup_is_rejected_without_running_bodies_or_retrying():
+    executed = []
+
+    async def coroutine():
+        executed.append("coroutine")
+
+    def generator():
+        executed.append("generator")
+        yield
+
+    async def async_generator():
+        executed.append("async_generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            executed.append("awaitable")
+            yield
+
+    deferred = (coroutine(), generator(), async_generator(), Awaitable())
+    for result in deferred:
+        reader = RequiredReader(cleanup=lambda: result)
+        recent, selected = RequiredReader(), RequiredReader()
+        with pytest.raises(TypeError, match=r"^required context iterator close\(\) must complete synchronously$"):
+            prepare(required_effects=reader, recent=recent, selected=selected)
+        assert (reader.closes, recent.acquisitions, selected.acquisitions) == (1, 0, 0)
+    assert executed == []
+    assert inspect.getcoroutinestate(deferred[0]) == inspect.CORO_CLOSED
+    assert inspect.getgeneratorstate(deferred[1]) == inspect.GEN_CLOSED
+    assert deferred[2].ag_frame is not None  # no synchronous async-generator disposal
+
+    processing = RuntimeError("read failed")
+    reader = RequiredReader(iteration_error=processing, cleanup=generator)
+    with pytest.raises(RuntimeError) as caught:
+        prepare(required_effects=reader)
+    assert caught.value is processing
+    assert isinstance(caught.value.__cause__, TypeError)
+    assert "must complete synchronously" in str(caught.value.__cause__)
+    assert reader.closes == 1
+    assert executed == []
+
+
+def test_success_closes_required_file_readers_and_preserves_corrected_rule_and_original_evidence(tmp_path):
+    authority = accepted("Use Python 3.13")
+    corrected = record("xUse Python 3.14y", revision="r2")
+    authority = adopt(authority, propose(authority, "policy", select(corrected, start=1, end=16)),
+                      decision=whole(record("Correct the rule.", key="decision-2")), current_record=corrected)
+    historical = whole(record("Use Python 3.13"))
+    current = select(record("xQy", scope="session", key="draft", revision="edit-9"), start=1, end=2)
+    effect_path, recent_path = tmp_path / "effect.txt", tmp_path / "recent.txt"
+    effect_path.write_text("xUNKNOWNy", encoding="utf-8")
+    recent_path.write_text("xOl\u00e1 \U0001f642y", encoding="utf-8")
+    handles, closed = [], []
+
+    def passages(path, *, key, revision, role, scope, end):
+        with path.open(encoding="utf-8") as reader:
+            handles.append(reader)
+            yield select(record(reader.read(), scope=scope, key=key, revision=revision, role=role),
+                         start=1, end=end)
+        closed.append(key)
+
+    effects = passages(effect_path, key="effect", revision="attempt-3", role="tool", scope="project", end=8)
+    recent = passages(recent_path, key="earlier", revision="saved-4", role="assistant", scope="session", end=6)
+    originals = deepcopy((authority, historical, current))
+    result = prepare(authority=authority, current_input=current, required_effects=effects,
+                     recent=recent, selected=(OptionalEvidence(historical),))
+
+    assert closed == ["effect", "earlier"]
+    assert len(handles) == 2 and all(reader.closed for reader in handles)
+    assert (authority, historical, current) == originals
+    assert authority.revision == 2
+    assert result.request.payload == {
+        "model": "example-model", "instructions": "Use Python 3.14", "input": [
+            message("user", '{"kind":"evidence","source":{"scope":"project","key":"rule",'
+                    '"revision":"r1","role":"user"},"start":0,"end":15,"text":"Use Python 3.13"}'),
+            message("user", '{"kind":"evidence","source":{"scope":"project","key":"effect",'
+                    '"revision":"attempt-3","role":"tool"},"start":1,"end":8,"text":"UNKNOWN"}'),
+            message("assistant", "Ol\u00e1 \U0001f642"), message("user", "Q"),
+        ],
+    }
+    assert result.origins == ("governing", "selected", "required_effect", "recent", "current_input")
+    assert [(p.source.scope, p.source.key, p.source.revision, p.source.role, p.start, p.end)
+            for p in result.request.provenance] == [
+        ("project", "rule", "r2", "user", 1, 16),
+        ("project", "rule", "r1", "user", 0, 15),
+        ("project", "effect", "attempt-3", "tool", 1, 8),
+        ("session", "earlier", "saved-4", "assistant", 1, 6),
+        ("session", "draft", "edit-9", "user", 1, 2),
+    ]
+    assert [(item.passage.source, item.passage.start, item.passage.end)
+            for item in result.plan.items] == [(p.source, p.start, p.end) for p in result.request.provenance]
+    assert [item.passage.text for item in result.plan.items] == [
+        "Use Python 3.14", "Use Python 3.13", "UNKNOWN", "Ol\u00e1 \U0001f642", "Q",
+    ]
+    assert [resolved_text(result.request, entry) for entry in result.request.provenance] == [
+        "Use Python 3.14", result.request.payload["input"][0]["content"][0]["text"],
+        result.request.payload["input"][1]["content"][0]["text"], "Ol\u00e1 \U0001f642", "Q",
+    ]
 
 
 def test_stale_explicit_selection_is_not_replaced_by_a_newer_revision():

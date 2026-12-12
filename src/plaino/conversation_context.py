@@ -1,7 +1,8 @@
 """Prepare a governed session request from explicit, revision-pinned inputs."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
+import inspect
 from typing import Literal
 
 from .authority import Authority
@@ -54,6 +55,43 @@ def _message(passage: Passage, scope: str, *, current: bool = False) -> None:
     if passage.source.role not in roles:
         raise ValueError("current input must have user role" if current else
                          "recent conversation must have user or assistant role")
+
+
+class _RequiredReaders:
+    """Own the active required iterator even while its adapter is suspended."""
+
+    def __init__(self) -> None:
+        self.active: Iterator[Passage] | None = None
+
+    def __enter__(self):
+        return self
+
+    def acquire(self, passages: Iterable[Passage]) -> Iterator[Passage]:
+        self.active = iter(passages)
+        return self.active
+
+    def close(self) -> None:
+        iterator, self.active = self.active, None
+        close = getattr(iterator, "close", None)
+        if close is None:
+            return
+        result = close()
+        if inspect.isawaitable(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
+            # Dispose fresh native deferred results without running their bodies.
+            # Arbitrary awaitables and async generators have no synchronous close.
+            if inspect.iscoroutine(result) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
+                result.close()
+            elif inspect.isgenerator(result) and inspect.getgeneratorstate(result) == inspect.GEN_CREATED:
+                result.close()
+            raise TypeError("required context iterator close() must complete synchronously")
+
+    def __exit__(self, error_type, error, traceback) -> None:
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            if error is not None:
+                raise error.with_traceback(traceback) from cleanup_error
+            raise
 
 
 def prepare_conversation_context(
@@ -115,7 +153,12 @@ def prepare_conversation_context(
         # The planner reserves required passages through its messages input.
         # Temporary user-role copies are only planner reservations, never output.
         # Original effect roles/scopes remain in their final evidence envelopes.
-        for passage in required_effects:
+        iterator = readers.acquire(required_effects)
+        while True:
+            try:
+                passage = next(iterator)
+            except StopIteration:
+                break
             if not isinstance(passage, Passage):
                 raise TypeError("required effects must contain Passage values")
             if passage.source.scope not in (binding.project_scope, binding.session_scope):
@@ -123,18 +166,26 @@ def prepare_conversation_context(
             effects.append(passage)
             local = _in_scope(passage, binding.session_scope)
             yield replace(local, source=replace(local.source, role="user"))
-        for passage in recent:
+        readers.close()
+        iterator = readers.acquire(recent)
+        while True:
+            try:
+                passage = next(iterator)
+            except StopIteration:
+                break
             _message(passage, binding.session_scope)
             history.append(passage)
             yield passage
+        readers.close()
         yield current_input
 
     governing = authority.instructions
-    required = assemble(
-        binding.session_scope,
-        instructions=(_in_scope(passage, binding.session_scope) for passage in governing),
-        messages=required_messages(), max_items=max_items, max_bytes=max_bytes,
-    )
+    with _RequiredReaders() as readers:
+        required = assemble(
+            binding.session_scope,
+            instructions=(_in_scope(passage, binding.session_scope) for passage in governing),
+            messages=required_messages(), max_items=max_items, max_bytes=max_bytes,
+        )
     required_items = (
         tuple(item for item in required if item.kind == "instruction")
         + tuple(ContextItem("evidence", passage) for passage in effects)
