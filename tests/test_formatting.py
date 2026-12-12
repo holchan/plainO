@@ -1,6 +1,7 @@
 """Behavior tests for the standalone leaf; no package installation is required."""
 
 from dataclasses import FrozenInstanceError, asdict
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -562,6 +563,252 @@ def test_iterator_failure_is_visible_and_not_retried():
 
     with pytest.raises(RuntimeError, match="source unavailable"):
         format_events(broken_events())
+
+
+@pytest.mark.parametrize("manage_iterator", [False, True])
+def test_file_preview_releases_only_owned_reader_without_lookahead(tmp_path, manage_iterator):
+    archive = tmp_path / "original.txt"
+    original = "Use Python 3.14\nKeep the next event\n"
+    archive.write_text(original, encoding="utf-8")
+    ref = SourceRef("archive", "original.txt", "turn-7", 4)
+    handles, pulls = [], []
+
+    def read_events():
+        with archive.open(encoding="utf-8") as handle:
+            handles.append(handle)
+            for index, line in enumerate(handle):
+                pulls.append(index)
+                yield FormatEvent(ref, "assistant", line.rstrip("\n"), True)
+
+    stream = read_events()  # Strongly retained through all handle-state checks.
+    assert handles == pulls == []
+    try:
+        result = format_events(
+            stream, limits=FormatLimits(max_events=1), manage_iterator=manage_iterator,
+        )
+        assert result.text == "Assistant:\nUse Python 3.14"
+        assert result.mappings == (EventMapping(0, ref, "assistant", True, 0, 26),)
+        assert result.mappings[0].reference is ref
+        assert result.input_exhausted is False
+        assert pulls == [0]
+        assert len(handles) == 1
+        assert handles[0].closed is manage_iterator
+        assert archive.read_text(encoding="utf-8") == original
+        if not manage_iterator:
+            assert next(stream).text == "Keep the next event"
+            assert pulls == [0, 1]
+    finally:
+        if not manage_iterator:
+            stream.close()
+
+
+def test_managed_file_reader_reports_observed_exhaustion(tmp_path):
+    archive = tmp_path / "original.txt"
+    archive.write_text("Use Python 3.14", encoding="utf-8")
+    handles, pulls = [], []
+    ref = SourceRef("archive", "original.txt")
+
+    def read_events():
+        with archive.open(encoding="utf-8") as handle:
+            handles.append(handle)
+            pulls.append(0)
+            yield FormatEvent(ref, "assistant", handle.read(), True)
+
+    stream = read_events()
+    result = format_events(stream, manage_iterator=True)
+    assert handles[0].closed
+    assert pulls == [0]
+    assert result.input_exhausted is True
+    assert result.text == "Assistant:\nUse Python 3.14"
+    assert result.mappings == (EventMapping(0, ref, "assistant", True, 0, 26),)
+
+
+@pytest.mark.parametrize("options, error", [
+    ({"manage_iterator": 1}, TypeError),
+    ({"manage_iterator": None}, TypeError),
+    ({"manage_iterator": "yes"}, TypeError),
+    ({"manage_iterator": True, "view": "html"}, ValueError),
+    ({"manage_iterator": True, "limits": None}, TypeError),
+    ({"manage_iterator": True, "kinds": "assistant"}, ValueError),
+])
+def test_invalid_managed_options_do_not_acquire_or_close_reader(options, error):
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid options must not acquire a reader")
+
+        def close(self):
+            pytest.fail("invalid options must not close the iterable")
+
+    with pytest.raises(error):
+        format_events(Unopened(), **options)
+
+
+@pytest.mark.parametrize("ending", ["bounded", "exhausted", "malformed", "failure"])
+def test_managed_call_acquires_once_and_closes_only_acquired_iterator_once(ending):
+    ref = SourceRef("archive", "entry")
+    event = FormatEvent(ref, "assistant", "X", True)
+    failure = RuntimeError("read failed")
+    calls = []
+
+    class Reader:
+        def __next__(self):
+            calls.append("pull")
+            if ending == "malformed":
+                return object()
+            if calls.count("pull") == 1:
+                return event
+            if ending == "failure":
+                raise failure
+            raise StopIteration
+
+        def __iter__(self):
+            pytest.fail("the acquired iterator must not be reacquired")
+
+        def close(self):
+            calls.append("close")
+
+    reader = Reader()
+
+    class Archive:
+        def __iter__(self):
+            calls.append("acquire")
+            return reader
+
+        def close(self):
+            pytest.fail("only the acquired reader is owned")
+
+    limits = FormatLimits(max_events=1 if ending == "bounded" else 3)
+    if ending in ("malformed", "failure"):
+        with pytest.raises(TypeError if ending == "malformed" else RuntimeError) as caught:
+            format_events(Archive(), limits=limits, manage_iterator=True)
+        if ending == "failure":
+            assert caught.value is failure
+        else:
+            assert str(caught.value) == "event at input index 0 must be a FormatEvent"
+    else:
+        result = format_events(Archive(), limits=limits, manage_iterator=True)
+        assert result.input_exhausted is (ending == "exhausted")
+        assert result.text == "Assistant:\nX"
+    expected_pulls = 1 if ending in ("bounded", "malformed") else 2
+    assert calls == ["acquire"] + ["pull"] * expected_pulls + ["close"]
+
+
+def test_failed_acquisition_does_not_close_iterable():
+    failure = RuntimeError("cannot acquire reader")
+
+    class Archive:
+        def __iter__(self):
+            raise failure
+
+        def close(self):
+            pytest.fail("failed acquisition must not transfer ownership")
+
+    with pytest.raises(RuntimeError) as caught:
+        format_events(Archive(), manage_iterator=True)
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize("view, expected, changes", [
+    ("messages", "Assistant:\n<", ("truncated",)),
+    ("raw", "Raw JSON (unvalidated) / Assistant:\n{", ("json_unvalidated", "truncated")),
+    ("asciidoc", "== Assistant\n\n&#60;", ("asciidoc_escaped", "truncated")),
+])
+def test_managed_iterators_without_close_keep_view_selection_and_budgets(view, expected, changes):
+    ref = SourceRef("archive", "entry")
+    events = [
+        FormatEvent(ref, "assistant", "<A", True, raw="{A", raw_format="json"),
+        FormatEvent(ref, "tool", "exclude", True, raw="exclude"),
+    ]
+    result = format_events(
+        events, view=view, kinds=frozenset({"assistant"}),
+        limits=FormatLimits(max_event_chars=1), manage_iterator=True,
+    )
+    assert result.text == expected
+    assert result.mappings == (
+        EventMapping(0, ref, "assistant", True, 0, len(expected), changes=changes),
+        EventMapping(1, ref, "tool", True, len(expected), len(expected), "filtered"),
+    )
+    assert result.input_exhausted is True
+    assert events[0].text == "<A" and events[0].raw == "{A"
+
+
+@pytest.mark.parametrize("fail_iteration", [False, True])
+def test_cleanup_failure_blocks_preview_and_preserves_exact_primary(fail_iteration):
+    primary = RuntimeError("iteration failed")
+    cleanup = OSError("close failed")
+    calls = []
+
+    class Reader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            calls.append("pull")
+            if fail_iteration:
+                raise primary
+            return FormatEvent(SourceRef("archive", "entry"), "assistant", "X", True)
+
+        def close(self):
+            calls.append("close")
+            raise cleanup
+
+    with pytest.raises(RuntimeError if fail_iteration else OSError) as caught:
+        format_events(Reader(), limits=FormatLimits(max_events=1), manage_iterator=True)
+    assert caught.value is (primary if fail_iteration else cleanup)
+    assert caught.value.__cause__ is (cleanup if fail_iteration else None)
+    assert calls == ["pull", "close"]
+
+
+@pytest.mark.parametrize("deferred_kind", ["coroutine", "generator", "awaitable", "iterator", "async_generator"])
+def test_deferred_close_is_rejected_without_running_or_scheduling(deferred_kind):
+    calls = []
+
+    async def coroutine():
+        calls.append("deferred body")
+
+    def generator():
+        calls.append("deferred body")
+        yield
+
+    async def async_generator():
+        calls.append("deferred body")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            pytest.fail("deferred close must not be awaited")
+
+    class DeferredIterator:
+        def __iter__(self):
+            pytest.fail("deferred close must not be iterated")
+
+        def __next__(self):
+            pytest.fail("deferred close must not be advanced")
+
+    deferred = {
+        "coroutine": coroutine, "generator": generator, "awaitable": Awaitable,
+        "iterator": DeferredIterator, "async_generator": async_generator,
+    }[deferred_kind]()
+
+    class Reader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            calls.append("pull")
+            raise StopIteration
+
+        def close(self):
+            calls.append("close")
+            return deferred
+
+    with pytest.raises(TypeError, match="iterator close must complete synchronously"):
+        format_events(Reader(), manage_iterator=True)
+    assert calls == ["pull", "close"]
+    if deferred_kind == "coroutine":
+        assert inspect.getcoroutinestate(deferred) == inspect.CORO_CLOSED
+    elif deferred_kind == "generator":
+        assert inspect.getgeneratorstate(deferred) == inspect.GEN_CLOSED
 
 
 @pytest.mark.parametrize("kwargs, error", [
