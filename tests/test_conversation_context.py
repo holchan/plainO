@@ -9,11 +9,13 @@ import venv
 import pytest
 
 from plaino.authority import Authority, adopt, propose
-from plaino.context import Passage, Record, Source, select
-from plaino.context_budget import OptionalEvidence
+from plaino.context import ContextItem, Passage, Record, Source, select
+from plaino.context_budget import OmittedEvidence, OptionalEvidence
+from plaino.context_request import prepare_context_request
 from plaino.context_selection import RecordSelection, StaleSourceError, select_records
 from plaino.conversation_context import ConversationBinding, prepare_conversation_context
 from plaino.governing_state import GoverningStore
+from plaino.messages import MAX_INPUT_BYTES, MAX_TEXT_BYTES
 from plaino.store import TurnStore
 
 
@@ -315,15 +317,241 @@ def test_same_project_and_session_scope_preserves_original_offsets():
     assert (result.request.provenance[-1].start, result.request.provenance[-1].end) == (1, 2)
 
 
-def test_wire_budget_accounts_for_json_framing_without_silent_fallback():
+def test_wire_budget_accounts_for_json_framing_and_omits_optional_overflow():
     expected = {"model": "example-model", "instructions": "A", "input": [message("user", "Q")]}
     size = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     assert prepare(max_request_bytes=size).request.payload == expected
     with pytest.raises(ValueError, match="request exceeds max_bytes"):
         prepare(max_request_bytes=size - 1)
     # Evidence fits the text budget but its wire framing still has to fit.
-    with pytest.raises(ValueError, match="request exceeds max_bytes"):
-        prepare(max_request_bytes=size, selected=(OptionalEvidence(whole(record("F"))),))
+    quote = OptionalEvidence(whole(record("F")))
+    result = prepare(max_request_bytes=size, selected=(quote,))
+    assert result.request.payload == expected
+    assert result.plan.omitted == (OmittedEvidence(quote, "request_byte_limit"),)
+
+
+def test_empty_authority_retains_exact_102_byte_required_request():
+    current = whole(record("Q", scope="session", key="draft", revision="edit-2"))
+    quote = OptionalEvidence(whole(record("F", scope="archive")))
+    expected = {"model": "m", "instructions": "", "input": [message("user", "Q")]}
+    wire = json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert wire == (b'{"model":"m","instructions":"","input":[{"role":"user",'
+                    b'"content":[{"type":"input_text","text":"Q"}]}]}')
+    assert len(wire) == 102
+    result = prepare_conversation_context(
+        ConversationBinding("project", "session", 0), authority=Authority("project"),
+        current_input=current, model="m", selected=(quote,),
+        max_items=5, max_bytes=100, max_request_bytes=102,
+    )
+    assert result.request.payload == expected
+    assert result.plan.items == (ContextItem("message", current),)
+    assert result.origins == ("current_input",)
+    assert result.request.provenance[0].source == current.source
+    assert (result.request.provenance[0].start, result.request.provenance[0].end) == (0, 1)
+    assert resolved_text(result.request, result.request.provenance[0]) == "Q"
+    assert result.plan.omitted == (OmittedEvidence(quote, "request_byte_limit"),)
+
+
+def test_actual_effect_layout_safety_overflow_is_not_a_wire_omission():
+    size = 249_875
+    fact = whole(record("UNKNOWN" + "x" * (size - 7), key="publish/42", role="tool"))
+    recent = (whole(record("r" * size, scope="session", key="earlier-user")),
+              whole(record("s" * size, scope="session", key="earlier-assistant",
+                           role="assistant")))
+    quote = OptionalEvidence(whole(record("t" * size, scope="archive", key="notes")))
+    current = whole(record("Q", scope="session", key="key"))
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    def envelope(passage):
+        return compact({
+            "kind": "evidence", "source": {
+                "scope": passage.source.scope, "key": passage.source.key,
+                "revision": passage.source.revision, "role": passage.source.role,
+            }, "start": passage.start, "end": passage.end, "text": passage.text,
+        })
+
+    required_input = [message("user", envelope(fact)), message("user", recent[0].text),
+                      message("assistant", recent[1].text), message("user", "Q")]
+    full_input = [message("user", envelope(quote.passage)), *required_input]
+    surrogate_input = [full_input[0], message("user", fact.text), *required_input[1:]]
+    assert len(compact(required_input).encode("utf-8")) == 750_032
+    assert len(compact(full_input).encode("utf-8")) == 1_000_122 > MAX_INPUT_BYTES
+    assert len(compact(surrogate_input).encode("utf-8")) == 999_962 < MAX_INPUT_BYTES
+    assert all(len(item["content"][0]["text"].encode("utf-8")) < MAX_TEXT_BYTES
+               for item in full_input)
+    items = (ContextItem("evidence", quote.passage), ContextItem("evidence", fact),
+             *(ContextItem("message", passage) for passage in recent),
+             ContextItem("message", current))
+    with pytest.raises(ValueError, match="^input exceeds max_bytes$"):
+        prepare_context_request("session", items, model="m", max_items=5,
+                                max_bytes=1_000_000)
+    with pytest.raises(ValueError, match="^input exceeds max_bytes$"):
+        prepare_conversation_context(
+            ConversationBinding("project", "session", 0), authority=Authority("project"),
+            current_input=current, model="m", required_effects=(fact,), recent=recent,
+            selected=(quote,), max_items=5, max_bytes=1_000_000,
+            max_request_bytes=1_000_000,
+        )
+
+
+@pytest.mark.parametrize(("configuration", "error", "diagnostic"), [
+    ({"max_candidates": -1}, ValueError, "max_candidates must be a nonnegative integer"),
+    ({"max_tokens": -1}, ValueError, "max_tokens must be a nonnegative integer"),
+    ({"max_tokens": 1}, ValueError, "max_tokens requires a tokenizer callback"),
+    ({"tokenizer": 1}, TypeError, "tokenizer must be callable"),
+])
+def test_invalid_planner_configuration_preserves_required_iterators(configuration, error, diagnostic):
+    visited = []
+
+    def effects():
+        visited.append("effects")
+        yield whole(record("UNKNOWN", role="tool"))
+
+    def recent():
+        visited.append("recent")
+        yield whole(record("Earlier", scope="session"))
+
+    with pytest.raises(error, match=f"^{diagnostic}$"):
+        prepare(required_effects=effects(), recent=recent(), **configuration)
+    assert visited == []
+
+
+def test_complete_required_wire_reservation_precedes_selected_iteration():
+    authority = accepted('R"\n🙂')
+    second = record("Be concise.", key="style")
+    authority = adopt(authority, propose(authority, "style", whole(second)),
+                      decision=whole(record("Adopt.", key="decision")), current_record=second)
+    fact = select(record("xUNKNOWN🙂y", key="publish/42", revision="attempt-3", role="tool"),
+                  start=1, end=9)
+    recent = (whole(record("Earlier?", scope="session", key="old-user")),
+              whole(record("Pending.", scope="session", key="old-assistant", role="assistant")))
+    envelope = ('{"kind":"evidence","source":{"scope":"project","key":"publish/42",'
+                '"revision":"attempt-3","role":"tool"},"start":1,"end":9,"text":"UNKNOWN🙂"}')
+    expected = {"model": "example-model", "instructions": 'R"\n🙂\n\nBe concise.', "input": [
+        message("user", envelope), message("user", "Earlier?"),
+        message("assistant", "Pending."), message("user", "Q"),
+    ]}
+    size = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    visited = []
+
+    def selected():
+        visited.append("opened")
+        yield OptionalEvidence(whole(record("F", scope="archive")))
+
+    for limit in (0, size - 1):
+        with pytest.raises(ValueError, match="^request exceeds max_bytes$"):
+            prepare(authority=authority, required_effects=(fact,), recent=recent,
+                    selected=selected(), max_request_bytes=limit)
+        assert visited == []
+    result = prepare(authority=authority, required_effects=(fact,), recent=recent,
+                     selected=selected(), max_request_bytes=size)
+    assert visited == ["opened"]
+    assert result.request.payload == expected
+    assert result.origins == ("governing", "governing", "required_effect", "recent",
+                              "recent", "current_input")
+    assert result.plan.items[2] == ContextItem("evidence", fact)
+    assert result.request.provenance[2].source == fact.source
+    assert (result.request.provenance[2].start, result.request.provenance[2].end) == (1, 9)
+    assert result.plan.omitted[0].reason == "request_byte_limit"
+
+
+def test_wire_admission_reserves_effect_provenance_and_retains_caller_occurrences():
+    authority = accepted("R")
+    second = record("S", key="style")
+    authority = adopt(authority, propose(authority, "style", whole(second)),
+                      decision=whole(record("Adopt.", key="decision")), current_record=second)
+    fact = select(record("xUNKNOWNy", scope="project", key="effect-" + "k" * 100,
+                         revision="attempt-2", role="tool"), start=1, end=8)
+    archive = record('x\U0001f642"\\\ny', scope="old-session", key="notes", revision="saved-4",
+                     role="assistant")
+    quote = select(archive, start=1, end=5)
+    other = select(record("x\u00e9y", scope="foreign", key="rule", revision="r0", role="system"),
+                   start=1, end=2)
+    large = OptionalEvidence(whole(record("L", scope="archive", key="k" * 2000)), 100)
+    selected = (OptionalEvidence(quote, 1), large, OptionalEvidence(other, 10),
+                OptionalEvidence(quote, 5))
+    recent = (whole(record("Earlier", scope="session", key="earlier", role="assistant")),)
+    quote_envelope = ('{"kind":"evidence","source":{"scope":"old-session","key":"notes",'
+                      '"revision":"saved-4","role":"assistant"},"start":1,"end":5,'
+                      '"text":"\U0001f642\\\"\\\\\\n"}')
+    other_envelope = ('{"kind":"evidence","source":{"scope":"foreign","key":"rule",'
+                      '"revision":"r0","role":"system"},"start":1,"end":2,"text":"\u00e9"}')
+    fact_envelope = ('{"kind":"evidence","source":{"scope":"project","key":"effect-'
+                     + "k" * 100 + '","revision":"attempt-2","role":"tool"},'
+                     '"start":1,"end":8,"text":"UNKNOWN"}')
+    expected = {"model": "example-model", "instructions": "R\n\nS", "input": [
+        message("user", quote_envelope), message("user", other_envelope),
+        message("user", quote_envelope), message("user", fact_envelope),
+        message("assistant", "Earlier"), message("user", "Q"),
+    ]}
+    wire = json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    token_inputs = []
+    concatenated = 'RS\U0001f642"\\\n\u00e9\U0001f642"\\\nUNKNOWNEarlierQ'
+
+    def tokenizer(text):
+        token_inputs.append(text)
+        # Deliberately non-additive: merging exact adjacent passage text matters.
+        return len(text.replace("UNKNOWN", "!"))
+
+    result = prepare(authority=authority, required_effects=(fact,), recent=recent,
+                     selected=iter(selected), max_request_bytes=len(wire),
+                     tokenizer=tokenizer, max_tokens=100)
+    assert result.request.payload == expected
+    assert json.dumps(result.request.payload, ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8") == wire
+    assert result.plan.omitted == (OmittedEvidence(large, "request_byte_limit"),)
+    assert result.origins == ("governing", "governing", "selected", "selected", "selected",
+                              "required_effect", "recent", "current_input")
+    assert [item.passage for item in result.plan.items[2:6]] == [quote, other, quote, fact]
+    assert [(p.source, p.start, p.end) for p in result.request.provenance[2:6]] == [
+        (quote.source, 1, 5), (other.source, 1, 2), (quote.source, 1, 5), (fact.source, 1, 8),
+    ]
+    assert [resolved_text(result.request, p) for p in result.request.provenance] == [
+        "R", "S", quote_envelope, other_envelope, quote_envelope, fact_envelope, "Earlier", "Q",
+    ]
+    assert token_inputs[-1] == concatenated
+    assert result.plan.text_bytes == len(concatenated.encode("utf-8"))
+    assert result.plan.token_count == len(concatenated.replace("UNKNOWN", "!"))
+
+
+def test_complete_wire_budget_preserves_item_byte_token_omission_precedence():
+    candidates = (
+        OptionalEvidence(whole(record("s", scope="archive", key="small")), 1),
+        OptionalEvidence(whole(record("b" * 10, key="k" * 1000)), 9),
+        OptionalEvidence(whole(record("T", key="k" * 1000)), 8),
+        OptionalEvidence(whole(record("W", key="k" * 1000)), 7),
+        OptionalEvidence(whole(record("i", key="last")), 0),
+    )
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"small",'
+                '"revision":"r1","role":"user"},"start":0,"end":1,"text":"s"}')
+    expected = {"model": "example-model", "instructions": "A", "input": [
+        message("user", envelope), message("user", "Q"),
+    ]}
+    size = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    result = prepare(selected=candidates, max_candidates=5, max_items=3, max_bytes=5,
+                     max_tokens=3, tokenizer=lambda text: 4 if "T" in text else len(text),
+                     max_request_bytes=size)
+    assert result.request.payload == expected
+    assert result.plan.omitted == tuple(OmittedEvidence(candidate, reason) for candidate, reason in zip(
+        candidates[1:], ("byte_limit", "token_limit", "request_byte_limit", "item_limit"), strict=True,
+    ))
+    assert (result.plan.text_bytes, result.plan.token_count) == (3, 3)
+
+
+def test_malformed_provenance_and_required_inputs_are_errors_under_wire_admission():
+    with pytest.raises(ValueError, match="source key must contain only Unicode scalar values"):
+        prepare(selected=(OptionalEvidence(whole(record("F", key="bad\ud800"))),),
+                max_request_bytes=512)
+    with pytest.raises(ValueError, match="source role must contain only Unicode scalar values"):
+        prepare(required_effects=(whole(record("UNKNOWN", role="tool\ud800")),),
+                max_request_bytes=512)
+    with pytest.raises(ValueError, match="source key must contain only Unicode scalar values"):
+        prepare(current_input=whole(record("Q", scope="session", key="bad\ud800")),
+                max_request_bytes=512)
+    with pytest.raises(TypeError, match="required effects must contain Passage"):
+        prepare(required_effects=(object(),), max_request_bytes=512)
 
 
 def test_required_stream_is_bounded_and_does_not_open_recent_or_optional_on_overflow():
