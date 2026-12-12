@@ -436,6 +436,7 @@ class FixtureProvider(_CapabilityBoundary):
                     raise ResponsesProtocolError("Duplicate fixture call identity")
                 call_ids.add(call_id)
                 output.append({"id": item_id, "type": "function_call", "call_id": call_id,
+                               "status": "completed" if raw["state"] == "done" else "incomplete",
                                "name": _identifier(segment.get("function")), "arguments": segment["json"]})
             else:
                 raise ResponsesProtocolError("Unsupported fixture segment")

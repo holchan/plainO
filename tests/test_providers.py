@@ -25,9 +25,9 @@ from plaino.providers import (
 from plaino.responses import (
     ResponsesClient, ResponsesProtocolError, ResponsesProviderError, ResponsesTransportError,
 )
-from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.session import ToolObservations, TurnError, TurnRunner, prepare_conversation_history
 from plaino.store import TurnStore
-from plaino.streaming_store import DurableStreamingTurnRunner
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.streaming_turn import StreamingTurn, compose_streamed_turn
 from plaino.tools import ToolRegistry
 
@@ -96,6 +96,231 @@ class FixtureService:
     def inspect(self, turn):
         self.operations.append(("inspect", turn))
         return deepcopy(next(self.replies))
+
+
+class FixtureToolRounds:
+    """Independently count native stream requests and forbidden direct submits."""
+
+    def __init__(self, state="done"):
+        self.requests = []
+        self.submissions = 0
+        self.replies = [
+            {"turn": "r1", "state": state, "segments": [
+                {"kind": "call", "key": "i1", "correlation": "c1",
+                 "function": "lookup", "json": "{}"}], "native_extra": ["original"]},
+            {"turn": "r2", "state": "done", "segments": [
+                {"kind": "text", "key": "i2", "value": "total=42"}]},
+        ]
+
+    def submit(self, request):
+        self.submissions += 1
+        raise AssertionError("Durable streaming must use events, never submit")
+
+    def events(self, request):
+        index = len(self.requests)
+        self.requests.append(deepcopy(request))
+        return iter([{"event": "ended", "result": self.replies[index]}])
+
+
+def fixture_lookup_tools(handler):
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("lookup", "Look up the total", {
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }, handler)
+    return tools, observations
+
+
+def test_fixture_durable_tool_continuation_publishes_once_and_reopens(tmp_path):
+    service, entries = FixtureToolRounds(), []
+    original = deepcopy(service.replies)
+
+    def lookup():
+        entries.append("lookup")
+        return {"total": 42}
+
+    tools, observations = fixture_lookup_tools(lookup)
+    definitions = tools.specifications()
+    path = tmp_path / "fixture-tools.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("s")
+        result = DurableStreamingTurnRunner(
+            FixtureProvider(service, capabilities=CAPABILITIES), store,
+            tools=tools, tool_observations=observations,
+        ).run("s", "Find the total", model="fixture-model", instructions=INSTRUCTIONS,
+              max_tool_rounds=1)
+    assert entries == ["lookup"]
+    assert service.submissions == 0
+    assert service.requests == [
+        {"model": "fixture-model", "dialogue": [{"speaker": "user", "parts": "Find the total"}],
+         "governing": INSTRUCTIONS, "functions": definitions},
+        {"model": "fixture-model", "parent": "r1", "dialogue": [
+            {"speaker": "tool", "correlation": "c1", "value": '{"total":42}'}],
+         "governing": INSTRUCTIONS, "functions": definitions},
+    ]
+    call = {"id": "i1", "type": "function_call", "call_id": "c1", "name": "lookup",
+            "arguments": "{}", "status": "completed"}
+    with TurnStore(path) as store:
+        turn, = store.recover("s")
+        assert turn["status"] == "published"
+        assert turn["response"] == result.publication
+        assert prepare_conversation_history(store.messages("s")) == [
+            {"role": "user", "content": "Find the total"},
+            {"role": "assistant", "content": "total=42"},
+        ]
+        assert len([e for e in store.events("s") if e["type"] == "published"]) == 1
+        models = [e for e in turn["effects"] if e["tool_call"]["type"] == "model_request"]
+        assert [e["result"]["response_id"] for e in models] == ["r1", "r2"]
+        assert [e["tool_call"]["call_id"] for e in models] == [
+            f'{turn["turn_id"]}:model:0', f'{turn["turn_id"]}:model:1']
+        for effect, native in zip(models, original, strict=True):
+            terminal, = effect["result"]["raw_evidence"]
+            assert terminal["provider_evidence"] == {"event": "ended", "result": native}
+            assert terminal["response"]["provider_evidence"] == native
+        tool, = [e for e in turn["effects"] if e["tool_call"]["type"] == "function_call"]
+        assert tool["status"] == "observed" and tool["tool_call"] == call
+        assert tool["result"]["result"] == {
+            "type": "function_call_output", "call_id": "c1", "output": '{"total":42}'}
+        assert turn["response"]["responses"][0]["output"] == [call]
+        assert turn["response"]["telemetry"]["response_ids"] == ["r1", "r2"]
+        assert turn["response"]["telemetry"]["tool_calls"] == 1
+    assert [e["phase"] for e in observations.events()] == ["attempted", "completed"]
+    assert service.replies == original
+
+
+@pytest.mark.parametrize("state,status", [("done", "completed"), ("limited", "incomplete")])
+def test_fixture_call_status_preserves_exact_fields_and_native_evidence(state, status):
+    arguments = ' \n{ "query" : "caf\u00e9 e\u0301 \U0001f680" }\t'
+    native = {"turn": "r1", "state": state, "segments": [
+        {"kind": "call", "key": " i\U0001f680 ", "correlation": " c\u00e9 ",
+         "function": " lookup\u0301 ", "json": arguments, "extra": ["native"]}]}
+    original = deepcopy(native)
+    event = {"event": "ended", "result": native, "extra": "terminal"}
+    service = FixtureService([native], [event])
+    provider = FixtureProvider(service, capabilities=CAPABILITIES)
+    payload = {"model": "fixture-model", "input": "Find the total"}
+    expected = {"id": "r1", "status": status, "output": [
+        {"id": " i\U0001f680 ", "type": "function_call", "call_id": " c\u00e9 ",
+         "name": " lookup\u0301 ", "arguments": arguments, "status": status}],
+        "provider_evidence": original}
+    assert provider.create(payload) == expected
+    terminal, = list(provider.stream(payload))
+    assert terminal == {"type": "response." + status, "response": expected,
+                        "provider_evidence": event}
+    assert native == original
+    assert "status" not in native["segments"][0]
+
+
+@pytest.mark.parametrize("failure", ["limited", "handler"])
+def test_fixture_stopped_tool_turn_reopens_fenced_without_replay(tmp_path, failure):
+    service = FixtureToolRounds("limited" if failure == "limited" else "done")
+    original = deepcopy(service.replies[0])
+    consequence = tmp_path / "consequence.txt"
+    entries = []
+
+    def lookup():
+        entries.append("lookup")
+        consequence.write_text("one consequence", encoding="utf-8")
+        raise RuntimeError("Acknowledgement lost after consequence")
+
+    tools, observations = fixture_lookup_tools(lookup)
+    provider = FixtureProvider(service, capabilities=CAPABILITIES)
+    path = tmp_path / "stopped.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("s")
+        with pytest.raises(DurableStreamingTurnError) as caught:
+            DurableStreamingTurnRunner(provider, store, tools=tools, tool_observations=observations).run(
+                "s", "Find the total", model="fixture-model", instructions=INSTRUCTIONS, max_tool_rounds=1)
+        assert caught.value.code == ("stream_unknown" if failure == "limited" else "needs_reconciliation")
+        terminal, = caught.value.stream_result.raw_evidence
+        assert terminal["provider_evidence"] == {"event": "ended", "result": original}
+        assert terminal["response"]["output"][0]["status"] == (
+            "incomplete" if failure == "limited" else "completed")
+    assert entries == ([] if failure == "limited" else ["lookup"])
+    assert len(service.requests) == 1 and service.submissions == 0
+    with TurnStore(path) as store:
+        # A new registry cannot evade the durable fence by forgetting consumed IDs.
+        fresh_tools, fresh_observations = fixture_lookup_tools(lookup)
+        successor = DurableStreamingTurnRunner(provider, store, tools=fresh_tools,
+                                              tool_observations=fresh_observations)
+        turn, = successor.recover("s")
+        assert turn["status"] == "needs_reconciliation"
+        assert turn["response"] is None and store.messages("s") == []
+        assert not any(e["type"] == "published" for e in store.events("s"))
+        calls = [e for e in turn["effects"] if e["tool_call"]["type"] == "function_call"]
+        if failure == "limited":
+            assert calls == [] and observations.events() == []
+            model = next(e for e in turn["effects"] if e["tool_call"]["type"] == "model_request")
+            assert model["status"] == "unknown"
+            retained = next(e for e in turn["effects"] if e["tool_call"]["type"] == "stream_evidence")
+            observation = retained["tool_call"]["arguments"]["observation"]
+            assert observation["status"] == observation["terminal_status"] == "incomplete"
+            assert observation["raw_evidence"] == [terminal]
+        else:
+            call, = calls
+            assert call["status"] == "unknown" and call["tool_call"]["call_id"] == "c1"
+            diagnostic = next(e for e in turn["effects"] if e["tool_call"]["type"] == "dispatch_observation")
+            assert diagnostic["result"]["dispatch"]["handler_started"] is True
+            assert diagnostic["result"]["dispatch"]["phase"] == "failed"
+            assert consequence.read_text(encoding="utf-8") == "one consequence"
+        with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+            successor.run("s", "Use a different call ID")
+        assert fresh_observations.events() == []
+        successor.reconcile("s", turn["turn_id"], {
+            "provider_readback": "Fixture ended; no pending request",
+            "consequence_readback": "none" if failure == "limited" else consequence.read_text(encoding="utf-8"),
+            "decision": "Allow a deliberate new turn; do not repeat the old call",
+        })
+        assert successor.recover("s")[0]["status"] == "reconciled"
+        assert store.messages("s") == []
+    assert len(service.requests) == 1 and service.submissions == 0
+    assert entries == ([] if failure == "limited" else ["lookup"])
+    assert consequence.exists() is (failure == "handler")
+    assert service.replies[0] == original
+
+
+def test_installed_fixture_durable_tool_continuation_outside_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        completed = subprocess.run([str(arg) for arg in args], cwd=tmp_path,
+                                   capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return completed.stdout
+
+    run(sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps",
+        "--target", target, wheel)
+    probe = '''
+import sys
+from pathlib import Path
+from copy import deepcopy
+sys.path.insert(0, sys.argv[1])
+import plaino.providers as providers
+import plaino.streaming_store as streaming_store
+from plaino.providers import FixtureProvider, ProviderCapabilities
+from plaino.session import ToolObservations, prepare_conversation_history
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+from plaino.tools import ToolRegistry
+for module in (providers, streaming_store):
+    assert Path(module.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+assert not Path.cwd().is_relative_to(Path(sys.argv[2]))
+CAPABILITIES = ProviderCapabilities(message_roles={"user", "assistant"},
+    instructions=True, function_calls=True, streaming=True, usage=True)
+'''
+    probe += f"\nINSTRUCTIONS = {INSTRUCTIONS!r}\n"
+    # Run the same full protocol/durability oracle against only installed modules.
+    for definition in (FixtureToolRounds, fixture_lookup_tools,
+                       test_fixture_durable_tool_continuation_publishes_once_and_reopens):
+        probe += "\n" + inspect.getsource(definition)
+    probe += '\ntest_fixture_durable_tool_continuation_publishes_once_and_reopens(Path.cwd())\n'
+    probe += 'print("Installed fixture/tool continuation passed")\n'
+    assert run(sys.executable, "-I", "-S", "-c", probe, target, root).strip() == (
+        "Installed fixture/tool continuation passed")
 
 
 class CountedFixtureEvents:
@@ -707,7 +932,8 @@ def test_complete_tool_workflow_retains_roles_identity_usage_and_reopened_histor
                                {"role": "assistant", "content": "Order 42 shipped."})
     assert followup.response_ids == ("turn-3",)
     assert result.output[0] == {"id": "item-1", "type": "function_call", "call_id": "lookup-42",
-                                "name": "lookup", "arguments": ' {"order": 42} '}
+                                "name": "lookup", "arguments": ' {"order": 42} ',
+                                **({"status": "completed"} if shape == "fixture" else {})}
     with closing(sqlite3.connect(path)) as connection:
         effects = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [call["call_id"] for call in effects if call["type"] == "function_call"] == ["lookup-42"]
@@ -875,7 +1101,8 @@ def test_fixture_text_after_function_proposal_preserves_native_identity_without_
     result = compose_streamed_turn(FixtureProvider(service, capabilities=CAPABILITIES), payload)
     assert result.status == result.terminal_status == "completed"
     assert result.raw_evidence[-1]["response"]["output"] == [
-        {"id": "a", "type": "function_call", "call_id": "c", "name": "lookup", "arguments": arguments},
+        {"id": "a", "type": "function_call", "call_id": "c", "name": "lookup", "arguments": arguments,
+         "status": "completed"},
         {"id": "b", "type": "message", "role": "assistant", "status": "completed",
          "content": [{"type": "output_text", "text": text}]},
     ]
