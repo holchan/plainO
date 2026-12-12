@@ -272,6 +272,7 @@ class StreamingTurn:
         limits: StreamingTurnLimits = StreamingTurnLimits(),
         clock: Callable[[], float] = time.monotonic,
         cancellation: object | None = None,
+        include_usage_details: bool = False,
     ) -> None:
         if not callable(getattr(client, "stream", None)):
             raise TypeError("client must provide stream(payload)")
@@ -302,7 +303,7 @@ class StreamingTurn:
         self.turn = turn
         self.limits = limits
         self.cancellation = cancellation
-        self.telemetry = TurnTelemetry(clock=clock)
+        self.telemetry = TurnTelemetry(clock=clock, include_usage_details=include_usage_details)
         self._stream = client.stream(copy.deepcopy(snapshot))
         if not callable(getattr(self._stream, "close", None)):
             raise TypeError("client.stream(payload) must return a closeable stream")

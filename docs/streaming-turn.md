@@ -107,6 +107,42 @@ provider-reported token counters and monotonic local timings; no token estimate
 or provider timestamp is invented. The returned telemetry is JSON-compatible
 and contains no event contents or credentials.
 
+`StreamingTurn(..., include_usage_details=False)` keeps the default three-field
+usage shape: `input_tokens`, `output_tokens` and `cached_tokens`. Set
+`include_usage_details=True` to ask the existing `TurnTelemetry` collector to
+also expose provider-reported `total_tokens` and
+`output_tokens_details.reasoning_tokens` as `reasoning_tokens`:
+
+```python
+from plaino.streaming_turn import compose_streamed_turn
+
+result = compose_streamed_turn(
+    client,
+    {"model": "YOUR_MODEL", "input": "Compare these labels."},
+    include_usage_details=True,
+)
+print(result.usage["total_tokens"], result.usage["reasoning_tokens"])
+```
+
+The same keyword works through `run_streaming_turn` and `stream_turn`. It must
+be a `bool`; other values raise `TypeError` before clock sampling or stream
+construction. This local option changes neither the provider request nor raw
+evidence or assistant output. With it enabled, usage always has exactly five
+counters. Missing or null values remain `None`, and reported zero remains zero.
+Totals are never calculated from input/output counts, and reasoning counts are
+never subtracted from output. These are provider reports, not billed usage or
+token estimates. Availability depends on what the provider reports in an
+accepted terminal event; no extra request is made to obtain it.
+
+In opt-in mode, detailed counters must be nonnegative integers excluding booleans,
+or `None`; `output_tokens_details` must be a mapping or `None`. Rejection returns
+`status="failed"`, `error="telemetry_failure"` and no accepted terminal fact,
+retaining exactly the previously admitted partial evidence and previews. The
+stream is closed once without retry; a later explicit turn remains independent.
+With the default option, these detailed fields are ignored even when malformed,
+and usage keeps its original three-field shape. This option is exposed by this
+composition API; durable-runner and CLI integration are outside this change.
+
 The provider iterator is closed on normal terminal completion, partial EOF,
 transport/provider/parser failure, cancellation, budget rejection, and explicit
 `turn.close()`. Closing before the first iteration does not start a retry or
@@ -219,6 +255,7 @@ python -m pytest tests/test_streaming_turn.py tests/test_event_output.py tests/t
 python -m pytest tests/test_streaming_turn.py tests/test_responses.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_streaming.py tests/test_event_output.py tests/test_telemetry.py -q -o pythonpath=src
 python -m pytest tests/test_streaming_turn.py tests/test_cancellation.py tests/test_streaming.py tests/test_event_output.py -q -o pythonpath=src
+python -B -m pytest tests/test_streaming_turn.py tests/test_telemetry.py -q -o pythonpath=src
 python -m pytest tests/test_package.py -q -o pythonpath=src
 ```
 
@@ -239,6 +276,14 @@ completion, parser/provider failure, cancellation and budget rejection. A wheel
 is installed into a temporary target and exercised outside the checkout with
 site packages disabled. These are offline provider simulations, not live
 provider conformance or billing evidence.
+
+Detailed-usage fixtures compare literal five-counter reports with unchanged
+default telemetry, missing/zero values and independently reported totals.
+Malformed opt-in reports retain the same prefix as a partial turn, while default
+mode accepts those extra fields. Loopback HTTP/SSE checks retain exact provenance,
+observe unchanged request bytes, and count one request and one stream cleanup on
+completion and detailed-usage failure. The installed-wheel probe exercises the
+opt-in helper through the public module outside the checkout.
 
 Cancellation admission fixtures count clocks, eager stream construction, pulls
 and closes separately, including immediate close and deferred partial/callable
