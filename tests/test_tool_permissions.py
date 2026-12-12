@@ -1,5 +1,6 @@
 from dataclasses import FrozenInstanceError, asdict, replace
 import json
+from math import nextafter
 import traceback
 
 import pytest
@@ -185,6 +186,76 @@ def test_lifecycle_snapshots_are_validated_and_immutable():
         grant.revoked_at = 110
     with pytest.raises(FrozenInstanceError):
         grant.proposal.effect = "read"
+
+
+@pytest.mark.parametrize("boundary", ["constructor", "replace"])
+def test_constructor_and_replacement_reject_expired_consumption_before_returning_snapshot(boundary):
+    request = PermissionProposal("chat", "save_note", "write")
+    original = PermissionGrant("g", request, "user", "u", 100, 200)
+    original_snapshot = asdict(original)
+    candidate = None
+
+    with pytest.raises(ValueError) as error:
+        if boundary == "constructor":
+            candidate = PermissionGrant(
+                "g", PermissionProposal("chat", "save_note", "write"), "user", "u", 100, 200,
+                consumed_at=200,
+            )
+        else:
+            candidate = replace(original, consumed_at=201)
+
+    assert candidate is None
+    assert type(error.value) is ValueError
+    assert str(error.value) == "consumed_at must be earlier than expires_at"
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    assert asdict(original) == original_snapshot
+    decision = authorize(request, permission=original, now=100)
+    assert (decision.allowed, decision.reason, decision.next_grant.consumed_at) == (
+        True, "granted", 100,
+    )
+    spent = authorize(request, permission=decision.next_grant, now=101)
+    assert (spent.allowed, spent.reason) == (False, "already_used")
+    assert asdict(original) == original_snapshot
+
+
+@pytest.mark.parametrize("consumed_at", [100, 199])
+def test_valid_consumption_is_immutable_and_revocation_can_follow_expiry(consumed_at):
+    original = user_grant()
+    consumed = replace(original, consumed_at=consumed_at)
+    assert consumed.consumed_at == consumed_at
+    assert original.consumed_at is None
+    with pytest.raises(FrozenInstanceError):
+        consumed.consumed_at = 200
+    revoked = revoke_permission(consumed, source="user", now=201)
+    assert (revoked.consumed_at, revoked.revoked_at) == (consumed_at, 201)
+    assert consumed.revoked_at is None
+
+
+@pytest.mark.parametrize("granted_at,consumed_at,expires_at", [
+    pytest.param(2**53, 2**53 + 3, 2**53 + 4, id="exact-integer-interior"),
+    pytest.param(100, nextafter(200.25, float("-inf")), 200.25, id="fractional-predecessor"),
+])
+def test_consumption_window_preserves_exact_numeric_boundaries(granted_at, consumed_at, expires_at):
+    request = proposal()
+    original = user_grant(request, now=granted_at, expires_at=expires_at)
+    if isinstance(consumed_at, int):
+        assert float(consumed_at) == float(expires_at)
+    constructed = PermissionGrant(
+        "g", request, "user", "u", granted_at, expires_at, consumed_at=consumed_at,
+    )
+    replaced = replace(original, consumed_at=consumed_at)
+    decision = authorize(request, permission=original, now=consumed_at)
+    assert (decision.allowed, decision.reason) == (True, "granted")
+    for snapshot in (constructed, replaced, decision.next_grant):
+        assert snapshot.consumed_at == consumed_at
+        assert type(snapshot.consumed_at) is type(consumed_at)
+    for invalid in (expires_at, expires_at + 1):
+        with pytest.raises(ValueError, match="^consumed_at must be earlier than expires_at$"):
+            PermissionGrant("g", request, "user", "u", granted_at, expires_at, consumed_at=invalid)
+        with pytest.raises(ValueError, match="^consumed_at must be earlier than expires_at$"):
+            replace(original, consumed_at=invalid)
+    assert original.consumed_at is None
 
 
 @pytest.mark.parametrize("field", ["conversation_id", "tool_name"])
