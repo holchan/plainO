@@ -402,6 +402,11 @@ class DurableStreamingTurnRunner:
                 rounds.append({"round": len(rounds), "effect_id": effect_id,
                                "request": request, "stream": observation})
                 # Validate the complete terminal batch before any dispatch.
+                if self.tools is not None and any(
+                    item.get("type") == "custom_tool_call" for item in response["output"]
+                ):
+                    stage = "unsupported_tool"
+                    raise DurableStreamingTurnError(stage)
                 stage = "invalid_response"
                 if any(item.get("type") == "message" and (
                     item.get("role") != "assistant" or item.get("status") != "completed"
