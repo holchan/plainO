@@ -47,6 +47,340 @@ def guarded_items(items, visited):
     raise RuntimeError("unreachable source tail")
 
 
+def test_retained_generator_releases_file_before_item_limit_reaches_caller(tmp_path):
+    path = tmp_path / "messages.txt"
+    path.write_text("valid\nexcess\nunreachable\n", encoding="utf-8")
+    readers, visited, published = [], [], []
+
+    def occurrences():
+        with path.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            for line in reader:
+                visited.append(line.rstrip("\n"))
+                yield item("message", line.rstrip("\n"))
+            pytest.fail("preparation drained the source tail")
+
+    retained = occurrences()
+    try:
+        with pytest.raises(ValueError, match="^request exceeds max_items$") as caught:
+            published.append(prepare(retained, max_items=1))
+        assert readers[0].closed
+        assert caught.value.__traceback__ is not None
+        assert visited == ["valid", "excess"]
+        assert published == []
+    finally:
+        retained.close()
+
+
+class RequestReader:
+    """Single-acquisition reader with observable consumption and release."""
+
+    def __init__(self, occurrences, *, failure=None, cleanup_failure=None):
+        self.occurrences = iter(occurrences)
+        self.failure = failure
+        self.cleanup_failure = cleanup_failure
+        self.next_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        pytest.fail("preparation reacquired the acquired iterator")
+
+    def __next__(self):
+        self.next_calls += 1
+        try:
+            return next(self.occurrences)
+        except StopIteration:
+            if self.failure is not None:
+                raise self.failure
+            raise
+
+    def close(self):
+        self.close_calls += 1
+        if self.cleanup_failure is not None:
+            raise self.cleanup_failure
+
+
+class RequestItems:
+    def __init__(self, reader, *, open_failure=None):
+        self.reader = reader
+        self.open_failure = open_failure
+        self.open_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        self.open_calls += 1
+        if self.open_failure is not None:
+            raise self.open_failure
+        return self.reader
+
+    def close(self):
+        self.close_calls += 1
+        pytest.fail("preparation closed the iterable instead of its iterator")
+
+
+@pytest.mark.parametrize("ending", ["exhaustion", "items", "bytes", "unicode", "role", "iteration"])
+def test_acquired_reader_is_closed_once_on_success_or_rejection(ending):
+    failure = RuntimeError("caller iteration sentinel")
+    occurrences = [item("message", "valid")]
+    limits = {}
+    error = None
+    if ending == "items":
+        occurrences.append(item("message", "excess"))
+        limits = {"max_items": 1}
+        error = "request exceeds max_items"
+    elif ending == "bytes":
+        occurrences.append(item("message", "x" * 1000))
+        limits = {"max_bytes": 500}
+        error = "request exceeds max_bytes"
+    elif ending == "unicode":
+        occurrences.append(item("message", "\ud800"))
+        error = "passage text must contain only Unicode scalar values"
+    elif ending == "role":
+        occurrences.append(item("message", "unsupported", role="tool"))
+        error = "conversation role must be 'user' or 'assistant'"
+    reader = RequestReader(occurrences, failure=failure if ending == "iteration" else None)
+    items = RequestItems(reader)
+    published = []
+    if ending == "iteration":
+        with pytest.raises(RuntimeError) as caught:
+            published.append(prepare(items))
+        assert caught.value is failure
+    elif error is not None:
+        with pytest.raises(ValueError) as caught:
+            published.append(prepare(items, **limits))
+        assert str(caught.value) == error
+    else:
+        published.append(prepare(items))
+        assert published[0].payload["input"][0]["content"][0]["text"] == "valid"
+    assert len(published) == int(ending == "exhaustion")
+    assert reader.next_calls == 2
+    assert reader.close_calls == items.open_calls == 1
+    assert items.close_calls == 0
+
+
+@pytest.mark.parametrize("limits", [
+    {"max_items": -1}, {"max_bytes": -1}, {"scope": "\ud800"}, {"max_bytes": 0},
+])
+def test_preacquisition_rejection_does_not_open_or_close_items(limits):
+    reader = RequestReader(())
+    items = RequestItems(reader)
+    with pytest.raises(ValueError):
+        prepare(items, **limits)
+    assert items.open_calls == items.close_calls == 0
+    assert reader.next_calls == reader.close_calls == 0
+
+
+@pytest.mark.parametrize("failure", [
+    RuntimeError("opening sentinel"), StopIteration("opening sentinel"),
+])
+def test_failed_acquisition_preserves_exception_without_closing_unacquired_iterable(failure):
+    reader = RequestReader(())
+    items = RequestItems(reader, open_failure=failure)
+    with pytest.raises(type(failure)) as caught:
+        prepare(items)
+    assert caught.value is failure
+    assert items.open_calls == 1 and items.close_calls == 0
+    assert reader.next_calls == reader.close_calls == 0
+
+
+def test_stopiteration_from_cleanup_blocks_publication_without_replacing_exception():
+    failure = StopIteration("cleanup sentinel")
+    reader = RequestReader((item("message", "valid"),), cleanup_failure=failure)
+    items = RequestItems(reader)
+    published = []
+    with pytest.raises(StopIteration) as caught:
+        published.append(prepare(items))
+    assert caught.value is failure
+    assert published == []
+    assert reader.next_calls == 2
+    assert reader.close_calls == items.open_calls == 1
+    assert items.close_calls == 0
+
+
+@pytest.mark.parametrize("ending", ["success", "admission", "iteration"])
+def test_cleanup_failure_blocks_publication_and_preserves_primary_exception(ending):
+    cleanup = RuntimeError("cleanup sentinel")
+    primary = KeyboardInterrupt("caller interruption")
+    active_at_close = []
+
+    class FailingCleanupReader(RequestReader):
+        def close(self):
+            active_at_close.append(sys.exception())
+            super().close()
+
+    reader = FailingCleanupReader(
+        (item("message", "valid"),), cleanup_failure=cleanup,
+        failure=primary if ending == "iteration" else None,
+    )
+    published = []
+    with pytest.raises(BaseException) as caught:
+        published.append(prepare(RequestItems(reader), max_items=0 if ending == "admission" else 1))
+    if ending == "success":
+        assert caught.value is cleanup
+    else:
+        assert caught.value is active_at_close[0]
+        if ending == "iteration":
+            assert caught.value is primary
+        else:
+            assert type(caught.value) is ValueError
+            assert str(caught.value) == "request exceeds max_items"
+        assert caught.value.__cause__ is cleanup
+    assert published == [] and reader.close_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+@pytest.mark.parametrize("callable_object", [False, True])
+def test_deferred_close_definitions_are_rejected_without_entering_body(kind, callable_object):
+    entered = []
+
+    async def coroutine_close(self):
+        entered.append("coroutine")
+
+    def generator_close(self):
+        entered.append("generator")
+        yield
+
+    async def async_generator_close(self):
+        entered.append("async-generator")
+        yield
+
+    definition = {"coroutine": coroutine_close, "generator": generator_close,
+                  "async-generator": async_generator_close}[kind]
+    if callable_object:
+        callback = type("DeferredClose", (), {"__call__": definition})()
+        reader_type = type("DeferredReader", (RequestReader,), {"close": callback})
+    else:
+        reader_type = type("DeferredReader", (RequestReader,), {"close": definition})
+    reader = reader_type((item("message", "valid"),))
+    published = []
+    with pytest.raises(TypeError, match="^request iterator cleanup must be synchronous$"):
+        published.append(prepare(RequestItems(reader)))
+    assert entered == [] and published == []
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("iteration_failure", [False, True])
+def test_deferred_close_returns_are_rejected_without_executing_work(kind, iteration_failure):
+    entered, returned = [], []
+
+    async def coroutine():
+        entered.append("coroutine")
+
+    def generator():
+        entered.append("generator")
+        yield
+
+    async def async_generator():
+        entered.append("async-generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            entered.append("awaitable")
+            yield
+
+    factory = {"coroutine": coroutine, "generator": generator,
+               "async-generator": async_generator, "awaitable": Awaitable}[kind]
+
+    class DeferredReader(RequestReader):
+        def close(self):
+            self.close_calls += 1
+            work = factory()
+            returned.append(work)
+            return work
+
+    reader = DeferredReader((item("message", "valid"),))
+    primary = RuntimeError("iteration sentinel")
+    reader.failure = primary if iteration_failure else None
+    published = []
+    with pytest.raises(RuntimeError if iteration_failure else TypeError) as caught:
+        published.append(prepare(RequestItems(reader)))
+    if iteration_failure:
+        assert caught.value is primary
+        cleanup = primary.__cause__
+    else:
+        cleanup = caught.value
+    assert type(cleanup) is TypeError
+    assert str(cleanup) == "request iterator cleanup must be synchronous"
+    assert entered == [] and published == []
+    assert reader.close_calls == len(returned) == 1
+
+
+def test_rejected_suspended_cleanup_does_not_run_its_finalizer():
+    entered = []
+
+    def work():
+        try:
+            yield
+        finally:
+            entered.append("deferred finalizer")
+
+    suspended = work()
+    next(suspended)
+
+    class DeferredReader(RequestReader):
+        def close(self):
+            self.close_calls += 1
+            return suspended
+
+    reader = DeferredReader(())
+    try:
+        with pytest.raises(TypeError, match="^request iterator cleanup must be synchronous$"):
+            prepare(RequestItems(reader))
+        assert entered == [] and reader.close_calls == 1
+    finally:
+        suspended.close()
+    assert entered == ["deferred finalizer"]
+
+
+def test_released_file_reader_retains_corrected_authority_and_exact_selected_evidence(tmp_path):
+    former = record("Use Python 3.13", key="python")
+    corrected = record("Use Python 3.14", key="python", revision="2")
+    archived = record("omit|Use Python 3.13|tail", scope="archive", key="quote",
+                      revision="saved-3", role="assistant")
+    authority = Authority("chat")
+    decision = whole(record("Adopt this rule.", key="decision"))
+    for original in (former, corrected):
+        authority = adopt(authority, propose(authority, "python", whole(original)),
+                          decision=decision, current_record=original)
+    selected = select_records(
+        (archived,), (RecordSelection("archive", "quote", "saved-3", 5, 20),),
+    )
+    path = tmp_path / "message.txt"
+    path.write_text("Use café 🙂?", encoding="utf-8")
+    readers = []
+
+    def occurrences():
+        with path.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            yield from assemble(
+                "chat", instructions=authority.instructions, selected=selected,
+                messages=(whole(record(reader.read(), key="question")),),
+                max_items=3, max_bytes=200,
+            )
+
+    retained = occurrences()
+    prepared = prepare(retained)
+    assert readers[0].closed
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"quote",'
+                '"revision":"saved-3","role":"assistant"},"start":5,"end":20,'
+                '"text":"Use Python 3.13"}')
+    assert prepared.payload == {
+        "model": "example-model", "instructions": "Use Python 3.14", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Use café 🙂?"}]},
+        ],
+    }
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", corrected.source, 0, 15, ("instructions",), 0, 15),
+        RequestProvenance(1, "evidence", archived.source, 5, 20,
+                          ("input", 0, "content", 0, "text"), 0, len(envelope)),
+        RequestProvenance(2, "message", Source("chat", "question", "1", "user"), 0, 11,
+                          ("input", 1, "content", 0, "text"), 0, 11),
+    )
+    assert path.read_text(encoding="utf-8") == "Use café 🙂?"
+
+
 # Each process imports and builds all caller-owned inputs before tracing. These
 # are public-boundary allocation checks, not measurements of fixture construction.
 ALLOCATION_CASE = r'''

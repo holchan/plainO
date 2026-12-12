@@ -123,6 +123,31 @@ limit violation propagates unchanged; an unreachable later source failure
 cannot replace a limit error. No partial prepared result is returned and no
 provider is called on any failure.
 
+Once `iter(items)` succeeds, preparation releases that acquired iterator exactly
+once through its optional `close()` before returning a result or raising an
+admission/iteration failure. It does not separately close the supplied iterable,
+drain unread occurrences, or reacquire the iterator. Plain iterators without
+`close` remain supported. Invalid configuration and an oversized empty request
+do not acquire or close anything; a failed `__iter__` does not trigger cleanup
+of the unacquired iterable. Acquisition failures propagate as the same exception
+object, including `StopIteration` raised by `__iter__`. Caller reader code may
+perform I/O during iteration and cleanup; preparation does not interpret source
+keys as file paths.
+
+Cleanup must finish synchronously. Recognizable coroutine, generator and async
+generator close functions (including callable objects) are rejected before
+invocation. Awaitable, generator and async generator results from apparently
+synchronous close functions are also rejected without executing deferred work.
+An unstarted native coroutine result is disposed without running its body;
+suspended deferred work is never resumed or finalized by preparation.
+Unsupported deferred cleanup raises
+`TypeError("request iterator cleanup must be synchronous")`. A cleanup failure
+blocks successful preparation and propagates unchanged, including `StopIteration`
+raised by `close()`. If admission or iteration already failed, that
+same original exception remains primary and cleanup failure is retained as its
+explicit cause. No partial payload is returned in either case. Reader release
+does not alter admitted text, roles, original ranges or provenance.
+
 Both limits must be nonnegative integers, excluding booleans. Scope and model
 must be nonempty strings. At this standalone boundary, scope, model, retained
 source fields and selected passage text must contain only Unicode scalar values.
