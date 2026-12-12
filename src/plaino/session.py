@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from functools import partial
 from typing import Any, Protocol
 
 from .authority import Authority
+from .cancellation import CancellationRequested
 from .context import ContextItem, Passage, Source
 from .context_budget import ContextPlan, OptionalEvidence
 from .context_request import PreparedContextRequest
@@ -287,6 +291,65 @@ class TurnError(RuntimeError):
         self.pending_observation: dict | None = None
 
 
+def _cancellation_probe(cancel):
+    """Select one synchronous checkpoint or Event predicate before operational I/O."""
+    if cancel is None:
+        return None, False
+    probe = getattr(cancel, "checkpoint", None)
+    checkpoint = callable(probe)
+    if not checkpoint:
+        probe = getattr(cancel, "is_set", None)
+    if not callable(probe):
+        raise TypeError("cancel must provide checkpoint() or is_set()") from None
+
+    # Inspect effective invocation, including partials and callable instances,
+    # without entering deferred bodies or trusting an instance __call__ shadow.
+    target, seen = probe, []
+    while not any(target is visited for visited in seen):
+        seen.append(target)
+        if inspect.ismethod(target):
+            target = target.__func__
+        elif inspect.isfunction(target) or inspect.isbuiltin(target):
+            if (inspect.iscoroutinefunction(target) or inspect.isgeneratorfunction(target)
+                    or inspect.isasyncgenfunction(target)):
+                raise TypeError("cancellation probes must be synchronous") from None
+            break
+        else:
+            owner = type(target)
+            implementation = next((vars(base)["__call__"] for base in owner.__mro__
+                                   if "__call__" in vars(base)), None)
+            if implementation is None:
+                break
+            if isinstance(target, partial) and implementation is partial.__call__:
+                target = partial.func.__get__(target)
+            elif inspect.isbuiltin(implementation) or type(implementation) in (
+                types.WrapperDescriptorType, types.MethodDescriptorType,
+                types.ClassMethodDescriptorType,
+            ):
+                break
+            else:
+                bind = getattr(type(implementation), "__get__", None)
+                target = bind(implementation, target, owner) if bind is not None else implementation
+    return probe, checkpoint
+
+
+def _check_cancellation(probe, checkpoint):
+    if probe is None:
+        return
+    value = probe()
+    if inspect.isawaitable(value) or inspect.isgenerator(value) or inspect.isasyncgen(value):
+        # Closing unstarted native work cannot run its body. Suspended work and
+        # custom awaitables remain caller-owned; never drive their finalizers.
+        if ((inspect.iscoroutine(value)
+             and inspect.getcoroutinestate(value) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(value)
+                    and inspect.getgeneratorstate(value) == inspect.GEN_CREATED)):
+            value.close()
+        raise TypeError("cancellation probes must be synchronous") from None
+    if not checkpoint and value:
+        raise CancellationRequested("cancelled")
+
+
 _TURN_SCHEMA = "plaino.session.turn/1"
 
 
@@ -470,7 +533,9 @@ class TurnRunner:
             instructions: str | None = None,
             prepared_context: PreparedConversationContext | None = None,
             authority: Authority | None = None, max_context_chars: int = 1_000_000,
-            max_tool_rounds: int = 8, cancel: threading.Event | None = None) -> TurnResult:
+            max_tool_rounds: int = 8, cancel: object | None = None) -> TurnResult:
+        """Run with optional synchronous checkpoint() or is_set() cancellation."""
+        cancel_probe, cancel_checkpoint = _cancellation_probe(cancel)
         if instructions is not None:
             if not isinstance(instructions, str):
                 raise TypeError("instructions must be a string or None") from None
@@ -541,8 +606,7 @@ class TurnRunner:
                               tuple(_snapshot(responses)))
 
         def check_cancel():
-            if cancel is not None and cancel.is_set():
-                raise TurnError("turn cancelled; reconcile any prior attempts", code="cancelled")
+            _check_cancellation(cancel_probe, cancel_checkpoint)
 
         def observe_response(effect_id, raw):
             nonlocal pending
@@ -572,6 +636,7 @@ class TurnRunner:
             return response
 
         try:
+            check_cancel()
             elapsed()
             check_clock()
             # The event log is the store's public durable boundary. An unresolved
@@ -726,6 +791,7 @@ class TurnRunner:
             check_cancel()
             telemetry["total_latency_seconds"] = elapsed()
             check_clock()
+            check_cancel()
             telemetry["status"] = "completed"
             telemetry["response_ids"] = list(ids)
             publication = {"schema": _TURN_SCHEMA, "messages": messages, "responses": responses,
@@ -738,8 +804,10 @@ class TurnRunner:
             return result()
         except BaseException as error:
             messages.clear()
-            telemetry["total_latency_seconds"] = elapsed()
-            if isinstance(error, TurnError):
+            telemetry["total_latency_seconds"] = elapsed() if started is not None else None
+            if isinstance(error, CancellationRequested):
+                failure_status = "cancelled"
+            elif isinstance(error, TurnError):
                 failure_status = (error.code if error.code in
                                   ("cancelled", "invalid_response", "invalid_usage", "invalid_clock",
                                    "needs_reconciliation") else
@@ -749,10 +817,16 @@ class TurnRunner:
             if not isinstance(error, Exception):
                 # Preserve interrupts as interrupts; durable attempts remain available.
                 raise
-            failure = error if isinstance(error, TurnError) else TurnError(
-                "turn boundary failed; inspect retained attempts before resubmitting")
+            if isinstance(error, CancellationRequested):
+                failure = TurnError("turn cancelled; reconcile any prior attempts", code="cancelled")
+            elif isinstance(error, TurnError):
+                failure = error
+            else:
+                failure = TurnError("turn boundary failed; inspect retained attempts before resubmitting")
             failure.result = result()
             failure.pending_observation = _snapshot(pending)
             if failure is error:
                 raise
+            if isinstance(error, CancellationRequested):
+                raise failure from None
             raise failure from error

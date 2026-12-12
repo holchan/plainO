@@ -1,6 +1,7 @@
 """Behavioral checks use the real registry and explicit deterministic providers."""
 
 import json
+import inspect
 import math
 import os
 import sqlite3
@@ -11,12 +12,14 @@ import traceback
 from copy import deepcopy
 from contextlib import closing, contextmanager
 from enum import StrEnum
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from plaino.authority import Authority, adopt, propose
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Passage, Record, Source
 from plaino.context_budget import OptionalEvidence
 from plaino.conversation_context import ConversationBinding, prepare_conversation_context
@@ -1154,31 +1157,288 @@ def test_duplicate_call_id_fences_dispatch_even_with_registry_without_deduplicat
 
 
 @pytest.mark.parametrize("cancel_at", ["before_request", "provider_returns", "first_tool_completes"])
-def test_cancellation_fences_every_effect_that_has_not_started(cancel_at):
-    cancelled, effects, store = threading.Event(), [], MemoryTurnStore()
+@pytest.mark.parametrize("token_type", [threading.Event, CancellationToken])
+def test_cancellation_fences_every_effect_that_has_not_started(cancel_at, token_type):
+    cancelled, effects, store = token_type(), [], MemoryTurnStore()
+    request_cancel = cancelled.request if isinstance(cancelled, CancellationToken) else cancelled.set
 
     class CancellingClient(Client):
         def create(self, payload):
             result = super().create(payload)
             if cancel_at == "provider_returns":
-                cancelled.set()
+                request_cancel()
             return result
 
     def lookup(order):
         effects.append(order)
-        cancelled.set()
+        request_cancel()
         return order
 
     if cancel_at == "before_request":
-        cancelled.set()
+        request_cancel()
     client = CancellingClient(response("r1", call(), call("lookup-43", arguments='{"order":43}')))
+    tools = registry(lookup)
     with pytest.raises(TurnError) as caught:
-        runner(client, registry(lookup), store).run("support", "lookup", cancel=cancelled)
+        runner(client, tools, store).run("support", "lookup", cancel=cancelled)
     assert caught.value.code == "cancelled"
     assert caught.value.result.telemetry["status"] == "cancelled"
     assert effects == ([42] if cancel_at == "first_tool_completes" else [])
     assert len(client.requests) == (0 if cancel_at == "before_request" else 1)
+    expected = ([] if cancel_at == "before_request" else
+                ["proposal", "attempt", "observation"] +
+                (["attempt", "observation"] if cancel_at == "first_tool_completes" else []))
+    assert [event["type"] for event in events(store)] == expected
+    assert len(tools.observations.events()) == (2 if effects else 0)
+    assert caught.value.result.messages == ()
+    assert caught.value.pending_observation is None
     assert store.messages("support") == []
+    if isinstance(cancelled, CancellationToken):
+        assert not cancelled.snapshot().stopped  # The runner does not own the token.
+
+
+def test_token_cancellation_from_text_response_prevents_publication():
+    token, store = CancellationToken(), MemoryTurnStore()
+
+    class CancellingClient(Client):
+        def create(self, payload):
+            raw = super().create(payload)
+            token.request("private-cancellation-reason")
+            return raw
+
+    raw = response("r1", message("Unpublished"))
+    client = CancellingClient(raw)
+    with pytest.raises(TurnError) as caught:
+        runner(client, store=store).run("support", "Hi", cancel=token)
+    assert caught.value.code == caught.value.result.telemetry["status"] == "cancelled"
+    assert "private-cancellation-reason" not in "".join(traceback.format_exception(caught.value))
+    assert caught.value.result.responses == (raw,)
+    assert caught.value.result.messages == ()
+    assert len(client.requests) == 1
+    assert [event["type"] for event in events(store)] == ["proposal", "attempt", "observation"]
+    assert store.messages("support") == []
+
+
+def test_checkpoint_takes_precedence_and_successful_token_does_not_require_cancellation():
+    class Checkpoint(CancellationToken):
+        def is_set(self):
+            raise AssertionError("checkpoint must take precedence")
+
+    token = Checkpoint()
+    client = Client(response("r1", message("Accepted")))
+    result = runner(client).run("support", "Hi", cancel=token)
+    assert result.messages[-1] == {"role": "assistant", "content": "Accepted"}
+    assert len(client.requests) == 1
+    assert not token.snapshot().requested
+
+
+@pytest.mark.parametrize("probe_name", ["checkpoint", "is_set"])
+@pytest.mark.parametrize("definition", ["coroutine", "generator", "async_generator"])
+def test_deferred_probe_definitions_reject_before_operational_access(probe_name, definition):
+    entered, accessed = [], []
+
+    async def coroutine():
+        entered.append("coroutine")
+
+    def generator():
+        entered.append("generator")
+        yield False
+
+    async def async_generator():
+        entered.append("async_generator")
+        yield False
+
+    class Boundary:
+        def __getattr__(self, name):
+            return lambda *args: accessed.append(name)
+
+    cancel = type("Probe", (), {})()
+    setattr(cancel, probe_name, {"coroutine": coroutine, "generator": generator,
+                               "async_generator": async_generator}[definition])
+    direct = TurnRunner(Boundary(), Boundary(), Boundary(), clock=lambda: accessed.append("clock"))
+    with pytest.raises(TypeError, match="^cancellation probes must be synchronous$"):
+        direct.run("support", "Hi", cancel=cancel)
+    assert entered == accessed == []
+
+
+def test_deferred_callable_and_partial_probe_definitions_are_not_entered():
+    entered = []
+
+    class Deferred:
+        async def __call__(self):
+            entered.append("callable")
+
+    async def deferred():
+        entered.append("partial")
+
+    for probe in (Deferred(), partial(deferred)):
+        cancel = type("Probe", (), {})()
+        cancel.checkpoint = probe
+        with pytest.raises(TypeError, match="^cancellation probes must be synchronous$"):
+            runner(Client(), clock=lambda: pytest.fail("clock accessed")).run("support", "Hi", cancel=cancel)
+    assert entered == []
+
+
+def test_unsupported_cancellation_interfaces_use_payload_free_errors():
+    class Unsupported:
+        checkpoint = "private-probe-marker"
+        is_set = 42
+
+        def __repr__(self):
+            return "private-probe-marker"
+
+    for cancel in (Unsupported(), lambda: False):
+        with pytest.raises(TypeError, match=r"^cancel must provide checkpoint\(\) or is_set\(\)$") as caught:
+            runner(Client(), clock=lambda: pytest.fail("clock accessed")).run("support", "Hi", cancel=cancel)
+        assert "private-probe-marker" not in str(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable"])
+def test_deferred_probe_results_are_rejected_without_truth_testing_or_running(kind):
+    entered = []
+
+    async def coroutine():
+        entered.append("coroutine")
+
+    def generator():
+        entered.append("generator")
+        yield False
+
+    async def async_generator():
+        entered.append("async_generator")
+        yield False
+
+    class Awaitable:
+        def __await__(self):
+            entered.append("awaitable")
+            yield False
+
+        def __bool__(self):
+            pytest.fail("deferred result truth-tested")
+
+    value = {"coroutine": coroutine, "generator": generator,
+             "async_generator": async_generator, "awaitable": Awaitable}[kind]()
+    cancel = type("Probe", (), {"is_set": lambda self: value})()
+    store, client = MemoryTurnStore(), Client()
+    with pytest.raises(TurnError) as caught:
+        runner(client, store=store, clock=lambda: pytest.fail("clock accessed")).run("support", "Hi", cancel=cancel)
+    assert type(caught.value.__cause__) is TypeError
+    assert str(caught.value.__cause__) == "cancellation probes must be synchronous"
+    assert caught.value.result.telemetry["status"] == "unknown"
+    assert events(store) == client.requests == entered == []
+    assert store.messages("support") == []
+    if kind == "coroutine":
+        assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize("attempt_name", ["responses.create", "lookup"])
+def test_probe_failure_after_attempt_keeps_recovery_fence(attempt_name):
+    entered, effects = [], []
+
+    async def deferred():
+        entered.append("deferred")
+
+    class Probe:
+        broken = False
+        returned = None
+
+        def checkpoint(self):
+            if self.broken:
+                self.returned = deferred()
+                return self.returned
+
+    probe = Probe()
+
+    class AttemptStore(MemoryTurnStore):
+        def record_attempt(self, turn_id, effect_id, proposed):
+            super().record_attempt(turn_id, effect_id, proposed)
+            if proposed["name"] == attempt_name:
+                probe.broken = True
+
+    store, client = AttemptStore(), Client(response("r1", call()))
+    tools = registry(lambda order: effects.append(order))
+    with pytest.raises(TurnError) as caught:
+        runner(client, tools, store).run("support", "Hi", cancel=probe)
+    assert caught.value.code == "boundary_error"
+    assert type(caught.value.__cause__) is TypeError
+    assert caught.value.pending_observation is None
+    assert caught.value.result.messages == ()
+    assert len(client.requests) == (0 if attempt_name == "responses.create" else 1)
+    assert [event["type"] for event in events(store)] == (
+        ["proposal", "attempt"] if attempt_name == "responses.create" else
+        ["proposal", "attempt", "observation", "attempt"])
+    retained = events(store)
+    assert effects == entered == []
+    assert tools.observations.events() == []
+    assert inspect.getcoroutinestate(probe.returned) == inspect.CORO_CLOSED
+    successor = Client()
+    with pytest.raises(TurnError) as blocked:
+        runner(successor, tools, store).run("support", "Retry")
+    assert blocked.value.code == "needs_reconciliation"
+    assert successor.requests == []
+    assert events(store) == retained
+    assert store.messages("support") == []
+
+
+def test_cancelled_tool_turn_survives_sqlite_reopen_without_replaying_consequence(tmp_path):
+    from plaino.store import TurnStore
+
+    token, effects = CancellationToken(), []
+
+    class CancellingStore(TurnStore):
+        def record_attempt(self, turn_id, effect_id, proposed):
+            result = super().record_attempt(turn_id, effect_id, proposed)
+            if proposed.get("call_id") == "second":
+                token.request()
+            return result
+
+    path = tmp_path / "cancelled.sqlite"
+    client = Client(response("r1", message("Partial"), call(), call("second", arguments='{"order":43}')))
+    tools = registry(lambda order: effects.append(order) or {"counted": order})
+    with CancellingStore(path) as store:
+        store.create_session("support")
+        store.append_user_message("support", "Earlier canonical message")
+        before = store.messages("support")
+        with pytest.raises(TurnError) as caught:
+            runner(client, tools, store).run("support", "Hi", cancel=token)
+        assert caught.value.code == caught.value.result.telemetry["status"] == "cancelled"
+        assert caught.value.result.messages == ()
+        assert caught.value.pending_observation is None
+        retained = events(store)
+        assert [event["type"] for event in retained] == [
+            "proposal", "attempt", "observation", "attempt", "observation", "attempt"]
+        assert retained[4]["data"] == {
+            "type": "function_call_output", "call_id": "lookup-42", "output": '{"counted":42}'}
+        assert effects == [42]
+        assert len(client.requests) == 1
+        assert len(tools.observations.events()) == 2
+        assert store.messages("support") == before
+    with TurnStore(path) as reopened:
+        recovery = reopened.recover("support")
+        assert recovery[0]["status"] == "needs_reconciliation"
+        assert [effect["status"] for effect in recovery[0]["effects"]] == ["observed", "observed", "unknown"]
+        assert recovery[0]["response"] is None
+        successor = Client(response("successor", call("different-call-id")))
+        fresh_tools = registry(lambda order: effects.append(order))
+        with pytest.raises(TurnError) as blocked:
+            runner(successor, fresh_tools, reopened).run("support", "Retry")
+        assert blocked.value.code == "needs_reconciliation"
+        assert successor.requests == fresh_tools.observations.events() == []
+        assert effects == [42]
+        assert events(reopened) == retained
+        assert reopened.messages("support") == before
+
+
+def test_cancellation_probe_interrupt_propagates_unchanged():
+    interrupt, store = KeyboardInterrupt(), MemoryTurnStore()
+
+    class Probe:
+        def checkpoint(self):
+            raise interrupt
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        runner(Client(), store=store).run("support", "Hi", cancel=Probe())
+    assert caught.value is interrupt
+    assert events(store) == store.messages("support") == []
 
 
 @pytest.mark.parametrize("status", ["incomplete", "queued", "in_progress", "failed", "cancelled", None])

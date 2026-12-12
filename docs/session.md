@@ -576,12 +576,51 @@ can use the intended identities.
 Serialize runs for a session in the caller; this runner does not claim a session
 lease or concurrent conversation ordering.
 
-The optional `threading.Event` cancellation flag is checked before model requests,
-after their responses, before every new tool dispatch, and before publication.
-Cancellation fences subsequent admission; it cannot stop a blocking request or
-handler, undo effects, or prove remote quiescence. An already-recorded attempt
-may remain unknown when cancellation is noticed before dispatch. Provider socket
-timeouts and handler deadlines belong to those boundaries.
+`cancel` accepts `None`, the public `plaino.cancellation.CancellationToken`, or
+an object with a synchronous `checkpoint()` or `is_set()` method. A callable
+`checkpoint()` takes precedence: it returns normally to continue and raises
+`CancellationRequested` to stop; its ordinary return value is ignored.
+Otherwise `is_set()` uses Event semantics: a truthy synchronous result stops the
+turn. Bare callable predicates are unsupported by this direct runner.
+
+```python
+from plaino.cancellation import CancellationToken
+from plaino.session import TurnError
+
+token = CancellationToken()
+token.request()  # Another thread may also request while run() is active.
+try:
+    runner.run("chat", "Continue", cancel=token)
+except TurnError as error:
+    assert error.code == "cancelled"
+    assert error.result.telemetry["status"] == "cancelled"
+    assert error.result.messages == ()
+```
+
+The probe interface is validated before clock, store, tool or provider access.
+Unsupported interfaces and recognizable coroutine, generator and async-generator
+definitions raise payload-free `TypeError` without entering their bodies. A
+synchronous probe returning an awaitable, generator or async generator also fails,
+without truth-testing or running that result. Unstarted native coroutines and
+generators are closed; started resources and custom awaitables stay caller-owned.
+This runtime failure raises `TurnError` chained from a payload-free `TypeError`.
+Other probe exceptions use the ordinary boundary error path; interrupts propagate
+unchanged. Failed probes never fabricate a cancellation observation or retry work.
+
+Cancellation is checked before initial operational access, before model requests,
+after their responses, before every new tool dispatch, after recording model/tool
+attempts, and before publication. Returned provider and completed tool receipts
+are retained before checking subsequent admission. Observed cancellation raises
+`TurnError.code="cancelled"` with cancelled telemetry and no published messages;
+the token's reason is not included in the diagnostic. The runner only probes the
+caller-owned token: it does not subscribe, close it, or mark it stopped/unknown.
+
+Local cancellation fences subsequent admission; it cannot stop a blocking request
+or handler, undo effects, or establish provider quiescence. An already-recorded
+attempt may remain unknown when cancellation or a probe failure is noticed before
+dispatch. Such attempts survive SQLite reopen and block successor runs until
+caller-owned reconciliation. Partial/cancelled turns do not enter canonical
+messages. Provider socket timeouts and handler deadlines belong to those boundaries.
 
 This API uses `create`, not `stream`: telemetry is retained for the direct turn,
 without live deltas or stream aggregation. Tests simulate a provider and do not
