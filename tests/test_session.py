@@ -781,6 +781,195 @@ def test_invalid_clock_is_visible_without_erasing_observations_or_publication(ti
     json.dumps(result.telemetry, allow_nan=False)
 
 
+@pytest.mark.parametrize("times,first,published,total", [
+    ([2**53, 2**53 + 1, 2**53 + 2, 2**53 + 3], 1.0, 2.0, 3.0),
+    ([-2**53 - 3, -2**53 - 2, -2**53 - 1, -2**53], 1.0, 2.0, 3.0),
+    ([2**53 + 1, float(2**53 + 2), 2**53 + 3, float(2**53 + 4)], 1.0, 2.0, 3.0),
+    ([float(2**53), 2**53 + 1, float(2**53 + 2), 2**53 + 3], 1.0, 2.0, 3.0),
+    ([float(2**53), float(2**53 + 1), float(2**53 + 2), float(2**53 + 3)], 0.0, 2.0, 4.0),
+    ([2**53 + 1] * 4, 0.0, 0.0, 0.0),
+])
+def test_direct_clock_preserves_represented_differences(times, first, published, total):
+    samples, reads = iter(times), []
+
+    def clock():
+        reads.append(next(samples))
+        return reads[-1]
+
+    store = MemoryTurnStore()
+    result = runner(Client(response("r1", message("A"))), store=store, clock=clock).run(
+        "chat", "Q", model="m")
+    assert result.telemetry["time_to_first_response_seconds"] == first
+    assert result.telemetry["total_latency_seconds"] == total
+    assert result.telemetry["timing_error"] is None
+    receipt = json.loads(store.messages("chat")[0]["content"])
+    assert receipt["telemetry"]["time_to_first_response_seconds"] == first
+    assert receipt["telemetry"]["total_latency_seconds"] == published
+    assert reads == times  # Start, response, submission, acknowledgement only.
+
+
+@pytest.mark.parametrize("times", [
+    [2**53 + 1, 2**53],
+    [-2**53, -2**53 - 1],
+    [2**53 + 1, float(2**53)],
+])
+def test_large_clock_regression_retains_response_before_rejecting_tools(times, caplog, capsys):
+    raw = response("r1", call())
+    client, effects, store = Client(raw), [], MemoryTurnStore()
+    with pytest.raises(TurnError) as caught:
+        runner(client, registry(lambda order: effects.append(order)), store,
+               clock=iter(times).__next__).run("support", "Q", model="m")
+    failure = caught.value
+    assert failure.code == failure.result.telemetry["status"] == "invalid_clock"
+    assert failure.result.telemetry["timing_error"] == "invalid_clock"
+    assert failure.result.telemetry["time_to_first_response_seconds"] is None
+    assert failure.result.telemetry["total_latency_seconds"] is None
+    assert failure.result.telemetry["usage"] == {
+        "input_tokens": 17, "output_tokens": 5, "cached_tokens": None}
+    assert failure.result.responses == (raw,)
+    assert failure.result.response_ids == ("r1",)
+    assert failure.pending_observation is None
+    assert [event["type"] for event in events(store)] == ["proposal", "attempt", "observation"]
+    assert events(store)[-1]["data"] == {"type": "model_response", "response": raw}
+    assert effects == store.messages("support") == []
+    assert len(client.requests) == 1
+    diagnostic = "".join(traceback.format_exception(failure)) + caplog.text
+    captured = capsys.readouterr()
+    assert all(str(sample) not in diagnostic + captured.out + captured.err for sample in times)
+
+
+def test_large_clock_durations_survive_multiround_sqlite_publication(tmp_path):
+    from plaino.store import TurnStore
+
+    replies = [response("r1", call("first")), response("r2", call("second")),
+               response("r3", message("A"))]
+    client, effects = Client(*replies), []
+    path = tmp_path / "clock.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("support")
+        result = runner(client, registry(lambda order: effects.append(order) or "shipped"), store,
+                        clock=iter([2**53 + n for n in range(6)]).__next__).run(
+                            "support", "Q", model="m", instructions="Use the current rule.")
+    assert effects == [42, 42]
+    assert [request.get("previous_response_id") for request in client.requests] == [None, "r1", "r2"]
+    assert all(request["instructions"] == "Use the current rule." for request in client.requests)
+    assert result.telemetry["time_to_first_response_seconds"] == 1.0
+    assert result.telemetry["total_latency_seconds"] == 5.0
+    with TurnStore(path) as reopened:
+        receipt = json.loads(reopened.messages("support")[0]["content"])
+        assert receipt["responses"] == replies
+        assert receipt["telemetry"] == {**result.telemetry, "total_latency_seconds": 4.0}
+        recovered, = reopened.recover("support")
+        assert recovered["response"] == receipt
+        assert [effect["call_id"] for effect in recovered["effects"]] == [
+            f"{result.turn_id}:model:0", "first", f"{result.turn_id}:model:1", "second",
+            f"{result.turn_id}:model:2"]
+        assert all(effect["status"] == "observed" for effect in recovered["effects"])
+        assert [effect["result"] for effect in recovered["effects"]][1::2] == [
+            {"type": "function_call_output", "call_id": name, "output": '"shipped"'}
+            for name in ("first", "second")]
+
+
+@pytest.mark.parametrize("times", [
+    [2**53, 2**53 + 1, 2**53],  # Later response, before its proposed tool.
+    [2**53, 2**53 + 1, 2**53 + 2, 2**53 + 1],  # Publication submission.
+])
+def test_later_clock_regression_preserves_observed_effects_without_replay(tmp_path, times):
+    from plaino.store import TurnStore
+
+    first = response("r1", call("first"))
+    second = response("r2", call("never") if len(times) == 3 else message("A"))
+    client, effects = Client(first, second), []
+    path = tmp_path / "rejected-clock.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError) as caught:
+            runner(client, registry(lambda order: effects.append(order) or "shipped"), store,
+                   clock=iter(times).__next__).run("support", "Q", instructions="Current rule.")
+    failure = caught.value
+    assert failure.code == failure.result.telemetry["timing_error"] == "invalid_clock"
+    assert failure.result.responses == (first, second)
+    assert failure.result.telemetry["time_to_first_response_seconds"] == 1.0
+    assert failure.result.telemetry["total_latency_seconds"] is None
+    assert failure.result.telemetry["tool_calls"] == 1
+    assert len(client.requests) == 2
+    assert all(request["instructions"] == "Current rule." for request in client.requests)
+    with TurnStore(path) as reopened:
+        assert reopened.messages("support") == []
+        recovered, = reopened.recover("support")
+        assert recovered["status"] == "proposed"
+        assert recovered["response"] is None
+        assert [effect["call_id"] for effect in recovered["effects"]] == [
+            f"{failure.result.turn_id}:model:0", "first", f"{failure.result.turn_id}:model:1"]
+        assert all(effect["status"] == "observed" for effect in recovered["effects"])
+        assert recovered["effects"][1]["result"] == {
+            "type": "function_call_output", "call_id": "first", "output": '"shipped"'}
+        assert recovered["effects"][2]["result"] == {"type": "model_response", "response": second}
+        # Inspection cannot continue or replay the stopped turn. A new deliberate
+        # question uses only published history, without resubmitting old calls.
+        assert effects == [42]
+        followup = Client(response("next", message("Next")))
+        runner(followup, registry(lambda order: effects.append(order)), reopened).run(
+            "support", "New question", instructions="Replacement rule.")
+        assert followup.requests[0]["input"] == [{"role": "user", "content": "New question"}]
+        assert followup.requests[0]["instructions"] == "Replacement rule."
+        assert effects == [42]
+
+
+@pytest.mark.parametrize("acknowledgement", [2**53, float("nan")])
+def test_clock_acknowledgement_failure_keeps_sqlite_publication(tmp_path, acknowledgement):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "acknowledgement.sqlite"
+    raw = response("r1", message("A"))
+    with TurnStore(path) as store:
+        store.create_session("support")
+        result = runner(Client(raw), store=store,
+                        clock=iter([2**53, 2**53, 2**53 + 1, acknowledgement]).__next__).run("support", "Q")
+    assert result.telemetry["status"] == "completed"
+    assert result.telemetry["time_to_first_response_seconds"] == 0.0
+    assert result.telemetry["total_latency_seconds"] is None
+    assert result.telemetry["timing_error"] == "invalid_clock"
+    with TurnStore(path) as reopened:
+        receipt = json.loads(reopened.messages("support")[0]["content"])
+        assert receipt["responses"] == [raw]
+        assert receipt["telemetry"] == {
+            **result.telemetry, "total_latency_seconds": 1.0, "timing_error": None}
+        recovered, = reopened.recover("support")
+        assert recovered["status"] == "published"
+        assert recovered["response"] == receipt
+
+
+@pytest.mark.parametrize("boundary", ["request", "observation", "publication"])
+def test_boundary_exception_stays_primary_when_large_clock_regresses(boundary):
+    original = OSError("private-boundary-error")
+
+    class BrokenStore(MemoryTurnStore):
+        def record_observation(self, *args):
+            if boundary == "observation":
+                raise original
+            return super().record_observation(*args)
+
+        def publish_turn(self, *args):
+            raise original
+
+    raw = response("r1", message("A"))
+    client = Client(original if boundary == "request" else raw)
+    times = ([2**53, 2**53 + 1, 2**53 + 2, 2**53 + 1] if boundary == "publication"
+             else [2**53 + 1, 2**53])
+    with pytest.raises(TurnError) as caught:
+        runner(client, store=BrokenStore(), clock=iter(times).__next__).run("support", "Q")
+    failure = caught.value
+    assert failure.__cause__ is original
+    assert failure.code == "boundary_error"
+    assert failure.result.telemetry["status"] == "unknown"
+    assert failure.result.telemetry["timing_error"] == "invalid_clock"
+    assert failure.result.telemetry["total_latency_seconds"] is None
+    assert failure.result.responses == (() if boundary == "request" else (raw,))
+    assert len(client.requests) == 1
+    assert "private-" not in json.dumps(failure.result.telemetry)
+
+
 def test_clock_exception_does_not_mask_ambiguous_request_or_enable_retry():
     def broken_clock():
         yield 10
@@ -1501,8 +1690,49 @@ def test_client_provider_error_preserves_original_failed_response(status, termin
     assert store.messages("support") == []
 
 
+@pytest.mark.parametrize("status,terminal", [("failed", "provider_error"), ("cancelled", "cancelled")])
+def test_response_bearing_request_error_stays_primary_when_clock_regresses(status, terminal):
+    from plaino.responses import ResponsesProviderError
+
+    raw = response("failed-response", call(), status=status)
+    original = ResponsesProviderError(response=raw)
+    client, effects, store = Client(original), [], MemoryTurnStore()
+    samples, reads = iter([2**53 + 1, 2**53, 2**53 + 2]), []
+
+    def clock():
+        reads.append(next(samples))
+        return reads[-1]
+
+    with pytest.raises(TurnError) as caught:
+        runner(client, registry(lambda order: effects.append(order)), store, clock=clock).run(
+            "support", "Q", model="m")
+
+    failure = caught.value
+    assert failure.code == "boundary_error"
+    assert failure.__cause__ is original
+    assert failure.result.telemetry == {
+        "model": "m", "tool_calls": 0, "response_count": 1, "status": terminal,
+        "response_ids": ["failed-response"], "time_to_first_response_seconds": None,
+        "total_latency_seconds": None, "timing_error": "invalid_clock",
+        "usage": {"input_tokens": 17, "output_tokens": 5, "cached_tokens": None},
+    }
+    assert failure.result.responses == (raw,)
+    assert failure.result.response_ids == ("failed-response",)
+    assert failure.result.output == (call(),)
+    assert failure.result.messages == ()
+    assert failure.pending_observation is None
+    assert [event["type"] for event in events(store)] == ["proposal", "attempt", "observation"]
+    attempt, observation = events(store)[1:]
+    assert observation["effect_id"] == attempt["effect_id"]
+    assert observation["data"] == {"type": "model_response", "response": raw}
+    assert effects == store.messages("support") == []
+    assert len(client.requests) == 1
+    assert reads == [2**53 + 1, 2**53]  # A rejected clock is not sampled again.
+
+
+@pytest.mark.parametrize("regressing_clock", [False, True], ids=["valid-clock", "regressing-clock"])
 @pytest.mark.parametrize("status", ["failed", "cancelled"])
-def test_provider_error_observation_write_failure_retains_unknown_and_recovery(tmp_path, status):
+def test_provider_error_observation_write_failure_retains_unknown_and_recovery(tmp_path, status, regressing_clock):
     from plaino.responses import ResponsesProviderError
     from plaino.store import TurnStore
 
@@ -1515,20 +1745,22 @@ def test_provider_error_observation_write_failure_retains_unknown_and_recovery(t
     raw = response("unwritten-response", call(), status=status)
     provider_failure = ResponsesProviderError(response=raw)
     client, effects = Client(provider_failure), []
+    times = [2**53 + 1, 2**53] if regressing_clock else [10, 12, 15]
     path = tmp_path / "chat.sqlite"
     with BrokenObservationStore(path) as store:
         store.create_session("support")
         with pytest.raises(TurnError) as caught:
             runner(client, registry(lambda order: effects.append(order)), store,
-                   clock=iter([10, 12, 15]).__next__).run("support", "lookup")
+                   clock=iter(times).__next__).run("support", "lookup")
 
     failure = caught.value
     assert failure.code == "boundary_error"
     assert failure.__cause__ is write_failure
     assert write_failure.__context__ is provider_failure
     assert failure.result.telemetry["status"] == "unknown"
-    assert failure.result.telemetry["time_to_first_response_seconds"] == 2
-    assert failure.result.telemetry["total_latency_seconds"] == 5
+    assert failure.result.telemetry["time_to_first_response_seconds"] == (None if regressing_clock else 2)
+    assert failure.result.telemetry["total_latency_seconds"] == (None if regressing_clock else 5)
+    assert failure.result.telemetry["timing_error"] == ("invalid_clock" if regressing_clock else None)
     assert failure.result.telemetry["response_count"] == 1
     assert failure.result.telemetry["tool_calls"] == 0
     assert failure.result.responses == (raw,)

@@ -441,8 +441,14 @@ Returned nested values and store reads are detached from retained records.
 
 ## Direct turn measurements
 
-Inject a callable `clock` returning finite, nondecreasing seconds for deterministic
-measurements. The default is `time.monotonic`. Timing starts after argument
+Inject a callable `clock` returning finite, nondecreasing `int` or `float` seconds
+for deterministic measurements. Absolute samples and elapsed durations must fit
+finite float seconds. Ordering is checked on the original samples; elapsed
+differences are computed before conversion to float seconds, including for mixed
+integer/float samples. This preserves the supplied values' represented precision:
+integer samples near `2**53` can still measure one-second steps. Precision already
+lost in supplied floats cannot be recovered; repeated equal samples are valid.
+The default is `time.monotonic`. Timing starts after argument
 validation, before history/admission checks and the proposal. No provider timestamp
 or wall clock is used.
 
@@ -467,8 +473,15 @@ finite and nonnegative with a valid clock; zero is valid. A broken clock produce
 Clock exceptions and invalid samples are visible as `timing_error="invalid_clock"`;
 clock values and exception text are not copied. Before publication this stops the
 turn with `TurnError.code="invalid_clock"`, after retaining any returned response.
-If only the acknowledgement sample fails, publication has already succeeded: the
-result stays completed with unknown total latency and the timing error.
+If only the acknowledgement sample regresses or is invalid, publication has
+already succeeded: the result stays completed with `total_latency_seconds=None`
+and `timing_error="invalid_clock"`. The durable publication retains its valid
+submission-time measurements. A request or store exception remains the primary
+failure when timing also fails; a clock rejection does not erase observed effects
+or automatically replay a stopped turn. For a request exception carrying a
+response, the response is retained and its provider terminal category is preserved
+alongside the timing error. If recording that observation fails, the store failure
+remains primary and the outcome stays `unknown` for reconciliation.
 
 Usage reads only `response.usage.input_tokens`, `output_tokens`, and
 `input_tokens_details.cached_tokens`. Missing/null containers or counters remain
