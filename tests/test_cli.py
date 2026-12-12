@@ -1876,6 +1876,248 @@ def collect_status(process):
     return process.returncode, output.decode("utf-8"), errors.decode("utf-8").replace("\r\n", "\n")
 
 
+@pytest.fixture
+def discoverable_state(tmp_path):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "originals.sqlite3"
+    with TurnStore(path) as store:
+        for session in ("alpha", "caf?"):
+            store.create_session(session)
+            store.append_user_message(session, "Caf\u00e9 e\u0301 \u6771\u4eac \U0001f642\r\nnext\rline\n")
+            turn = session + "-published"
+            store.begin_turn(session, turn, {"input": "Original \u00e9"})
+            store.record_attempt(turn, turn + "-effect", {
+                "call_id": turn + "-call", "name": "lookup", "arguments": {},
+            })
+            store.record_observation(turn, turn + "-effect", {"output": "Found \U0001f680\r\n"})
+            store.publish_turn(turn, {"output": "Answer \u00e9 \U0001f680"})
+            turn = session + "-unresolved"
+            store.begin_turn(session, turn, {"input": "Unresolved \u4e16\u754c"})
+            store.record_attempt(turn, turn + "-effect", {
+                "call_id": turn + "-call", "name": "lookup", "arguments": {},
+            })
+    return path
+
+
+def assert_exported_originals(path):
+    from plaino.transcript import Limits, import_jsonl
+
+    records = import_jsonl(path, limits=Limits(100, 100000, 10000))
+    assert len(records) == 8
+    assert [(record.role, record.content) for record in records[:2]] == [
+        ("user", {"message_id": 3, "session_id": "caf?",
+                  "content": "Caf\u00e9 e\u0301 \u6771\u4eac \U0001f642\r\nnext\rline\n"}),
+        ("assistant", {"message_id": 4, "session_id": "caf?",
+                       "content": '{"output":"Answer \u00e9 \U0001f680"}'}),
+    ]
+    assert [record.identity for record in records] == [
+        "message:3", "message:4", "event:7", "event:8", "event:9", "event:10", "event:11", "event:12",
+    ]
+    assert [(record.state, record.content["turn_id"], record.content["effect_id"],
+             record.content["data"]) for record in records[2:]] == [
+        ("proposal", "caf?-published", None, {"input": "Original \u00e9"}),
+        ("attempt", "caf?-published", "caf?-published-effect",
+         {"call_id": "caf?-published-call", "name": "lookup", "arguments": {}}),
+        ("observation", "caf?-published", "caf?-published-effect", {"output": "Found \U0001f680\r\n"}),
+        ("published", "caf?-published", None, {"output": "Answer \u00e9 \U0001f680"}),
+        ("proposal", "caf?-unresolved", None, {"input": "Unresolved \u4e16\u754c"}),
+        ("attempt", "caf?-unresolved", "caf?-unresolved-effect",
+         {"call_id": "caf?-unresolved-call", "name": "lookup", "arguments": {}}),
+    ]
+    assert all(record.content["session_id"] == "caf?" for record in records)
+
+
+def test_saved_conversation_actions_preserve_originals_and_unresolved_recovery(
+    discoverable_state, status_process, tmp_path,
+):
+    from plaino.store import TurnStore
+
+    state = discoverable_state
+    before_bytes, before_rows = state.read_bytes(), saved_state_snapshot(state)
+    with TurnStore(state, read_only=True) as store:
+        before_recovery = {session: store.recover(session) for session in ("alpha", "caf?")}
+    assert before_recovery["caf?"][1]["status"] == "needs_reconciliation"
+    destination = tmp_path / "originals.jsonl"
+    for action, expected in (
+        (["--list-sessions", "--max-sessions", "2", "--max-session-metadata-bytes", "9"],
+         {"session_ids": ["alpha", "caf?"]}),
+        (["--export-transcript", destination, "--session-id", "caf?",
+          "--max-export-records", "8", "--max-export-bytes", "100000",
+          "--max-export-record-bytes", "10000"], {"session_id": "caf?", "records": 8}),
+    ):
+        code, output, errors = collect_status(status_process("--state", state, *action))
+        assert code == 0 and errors == ""
+        assert json.loads(output) == expected
+        assert len(output.splitlines()) == 1
+        assert "caf?" in output and "Original" not in output and "Answer" not in output
+        assert state.read_bytes() == before_bytes
+        assert saved_state_snapshot(state) == before_rows
+        with TurnStore(state, read_only=True) as store:
+            assert {session: store.recover(session) for session in ("alpha", "caf?")} == before_recovery
+    assert_exported_originals(destination)
+
+
+@pytest.mark.parametrize("export", [False, True])
+def test_saved_conversation_actions_never_consume_stdin(
+    discoverable_state, status_process, tmp_path, export,
+):
+    source = tmp_path / "unsent.bin"
+    source.write_bytes(b"PRIVATE-UNSENT\n\xff")
+    action = (["--export-transcript", tmp_path / "saved.jsonl", "--session-id", "caf?"]
+              if export else ["--list-sessions"])
+    with source.open("rb") as stdin:
+        code, _, errors = collect_status(status_process("--state", discoverable_state, *action, stdin=stdin))
+        assert stdin.tell() == 0
+    assert code == 0 and errors == ""
+
+
+@pytest.mark.parametrize("action", [["--list-sessions"], ["--export-transcript", "PRIVATE-destination"]])
+def test_saved_conversation_conflicts_rejected_before_all_io(monkeypatch, capsys, action):
+    from plaino import cli
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("conflicting offline action performed I/O")
+
+    monkeypatch.setattr(Path, "is_file", forbidden)
+    monkeypatch.setattr(cli, "_configure_stdio", forbidden)
+    monkeypatch.setattr(cli, "_saved_conversations", forbidden)
+    monkeypatch.setattr(sys, "stdin", None)
+    for conflict in (
+        ["PRIVATE-prompt"], [""], ["--stream"], ["--durable-stream"],
+        ["--instructions", "PRIVATE-instructions"], ["--state-status"],
+        ["--reconcile-turn", "PRIVATE-turn"], ["--reconciliation", "PRIVATE-readback"],
+        ["--governing-state", "PRIVATE-file", "--project-scope", "PRIVATE-project"],
+        ["--evidence", "PRIVATE-file:0:1"],
+        (["--list-sessions"] if action[0] == "--export-transcript" else ["--export-transcript", "PRIVATE-file"]),
+    ):
+        with pytest.raises(SystemExit) as error:
+            main([*action, "--state", "PRIVATE-state", *conflict])
+        assert error.value.code == 2
+        output = capsys.readouterr()
+        assert output.out == "" and "PRIVATE" not in output.err
+
+
+@pytest.mark.parametrize("options", [
+    ["--list-sessions", "--max-sessions", "1"],
+    ["--list-sessions", "--max-session-metadata-bytes", "8"],
+    ["--max-export-records", "1"], ["--max-export-bytes", "40"],
+    ["--max-export-record-bytes", "40"],
+])
+def test_saved_conversation_limit_overflow_preserves_files(
+    discoverable_state, status_process, tmp_path, options,
+):
+    state = discoverable_state
+    before = state.read_bytes()
+    destination = tmp_path / "existing.jsonl"
+    destination.write_bytes(b"PRIVATE previous export")
+    action = options if "--list-sessions" in options else ["--export-transcript", destination, *options]
+    code, output, errors = collect_status(status_process("--state", state, "--session-id", "caf?", *action))
+    assert code == 1 and output == ""
+    assert "saved conversation action failed" in errors and "PRIVATE" not in errors
+    assert state.read_bytes() == before
+    assert destination.read_bytes() == b"PRIVATE previous export"
+    assert not list(tmp_path.glob(".transcript-*"))
+
+
+def test_saved_conversation_invalid_exports_preserve_destination_and_database(
+    discoverable_state, status_process, tmp_path,
+):
+    state = discoverable_state
+    destination = tmp_path / "existing.jsonl"
+    destination.write_bytes(b"PRIVATE previous export")
+    before = state.read_bytes()
+    for source, target, session in (
+        (tmp_path / "PRIVATE-missing.sqlite3", destination, "caf?"),
+        (state, destination, "PRIVATE-unknown-session"),
+        (state, state, "caf?"),
+    ):
+        code, output, errors = collect_status(status_process(
+            "--state", source, "--export-transcript", target, "--session-id", session,
+        ))
+        assert code == 1 and output == "" and "PRIVATE" not in errors
+        assert destination.read_bytes() == b"PRIVATE previous export"
+        assert state.read_bytes() == before
+    assert not (tmp_path / "PRIVATE-missing.sqlite3").exists()
+    with sqlite3.connect(state) as connection:
+        connection.execute("UPDATE events SET payload_json = 'PRIVATE-invalid-json' WHERE event_id = 12")
+    before = state.read_bytes()
+    code, output, errors = collect_status(status_process(
+        "--state", state, "--export-transcript", destination, "--session-id", "caf?",
+    ))
+    assert code == 1 and output == "" and "PRIVATE" not in errors
+    assert state.read_bytes() == before
+    assert destination.read_bytes() == b"PRIVATE previous export"
+    assert not list(tmp_path.glob(".transcript-*"))
+
+
+def test_saved_conversation_inventory_handles_empty_and_missing_stores(status_process, tmp_path):
+    from plaino.store import TurnStore
+
+    state = tmp_path / "empty.sqlite3"
+    with TurnStore(state):
+        pass
+    before = state.read_bytes()
+    code, output, errors = collect_status(status_process("--state", state, "--list-sessions"))
+    assert code == 0 and errors == "" and json.loads(output) == {"session_ids": []}
+    assert state.read_bytes() == before
+    missing = tmp_path / "PRIVATE-missing.sqlite3"
+    code, output, errors = collect_status(status_process("--state", missing, "--list-sessions"))
+    assert code == 1 and output == "" and "PRIVATE" not in errors
+    assert not missing.exists()
+
+
+def test_saved_conversation_arguments_require_state_and_positive_action_limits(monkeypatch, capsys):
+    from plaino import cli
+
+    monkeypatch.setattr(cli, "_saved_conversations", lambda *args: pytest.fail("accessed state"))
+    invalid = [["--list-sessions"], ["--export-transcript", "PRIVATE-file"],
+               ["--list-sessions", "--state", ""],
+               ["--export-transcript", "", "--state", "PRIVATE-state"],
+               ["--export-transcript", "PRIVATE-file", "--state", "PRIVATE-state", "--session-id", " "]]
+    for option in ("--max-sessions", "--max-session-metadata-bytes", "--max-export-records",
+                   "--max-export-bytes", "--max-export-record-bytes"):
+        action = (["--list-sessions"] if option.startswith("--max-session")
+                  else ["--export-transcript", "PRIVATE-file"])
+        invalid.append([option, "1"])  # No corresponding action.
+        for value in ("0", "-1", "PRIVATE-invalid"):
+            invalid.append([*action, "--state", "PRIVATE-state", option, value])
+    for arguments in invalid:
+        with pytest.raises(SystemExit) as error:
+            main(arguments)
+        assert error.value.code == 2
+        output = capsys.readouterr()
+        assert output.out == "" and "PRIVATE" not in output.err
+
+
+def test_product_installed_cli_discovers_and_exports_outside_checkout(
+    installed_cli, discoverable_state, tmp_path,
+):
+    destination, target = installed_cli
+    archive = tmp_path / "installed-originals.jsonl"
+    bootstrap = (
+        "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
+        "runpy.run_module('plaino.cli',run_name='__main__')"
+    )
+    environment = {name: value for name, value in os.environ.items()
+                   if name not in ("PYTHONPATH", "OPENAI_API_KEY", "CHAT_KEY")}
+    before = discoverable_state.read_bytes()
+    for action, expected in (
+        (["--list-sessions"], {"session_ids": ["alpha", "caf?"]}),
+        (["--export-transcript", str(archive), "--session-id", "caf?"],
+         {"session_id": "caf?", "records": 8}),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", bootstrap, "--state", str(discoverable_state), *action],
+            cwd=destination, env=environment, input=b"PRIVATE-unsent\n\xff",
+            capture_output=True, timeout=10, check=False,
+        )
+        assert result.returncode == 0 and result.stderr == b""
+        assert json.loads(result.stdout.decode("utf-8")) == expected
+        assert discoverable_state.read_bytes() == before
+    assert_exported_originals(archive)
+
+
 @pytest.mark.parametrize("session", [None, "notes-\u00e9", "absent"])
 @pytest.mark.parametrize("provider_options", [False, True])
 def test_state_status_exact_projection_is_read_only_and_never_sends(
