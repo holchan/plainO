@@ -100,6 +100,29 @@ Provider scores are provider-specific, not comparable calibrated probabilities.
 Custom providers own their I/O, scan/time limits and iterator behavior; the
 protocol is an extension boundary, not a sandbox for hostile Python code.
 
+`retrieve` and `LexicalIndex.rebuild` each acquire `iter(records)` exactly once
+and own that original iterator until the bounded archive snapshot finishes.
+They call its optional `close()` exactly once after exhaustion or rejection,
+including record/byte overflow, invalid or duplicate originals and iteration
+errors. They never drain rejected input: the record limit still consumes only
+the first excess record. If iterator acquisition fails, the iterable is not closed.
+Iterators without `close()` and ordinary synchronous cleanup return values are
+supported. Original finalization precedes provider search and lexical index
+publication, even with zero candidate capacity. A failed snapshot or finalization
+returns no result, opens no candidate stream and preserves the previous lexical
+index. Custom provider rebuild implementations own their own input lifecycle.
+
+Original cleanup must also finish synchronously. A deferred return raises
+`TypeError('original iterator cleanup must be synchronous')` with displayed
+context suppressed. The disposal rules below apply equally to originals and
+candidates: no deferred cleanup is awaited, advanced, scheduled or retried.
+Only fresh native coroutine/generator objects are disposed automatically;
+unfinished external readers and other deferred resources remain caller-owned.
+If archive admission and cleanup both fail, the exact admission exception remains
+primary with cleanup as its explicit `__cause__`. A cleanup-only exception
+propagates. Neither failure causes search, automatic rebuild, authority adoption
+or a model request; another acquisition requires a deliberate caller decision.
+
 Candidate consumption and finalization are synchronous. Retrieval obtains search
 and its iterator once, then calls that iterator's optional `close()` exactly once
 on exhaustion, candidate-budget cutoff, invalid candidate or iteration failure.
@@ -122,7 +145,7 @@ any remaining resources. This local failure makes no remote cancellation claim.
 When consumption/inspection and cleanup both fail, the original consumption
 exception object remains primary and cleanup is retained as its explicit
 `__cause__`. When only cleanup fails, its original exception propagates, except
-for the fixed diagnostic above for a deferred return. Archive, search and iterator
+for the fixed diagnostic above for a deferred return. Search and iterator
 acquisition failures retain their existing ownership; caller exception payloads
 are not sanitized. Cleanup failure triggers no retry, later candidate pull,
 implicit index rebuild, authority adoption or model submission. A later retrieval
@@ -243,6 +266,12 @@ temporary-file handles actually released by synchronous cleanup. Deliberately
 unfinished resources are explicitly released by test teardown. Historical pinned
 retrieval after rejection preserves exact provenance and remains evidence through
 context assembly and request preparation; it does not adopt a historical rule.
+Original-reader tests retain a generator that opens a temporary UTF-8 file and
+assert it is closed before record-limit rejection reaches either retrieval or
+rebuild callers, without collection or caller teardown. Counted original iterators
+cover admission errors and cleanup failures without draining, preserving earlier
+index contents. Successful pinned Unicode readback checks literal source identity,
+Python character offsets, full-original digest and release before provider search.
 
 The second provider is a deterministic fixture establishing replacement protocol
 behavior, not search quality. No real model, embedding service, FTS, relation or
