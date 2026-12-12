@@ -1,16 +1,26 @@
 """Optional SQLite authority storage; no tool dispatch or effect retry."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 import json
 from math import isfinite
 from os import PathLike, fspath
 from os.path import abspath
+from pathlib import Path
 import sqlite3
 
 from plaino.tool_permissions import (
     PermissionGrant, PermissionProposal, authorize, revoke_permission,
 )
+
+
+_GRANT_COLUMNS = """CASE WHEN typeof(payload) = 'text' THEN payload END,
+    CASE WHEN typeof(revision) = 'integer' THEN revision END,
+    revocation_user_event_id,
+    CASE WHEN typeof(grant_id) = 'text' THEN grant_id END,
+    CASE WHEN typeof(conversation_id) = 'text' THEN conversation_id END,
+    CASE WHEN typeof(user_event_id) = 'text' THEN user_event_id END,
+    typeof(revocation_user_event_id)"""
 
 
 class GrantConflict(RuntimeError):
@@ -128,11 +138,18 @@ class GrantStore:
     scope/clock selection belong to the caller.
     """
 
-    def __init__(self, db_path: str | PathLike[str]) -> None:
+    def __init__(self, db_path: str | PathLike[str], *, read_only: bool = False) -> None:
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool")
+        self._read_only = read_only
         self.db_path = fspath(db_path)
         if not self.db_path or self.db_path == ":memory:":
             raise ValueError("db_path must name a persistent SQLite file")
         self.db_path = abspath(self.db_path)
+        if read_only:
+            with self._transaction() as db:
+                self._validate_schema(db)
+            return
         with self._transaction(write=True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS plaino_grant_schema (version INTEGER NOT NULL)")
             versions = db.execute("SELECT version FROM plaino_grant_schema").fetchall()
@@ -163,15 +180,65 @@ class GrantStore:
                     BEFORE {operation} ON plaino_grant_receipts BEGIN
                     SELECT RAISE(ABORT, 'consumption receipts are immutable'); END""")
 
+    @staticmethod
+    def _validate_schema(db: sqlite3.Connection) -> None:
+        """Validate read columns and identity keys without initializing storage."""
+        required = {
+            "plaino_grant_schema": {b"version": b"INTEGER"},
+            "plaino_grants": {
+                b"grant_id": b"TEXT", b"conversation_id": b"TEXT", b"user_event_id": b"TEXT",
+                b"revision": b"INTEGER", b"payload": b"TEXT", b"revocation_user_event_id": b"TEXT",
+            },
+            "plaino_grant_receipts": {
+                b"attempt_id": b"TEXT", b"call_id": b"TEXT", b"grant_id": b"TEXT",
+                b"revision": b"INTEGER", b"claimed_at": b"REAL", b"payload": b"TEXT",
+            },
+        }
+        required_keys = {
+            "plaino_grants": {
+                ((b"grant_id", b"BINARY"),),
+                ((b"conversation_id", b"BINARY"), (b"user_event_id", b"BINARY")),
+            },
+            "plaino_grant_receipts": {((b"attempt_id", b"BINARY"), (b"call_id", b"BINARY"))},
+        }
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+        for table, columns in required.items():
+            if table.encode("ascii") not in tables:
+                raise sqlite3.DatabaseError("incompatible GrantStore schema")
+            actual = {row[1]: row[2].upper() for row in db.execute(f"PRAGMA table_info({table})")}
+            if any(actual.get(name) != kind for name, kind in columns.items()):
+                raise sqlite3.DatabaseError("incompatible GrantStore schema")
+            unique_keys = set()
+            for index in db.execute(f"PRAGMA index_list({table})"):
+                # A partial or wider key cannot guarantee unambiguous identity.
+                if index[2] and not index[4]:
+                    keys = db.execute(
+                        "SELECT name, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno",
+                        (index[1].decode("utf-8"),),
+                    ).fetchall()
+                    unique_keys.add(tuple(keys))
+            if not required_keys.get(table, set()).issubset(unique_keys):
+                raise sqlite3.DatabaseError("incompatible GrantStore schema")
+        versions = db.execute(
+            "SELECT CASE WHEN typeof(version) = 'integer' THEN version END FROM plaino_grant_schema"
+        ).fetchall()
+        if versions != [(1,)]:
+            raise ValueError("unsupported grant schema version; expected version 1")
+
     @contextmanager
     def _transaction(self, *, write: bool = False):
-        db = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
+        if write and self._read_only:
+            raise PermissionError("GrantStore is read-only")
+        # Escape literal %, #, ? and Unicode while retaining the selected path.
+        database = Path(self.db_path).as_uri() + "?mode=ro" if self._read_only else self.db_path
+        db = sqlite3.connect(database, uri=self._read_only, timeout=5, isolation_level=None)
         # sqlite3_column_text supplies UTF-8 regardless of the file encoding.
         # Keep those bytes for strict decoding inside our private error boundary.
         db.text_factory = bytes
         try:
-            db.execute("PRAGMA foreign_keys = ON")
-            db.execute("PRAGMA synchronous = FULL")
+            if not self._read_only:
+                db.execute("PRAGMA foreign_keys = ON")
+                db.execute("PRAGMA synchronous = FULL")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             db.commit()
@@ -185,19 +252,16 @@ class GrantStore:
     def _get(db: sqlite3.Connection, grant_id: str) -> StoredGrant:
         # Gate storage types; TEXT uses SQLite's UTF-8 interface, never a BLOB cast.
         row = db.execute(
-            """SELECT CASE WHEN typeof(payload) = 'text' THEN payload END,
-                      CASE WHEN typeof(revision) = 'integer' THEN revision END,
-                      revocation_user_event_id,
-                      CASE WHEN typeof(grant_id) = 'text' THEN grant_id END,
-                      CASE WHEN typeof(conversation_id) = 'text'
-                           THEN conversation_id END,
-                      CASE WHEN typeof(user_event_id) = 'text' THEN user_event_id END,
-                      typeof(revocation_user_event_id)
-               FROM plaino_grants WHERE grant_id = ?""",
+            f"SELECT {_GRANT_COLUMNS} FROM plaino_grants WHERE grant_id = ? COLLATE BINARY",
             (grant_id,),
         ).fetchone()
         if row is None:
             raise KeyError(grant_id)
+        return GrantStore._stored_grant(row)
+
+    @staticmethod
+    def _stored_grant(row: tuple) -> StoredGrant:
+        """Admit the same identities, payload and lifecycle for all grant reads."""
         indexed_grant_id = _decode_identity(row[3])
         conversation_id = _decode_identity(row[4])
         user_event_id = _decode_identity(row[5])
@@ -229,7 +293,8 @@ class GrantStore:
                       CASE WHEN typeof(claimed_at) IN ('integer', 'real') THEN claimed_at END,
                       CASE WHEN typeof(grant_id) = 'text' THEN grant_id END
                FROM plaino_grant_receipts
-               WHERE attempt_id = ? AND call_id = ?""", (attempt_id, call_id),
+               WHERE attempt_id = ? COLLATE BINARY AND call_id = ? COLLATE BINARY""",
+            (attempt_id, call_id),
         ).fetchone()
         if row is None:
             return None
@@ -274,6 +339,45 @@ class GrantStore:
             _exact_identities(db, grant_id)
             return self._get(db, grant_id)
 
+    def list_grants(
+        self, conversation_id: str, *, max_grants: int, max_bytes: int,
+    ) -> tuple[StoredGrant, ...]:
+        """Observe a complete, binary-ID-ordered conversation inventory.
+
+        Limits are nonnegative integers, excluding bool. Bytes count a compact
+        ensure_ascii=False UTF-8 JSON array of the StoredGrant dataclass fields,
+        including its two framing bytes. Either overflow raises ValueError;
+        no partial inventory or dispatch authority is returned.
+        """
+        _name("conversation_id", conversation_id)
+        for name, value in (("max_grants", max_grants), ("max_bytes", max_bytes)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        size = 2
+        if size > max_bytes:
+            raise ValueError("grant inventory exceeds max_bytes")
+        with self._transaction() as db:
+            _exact_identities(db, conversation_id)
+            # A retained exception keeps this frame alive. Finalize the cursor
+            # before ending the transaction so failed inspection cannot retain a lock.
+            with closing(db.execute(
+                f"""SELECT {_GRANT_COLUMNS} FROM plaino_grants
+                    WHERE conversation_id = ? COLLATE BINARY ORDER BY grant_id COLLATE BINARY""",
+                (conversation_id,),
+            )) as rows:
+                grants = []
+                for row in rows:
+                    if len(grants) >= max_grants:
+                        raise ValueError("grant inventory exceeds max_grants")
+                    stored = self._stored_grant(row)
+                    encoded = json.dumps(asdict(stored), ensure_ascii=False, allow_nan=False,
+                                         separators=(",", ":")).encode("utf-8")
+                    size += len(encoded) + bool(grants)
+                    if size > max_bytes:
+                        raise ValueError("grant inventory exceeds max_bytes")
+                    grants.append(stored)
+            return tuple(grants)
+
     def get_receipt(self, attempt_id: str, call_id: str) -> ConsumptionReceipt | None:
         _name("attempt_id", attempt_id)
         _name("call_id", call_id)
@@ -299,7 +403,7 @@ class GrantStore:
                 return stored
             revision = stored.revision + 1
             db.execute("""UPDATE plaino_grants SET payload = ?, revision = ?,
-                          revocation_user_event_id = ? WHERE grant_id = ?""",
+                          revocation_user_event_id = ? WHERE grant_id = ? COLLATE BINARY""",
                        (_encode(revoked), revision, user_event_id, grant_id))
             return StoredGrant(revoked, revision, user_event_id)
 
@@ -335,7 +439,7 @@ class GrantStore:
             consumed = decision.next_grant
             revision = stored.revision + 1
             payload = _encode(consumed)
-            db.execute("UPDATE plaino_grants SET payload = ?, revision = ? WHERE grant_id = ?",
+            db.execute("UPDATE plaino_grants SET payload = ?, revision = ? WHERE grant_id = ? COLLATE BINARY",
                        (payload, revision, grant_id))
             db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
                        (attempt_id, call_id, grant_id, revision, now, payload))

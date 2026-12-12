@@ -37,6 +37,73 @@ with TemporaryDirectory() as directory:
     assert store.get_receipt("attempt-8", "call-2") == admitted.receipt
 ```
 
+## Reopen and inspect saved grants
+
+Keep the conversation identity outside the grant inventory, such as in the
+host's authenticated session. After restart, reopen the selected database in
+read-only mode and list that conversation's current grants without retaining
+their individual IDs:
+
+```python
+reader = GrantStore("permissions.sqlite", read_only=True)
+saved_grants = reader.list_grants(
+    "chat-7", max_grants=100, max_bytes=256_000,
+)
+for saved in saved_grants:
+    print(saved.grant.grant_id, saved.revision, saved.grant.user_event_id,
+          saved.grant.consumed_at, saved.grant.revoked_at,
+          saved.revocation_user_event_id)
+```
+
+The inventory is one read snapshot, scoped to an exact conversation ID and
+ordered by binary grant ID. Each item is the same validated `StoredGrant` as
+`get`, including the lifecycle timestamps and revocation event. It is observation
+only: no item claims a grant or authorizes dispatch. A later consequence must use
+the existing writable store and its explicit expected-revision CAS:
+
+```python
+writer = GrantStore("permissions.sqlite")
+observed = saved_grants[0]
+admitted = writer.claim(
+    observed.grant.grant_id, observed.grant.proposal,
+    expected_revision=observed.revision,
+    attempt_id="attempt-9", call_id="call-3", now=111,
+)
+```
+
+If another process claims or revokes after inspection, the recorded revision is
+stale and the write raises `GrantConflict`; inspect current state again before
+making a new decision. Inventory limits must be finite, nonnegative integers
+(Python `bool` is rejected). `max_grants` bounds item count. `max_bytes` bounds
+the compact `ensure_ascii=False` UTF-8 JSON array of each returned `StoredGrant`
+dataclass, including `grant`, revision, and revocation provenance. Even an empty
+array uses two bytes. If either bound is exceeded, inspection raises `ValueError`
+without returning a truncated tuple. Choose explicit limits appropriate to the
+host's response budget. Successful and failed inspections release their read
+snapshot before returning or raising, even when a caller retains the exception
+and its traceback.
+
+`read_only=True` requires an existing compatible version-1 GrantStore database.
+It opens SQLite with read-only access, validates the schema without creating or
+migrating tables, and permits `get`, `get_receipt`, and `list_grants`. A missing,
+incompatible, or unavailable database fails visibly; no file or alternate store
+is created. `create`, `claim`, and `revoke` on that instance raise
+`PermissionError`. Reopen a normal `GrantStore(path)` when a current decision
+requires an existing mutation/CAS operation.
+
+Schema validation requires the grant columns and version plus complete unique
+keys for `grant_id`, `(conversation_id, user_event_id)`, and the receipt pair
+`(attempt_id, call_id)`. Those keys must use binary collation; partial indexes
+and indexes with additional key columns do not qualify. Equivalent named unique
+indexes are accepted. A missing key is an incompatible schema even when the
+database is empty: inspection does not repair constraints or choose between
+ambiguous identities.
+
+Grant and receipt lookups and grant updates explicitly use binary equality,
+including when compatible named indexes accompany columns with other default
+collations. Case-distinct identities remain distinct through inventory, readback,
+claim and revocation; a wrong-case lookup does not select an existing identity.
+
 Supply a real file path in an existing directory. A missing parent, unavailable
 database or SQLite failure raises an exception; no memory fallback is installed.
 Empty paths and `:memory:` are rejected before path conversion. At construction,
@@ -327,5 +394,13 @@ authority. Valid one-use and reusable histories retain supplementary characters,
 combining sequences and literal backslash-u identities through expiry, revocation
 and reopen. Real exclusive locks and missing-column failures verify that SQLite
 errors remain visible rather than becoming consistency failures.
+Read-only inventory tests reopen without retained grant IDs, compare rows and
+schema before and after inspection, enforce exact JSON byte/count limits, isolate
+malformed records in other conversations, and exercise claim/revocation commits
+during one read snapshot. A wheel smoke installs into a temporary target and
+inspects grants from outside the source checkout.
+Retained-exception cases verify exclusive SQLite access after count/byte overflow
+and malformed selected JSON/TEXT; case-distinct grant and receipt histories verify
+exact readback and CAS with nonbinary column defaults and binary unique keys.
 These tests do not establish live tool/provider behavior or a combined TurnStore
 integration.
