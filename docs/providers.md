@@ -222,14 +222,18 @@ a local stream does not call either operation.
 deterministic protocol tests, not support for a commercial service. Supply a
 `submit(request)` method, plus `events(request)`, `cancel(turn)`, or
 `inspect(turn)` when their capabilities are declared. `events` returns an
-iterator; its optional `close()` is called by conversion cleanup.
+iterable; conversion acquires its reader with `iter(events(request))` exactly
+once and calls that reader's optional `close()`, even when it differs from the
+returned iterable. The iterable wrapper is not closed separately.
 
 The caller owns the converted iterator returned by `FixtureProvider.stream`.
 Its existing conversion generator acquires the native iterator on the first
 pull, then calls its optional synchronous `close()` at most once on terminal
 stop, exhaustion, conversion/iteration failure, or explicit close after
 iteration starts. Construction and closing an unstarted converted iterator
-neither call `events` nor pull native events. After a terminal is yielded,
+neither call `events` nor acquire a reader or pull native events. If iterator
+acquisition fails, its exception propagates without closing the iterable wrapper.
+After a terminal is yielded,
 close or finish consuming the converted iterator to run cleanup; `StreamingTurn`
 already closes it. Native iterators without `close` remain supported.
 

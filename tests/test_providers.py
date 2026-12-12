@@ -349,6 +349,23 @@ class CountedFixtureEvents:
         self.closes += 1
 
 
+class FixtureEventIterable:
+    """Retain a distinct reader and reject cleanup of the iterable wrapper."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.iterations = self.closes = 0
+
+    def __iter__(self):
+        self.iterations += 1
+        assert self.iterations == 1, "Native iterator must be acquired once"
+        return self.reader
+
+    def close(self):
+        self.closes += 1
+        raise AssertionError("Only the acquired native reader may be closed")
+
+
 class CountedFixtureService(FixtureService):
     def __init__(self, events, *, stop_before=None):
         super().__init__()
@@ -411,11 +428,15 @@ def deferred_cleanup(kind, entries):
 def fixture_cleanup_boundary(events, cleanup):
     service = CountedFixtureService(events, stop_before=len(events) if events else None)
 
+    def acquire(request):
+        return FixtureEventIterable(CountedFixtureService.events(service, request))
+
     def close():
         service.native.closes += 1
         return cleanup()
 
     service.native.close = close
+    service.events = acquire
     return service, FixtureProvider(service, capabilities=CAPABILITIES)
 
 
@@ -617,12 +638,14 @@ def test_fixture_protocol_failure_with_failed_cleanup_retains_admitted_prefix(ra
     assert service.submissions == 0 and service.operations == [] and events == original
 
 
-@pytest.mark.parametrize("path", ["unstarted", "completed", "incomplete", "empty",
+@pytest.mark.parametrize("path", ["unstarted", "composed", "completed", "incomplete", "empty", "exhausted",
                                   "explicit", "conversion", "iteration"])
 def test_fixture_synchronous_cleanup_releases_real_file(path, tmp_path):
     events, expected = cleanup_script("limited" if path == "incomplete" else "done")
     if path == "empty":
         events = []
+    elif path == "exhausted":
+        events = events[:1]
     elif path == "conversion":
         events[1] = {"event": "text", "turn": "stream-1", "key": "answer-2", "value": float("nan")}
     original = deepcopy(events)
@@ -633,9 +656,10 @@ def test_fixture_synchronous_cleanup_releases_real_file(path, tmp_path):
     class FileEvents:
         def __init__(self):
             self.handle = None
-            self.pulls = self.closes = 0
+            self.pulls = self.closes = self.iterations = 0
 
         def __iter__(self):
+            self.iterations += 1
             return self
 
         def __next__(self):
@@ -653,23 +677,47 @@ def test_fixture_synchronous_cleanup_releases_real_file(path, tmp_path):
             return "ordinary synchronous return values are allowed"
 
     native = FileEvents()  # Strongly retained independently of conversion.
+    wrapper = FixtureEventIterable(native)
     service = CountedFixtureService(events)
 
     def acquire(request):
         service.opened += 1
         service.requests.append(deepcopy(request))
         native.handle = file_path.open(encoding="utf-8")
-        return native
+        return wrapper
 
     service.events = acquire
-    stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "m", "input": "Question"})
+    provider = FixtureProvider(service, capabilities=CAPABILITIES)
+    payload = {"model": "m", "input": "Question"}
+    stream = provider.stream(payload)
     try:
-        assert service.opened == native.pulls == native.closes == 0 and native.handle is None
+        assert service.opened == wrapper.iterations == native.pulls == native.closes == 0
+        assert native.handle is None
         if path == "unstarted":
             stream.close()
-            assert service.opened == native.pulls == native.closes == 0 and native.handle is None
+            assert service.opened == wrapper.iterations == native.pulls == native.closes == 0
+            assert wrapper.closes == 0 and native.handle is None
             return
-        if path == "empty":
+        if path == "composed":
+            stream.close()  # Closing an unstarted conversion acquires nothing.
+            turn = StreamingTurn(provider, payload)
+            assert service.opened == wrapper.iterations == 0 and native.handle is None
+            result = turn.run()
+            assert native.handle.closed  # Must hold before releasing retained owners.
+            assert result.status == result.terminal_status == "completed"
+            assert result.response_id == "stream-1"
+            assert result.raw_evidence == tuple(expected)
+            assert result.raw_evidence[-1]["response"]["output"][0]["content"] == [
+                {"type": "output_text", "text": "Answer"}]
+            assert [o.event.text for o in result.output_events if o.event.text is not None] == ["Answer", "Answer"]
+            assert result.raw_evidence[0]["provider_evidence"] == {"event": "opened", "turn": "stream-1"}
+            assert result.raw_evidence[-1]["response"]["provider_evidence"] == {
+                "turn": "stream-1", "state": "done",
+                "segments": [{"kind": "text", "key": "answer-2", "value": "Answer"}],
+                "tokens": {"read": 11, "written": 4, "reused": 3},
+            }
+            assert turn.run() is turn.close() is result
+        elif path == "empty":
             assert list(stream) == []
         else:
             assert next(stream) == expected[0]
@@ -681,11 +729,15 @@ def test_fixture_synchronous_cleanup_releases_real_file(path, tmp_path):
                     assert caught.value is iteration_error
             elif path == "explicit":
                 stream.close()
+            elif path == "exhausted":
+                assert list(stream) == []
             else:
                 assert list(stream) == expected[1:]
         assert native.handle.closed
-        assert service.opened == native.closes == 1
-        assert native.pulls == {"completed": 3, "incomplete": 3, "empty": 1,
+        assert service.opened == wrapper.iterations == native.closes == 1
+        assert wrapper.closes == 0
+        assert native.iterations == 0  # Consume the acquired reader with next, not another iter.
+        assert native.pulls == {"composed": 3, "completed": 3, "incomplete": 3, "empty": 1, "exhausted": 2,
                                 "explicit": 1, "conversion": 2, "iteration": 2}[path]
         stream.close()
         assert native.closes == 1
@@ -700,11 +752,33 @@ def test_fixture_synchronous_cleanup_releases_real_file(path, tmp_path):
 def test_fixture_stream_accepts_native_iterator_without_optional_close():
     events, expected = cleanup_script()
     service = CountedFixtureService(events)
-    service.native = iter(events)  # Plain list iterator has no close method.
+    reader = iter(events)  # Plain list iterator has no close method.
+    service.native = FixtureEventIterable(reader)
     stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "m", "input": "Question"})
     assert list(stream) == expected
     stream.close()
+    assert service.native.iterations == 1 and service.native.closes == 0
     assert service.opened == 1 and service.submissions == 0 and service.operations == []
+
+
+def test_fixture_iterator_acquisition_failure_preserves_exception_without_wrapper_cleanup():
+    primary = OSError("native reader acquisition failed")
+
+    class UnavailableEvents(FixtureEventIterable):
+        def __iter__(self):
+            self.iterations += 1
+            raise primary
+
+    service = CountedFixtureService([])
+    wrapper = service.native = UnavailableEvents(None)
+    stream = FixtureProvider(service, capabilities=CAPABILITIES).stream({"model": "m", "input": "Question"})
+    assert service.opened == wrapper.iterations == wrapper.closes == 0
+    with pytest.raises(OSError) as caught:
+        next(stream)
+    assert caught.value is primary and caught.value.__cause__ is None
+    stream.close()
+    assert service.opened == wrapper.iterations == 1 and wrapper.closes == 0
+    assert service.submissions == 0 and service.operations == []
 
 
 @pytest.mark.parametrize("kind", ["coroutine", "generator"])
