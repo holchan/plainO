@@ -60,10 +60,23 @@ with TemporaryDirectory() as directory:
 ## API
 
 - `GoverningStore(db_path)` initializes schema version 1 at that explicit file.
-  Relative paths are resolved at construction. Blank paths and `:memory:` are
-  rejected; parent directories are not created. Each operation opens and closes
-  its own connection, so the store has no `close()` requirement. Independent
-  store instances, threads and processes coordinate through SQLite locking.
+  The owned `plaino_governing_meta` table must contain either no rows (which is
+  initialized to one row) or exactly one row with SQLite integer storage for
+  both `singleton` and `schema_version`, holding `(1, 1)`. A nonempty table with
+  a missing, duplicate, NULL, TEXT, BLOB or REAL cell, a future version, or any
+  extra row is rejected with the fixed actionable `ValueError` message
+  `unsupported governing schema metadata; expected one integer row
+  (singleton=1, schema_version=1); use a supported database or restore a
+  known-good backup`. The complete metadata state is inspected before payload
+  tables are created, and rejection leaves the metadata, schema and unrelated
+  owner tables untouched. Preserve the rejected file for diagnosis and restore
+  a known-good backup to a separate path, or use software supporting the stored
+  version. Do not edit or delete metadata to force a reopen; the store performs
+  no migration or coercion. Relative paths are resolved at construction. Blank
+  paths and `:memory:` are rejected; parent directories are not created. Each operation
+  opens and closes its own connection, so the store has no `close()` requirement.
+  Independent store instances, threads and processes coordinate through SQLite
+  locking.
 - `load(scope) -> Authority` returns a consistent immutable snapshot. An unseen
   scope has revision zero and empty history. Instructions are derived from
   accepted history, never from all stored proposals.
@@ -257,8 +270,8 @@ so there is no second mutable instruction head. The store does not create or
 copy turn/effect tables and does not set database-wide `user_version` or journal
 mode. It can share a file with another SQLite owner such as TurnStore; callers
 must keep all owners' transactions short. Foreign-key enforcement is local to
-the store's connections. Unsupported governing schema versions fail explicitly
-without migration or reinterpretation.
+the store's connections. Unsupported governing schema metadata fails explicitly
+without migration, reinterpretation or payload-table creation.
 
 ## Responsibility and limits
 
