@@ -19,6 +19,212 @@ EXPORT_LIMITS = Limits(max_records=100, max_bytes=100_000, max_record_bytes=10_0
 
 
 @pytest.fixture
+def catalogue_database(tmp_path):
+    path = tmp_path / "catalogue.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("empty")
+        store.create_session("caf\u00e9")
+        store.append_user_message("caf\u00e9", "Only a user message")
+        store.create_session("e\u0301\U0001f680")
+        store.begin_turn("e\u0301\U0001f680", "pending", {"input": "Unresolved"})
+        store.record_attempt("pending", "unknown", tool_call())
+    return path
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_sessions_rediscover_empty_user_only_and_unresolved_conversations(catalogue_database, read_only):
+    before = raw_database_snapshot(catalogue_database)
+    with TurnStore(catalogue_database, read_only=read_only) as store:
+        statements, reads = [], []
+        store._connection.set_trace_callback(statements.append)
+
+        def catalogue_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ:
+                reads.append((table, column))
+                if table != "sessions":
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store._connection.set_authorizer(catalogue_only)
+        assert store.sessions(max_sessions=3, max_metadata_bytes=17) == ("empty", "caf\u00e9", "e\u0301\U0001f680")
+        store._connection.set_authorizer(None)
+        store._connection.set_trace_callback(None)
+        assert reads and all(table == "sessions" for table, _ in reads)
+        assert len(statements) == 1 and statements[0].startswith("SELECT ")
+        assert not store._connection.in_transaction
+        assert store.messages("empty") == []
+        assert store.messages("caf\u00e9") == [{"id": 1, "role": "user", "content": "Only a user message"}]
+        assert store.recover("caf\u00e9") == []
+        assert store.recover("e\u0301\U0001f680") == [{
+            "turn_id": "pending", "session_id": "e\u0301\U0001f680", "status": "needs_reconciliation",
+            "request": {"input": "Unresolved"}, "response": None,
+            "effects": [{"effect_id": "unknown", "call_id": "call-1", "status": "unknown",
+                         "tool_call": {"type": "function_call", "call_id": "call-1", "name": "lookup",
+                                       "arguments": {"key": "cafe"}},
+                         "result": None}],
+        }]
+    assert raw_database_snapshot(catalogue_database) == before
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_sessions_empty_and_zero_budgets(tmp_path, read_only):
+    path = tmp_path / "empty.sqlite"
+    with TurnStore(path):
+        pass
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=read_only) as store:
+        assert store.sessions(max_sessions=0, max_metadata_bytes=0) == ()
+    assert raw_database_snapshot(path) == before
+
+
+def test_sessions_validate_both_limits_before_sql(catalogue_database):
+    with TurnStore(catalogue_database, read_only=True) as store:
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        for name in ("max_sessions", "max_metadata_bytes"):
+            for invalid in (-1, True, False, 1.0, "3", None):
+                limits = {"max_sessions": 3, "max_metadata_bytes": 17, name: invalid}
+                with pytest.raises(ValueError, match=f"^{name} must be a nonnegative integer$"):
+                    store.sessions(**limits)
+        assert statements == []
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_sessions_stop_on_first_overflow_and_release_reader(catalogue_database, read_only):
+    # The malformed fourth row must not be admitted after an earlier overflow.
+    with closing(sqlite3.connect(catalogue_database)) as sql:
+        sql.execute("INSERT INTO sessions VALUES (CAST(x'ff' AS TEXT))")
+        sql.commit()
+    before = raw_database_snapshot(catalogue_database)
+    with TurnStore(catalogue_database, read_only=read_only) as store:
+        for count, size, message in ((1, 100, "max_sessions"), (3, 100, "max_sessions"), (0, 100, "max_sessions"),
+                                     (4, 9, "max_metadata_bytes"), (4, 0, "max_metadata_bytes")):
+            with pytest.raises(ValueError, match=f"^sessions exceeds {message}$") as caught:
+                store.sessions(max_sessions=count, max_metadata_bytes=size)
+            assert not store._connection.in_transaction
+            # Keep the exception (and its cursor frame) alive while a real
+            # independent writer commits in rollback journal mode.
+            assert caught.value.__traceback__ is not None
+            with closing(sqlite3.connect(catalogue_database, timeout=0)) as writer:
+                writer.execute("UPDATE messages SET content = content")
+                writer.commit()
+    assert raw_database_snapshot(catalogue_database) == before
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_sessions_count_utf8_bytes_independently_of_storage_encoding(tmp_path, encoding):
+    path = tmp_path / "encoded.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding = '{encoding}'")
+        sql.execute("CREATE TABLE encoding_marker (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session("empty")
+        store.create_session("caf\u00e9")
+        store.create_session("e\u0301\U0001f680")
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=True) as store:
+        assert store.sessions(max_sessions=3, max_metadata_bytes=17) == ("empty", "caf\u00e9", "e\u0301\U0001f680")
+        with pytest.raises(ValueError, match="^sessions exceeds max_metadata_bytes$"):
+            store.sessions(max_sessions=3, max_metadata_bytes=16)
+        assert raw_database_snapshot(path) == before
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("UPDATE sessions SET session_id = session_id")
+            writer.commit()
+    # The deliberate writer may change SQLite header counters, but not records.
+    assert raw_database_snapshot(path)[1:] == before[1:]
+
+
+@pytest.mark.parametrize("encoding,expression,value", [
+    ("UTF-8", "CAST(? AS TEXT)", b"\xff"),
+    ("UTF-16le", "CAST(? AS TEXT)", b"\x00\xd8"),
+    ("UTF-16be", "CAST(? AS TEXT)", b"\xd8\x00"),
+    ("UTF-8", "?", b"valid UTF-8 blob"),
+    ("UTF-16le", "?", "valid blob".encode("utf-16le")),
+    ("UTF-16be", "?", "valid blob".encode("utf-16be")),
+    ("UTF-8", "?", None),
+    ("UTF-8", "?", ""),
+    ("UTF-8", "?", " \t"),
+])
+def test_sessions_reject_malformed_identities_and_release_reader(tmp_path, encoding, expression, value):
+    path = tmp_path / "invalid-identity.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding = '{encoding}'")
+        sql.execute("CREATE TABLE encoding_marker (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session("first")
+    with closing(sqlite3.connect(path)) as sql:
+        if encoding != "UTF-8" and expression.startswith("CAST"):
+            sql.execute("INSERT INTO sessions VALUES ('malformed-catalogue')")
+        else:
+            sql.execute(f"INSERT INTO sessions VALUES ({expression})", (value,))
+        sql.execute("INSERT INTO sessions VALUES ('last')")
+        sql.commit()
+    if encoding != "UTF-8" and expression.startswith("CAST"):
+        # SQLite transcodes malformed UTF-16 while populating its text index.
+        # Corrupt equal-length retained bytes in both table and index instead.
+        original = "malformed-catalogue".encode(encoding)
+        value = value + original[2:]
+        data = path.read_bytes()
+        assert data.count(original) == 2
+        path.write_bytes(data.replace(original, value))
+    with closing(sqlite3.connect(path)) as sql:
+        if expression.startswith("CAST"):
+            assert sql.execute("SELECT CAST(session_id AS BLOB) FROM sessions WHERE rowid = 2").fetchone() == (value,)
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=True) as store:
+        with pytest.raises(ValueError, match="^(invalid stored turn text|session_id must be a nonempty string)$") as caught:
+            store.sessions(max_sessions=3, max_metadata_bytes=100)
+        assert not store._connection.in_transaction
+        assert caught.value.__traceback__ is not None
+        assert raw_database_snapshot(path) == before
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("UPDATE sessions SET session_id = session_id WHERE rowid = 1")
+            writer.commit()
+    assert raw_database_snapshot(path)[1:] == before[1:]
+
+
+@pytest.mark.parametrize("payload", ["message", "request"])
+def test_sessions_do_not_load_corrupt_payloads(catalogue_database, payload):
+    with closing(sqlite3.connect(catalogue_database)) as sql:
+        if payload == "message":
+            sql.execute("UPDATE messages SET content = CAST(x'ff' AS TEXT)")
+        else:
+            sql.execute("UPDATE turns SET request_json = '{'")
+        sql.commit()
+    before = raw_database_snapshot(catalogue_database)
+    with TurnStore(catalogue_database, read_only=True) as store:
+        assert store.sessions(max_sessions=3, max_metadata_bytes=17) == ("empty", "caf\u00e9", "e\u0301\U0001f680")
+        with pytest.raises(ValueError, match="invalid stored turn"):
+            if payload == "message":
+                store.messages("caf\u00e9")
+            else:
+                store.recover("e\u0301\U0001f680")
+    assert raw_database_snapshot(catalogue_database) == before
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_sessions_preserve_caller_savepoint_on_success_and_failure(catalogue_database, read_only):
+    before = raw_database_snapshot(catalogue_database)
+    with TurnStore(catalogue_database, read_only=read_only) as store:
+        connection = store._connection
+        connection.execute("SAVEPOINT caller")
+        if not read_only:
+            connection.execute("INSERT INTO sessions VALUES ('pending-local')")
+        expected = ("empty", "caf\u00e9", "e\u0301\U0001f680") + (() if read_only else ("pending-local",))
+        assert store.sessions(max_sessions=4, max_metadata_bytes=100) == expected
+        with pytest.raises(ValueError, match="sessions exceeds max_sessions"):
+            store.sessions(max_sessions=1, max_metadata_bytes=100)
+        assert connection.in_transaction
+        assert raw_database_snapshot(catalogue_database) == before
+        connection.execute("ROLLBACK TO caller")
+        assert connection.in_transaction
+        connection.execute("RELEASE caller")
+        assert not connection.in_transaction
+    # The caller's outer writable RELEASE can update SQLite header counters.
+    assert raw_database_snapshot(catalogue_database)[1:] == before[1:]
+
+
+@pytest.fixture
 def export_database(tmp_path):
     path = tmp_path / "originals.sqlite"
     with TurnStore(path) as store:
@@ -269,7 +475,7 @@ def test_export_atomic_publication_cannot_split_messages_and_events(export_datab
         assert not reader._connection.in_transaction
 
 
-def test_export_from_isolated_installed_wheel(export_database, tmp_path):
+def test_catalogue_and_export_from_isolated_installed_wheel(export_database, catalogue_database, tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
     wheels.mkdir()
@@ -288,12 +494,17 @@ def test_export_from_isolated_installed_wheel(export_database, tmp_path):
     assert installed.returncode == 0, installed.stdout + installed.stderr
     script = r'''
 import pathlib, sys
-target, database, archive = map(pathlib.Path, sys.argv[1:])
+target, database, archive, catalogue = map(pathlib.Path, sys.argv[1:])
 sys.path.insert(0, str(target))
 import plaino.store
 assert pathlib.Path(plaino.store.__file__).is_relative_to(target)
 from plaino.store import TurnStore
 from plaino.transcript import Limits, import_jsonl
+with TurnStore(catalogue, read_only=True) as store:
+    identities = store.sessions(max_sessions=3, max_metadata_bytes=17)
+    assert identities == ('empty', 'caf\u00e9', 'e\u0301\U0001f680')
+    assert store.messages(identities[1]) == [{'id': 1, 'role': 'user', 'content': 'Only a user message'}]
+    assert store.recover(identities[1]) == []
 limits = Limits(100, 100_000, 10_000)
 with TurnStore(database, read_only=True) as store:
     assert store.export_transcript('chat', archive, limits=limits) == 8
@@ -303,16 +514,19 @@ with TurnStore(database, read_only=True) as store:
     assert evidence[-1].state == 'attempt'
     assert evidence[-1].content['effect_id'] == 'e2'
     assert store.recover('chat')[1]['status'] == 'needs_reconciliation'
-print('installed wheel export/import passed')
+print('installed wheel catalogue and export/import passed')
 '''
     before = raw_database_snapshot(export_database)
+    catalogue_before = raw_database_snapshot(catalogue_database)
     smoke = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, str(target), str(export_database), str(tmp_path / "wheel.jsonl")],
+        [sys.executable, "-I", "-B", "-c", script, str(target), str(export_database),
+         str(tmp_path / "wheel.jsonl"), str(catalogue_database)],
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )
     assert smoke.returncode == 0, smoke.stdout + smoke.stderr
-    assert smoke.stdout.strip() == "installed wheel export/import passed"
+    assert smoke.stdout.strip() == "installed wheel catalogue and export/import passed"
     assert raw_database_snapshot(export_database) == before
+    assert raw_database_snapshot(catalogue_database) == catalogue_before
 
 
 def tool_call(call_id="call-1"):

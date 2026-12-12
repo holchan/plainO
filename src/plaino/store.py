@@ -233,6 +233,31 @@ class TurnStore:
             raise
         return {"id": cursor.lastrowid, **envelope}
 
+    def sessions(self, *, max_sessions: int, max_metadata_bytes: int) -> tuple[str, ...]:
+        """List all session identities in insertion order, or fail on overflow.
+
+        Limits count identities and their strict UTF-8 bytes, not stored payloads.
+        This single read owns only its cursor, never the caller's transaction.
+        """
+        for name, limit in (("max_sessions", max_sessions), ("max_metadata_bytes", max_metadata_bytes)):
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        identities = []
+        size = 0
+        with closing(self._connection.execute(
+            "SELECT CAST(session_id AS BLOB) AS session_id, typeof(session_id) AS session_id_type "
+            "FROM sessions ORDER BY rowid",
+        )) as rows:
+            for row in rows:
+                if len(identities) >= max_sessions:
+                    raise ValueError("sessions exceeds max_sessions")
+                identity = _identifier("session_id", _stored_text(row, "session_id", self._text_encoding))
+                size += len(identity.encode("utf-8", errors="strict"))
+                if size > max_metadata_bytes:
+                    raise ValueError("sessions exceeds max_metadata_bytes")
+                identities.append(identity)
+        return tuple(identities)
+
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         session_id = _identifier("session_id", session_id)
         with closing(self._connection.execute(
