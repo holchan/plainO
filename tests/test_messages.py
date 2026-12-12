@@ -1,5 +1,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
+import gc
+import inspect
 import io
 import json
 import logging
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import traceback
 import tracemalloc
+import warnings
 
 import pytest
 
@@ -592,6 +595,338 @@ def test_iterable_limits_stop_consumption_without_truncating():
     with pytest.raises(ValueError, match="max_bytes"):
         to_responses_input(endless(Message("user", [TextPart("")])), max_bytes=62)
     assert consumed == 2
+
+
+def test_rejected_retained_history_releases_file_reader_before_return(tmp_path):
+    path = tmp_path / "history.txt"
+    path.write_text("Unsent caf\u00e9 \u6771\u4eac", encoding="utf-8")
+    readers = []
+    messages = []
+
+    def history():
+        with path.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            message = Message("user", [TextPart(reader.read())])
+            messages.append(message)
+            yield message
+            pytest.fail("count rejection resumed the history reader")
+
+    retained = history()
+    with pytest.raises(ValueError, match="^input exceeds max_messages$"):
+        to_responses_input(retained, max_messages=0)
+
+    # Both the generator and reader stay strongly retained. No collection or
+    # caller close can establish this assertion on the broken implementation.
+    assert readers[0].closed
+    assert messages[0].content == (TextPart("Unsent caf\u00e9 \u6771\u4eac"),)
+
+
+class _AdmissionIterator:
+    def __init__(self, items, *, iteration_error=None, cleanup_error=None, cleanup_result=None):
+        self.items = items
+        self.pulls = 0
+        self.closes = 0
+        self.iteration_error = iteration_error
+        self.cleanup_error = cleanup_error
+        self.cleanup_result = cleanup_result
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.pulls += 1
+        if self.pulls <= len(self.items):
+            return self.items[self.pulls - 1]
+        if self.iteration_error is not None:
+            raise self.iteration_error
+        raise StopIteration
+
+    def close(self):
+        self.closes += 1
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+        return self.cleanup_result
+
+
+class _AdmissionCollection:
+    def __init__(self, iterator):
+        self.iterator = iterator
+        self.acquisitions = 0
+        self.closes = 0
+
+    def __iter__(self):
+        self.acquisitions += 1
+        return self.iterator
+
+    def close(self):
+        self.closes += 1
+
+
+def test_invalid_configuration_does_not_acquire_or_close_inputs():
+    source = _AdmissionCollection(_AdmissionIterator([]))
+    for settings in ({"max_messages": -1}, {"max_bytes": True},
+                     {"max_messages": 1001}, {"max_bytes": 1_000_001}):
+        with pytest.raises(ValueError):
+            to_responses_input(source, **settings)
+    with pytest.raises(ValueError, match="role"):
+        Message("system", source, source)
+    assert (source.acquisitions, source.closes) == (0, 0)
+    assert (source.iterator.pulls, source.iterator.closes) == (0, 0)
+
+
+def test_history_rejections_close_only_acquired_iterator_without_extra_pulls():
+    user = Message("user", [TextPart("unsent")])
+    call = Message("assistant", [FunctionCallPart("call-1", "lookup", "{}")])
+    orphan = Message("tool", [TextPart("result")], tool_call_id="call-1")
+    cases = [
+        ([user, user], {"max_messages": 0}, ValueError, "max_messages", 1),
+        ([user, user], {"max_bytes": 2}, ValueError, "max_bytes", 1),
+        ([user], {"max_bytes": 1}, ValueError, "max_bytes", 0),
+        ([object(), user], {}, TypeError, "Message values", 1),
+        ([orphan, user], {}, ValueError, "no preceding", 1),
+        ([call], {}, ValueError, "missing results", 2),
+    ]
+    for items, settings, error, diagnostic, pulls in cases:
+        iterator = _AdmissionIterator(items)
+        collection = _AdmissionCollection(iterator)
+        with pytest.raises(error, match=diagnostic):
+            to_responses_input(collection, **settings)
+        assert iterator.pulls == pulls
+        assert iterator.closes == 1
+        assert (collection.acquisitions, collection.closes) == (1, 0)
+        assert iterator.items is items
+
+
+def test_successful_conversion_closes_readers_and_preserves_literal_records():
+    first = SourceReference("archive", "note.txt", "rev-1", "document", 1, 4)
+    second = SourceReference("archive", "note.txt", "rev-1", "document", 1, 4)
+    references = [first, second, first]
+    call_id = ' id-\U0001f600"\\ '
+    arguments = ' \n{ "q":"\\u6771\\u4eac", "n":1.2500e+02 }\t'
+    items = [
+        Message("user", [TextPart("caf\u00e9 \u6771\u4eac")], references),
+        Message("assistant", [TextPart("e\u0301 \U0001f600")]),
+        Message("assistant", [FunctionCallPart(call_id, "lookup_exact", arguments)], references),
+        Message("tool", [TextPart("done\n\u6771\u4eac")], references, tool_call_id=call_id),
+    ]
+    iterator = _AdmissionIterator(items)
+    collection = _AdmissionCollection(iterator)
+    assert to_responses_input(collection) == [
+        {"role": "user", "content": [{"type": "input_text", "text": "caf\u00e9 \u6771\u4eac"}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": "e\u0301 \U0001f600"}]},
+        {"type": "function_call", "call_id": call_id, "name": "lookup_exact",
+         "arguments": ' \n{ "q":"\\u6771\\u4eac", "n":1.2500e+02 }\t'},
+        {"type": "function_call_output", "call_id": call_id, "output": "done\n\u6771\u4eac"},
+    ]
+    assert (iterator.pulls, iterator.closes) == (5, 1)
+    assert (collection.acquisitions, collection.closes) == (1, 0)
+    assert references == [first, second, first]
+    for message in (items[0], items[2], items[3]):
+        assert all(actual is original for actual, original in
+                   zip(message.source_references, references))
+        assert message.source_references == (first, second, first)
+
+
+@pytest.mark.parametrize("field", ["content", "source_references"])
+def test_message_snapshots_close_readers_on_success_and_rejection(field, tmp_path):
+    path = tmp_path / "parts.txt"
+    path.write_text("caf\u00e9 \u6771\u4eac", encoding="utf-8")
+    reference = SourceReference("notes", "parts.txt", "1", "document")
+    valid = TextPart("caf\u00e9 \u6771\u4eac") if field == "content" else reference
+
+    def admit(source):
+        return Message("user", source) if field == "content" else Message(
+            "user", [TextPart("original")], source,
+        )
+
+    iterator = _AdmissionIterator([valid, valid])
+    collection = _AdmissionCollection(iterator)
+    message = admit(collection)
+    assert getattr(message, field) == (valid, valid)
+    assert all(item is valid for item in getattr(message, field))
+    assert (iterator.pulls, iterator.closes) == (3, 1)
+    assert (collection.acquisitions, collection.closes) == (1, 0)
+
+    overflow = _AdmissionIterator([valid] * 66)
+    with pytest.raises(ValueError, match=f"{field} exceeds 64 items"):
+        admit(overflow)
+    assert (overflow.pulls, overflow.closes) == (65, 1)
+
+    readers = []
+
+    def retained_values():
+        with path.open(encoding="utf-8") as reader:
+            readers.append(reader)
+            assert reader.read() == "caf\u00e9 \u6771\u4eac"
+            yield from [valid] * 65
+            pytest.fail("snapshot overflow pulled past the rejected item")
+
+    retained = retained_values()
+    with pytest.raises(ValueError, match="exceeds 64 items"):
+        admit(retained)
+    assert readers[0].closed
+
+    cleanup = OSError("reader close failed")
+    malformed = _AdmissionIterator([object()], cleanup_error=cleanup)
+    with pytest.raises(TypeError, match="TextPart|SourceReference") as failure:
+        admit(malformed)
+    assert failure.value.__cause__ is cleanup
+    assert (malformed.pulls, malformed.closes) == (2, 1)
+
+
+@pytest.mark.parametrize("field", ["history", "content", "source_references"])
+def test_iteration_failure_remains_primary_and_cleanup_failure_blocks_success(field):
+    def admit(source):
+        if field == "history":
+            return to_responses_input(source)
+        if field == "content":
+            return Message("user", source)
+        return Message("user", [TextPart("unsent")], source)
+
+    primary = RuntimeError("reader failed")
+    cleanup = OSError("reader close failed")
+    for cleanup_error in (None, cleanup):
+        iterator = _AdmissionIterator([], iteration_error=primary, cleanup_error=cleanup_error)
+        with pytest.raises(RuntimeError) as failure:
+            admit(iterator)
+        assert failure.value is primary
+        assert failure.value.__cause__ is cleanup_error
+        assert (iterator.pulls, iterator.closes) == (1, 1)
+
+    value = (Message("user", [TextPart("unsent")]) if field == "history" else
+             TextPart("unsent") if field == "content" else
+             SourceReference("notes", "original", "1", "document"))
+    iterator = _AdmissionIterator([value], cleanup_error=cleanup)
+    with pytest.raises(OSError) as failure:
+        admit(iterator)
+    assert failure.value is cleanup
+    assert (iterator.pulls, iterator.closes) == (2, 1)
+
+
+def test_snapshot_validation_preserves_both_cleanup_failures():
+    content_cleanup = OSError("content reader release failed")
+    reference_cleanup = OSError("reference reader release failed")
+    content = _AdmissionIterator([TextPart("unsent")], cleanup_error=content_cleanup)
+    references = _AdmissionIterator([object()], cleanup_error=reference_cleanup)
+
+    with pytest.raises(TypeError, match="source_references must contain SourceReference values") as failure:
+        Message("user", content, references)
+
+    assert (content.pulls, content.closes) == (2, 1)
+    assert (references.pulls, references.closes) == (2, 1)
+    assert isinstance(failure.value.__cause__, ExceptionGroup)
+    assert failure.value.__cause__.exceptions == (reference_cleanup, content_cleanup)
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    assert "reference reader release failed" in diagnostic
+    assert "content reader release failed" in diagnostic
+    assert content.items[0] == TextPart("unsent")
+
+
+def test_snapshot_iteration_preserves_exact_admission_and_existing_cause():
+    original_cause = ValueError("source decoding failed")
+    primary = RuntimeError("reference reader failed")
+    primary.__cause__ = original_cause
+    reference_cleanup = OSError("reference reader release failed")
+    content_cleanup = OSError("content reader release failed")
+    content = _AdmissionIterator([TextPart("unsent")], cleanup_error=content_cleanup)
+    references = _AdmissionIterator(
+        [], iteration_error=primary, cleanup_error=reference_cleanup,
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        Message("user", content, references)
+
+    assert failure.value is primary
+    assert content.closes == references.closes == 1
+    causes = failure.value.__cause__
+    assert isinstance(causes, ExceptionGroup)
+    assert causes.exceptions[1] is content_cleanup
+    inner_causes = causes.exceptions[0]
+    assert isinstance(inner_causes, ExceptionGroup)
+    assert inner_causes.exceptions == (original_cause, reference_cleanup)
+    diagnostic = "".join(traceback.format_exception(failure.value))
+    for error in (primary, original_cause, reference_cleanup, content_cleanup):
+        assert str(error) in diagnostic
+
+
+def test_deferred_cleanup_is_rejected_without_execution_or_coroutine_warnings():
+    executed = []
+
+    async def coroutine():
+        executed.append("coroutine")
+
+    def generator():
+        executed.append("generator")
+        yield
+
+    async def async_generator():
+        executed.append("async generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            executed.append("awaitable")
+            return iter(())
+
+    user = Message("user", [TextPart("unsent")])
+    with warnings.catch_warnings(record=True) as diagnostics:
+        warnings.simplefilter("always")
+        for factory in (coroutine, generator, async_generator, Awaitable):
+            for reject in (False, True):
+                deferred = factory()
+                iterator = _AdmissionIterator([user], cleanup_result=deferred)
+                error = ValueError if reject else TypeError
+                with pytest.raises(error) as failure:
+                    to_responses_input(iterator, max_messages=0 if reject else 1)
+                cleanup = failure.value.__cause__ if reject else failure.value
+                assert type(cleanup) is TypeError
+                assert str(cleanup) == "message iterator cleanup must be synchronous"
+                assert iterator.closes == 1
+                if inspect.iscoroutine(deferred):
+                    assert inspect.getcoroutinestate(deferred) == inspect.CORO_CLOSED
+                if inspect.isgenerator(deferred):
+                    assert inspect.getgeneratorstate(deferred) == inspect.GEN_CLOSED
+                assert executed == []
+                del iterator, deferred
+        gc.collect()
+    assert diagnostics == []
+
+
+def test_deferred_cleanup_leaves_suspended_work_owned_by_caller():
+    finalized = []
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        try:
+            await Pause()
+        finally:
+            finalized.append("coroutine")
+
+    def generator():
+        try:
+            yield
+        finally:
+            finalized.append("generator")
+
+    for deferred in (coroutine(), generator()):
+        deferred.send(None)
+        try:
+            iterator = _AdmissionIterator([], cleanup_result=deferred)
+            with pytest.raises(TypeError, match="cleanup must be synchronous"):
+                to_responses_input(iterator)
+            assert iterator.closes == 1
+            assert finalized == []
+            if inspect.iscoroutine(deferred):
+                assert inspect.getcoroutinestate(deferred) == inspect.CORO_SUSPENDED
+            else:
+                assert inspect.getgeneratorstate(deferred) == inspect.GEN_SUSPENDED
+        finally:
+            deferred.close()  # The caller still owns this suspended work.
+        assert len(finalized) == 1
+        finalized.clear()
 
 
 def test_calls_and_results_must_match_once_and_in_order():

@@ -6,8 +6,10 @@ inferred from message text or source references in this history.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+import inspect
 import json
 import math
 import re
@@ -54,20 +56,60 @@ def _bounded_name(value: object, name: str, *, max_chars: int = MAX_REFERENCE_CH
     return value
 
 
-def _snapshot_tuple(value: object, name: str, limit: int) -> tuple[object, ...]:
-    """Detach a caller collection while rejecting unordered or unbounded input."""
+@contextmanager
+def _finalize_iterator(iterator: Iterator[object]) -> Iterator[None]:
+    """Release an acquired iterator without replacing an admission failure."""
+    primary: BaseException | None = None
+    try:
+        yield
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                returned = close()
+                if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+                        or inspect.isasyncgen(returned)):
+                    # Dispose fresh native work without entering its body. Never
+                    # drive deferred cleanup or finalize caller-owned suspended work.
+                    if ((inspect.iscoroutine(returned)
+                         and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED)
+                            or (inspect.isgenerator(returned)
+                                and inspect.getgeneratorstate(returned) == inspect.GEN_CREATED)):
+                        returned.close()
+                    raise TypeError("message iterator cleanup must be synchronous") from None
+        except BaseException as cleanup_error:
+            if primary is not None:
+                # Nested snapshot guards can attach more than one release
+                # failure to the same admission exception. Retain earlier
+                # causes rather than overwriting their diagnostic evidence.
+                if primary.__cause__ is not None:
+                    cleanup_error = BaseExceptionGroup(
+                        "message admission and iterator cleanup causes",
+                        [primary.__cause__, cleanup_error],
+                    )
+                raise primary from cleanup_error
+            raise
+
+
+@contextmanager
+def _snapshot_tuple(value: object, name: str, limit: int) -> Iterator[tuple[object, ...]]:
+    """Snapshot ordered input, retaining cleanup ownership through validation."""
     if isinstance(value, (str, bytes, bytearray, Mapping, set, frozenset)):
         raise TypeError(f"{name} must be an ordered iterable")
     try:
         iterator = iter(value)  # type: ignore[arg-type]
     except TypeError as error:
         raise TypeError(f"{name} must be an iterable") from error
-    items: list[object] = []
-    for item in iterator:
-        if len(items) == limit:
-            raise ValueError(f"{name} exceeds {limit} items")
-        items.append(item)
-    return tuple(items)
+    with _finalize_iterator(iterator):
+        items: list[object] = []
+        for item in iterator:
+            if len(items) == limit:
+                raise ValueError(f"{name} exceeds {limit} items")
+            items.append(item)
+        yield tuple(items)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,38 +225,38 @@ class Message:
     def __post_init__(self) -> None:
         if self.role not in ("user", "assistant", "tool"):
             raise ValueError("role must be 'user', 'assistant', or 'tool'")
-        parts = _snapshot_tuple(self.content, "content", MAX_PARTS)
-        if not parts:
-            raise ValueError("content must contain at least one part")
-        if not all(isinstance(part, (TextPart, FunctionCallPart)) for part in parts):
-            raise TypeError("content supports only TextPart and FunctionCallPart")
-        references = _snapshot_tuple(
-            self.source_references, "source_references", MAX_SOURCE_REFERENCES
-        )
-        if not all(isinstance(reference, SourceReference) for reference in references):
-            raise TypeError("source_references must contain SourceReference values")
+        with _snapshot_tuple(self.content, "content", MAX_PARTS) as parts:
+            if not parts:
+                raise ValueError("content must contain at least one part")
+            if not all(isinstance(part, (TextPart, FunctionCallPart)) for part in parts):
+                raise TypeError("content supports only TextPart and FunctionCallPart")
+            with _snapshot_tuple(
+                self.source_references, "source_references", MAX_SOURCE_REFERENCES
+            ) as references:
+                if not all(isinstance(reference, SourceReference) for reference in references):
+                    raise TypeError("source_references must contain SourceReference values")
 
-        if self.role == "user":
-            if not all(isinstance(part, TextPart) for part in parts):
-                raise ValueError("user messages support text parts only")
-            if self.tool_call_id is not None:
-                raise ValueError("user messages cannot have a tool_call_id")
-        elif self.role == "assistant":
-            if self.tool_call_id is not None:
-                raise ValueError("assistant messages cannot have a tool_call_id")
-            if any(isinstance(part, FunctionCallPart) for part in parts) and not (
-                len(parts) == 1 and isinstance(parts[0], FunctionCallPart)
-            ):
-                raise ValueError("a function call must be the only assistant content part")
-        else:
-            if not isinstance(self.tool_call_id, str):
-                raise ValueError("tool messages require a tool_call_id")
-            _bounded_name(self.tool_call_id, "tool_call_id", max_chars=MAX_CALL_ID_CHARS)
-            if len(parts) != 1 or not isinstance(parts[0], TextPart):
-                raise ValueError("tool messages require exactly one text result part")
+                if self.role == "user":
+                    if not all(isinstance(part, TextPart) for part in parts):
+                        raise ValueError("user messages support text parts only")
+                    if self.tool_call_id is not None:
+                        raise ValueError("user messages cannot have a tool_call_id")
+                elif self.role == "assistant":
+                    if self.tool_call_id is not None:
+                        raise ValueError("assistant messages cannot have a tool_call_id")
+                    if any(isinstance(part, FunctionCallPart) for part in parts) and not (
+                        len(parts) == 1 and isinstance(parts[0], FunctionCallPart)
+                    ):
+                        raise ValueError("a function call must be the only assistant content part")
+                else:
+                    if not isinstance(self.tool_call_id, str):
+                        raise ValueError("tool messages require a tool_call_id")
+                    _bounded_name(self.tool_call_id, "tool_call_id", max_chars=MAX_CALL_ID_CHARS)
+                    if len(parts) != 1 or not isinstance(parts[0], TextPart):
+                        raise ValueError("tool messages require exactly one text result part")
 
-        object.__setattr__(self, "content", parts)
-        object.__setattr__(self, "source_references", references)
+                object.__setattr__(self, "content", parts)
+                object.__setattr__(self, "source_references", references)
 
 
 def _bound(name: str, value: int, *, minimum: int = 0) -> None:
@@ -282,62 +324,63 @@ def to_responses_input(
     except TypeError as error:
         raise TypeError("messages must be an iterable of Message values") from error
 
-    result: list[dict[str, object]] = []
-    calls: set[str] = set()
-    results: set[str] = set()
-    used_bytes = 2  # The outer array's opening and closing brackets.
-    if used_bytes > max_bytes:
-        raise ValueError("input exceeds max_bytes")
-    for message in iterator:
-        if len(result) >= max_messages:
-            raise ValueError("input exceeds max_messages")
-        if not isinstance(message, Message):
-            raise TypeError("messages must contain Message values")
-        part = message.content[0] if message.role == "tool" else None
+    with _finalize_iterator(iterator):
+        result: list[dict[str, object]] = []
+        calls: set[str] = set()
+        results: set[str] = set()
+        used_bytes = 2  # The outer array's opening and closing brackets.
+        if used_bytes > max_bytes:
+            raise ValueError("input exceeds max_bytes")
+        for message in iterator:
+            if len(result) >= max_messages:
+                raise ValueError("input exceeds max_messages")
+            if not isinstance(message, Message):
+                raise TypeError("messages must contain Message values")
+            part = message.content[0] if message.role == "tool" else None
 
-        if message.role == "user":
-            content = [part for part in message.content if isinstance(part, TextPart)]
-            result.append({
-                "role": "user",
-                "content": [{"type": "input_text", "text": item.text} for item in content],
-            })
-        elif message.role == "assistant" and isinstance(message.content[0], FunctionCallPart):
-            call = message.content[0]
-            if call.call_id in calls:
-                raise ValueError("duplicate function call id") from None
-            calls.add(call.call_id)
-            result.append({
-                "type": "function_call",
-                "call_id": call.call_id,
-                "name": call.name,
-                "arguments": call.arguments,
-            })
-        elif message.role == "assistant":
-            content = [part for part in message.content if isinstance(part, TextPart)]
-            result.append({
-                "role": "assistant",
-                "content": [{"type": "input_text", "text": item.text} for item in content],
-            })
-        else:
-            call_id = message.tool_call_id
-            assert call_id is not None and isinstance(part, TextPart)
-            if call_id not in calls:
-                raise ValueError("tool result has no preceding function call") from None
-            if call_id in results:
-                raise ValueError("duplicate tool result for function call") from None
-            results.add(call_id)
-            result.append({
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": part.text,
-            })
-        used_bytes += int(len(result) > 1)  # Comma between array items.
-        for size in _json_byte_sizes(result[-1]):
-            used_bytes += size
-            if used_bytes > max_bytes:
-                raise ValueError("input exceeds max_bytes")
+            if message.role == "user":
+                content = [part for part in message.content if isinstance(part, TextPart)]
+                result.append({
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": item.text} for item in content],
+                })
+            elif message.role == "assistant" and isinstance(message.content[0], FunctionCallPart):
+                call = message.content[0]
+                if call.call_id in calls:
+                    raise ValueError("duplicate function call id") from None
+                calls.add(call.call_id)
+                result.append({
+                    "type": "function_call",
+                    "call_id": call.call_id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                })
+            elif message.role == "assistant":
+                content = [part for part in message.content if isinstance(part, TextPart)]
+                result.append({
+                    "role": "assistant",
+                    "content": [{"type": "input_text", "text": item.text} for item in content],
+                })
+            else:
+                call_id = message.tool_call_id
+                assert call_id is not None and isinstance(part, TextPart)
+                if call_id not in calls:
+                    raise ValueError("tool result has no preceding function call") from None
+                if call_id in results:
+                    raise ValueError("duplicate tool result for function call") from None
+                results.add(call_id)
+                result.append({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": part.text,
+                })
+            used_bytes += int(len(result) > 1)  # Comma between array items.
+            for size in _json_byte_sizes(result[-1]):
+                used_bytes += size
+                if used_bytes > max_bytes:
+                    raise ValueError("input exceeds max_bytes")
 
-    missing_results = calls - results
-    if missing_results:
-        raise ValueError("function calls are missing results") from None
-    return result
+        missing_results = calls - results
+        if missing_results:
+            raise ValueError("function calls are missing results") from None
+        return result
