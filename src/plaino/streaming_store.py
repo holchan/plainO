@@ -1,4 +1,4 @@
-"""Optional durable ownership of one streamed model attempt, without replay."""
+"""Durable streamed turns with explicit bounded tool continuation, without replay."""
 
 from __future__ import annotations
 
@@ -9,9 +9,15 @@ import time
 import uuid
 
 from .cancellation import CancellationRequested
-from .session import _pending_context_turns, _prepare_submission, prepare_conversation_history
+from .session import (
+    ToolObservations, TurnError, _pending_context_turns, _preflight_calls,
+    _prepare_submission, prepare_conversation_history,
+)
 from .store import TurnStore
-from .streaming_turn import StreamingTurn, StreamingTurnLimits, StreamingTurnResult
+from .streaming_turn import (
+    StreamingTurn, StreamingTurnLimits, StreamingTurnResult, _validate_cancellation,
+)
+from .tools import ObservationError
 
 
 _PROPOSAL = "plaino.streaming.proposal/1"
@@ -115,13 +121,19 @@ class DurableStreamingTurnRunner:
     Construction, recovery and reconciliation never open a provider request.
     """
 
-    def __init__(self, client, store: TurnStore, *, limits=None,
+    def __init__(self, client, store: TurnStore, *, tools=None, tool_observations=None, limits=None,
                  max_request_chars=1_000_000, max_stored_chars=8_000_000,
                  clock=time.monotonic):
         if not callable(getattr(client, "stream", None)):
             raise TypeError("client must provide stream(payload)")
         if not isinstance(store, TurnStore):
             raise TypeError("store must be a SQLite TurnStore")
+        if tools is not None and any(not callable(getattr(tools, name, None))
+                                     for name in ("specifications", "dispatch")):
+            raise TypeError("tools must provide specifications() and dispatch(call)")
+        if tool_observations is not None and not isinstance(tool_observations, ToolObservations):
+            raise TypeError("tool_observations must be ToolObservations or None")
+        self.tools, self.tool_observations = tools, tool_observations
         self.limits = limits if limits is not None else StreamingTurnLimits()
         if not isinstance(self.limits, StreamingTurnLimits):
             raise TypeError("limits must be StreamingTurnLimits")
@@ -258,9 +270,68 @@ class DurableStreamingTurnRunner:
         })
         self.store.record_observation(turn_id, evidence_id, {"type": "stream_evidence_recorded"})
 
+    def _dispatch(self, turn_id, effect_id, call, cancellation):
+        """Preserve terminal facts separately if the attempted consequence is unknown."""
+        pending, cursor = None, None
+        try:
+            _check_cancellation(cancellation)
+            cursor = len(self.tool_observations.events())
+            outcome = _snapshot(self.tools.dispatch(_snapshot(call, self.max_request_chars)),
+                                self.max_request_chars)
+            observed = self.tool_observations.events()[cursor:]
+            pending = {"result": outcome, "observations": observed}
+            terminal = [event for event in observed
+                        if event.get("phase") in ("completed", "failed")]
+            if (type(outcome) is not dict or outcome.get("type") != "function_call_output"
+                    or outcome.get("call_id") != call["call_id"]
+                    or type(outcome.get("output")) is not str
+                    or len(terminal) != 1 or terminal[0].get("call") != {
+                        key: call[key] for key in ("call_id", "name", "arguments")}
+                    or terminal[0].get("result") != outcome
+                    or type(terminal[0].get("handler_started")) is not bool
+                    or (terminal[0]["phase"] == "completed" and not terminal[0]["handler_started"])):
+                raise DurableStreamingTurnError("needs_reconciliation")
+            pending = _snapshot({"result": outcome, "dispatch": terminal[0]}, self.max_stored_chars)
+            if terminal[0]["phase"] == "failed" and terminal[0]["handler_started"]:
+                raise DurableStreamingTurnError("needs_reconciliation")
+            self.store.record_observation(turn_id, effect_id, pending)
+            return outcome
+        except BaseException as error:
+            # A failed terminal write or handler failure cannot discharge the
+            # original attempt. Diagnostics are a distinct, non-executing fact.
+            evidence_write_failed = False
+            if isinstance(error, ObservationError):
+                pending = {"dispatch": error.observation}
+            elif pending is None and cursor is not None:
+                try:
+                    pending = {"observations": self.tool_observations.events()[cursor:]}
+                except Exception:
+                    evidence_write_failed = True
+            if pending is not None:
+                try:
+                    pending = _snapshot(pending, self.max_stored_chars)
+                    evidence_id = uuid.uuid4().hex
+                    self.store.record_attempt(turn_id, evidence_id, {
+                        "type": "dispatch_observation", "name": "tools.dispatch.observation",
+                        "call_id": f"{turn_id}:dispatch:{effect_id}",
+                        "arguments": {"effect_id": effect_id, "observation": pending},
+                    })
+                    self.store.record_observation(turn_id, evidence_id, pending)
+                except Exception:
+                    evidence_write_failed = True
+            if not isinstance(error, Exception):
+                raise
+            raise DurableStreamingTurnError(
+                "cancelled" if isinstance(error, CancellationRequested) else "needs_reconciliation",
+                turn_id=turn_id, effect_id=effect_id, pending_observation=pending,
+                evidence_write_failed=evidence_write_failed,
+            ) from error
+
     def run(self, session_id, user_input, *, model="gpt-4.1",
             instructions: str | None = None, prepared_context=None, authority=None,
-            cancellation=None):
+            cancellation=None, max_tool_rounds=8):
+        if type(max_tool_rounds) is not int or max_tool_rounds < 0:
+            raise ValueError("max_tool_rounds must be a nonnegative integer")
         if instructions is not None:
             if not isinstance(instructions, str):
                 raise TypeError("instructions must be a string or None") from None
@@ -283,13 +354,22 @@ class DurableStreamingTurnRunner:
         request = {**request, "stream": True}
         if instructions is not None:
             request["instructions"] = instructions
+        definitions = None if self.tools is None else _snapshot(
+            self.tools.specifications(), self.max_request_chars)
+        if definitions is not None:
+            request["tools"] = definitions
         request = _snapshot(request, self.max_request_chars)
+        current_instructions = request.get("instructions")
         proposal = {"schema": _PROPOSAL, "request": request, "limits": asdict(self.limits)}
         if context is not None:
             proposal["context"] = context
+        if self.tools is not None:
+            proposal["max_tool_rounds"] = max_tool_rounds
         proposal = _snapshot(proposal, self.max_stored_chars)
         turn_id, effect_id, publication_id = (uuid.uuid4().hex for _ in range(3))
         stream, observation, publication = None, None, None
+        responses, rounds, seen = [], [], set()
+        tool_calls = 0
         stage = "proposal_write_failed"
         try:
             self.store.begin_turn(session_id, turn_id, proposal)
@@ -302,26 +382,69 @@ class DurableStreamingTurnRunner:
                 "type": "stream_publication", "name": "stream.publish",
                 "call_id": f"{turn_id}:publication", "arguments": {"model_effect_id": effect_id},
             })
-            # Even an eager stream implementation cannot send before this commit.
-            stage = "stream_unknown"
-            stream = StreamingTurn(self.client, request, turn=turn_id, origin=effect_id,
-                                   limits=self.limits, clock=self.clock, cancellation=cancellation)
-            result = stream.run()
-            observation = self._observation(result)
-            if result.status != "completed" or result.terminal_status != "completed":
-                raise DurableStreamingTurnError("stream_unknown")
-            response = next(event["response"] for event in result.raw_evidence
-                            if event.get("type") == "response.completed")
-            stage = "observation_write_failed"
-            self.store.record_observation(turn_id, effect_id, observation)
-            # Provider completion is evidence, not admission to conversation
-            # history. The adapter owns content validation and presentation;
-            # publication must not silently select only part of the answer.
-            stage = "invalid_response"
-            if any(item.get("type") == "message" and (
-                item.get("role") != "assistant" or item.get("status") != "completed"
-            ) for item in response["output"]):
-                raise ValueError("stream publication requires completed assistant messages")
+            while True:
+                # Even an eager client cannot send before the attempt commits.
+                stage = "stream_unknown"
+                if self.tools is not None:
+                    _validate_cancellation(cancellation)
+                    _check_cancellation(cancellation)
+                stream = StreamingTurn(self.client, request, turn=turn_id, origin=effect_id,
+                                       limits=self.limits, clock=self.clock, cancellation=cancellation)
+                result = stream.run()
+                observation = self._observation(result)
+                if result.status != "completed" or result.terminal_status != "completed":
+                    raise DurableStreamingTurnError("stream_unknown")
+                response = next(event["response"] for event in result.raw_evidence
+                                if event.get("type") == "response.completed")
+                stage = "observation_write_failed"
+                self.store.record_observation(turn_id, effect_id, observation)
+                responses.append(response)
+                rounds.append({"round": len(rounds), "effect_id": effect_id,
+                               "request": request, "stream": observation})
+                # Validate the complete terminal batch before any dispatch.
+                stage = "invalid_response"
+                if any(item.get("type") == "message" and (
+                    item.get("role") != "assistant" or item.get("status") != "completed"
+                ) for item in response["output"]):
+                    raise ValueError("stream publication requires completed assistant messages")
+                calls = [item for item in response["output"] if item.get("type") == "function_call"]
+                if self.tools is None or not calls:
+                    break
+                stage = "tool_limit"
+                if len(rounds) > max_tool_rounds:
+                    raise DurableStreamingTurnError(stage)
+                stage = "invalid_call"
+                calls = _snapshot(calls, self.max_request_chars)
+                _preflight_calls(calls, seen)
+                if any(call.get("status") != "completed" for call in calls):
+                    raise DurableStreamingTurnError(stage)
+                stage = "missing_tool_observations"
+                if self.tool_observations is None:
+                    raise DurableStreamingTurnError(stage)
+                continuation = []
+                for call in calls:
+                    _check_cancellation(cancellation)
+                    tool_effect_id = uuid.uuid4().hex
+                    stage = "attempt_write_failed"
+                    self.store.record_attempt(turn_id, tool_effect_id, call)
+                    stage = "tool_dispatch"
+                    outcome = self._dispatch(turn_id, tool_effect_id, call, cancellation)
+                    tool_calls += 1
+                    seen.add(call["call_id"])
+                    continuation.append(outcome)
+                request = {"model": model, "stream": True,
+                           "previous_response_id": response["id"], "input": continuation,
+                           "tools": definitions}
+                if current_instructions is not None:
+                    request["instructions"] = current_instructions
+                request = _snapshot(request, self.max_request_chars)
+                stream, observation = None, None
+                effect_id = uuid.uuid4().hex
+                stage = "attempt_write_failed"
+                self.store.record_attempt(turn_id, effect_id, {
+                    "type": "model_request", "name": "responses.stream",
+                    "call_id": f"{turn_id}:model:{len(rounds)}", "arguments": request,
+                })
             stage = "publication_write_failed"
             messages = [{"role": "user", "content": user_input}]
             selected = {}
@@ -330,21 +453,42 @@ class DurableStreamingTurnRunner:
                     selected.setdefault(output.output_index, []).append(output.event.text)
             messages.extend({"role": "assistant", "content": "".join(parts)}
                             for parts in selected.values())
-            publication = _snapshot({
-                "schema": _PUBLICATION, "messages": messages, "responses": [response],
-                "output": response["output"], "telemetry": result.telemetry,
+            telemetry = result.telemetry
+            if self.tools is not None:
+                telemetry = {
+                    "status": "completed", "response_count": len(rounds), "tool_calls": tool_calls,
+                    "response_ids": [item["id"] for item in responses],
+                    "rounds": [{"round": item["round"], "effect_id": item["effect_id"],
+                                "response_id": item["stream"]["response_id"],
+                                "telemetry": item["stream"]["telemetry"]} for item in rounds],
+                    "usage": {key: (None if any(item["stream"]["telemetry"]["usage"][key] is None
+                                               for item in rounds) else
+                                    sum(item["stream"]["telemetry"]["usage"][key] for item in rounds))
+                              for key in result.telemetry["usage"]},
+                }
+            publication = {
+                "schema": _PUBLICATION, "messages": messages, "responses": responses,
+                "output": response["output"], "telemetry": telemetry,
                 "requested_model": model, "stream": observation, "effect_id": effect_id,
-            }, self.max_stored_chars)
+            }
+            if self.tools is not None:
+                publication["rounds"] = rounds
+            publication = _snapshot(publication, self.max_stored_chars)
             self._publish(turn_id, publication_id, publication, cancellation)
             return DurableStreamingTurnResult(turn_id, effect_id, result, publication)
         except BaseException as error:
             result = stream.result if stream is not None else None
             evidence_write_failed = False
-            if stage == "publication_write_failed" and isinstance(error, CancellationRequested):
+            if isinstance(error, CancellationRequested):
                 stage = "cancelled"
+            if stage == "tool_dispatch" and isinstance(error, DurableStreamingTurnError):
+                error.stream_result = result
+                raise
+            if isinstance(error, TurnError):
+                stage = error.code
             # Interrupts keep their original type. Best-effort diagnostics never
             # discharge the stable model attempt or authorize later work.
-            if result is not None and stage not in ("invalid_response", "publication_write_failed", "cancelled"):
+            if result is not None and stage in ("stream_unknown", "observation_write_failed"):
                 try:
                     observation = observation if observation is not None else self._observation(result)
                     self._retain_unknown(turn_id, effect_id, observation)
