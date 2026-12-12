@@ -67,6 +67,47 @@ current instructions or authority. Such use requires a separate explicit caller
 decision against current conditions. Importing a published outcome does not prove
 the external world still matches it.
 
+## Cooperative cancellation
+
+Both `export_jsonl` and `import_jsonl` accept the optional keyword-only
+`cancellation=None`. Supply a `plaino.cancellation.CancellationToken` to let the
+host request a stop. Other values raise `TypeError` before path resolution,
+file opening, iterator acquisition or staging. An already requested token raises
+`CancellationRequested` at admission, preserving its literal `reason` and
+`turn_id`. Omitting the token preserves the existing JSONL bytes and behavior.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+
+transfer = CancellationToken(turn_id="archive-export")
+# The host may call transfer.request("Stop this transfer") while it runs.
+try:
+    count = export_jsonl(originals, path, limits=limits, cancellation=transfer)
+except CancellationRequested as stopped:
+    assert stopped.turn_id == "archive-export"
+    # The previous destination is preserved. Any later retry is explicit.
+```
+
+Checks run before each input pull/read, after each returned record/line, around
+bounded record validation, encoding and hashing, and before a completed import
+returns. Cancellation never returns a partial tuple. The import file closes;
+export finalizes only its acquired reader and removes staging. If cancellation
+and export input cleanup both fail, the original cancellation exception remains
+primary and the cleanup failure is its `__cause__`.
+
+Export also checks after staged-file `fsync` and after acquired-reader cleanup,
+immediately before `os.replace`. A request observed there preserves the previous
+destination. A request arriving during replacement cannot undo publication:
+if replacement succeeds, export returns the actual record count without a late
+cancellation exception. There is no automatic retry; a later explicit transfer
+can use a fresh token.
+
+Cooperation occurs between record operations. It cannot interrupt a blocking
+iterator/read, validation, encoding, hashing or filesystem call, and promises no
+stop bound shorter than one configured record operation. The host owns the token;
+these APIs neither mark it globally stopped nor close it, settle a durable effect,
+or activate imported evidence.
+
 ## Wire format and integrity
 
 Version 1 begins with this JSON object on its own line:
@@ -163,7 +204,8 @@ Export never awaits, advances or schedules that work. Fresh native coroutine and
 generator results are closed synchronously without running their bodies; async
 generators and other awaitables are not dispatched. This is a synchronous API.
 
-Validation, iterator, write and input-cleanup failures leave the prior destination
+Cancellation observed before replacement, validation, iterator, write and
+input-cleanup failures leave the prior destination
 untouched and remove the staged file. The destination parent is never created.
 Atomic replacement requires filesystem
 support; this is a single-file operation, with no multi-file transaction, directory
@@ -172,5 +214,8 @@ must coordinate outside this API. It does not persist continuation or reconcile
 external effects.
 
 From the repository, with `src` on `PYTHONPATH`, run the behavioral checks using
-`python -m pytest tests/test_transcript.py -q`. They use real temporary files and
-independent wire/digest fixtures, including failed replacement and malformed input.
+`python -B -m pytest tests/test_transcript.py -q -o pythonpath=src`. They use real
+temporary files and independent wire/digest fixtures, including cancellation,
+failed replacement and malformed input. The installed-wheel scenario builds
+offline with the configured build dependency, installs into its own temporary
+target without using the package cache, and runs outside the source import path.
