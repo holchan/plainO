@@ -45,6 +45,26 @@ A grant matches only the same conversation, tool and effect. It does not restric
 arguments, paths, recipients or resource versions. The dispatcher must validate
 arguments and enforce any narrower target constraints separately.
 
+## Retained text admission
+
+The standalone constructors reject surrogate code points (`U+D800`–`U+DFFF`)
+in `PermissionProposal.conversation_id`, `tool_name` and any supplied `effect`
+string, and in `PermissionGrant.grant_id` and `user_event_id`.
+`grant_permission` applies the same grant checks. Rejection raises `ValueError`
+before returning a proposal or grant, with a fixed field-specific message such
+as `tool_name must contain only Unicode scalar values`. Diagnostics do not echo
+the rejected text or chain an encoding error containing it. These checks run
+without optional durable grant storage.
+
+Valid supplementary characters, combining sequences and literal backslash-u
+text such as `\ud800` retain their exact spelling through grant creation,
+consumption, revocation and dataclass mappings. Admission does not normalize,
+case-fold, trim or unescape identities. Identifiers must still be nonempty;
+`None`, empty strings and other valid unknown effect declarations still produce
+`unknown_effect` denials and cannot be granted. Text admission permits strict
+UTF-8 encoding of the retained strings; it supplies no authentication, current
+authority, persistence or replay protection.
+
 ## API and lifecycle
 
 - `PermissionProposal(conversation_id, tool_name, effect)` is an immutable request,
@@ -108,4 +128,4 @@ authentication service, argument sandbox, or policy engine. No global permission
 registry or mandatory chat approval flow is installed.
 
 From the repository root with the project source on `PYTHONPATH`, verify behavior
-with `python -m pytest tests/test_tool_permissions.py`.
+with `python -m pytest tests/test_tool_permissions.py tests/test_grant_store.py -q -o pythonpath=src`.
