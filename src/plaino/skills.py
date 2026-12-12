@@ -117,10 +117,43 @@ def list_skills(
     """
     _bound("max_skills", max_skills)
     _bound("max_metadata_bytes", max_metadata_bytes)
+    return _inspect_catalogue(
+        provider, scope=scope, applicability=None, max_scanned=max_skills,
+        max_skills=max_skills, max_metadata_bytes=max_metadata_bytes,
+    )
+
+
+def discover_skills(
+    provider: SkillProvider, *, scope: str, applicability: str,
+    max_scanned: int = 100, max_skills: int = 100,
+    max_metadata_bytes: int = 65_536,
+) -> tuple[SkillDescriptor, ...]:
+    """Discover exact-tag descriptors without reading procedural contents.
+
+    Validate and charge every scanned entry, including nonmatches. Scan and
+    matching-result limits are independent; overflow rejects the whole result.
+    Preserve catalogue order and opaque revisions without ranking or activation.
+    Iterator ownership and synchronous cleanup match list_skills.
+    """
+    _bound("max_scanned", max_scanned)
+    _bound("max_skills", max_skills)
+    _bound("max_metadata_bytes", max_metadata_bytes)
+    _name("applicability", applicability)
+    return _inspect_catalogue(
+        provider, scope=scope, applicability=applicability, max_scanned=max_scanned,
+        max_skills=max_skills, max_metadata_bytes=max_metadata_bytes,
+    )
+
+
+def _inspect_catalogue(
+    provider: SkillProvider, *, scope: str, applicability: str | None,
+    max_scanned: int, max_skills: int, max_metadata_bytes: int,
+) -> tuple[SkillDescriptor, ...]:
     _name("scope", scope)
     _name("provider identity", provider.identity)
     descriptors: list[SkillDescriptor] = []
     seen: set[tuple[str, str, str]] = set()
+    scanned = 0
     remaining = max_metadata_bytes
     catalogue = provider.list(scope)
     iterator = iter(catalogue)
@@ -131,8 +164,10 @@ def list_skills(
                 descriptor = next(iterator)
             except StopIteration:
                 break
-            if len(descriptors) >= max_skills:
-                raise ValueError("catalogue exceeds max_skills")
+            if scanned >= max_scanned:
+                limit = "max_skills" if applicability is None else "max_scanned"
+                raise ValueError(f"catalogue exceeds {limit}")
+            scanned += 1
             if not isinstance(descriptor, SkillDescriptor):
                 raise TypeError("catalogue must contain SkillDescriptor values")
             if descriptor.provider != provider.identity or descriptor.source.scope != scope:
@@ -143,7 +178,10 @@ def list_skills(
                 raise ValueError("duplicate skill source pin")
             remaining = _charge(_descriptor_strings(descriptor), remaining)
             seen.add(pin)
-            descriptors.append(descriptor)
+            if applicability is None or applicability in descriptor.applicability:
+                if len(descriptors) >= max_skills:
+                    raise ValueError("catalogue exceeds max_skills")
+                descriptors.append(descriptor)
         return tuple(descriptors)
     except BaseException as error:
         inspection_error = error

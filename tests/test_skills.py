@@ -17,7 +17,7 @@ from plaino.context_selection import MissingSourceError, RecordSelection, StaleS
 from plaino.session import TurnRunner
 from plaino.skills import (
     InapplicableSkillError, MemorySkillProvider, Skill, SkillDescriptor,
-    TranscriptSkillProvider, acquire_skill, list_skills, skill_evidence,
+    TranscriptSkillProvider, acquire_skill, discover_skills, list_skills, skill_evidence,
 )
 from plaino.tools import ToolRegistry
 from plaino.transcript import Evidence, Limits, TranscriptError, export_jsonl, import_jsonl
@@ -340,6 +340,223 @@ def file_catalogue_provider(tmp_path):
     for provider in providers:
         for catalogue in provider.catalogues:
             catalogue.handle.close()
+
+
+def test_discovery_returns_only_exact_tags_in_catalogue_order_without_activation(
+    file_catalogue_provider, monkeypatch,
+):
+    entries = (
+        SkillDescriptor("handbook", Source("reports", "drawing", "r1", "document"), ("csv-total-extra",)),
+        SkillDescriptor("handbook", Source("reports", "totals", "r1", "system"), ("csv-total",)),
+        SkillDescriptor("handbook", Source("reports", "totals", "r2", "document"), ("csv-total", "review")),
+    )
+    provider = file_catalogue_provider(entries, wrapped=True)
+    before = deepcopy(entries)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("discovery crossed acquisition or activation boundary")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(provider, "read", forbidden)
+        for target in (
+            "plaino.context.assemble", "plaino.context_request.prepare_context_request",
+            "plaino.authority.adopt", "plaino.authority.propose", "plaino.authority.revoke",
+            "plaino.tool_permissions.grant_permission", "plaino.tool_permissions.authorize",
+            "plaino.responses.ResponsesClient.create", "plaino.responses.ResponsesClient.stream",
+            "plaino.session.TurnRunner.run", "plaino.tools.ToolRegistry.dispatch", "subprocess.Popen",
+        ):
+            guard.setattr(target, forbidden)
+        found = discover_skills(provider, scope="reports", applicability="csv-total",
+                                max_scanned=3, max_skills=2)
+    assert found == (
+        SkillDescriptor("handbook", Source("reports", "totals", "r1", "system"), ("csv-total",)),
+        SkillDescriptor("handbook", Source("reports", "totals", "r2", "document"), ("csv-total", "review")),
+    )
+    assert entries == before
+    catalogue, = provider.catalogues
+    assert catalogue.handle.closed and (catalogue.closes, catalogue.pulls) == (1, 4)
+    assert provider.list_calls == provider.iter_calls == 1 and provider.scopes == ["reports"]
+    assert provider.closes == provider.wrappers[0].closes == 0 and provider.reads == []
+
+
+def test_discovery_no_matches_completes_inspection_with_zero_matching_capacity(file_catalogue_provider):
+    entries = (skill(applicability=("CSV-TOTAL",)).descriptor,
+               skill("2", applicability=("csv-total-extra",)).descriptor)
+    provider = file_catalogue_provider(entries)
+    assert discover_skills(provider, scope="reports", applicability="csv-total",
+                           max_scanned=2, max_skills=0) == ()
+    catalogue, = provider.catalogues
+    assert catalogue.pulls == 3 and catalogue.closes == 1 and catalogue.handle.closed
+    assert provider.reads == [] and provider.list_calls == provider.iter_calls == 1
+    assert discover_skills(FixtureProvider(), scope="reports", applicability="csv-total",
+                           max_scanned=0, max_skills=0, max_metadata_bytes=0) == ()
+
+
+def test_discovery_validates_configuration_before_any_provider_access():
+    class UntouchedProvider:
+        @property
+        def identity(self):
+            pytest.fail("invalid configuration accessed provider")
+
+        def list(self, scope):
+            pytest.fail("invalid configuration requested catalogue")
+
+    inputs = {"scope": "reports", "applicability": "csv-total"}
+    invalid = [{field: value} for field in ("max_scanned", "max_skills", "max_metadata_bytes")
+               for value in (-1, True, False, 1.5, "1", None)]
+    invalid += [{field: value} for field in ("scope", "applicability")
+                for value in ("", " ", "\ud800", None)]
+    for override in invalid:
+        with pytest.raises(ValueError):
+            discover_skills(UntouchedProvider(), **(inputs | override))
+
+
+@pytest.mark.parametrize("rejection", ["scan", "zero-scan", "matches", "metadata", "duplicate",
+                                       "type", "provider", "scope", "iterator"])
+def test_discovery_rejects_whole_result_and_stops_at_failing_entry(file_catalogue_provider, rejection):
+    nonmatch = skill(key="drawing", applicability=("draw",)).descriptor
+    first, second = nonmatch, skill().descriptor
+    inputs = {"scope": "reports", "applicability": "csv-total", "max_scanned": 3, "max_skills": 1}
+    error, message, pulls = ValueError, None, 2
+    if rejection == "scan":
+        inputs["max_scanned"], message = 1, "max_scanned"
+    elif rejection == "zero-scan":
+        inputs["max_scanned"], message, pulls = 0, "max_scanned", 1
+    elif rejection == "matches":
+        first, second, message = skill().descriptor, skill("2").descriptor, "max_skills"
+    elif rejection == "metadata":
+        # Nonmatching p/s/k/r/doc/draw is 11 UTF-8 bytes; the matching
+        # p/s/m/r/doc/task descriptor costs another 11 bytes.
+        first = SkillDescriptor("p", Source("s", "k", "r", "doc"), ("draw",))
+        second = SkillDescriptor("p", Source("s", "m", "r", "doc"), ("task",))
+        inputs.update(scope="s", applicability="task", max_metadata_bytes=21)
+        message = "metadata"
+    elif rejection == "duplicate":
+        second, message = nonmatch, "duplicate"
+    elif rejection == "type":
+        second, error, message = "not a descriptor", TypeError, "SkillDescriptor"
+    elif rejection == "provider":
+        second = skill(provider="other", applicability=("draw",)).descriptor
+        message = "provider or scope"
+    elif rejection == "scope":
+        second = skill(scope="private", applicability=("draw",)).descriptor
+        message = "provider or scope"
+    else:
+        second = OSError("catalogue failed")
+        error, message = OSError, "catalogue failed"
+    provider = file_catalogue_provider((first, second, GUARDED_ENTRY), wrapped=True)
+    if rejection == "metadata":
+        provider.identity = "p"
+    result = None
+    with pytest.raises(error, match=message) as caught:
+        result = discover_skills(provider, **inputs)
+    assert result is None
+    if rejection == "iterator":
+        assert caught.value is second
+    catalogue, = provider.catalogues
+    assert catalogue.pulls == pulls and catalogue.closes == 1 and catalogue.handle.closed
+    assert provider.list_calls == provider.iter_calls == 1 and provider.reads == []
+    assert provider.closes == provider.wrappers[0].closes == 0
+
+
+def test_discovery_metadata_budget_charges_nonmatching_unicode():
+    entries = (
+        SkillDescriptor("p", Source("s", "k", "r", "doc"), ("\u00e9",)),  # 9 UTF-8 bytes
+        SkillDescriptor("p", Source("s", "m", "r", "doc"), ("task",)),  # 11 bytes
+    )
+    provider = FixtureProvider(entries)
+    provider.identity = "p"
+    assert discover_skills(provider, scope="s", applicability="task", max_scanned=2,
+                           max_skills=1, max_metadata_bytes=20) == (entries[1],)
+    with pytest.raises(ValueError, match="metadata"):
+        discover_skills(provider, scope="s", applicability="task", max_metadata_bytes=19)
+    assert provider.reads == []
+
+
+@pytest.mark.parametrize("inspection_failure", [False, True])
+def test_discovery_close_failure_preserves_primary_exception(file_catalogue_provider, inspection_failure):
+    primary, cleanup = KeyboardInterrupt("interrupted"), OSError("release failed")
+    entries = (skill().descriptor, primary, GUARDED_ENTRY) if inspection_failure else (skill().descriptor,)
+    provider = file_catalogue_provider(entries, wrapped=True, close_error=cleanup)
+    expected = primary if inspection_failure else cleanup
+    result = None
+    with pytest.raises(type(expected)) as caught:
+        result = discover_skills(provider, scope="reports", applicability="csv-total")
+    assert result is None and caught.value is expected
+    if inspection_failure:
+        assert caught.value.__cause__ is cleanup
+    catalogue, = provider.catalogues
+    assert catalogue.closes == 1 and catalogue.handle.closed and catalogue.pulls == 2
+    assert provider.closes == provider.wrappers[0].closes == 0 and provider.reads == []
+
+
+@pytest.mark.parametrize("kind", ["generator", "coroutine", "async-generator", "awaitable"])
+def test_discovery_rejects_deferred_cleanup_without_running_it(
+    file_catalogue_provider, deferred_catalogue_close, kind,
+):
+    install, state, retained = deferred_catalogue_close
+    install(kind)
+    provider = file_catalogue_provider((skill().descriptor, skill("2").descriptor, GUARDED_ENTRY), wrapped=True)
+    with pytest.raises(ValueError, match="max_skills") as caught:
+        discover_skills(provider, scope="reports", applicability="csv-total", max_skills=1)
+    assert type(caught.value.__cause__) is TypeError
+    assert str(caught.value.__cause__) == "skill catalogue cleanup must be synchronous"
+    catalogue, = provider.catalogues
+    assert catalogue.closes == 1 and catalogue.pulls == 2 and not catalogue.handle.closed
+    assert state["entered"] == state["awaited"] == state["rendered"] == 0 and len(retained) == 1
+    assert provider.closes == provider.wrappers[0].closes == 0 and provider.reads == []
+
+
+@pytest.mark.parametrize("failure_at", ["list", "iter"])
+def test_discovery_does_not_close_unacquired_resources(file_catalogue_provider, failure_at):
+    failure = OSError("acquisition failed")
+    provider = file_catalogue_provider((), wrapped=True, **{f"{failure_at}_error": failure})
+    with pytest.raises(OSError) as caught:
+        discover_skills(provider, scope="reports", applicability="csv-total")
+    assert caught.value is failure and caught.value.__cause__ is None
+    assert provider.list_calls == 1 and provider.reads == [] and provider.closes == 0
+    assert all(c.closes == c.pulls == 0 for c in provider.catalogues)
+    assert all(w.closes == 0 for w in provider.wrappers)
+
+
+def test_reopened_discovery_selects_old_procedure_as_evidence_and_never_rebinds(tmp_path):
+    path = tmp_path / "skills.jsonl"
+    source = Source("reports", "totals", "old", "system")
+    old = Skill(SkillDescriptor("handbook", source, ("csv-total",)),
+                Record(source, "Use the first amount only.\r\n\U0001f642 e\u0301"))
+    corrected = skill("corrected", text="Sum every row.")
+    export_jsonl((skill_evidence(old, identity="old"), skill_evidence(corrected, identity="new", order=1)),
+                 path, limits=ARCHIVE_LIMITS, include_hashes=True)
+    provider = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+    pins = discover_skills(provider, scope="reports", applicability="csv-total", max_scanned=2, max_skills=2)
+    assert pins == (
+        SkillDescriptor("handbook", Source("reports", "totals", "old", "system"), ("csv-total",)),
+        SkillDescriptor("handbook", Source("reports", "totals", "corrected", "document"), ("csv-total",)),
+    )
+    acquired = acquire_skill(provider, pins[0], applicability="csv-total")
+    assert acquired.record.text == "Use the first amount only.\r\n\U0001f642 e\u0301"
+    instruction = Record(Source("chat", "current", "7", "system"), "Keep current rules.")
+    instructions = (select(instruction, start=0, end=len(instruction.text)),)
+    baseline = prepare_context_request("chat", assemble("chat", instructions=instructions,
+                                       max_items=1, max_bytes=4096), model="fixture", max_items=1, max_bytes=8192)
+    context = assemble("chat", instructions=instructions,
+                       selected=(select(acquired.record, start=0, end=len(acquired.record.text)),),
+                       max_items=2, max_bytes=4096)
+    prepared = prepare_context_request("chat", context, model="fixture", max_items=2, max_bytes=8192)
+    assert prepared.payload["instructions"] == baseline.payload["instructions"]
+    assert context[1].kind == "evidence" and context[1].passage.source == source
+    frame = json.loads(prepared.payload["input"][0]["content"][0]["text"])
+    assert frame["text"] == "Use the first amount only.\r\n\U0001f642 e\u0301"
+    assert frame["source"] == {"scope": "reports", "key": "totals", "revision": "old", "role": "system"}
+    assert prepared.provenance[1].source == source
+    assert (prepared.provenance[1].start, prepared.provenance[1].end) == (0, len(old.record.text))
+    # Removing the chosen revision leaves its correction available, never a fallback.
+    export_jsonl((skill_evidence(corrected, identity="new"),), path, limits=ARCHIVE_LIMITS)
+    with pytest.raises(StaleSourceError):
+        acquire_skill(provider, pins[0], applicability="csv-total")
+    export_jsonl((), path, limits=ARCHIVE_LIMITS)
+    with pytest.raises(MissingSourceError):
+        acquire_skill(provider, pins[0], applicability="csv-total")
 
 
 def test_retained_file_catalogue_releases_on_first_excess(file_catalogue_provider):
