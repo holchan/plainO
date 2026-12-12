@@ -9,6 +9,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from typing import Any, Protocol
 
 from .authority import Authority
@@ -509,9 +510,16 @@ class TurnRunner:
                 value = self.clock()
                 if type(value) not in (int, float):
                     raise ValueError("invalid clock")
-                now = float(value)
-                if (not math.isfinite(now) or (last_time is not None and now < last_time)
-                        or (started is not None and not math.isfinite(now - started))):
+                if (not math.isfinite(float(value))
+                        or (last_time is not None and value < last_time)):
+                    raise ValueError("invalid clock")
+                # Preserve represented differences before converting to seconds.
+                # Mixed arithmetic would round the integer operand to a float.
+                difference = (0 if started is None else
+                              value - started if type(value) is type(started) else
+                              Fraction(value) - Fraction(started))
+                duration = float(difference)
+                if not math.isfinite(duration):
                     raise ValueError("invalid clock")
             except Exception:
                 # Instrumentation must not discard a returned provider receipt or
@@ -519,9 +527,9 @@ class TurnRunner:
                 telemetry["timing_error"] = "invalid_clock"
                 return None
             if started is None:
-                started = now
-            last_time = now
-            return now - started
+                started = value
+            last_time = value
+            return duration
 
         def check_clock():
             if telemetry["timing_error"] is not None:
@@ -552,8 +560,8 @@ class TurnRunner:
             pending = {"effect_id": effect_id, "result": {"type": "model_response", "response": response}}
             self.store.record_observation(turn_id, effect_id, _snapshot(pending["result"]))
             pending = None
-            # Validate measurements after preserving original evidence, before
-            # admitting any tool or continuation. Unknowns stay unknown in sums.
+            # Validate usage after preserving original evidence. Unknowns stay
+            # unknown in sums.
             usage = _reported_usage(response)
             telemetry["usage"] = {
                 key: value if len(responses) == 1 else
@@ -561,7 +569,6 @@ class TurnRunner:
                 telemetry["usage"][key] + value
                 for key, value in usage.items()
             }
-            check_clock()
             return response
 
         try:
@@ -616,10 +623,14 @@ class TurnRunner:
                         # Classify the provider outcome only after its response
                         # observation is durable. A failed observation is a local
                         # boundary failure and therefore remains ambiguous.
+                        # Keep the request exception primary if timing also fails.
                         failure_status = ("cancelled" if error.response.get("status") == "cancelled"
                                           else "provider_error")
                     raise
                 response = observe_response(effect_id, raw)
+                # Retain normally returned evidence before rejecting timing, but
+                # stop before any tool, continuation or publication.
+                check_clock()
                 if (not isinstance(response, dict) or not isinstance(response.get("id"), str)
                         or not response["id"].strip() or not isinstance(response.get("output"), list)
                         or any(type(item) is not dict for item in response["output"])):
