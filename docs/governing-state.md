@@ -44,14 +44,14 @@ with TemporaryDirectory() as directory:
     assert accepted.revision == 1
     assert accepted.instructions[0].source.role == "assistant"
 
-    reopened = GoverningStore(path)
+    reopened = GoverningStore(path, read_only=True)
     assert reopened.load("catalogue") == accepted
     context = assemble("catalogue", instructions=accepted.instructions,
                        selected=[whole(suggestion)], max_items=2, max_bytes=100)
     assert [item.kind for item in context] == ["instruction", "evidence"]
 
-    removed = reopened.revoke("catalogue", "storage", expected_revision=1,
-                              decision=whole(removal))
+    removed = store.revoke("catalogue", "storage", expected_revision=1,
+                           decision=whole(removal))
     assert removed.instructions == ()
     assert len(removed.history) == 2
     assert reopened.proposal("catalogue", "suggestion-1").original_record == suggestion
@@ -59,7 +59,9 @@ with TemporaryDirectory() as directory:
 
 ## API
 
-- `GoverningStore(db_path)` initializes schema version 1 at that explicit file.
+- `GoverningStore(db_path, *, read_only=False)` initializes schema version 1 at
+  that explicit file by default. `read_only` accepts only `bool`, checked before
+  accessing the path.
   The owned `plaino_governing_meta` table must contain either no rows (which is
   initialized to one row) or exactly one row with SQLite integer storage for
   both `singleton` and `schema_version`, holding `(1, 1)`. A nonempty table with
@@ -77,6 +79,31 @@ with TemporaryDirectory() as directory:
   opens and closes its own connection, so the store has no `close()` requirement.
   Independent store instances, threads and processes coordinate through SQLite
   locking.
+- `GoverningStore(db_path, read_only=True)` opens an existing file using SQLite
+  `mode=ro`. It checks complete typed version-1 metadata and the required owned
+  tables and column types in a read transaction. Proposals require the version-1
+  primary key `(scope, proposal_id)` with binary collation for exact identities,
+  and an implicit `rowid` for recording order. Wider or case-insensitive keys,
+  `WITHOUT ROWID` tables and declared `rowid` columns are rejected. It never
+  initializes, migrates or repairs storage. Missing files
+  raise `sqlite3.OperationalError`; missing or incompatible schema raises a
+  `sqlite3.DatabaseError`; incomplete or unsupported metadata uses the fixed
+  metadata `ValueError` above. Invalid files remain unchanged. Exact filenames
+  containing URI delimiters or percent escapes are escaped, and relative paths
+  stay pinned across working-directory changes. Every later read also uses
+  `mode=ro`, so a missing file cannot be recreated. The database must remain at
+  that path; this is not an open file-identity or authenticity guarantee.
+  `load`, `proposal` and `proposals` retain their normal validation and snapshot
+  semantics. Scope filters, proposal lookups and history joins use explicit
+  binary comparisons, even when column defaults differ from the binary primary
+  key. Case-distinct scopes and proposal IDs retain their exact originals.
+  They can inspect committed WAL evidence while another connection
+  holds `BEGIN IMMEDIATE`. Separate method calls need not observe the same
+  revision if another writer commits between them. SQLite WAL access may still
+  require its normal readable sidecars and directory permissions.
+  `record_proposal`, `adopt` and `revoke` raise
+  `PermissionError("GoverningStore is read-only")` before payload validation,
+  opening a connection or acquiring writer admission.
 - `load(scope) -> Authority` returns a consistent immutable snapshot. An unseen
   scope has revision zero and empty history. Instructions are derived from
   accepted history, never from all stored proposals.
@@ -367,3 +394,13 @@ current instructions and historical evidence provenance. Independent SQL alias
 fixtures and tracing of real connections verify UTF-16 identity rejection before
 table access. Raw BLOB snapshots retain file-encoding bytes solely as test
 oracles, alongside schema, storage classes and unrelated-owner rows.
+Read-only checks reopen superseded Python instructions with Unicode decisions,
+prepare literal current conversation instructions and exact historical provenance
+without provider work, and independently compare all owned and unrelated rows.
+A synchronized second connection holds WAL writer admission with uncommitted
+changes while read-only construction and inspection complete against committed
+history. Missing/incompatible files, invalid flags, exact escaped paths and
+payload-free malformed-text diagnostics are covered without repair. An isolated
+wheel installation repeats reopened inspection and conversation preparation with
+no source-checkout imports or runtime dependencies. Run this slice with
+`python -B -m pytest tests/test_governing_state.py -q -o pythonpath=src`.

@@ -1,19 +1,24 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
+import inspect
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 from threading import Barrier
 import traceback
+import venv
 
 import pytest
 
 from plaino.authority import Authority, Change, Proposal, adopt, propose, revoke
 from plaino.context import Record, Source, assemble, select
+from plaino.context_budget import OptionalEvidence
 from plaino.context_request import prepare_context_request
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
 from plaino.governing_state import GoverningStore, ProposalEvidence, RevisionConflict
 
 
@@ -2190,3 +2195,450 @@ def test_noncharacters_remain_exact_in_serialized_bodies_and_utf8_identities(tmp
         scope, (Change(1, key, approval, candidate), Change(2, key, approval)),
     )
     assert removed.instructions == ()
+
+
+def saved_python_history(path):
+    store = GoverningStore(path)
+    originals = (
+        record("avant|Use Python 3.13|fin 🧭", key="python-doc", revision="r313"),
+        record("avant|Use Python 3.14|fin e\u0301", key="python-doc", revision="r314"),
+    )
+    decisions = (decision("採用 3.13 — café 🧭"), decision("Corriger à 3.14 — e\u0301"))
+    for index, (original, approval) in enumerate(zip(originals, decisions, strict=True)):
+        candidate = propose(store.load("catalogue"), "python", select(original, start=6, end=21))
+        store.record_proposal(f"python-{index}", candidate, original_record=original)
+        store.adopt("catalogue", f"python-{index}", expected_revision=index,
+                    decision=approval, current_record=original)
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE unrelated (value BLOB)")
+        connection.execute("INSERT INTO unrelated VALUES (?)", (b"other-owner\x00\xff",))
+    return originals, decisions
+
+
+def inspect_python_history(path, originals, decisions):
+    reader = GoverningStore(path, read_only=True)
+    authority = reader.load("catalogue")
+    old = select(originals[0], start=6, end=21)
+    current = select(originals[1], start=6, end=21)
+    assert authority.revision == 2
+    assert authority.instructions == (current,)
+    assert [(change.revision, change.key, change.decision, change.proposal.passage)
+            for change in authority.history] == [
+        (1, "python", decisions[0], old), (2, "python", decisions[1], current),
+    ]
+    evidence = reader.proposals("catalogue")
+    assert tuple(item.proposal_id for item in evidence) == ("python-0", "python-1")
+    assert tuple(item.original_record for item in evidence) == originals
+    assert tuple(item.proposal.passage for item in evidence) == (old, current)
+    assert tuple(item.proposal.revision for item in evidence) == (0, 1)
+    assert reader.proposal("catalogue", "python-0") == evidence[0]
+    assert reader.proposal("catalogue", "python-1") == evidence[1]
+    assert reader.load("unseen") == Authority("unseen")
+    assert reader.proposals("unseen") == ()
+
+    prompt = whole(record("Which Python?", scope="chat", key="prompt", role="user"))
+    prepared = prepare_conversation_context(
+        ConversationBinding("catalogue", "chat", 2), authority=authority,
+        current_input=prompt, selected=(OptionalEvidence(old),), model="example-model",
+        max_items=3, max_bytes=1000, max_request_bytes=4000,
+    )
+    assert prepared.request.payload == {
+        "model": "example-model", "instructions": "Use Python 3.14", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text":
+                '{"kind":"evidence","source":{"scope":"catalogue","key":"python-doc",'
+                '"revision":"r313","role":"assistant"},"start":6,"end":21,'
+                '"text":"Use Python 3.13"}'}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Which Python?"}]},
+        ],
+    }
+    assert prepared.origins == ("governing", "selected", "current_input")
+    assert tuple(item.passage for item in prepared.plan.items) == (current, old, prompt)
+    assert [(entry.kind, entry.source, entry.start, entry.end,
+             entry.request_path, entry.request_start, entry.request_end)
+            for entry in prepared.request.provenance] == [
+        ("instruction", Source("catalogue", "python-doc", "r314", "assistant"),
+         6, 21, ("instructions",), 0, 15),
+        ("evidence", Source("catalogue", "python-doc", "r313", "assistant"),
+         6, 21, ("input", 0, "content", 0, "text"), 0, 150),
+        ("message", Source("chat", "prompt", "original-1", "user"),
+         0, 13, ("input", 1, "content", 0, "text"), 0, 13),
+    ]
+    return reader
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_read_only_reopens_originals_and_current_rules_without_mutation(tmp_path, encoding):
+    path = tmp_path / "règles #100%25 & saved.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute(f"PRAGMA encoding = '{encoding}'")
+        connection.execute("CREATE TABLE encoding_marker (value)")
+    originals, decisions = saved_python_history(path)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
+    before = stored_text_snapshot(path), path.read_bytes()
+    inspect_python_history(path, originals, decisions)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+def test_read_only_inspection_completes_with_wal_writer_admission_occupied(tmp_path):
+    path = tmp_path / "saved.sqlite"
+    originals, decisions = saved_python_history(path)
+    before = stored_text_snapshot(path)
+    ready = Barrier(2)
+
+    def inspect():
+        ready.wait(timeout=10)
+        return inspect_python_history(path, originals, decisions)
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE plaino_governing_changes SET decision = 'uncommitted'")
+        writer.execute("INSERT INTO unrelated VALUES ('uncommitted')")
+        assert Path(str(path) + "-wal").is_file()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(inspect)
+                ready.wait(timeout=10)
+                reader = future.result(timeout=10)
+                # Valid mutation requests must fail before waiting for the writer.
+                for operation in (
+                    lambda: reader.record_proposal("next", propose(Authority("catalogue"),
+                        "python", whole(originals[0])), original_record=originals[0]),
+                    lambda: reader.adopt("catalogue", "python-1", expected_revision=2,
+                        decision=decisions[1], current_record=originals[1]),
+                    lambda: reader.revoke("catalogue", "python", expected_revision=2,
+                        decision=decisions[1]),
+                ):
+                    with pytest.raises(PermissionError, match="^GoverningStore is read-only$"):
+                        operation()
+        finally:
+            writer.rollback()
+    assert stored_text_snapshot(path) == before
+    assert GoverningStore(path, read_only=True).load("catalogue").revision == 2
+
+
+def test_read_only_mutations_do_not_open_connections_or_validate_payloads(tmp_path, monkeypatch):
+    path = tmp_path / "saved.sqlite"
+    saved_python_history(path)
+    reader = GoverningStore(path, read_only=True)
+    before = stored_text_snapshot(path)
+
+    def unexpected_connection(*args, **kwargs):
+        raise AssertionError("mutation opened a database connection")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", unexpected_connection)
+        for operation in (
+            lambda: reader.record_proposal(None, None, original_record=None),
+            lambda: reader.adopt(None, None, expected_revision=None, decision=None, current_record=None),
+            lambda: reader.revoke(None, None, expected_revision=None, decision=None),
+        ):
+            with pytest.raises(PermissionError, match="^GoverningStore is read-only$"):
+                operation()
+    assert stored_text_snapshot(path) == before
+    assert GoverningStore(path, read_only=True).load("catalogue").revision == 2
+
+
+def test_read_only_option_requires_bool_before_path_access(tmp_path):
+    class UnavailablePath:
+        def __fspath__(self):
+            raise AssertionError("path inspected before option admission")
+
+    for value in (0, 1, None, "true", [], object()):
+        with pytest.raises(TypeError, match="^read_only must be a bool$"):
+            GoverningStore(UnavailablePath(), read_only=value)
+        path = tmp_path / "not-created.sqlite"
+        with pytest.raises(TypeError, match="^read_only must be a bool$"):
+            GoverningStore(path, read_only=value)
+        assert not path.exists()
+
+
+def test_read_only_missing_path_and_later_missing_database_are_never_created(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for path in (tmp_path / "absent # %25.sqlite", tmp_path / "absent" / "nested.sqlite", tmp_path):
+        with pytest.raises(sqlite3.OperationalError):
+            GoverningStore(path, read_only=True)
+    assert list(tmp_path.iterdir()) == []
+    path = tmp_path / "saved.sqlite"
+    GoverningStore(path)
+    reader = GoverningStore("saved.sqlite", read_only=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert reader.load("catalogue") == Authority("catalogue")
+    path.unlink()
+    with pytest.raises(sqlite3.OperationalError):
+        reader.load("catalogue")
+    assert not path.exists()
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("damage", [
+    "empty-file", "foreign-only", "missing-meta", "missing-proposals", "missing-changes",
+    "missing-column", "wrong-type", "view", "without-rowid",
+])
+def test_read_only_incomplete_schema_is_not_initialized_or_repaired(tmp_path, damage):
+    path = tmp_path / "incomplete.sqlite"
+    if damage == "empty-file":
+        path.touch()
+    elif damage == "foreign-only":
+        with sqlite3.connect(path) as connection:
+            connection.execute("CREATE TABLE unrelated (value)")
+            connection.execute("INSERT INTO unrelated VALUES ('preserve me')")
+    else:
+        saved_python_history(path)
+        with sqlite3.connect(path) as connection:
+            if damage.startswith("missing-") and damage != "missing-column":
+                table = damage.removeprefix("missing-")
+                connection.execute(f"DROP TABLE plaino_governing_{table}")
+            elif damage == "missing-column":
+                connection.execute("ALTER TABLE plaino_governing_proposals DROP COLUMN original_record")
+            elif damage == "wrong-type":
+                connection.execute("ALTER TABLE plaino_governing_changes RENAME TO previous")
+                connection.execute("CREATE TABLE plaino_governing_changes (scope TEXT, revision TEXT, "
+                                   "instruction_key TEXT, decision TEXT, proposal_id TEXT)")
+            elif damage == "view":
+                connection.execute("ALTER TABLE plaino_governing_proposals RENAME TO previous")
+                connection.execute("CREATE VIEW plaino_governing_proposals AS SELECT * FROM previous")
+            else:
+                connection.execute("ALTER TABLE plaino_governing_proposals RENAME TO previous")
+                connection.execute("CREATE TABLE plaino_governing_proposals (scope TEXT, proposal_id TEXT, "
+                                   "authority_revision INTEGER, instruction_key TEXT, passage TEXT, "
+                                   "original_record TEXT, PRIMARY KEY (scope, proposal_id)) WITHOUT ROWID")
+    before = path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError):
+        GoverningStore(path, read_only=True)
+    assert path.read_bytes() == before
+
+
+def test_read_only_preserves_exact_identities_with_nocase_columns_and_binary_keys(tmp_path):
+    path = tmp_path / "column-collations.sqlite"
+    originals, decisions = saved_python_history(path)
+    store = GoverningStore(path)
+    other = record("Use a separate project.", scope="Catalogue")
+    archive(store, other, proposal_id="Proposal", key="python")
+    store.adopt("Catalogue", "Proposal", expected_revision=0,
+                decision=decision(scope="Catalogue"), current_record=other)
+    expected_other = store.load("Catalogue")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE plaino_governing_proposals SET proposal_id = "
+                           "CASE proposal_id WHEN 'python-0' THEN 'Proposal' "
+                           "WHEN 'python-1' THEN 'proposal' ELSE proposal_id END")
+        connection.execute("UPDATE plaino_governing_changes SET proposal_id = "
+                           "CASE proposal_id WHEN 'python-0' THEN 'Proposal' "
+                           "WHEN 'python-1' THEN 'proposal' ELSE proposal_id END")
+        connection.execute("ALTER TABLE plaino_governing_changes RENAME TO previous_changes")
+        connection.execute("ALTER TABLE plaino_governing_proposals RENAME TO previous_proposals")
+        connection.execute("""CREATE TABLE plaino_governing_proposals (
+            scope TEXT COLLATE NOCASE NOT NULL, proposal_id TEXT COLLATE NOCASE NOT NULL,
+            authority_revision INTEGER NOT NULL, instruction_key TEXT NOT NULL,
+            passage TEXT NOT NULL, original_record TEXT NOT NULL,
+            PRIMARY KEY (scope COLLATE BINARY, proposal_id COLLATE BINARY)
+        )""")
+        connection.execute("""CREATE TABLE plaino_governing_changes (
+            scope TEXT COLLATE NOCASE NOT NULL, revision INTEGER NOT NULL,
+            instruction_key TEXT NOT NULL, decision TEXT NOT NULL, proposal_id TEXT COLLATE NOCASE,
+            PRIMARY KEY (scope COLLATE BINARY, revision)
+        )""")
+        connection.execute("INSERT INTO plaino_governing_proposals "
+                           "SELECT * FROM previous_proposals ORDER BY rowid")
+        connection.execute("INSERT INTO plaino_governing_changes SELECT * FROM previous_changes")
+        assert [(scope, identifier, json.loads(encoded)["text"])
+                for scope, identifier, encoded in connection.execute(
+                    "SELECT scope, proposal_id, original_record "
+                    "FROM plaino_governing_proposals ORDER BY rowid"
+                )] == [
+            ("catalogue", "Proposal", originals[0].text),
+            ("catalogue", "proposal", originals[1].text),
+            ("Catalogue", "Proposal", other.text),
+        ]
+    before = stored_text_snapshot(path), path.read_bytes()
+    reader = GoverningStore(path, read_only=True)
+    evidence = reader.proposals("catalogue")
+    assert [(item.proposal_id, item.original_record) for item in evidence] == [
+        ("Proposal", originals[0]), ("proposal", originals[1]),
+    ]
+    assert reader.proposal("catalogue", "Proposal") == evidence[0]
+    assert reader.proposal("catalogue", "proposal") == evidence[1]
+    assert reader.proposals("Catalogue") == (reader.proposal("Catalogue", "Proposal"),)
+    assert reader.proposal("Catalogue", "Proposal").original_record == other
+    authority = reader.load("catalogue")
+    assert authority.revision == 2
+    assert authority.instructions == (select(originals[1], start=6, end=21),)
+    assert tuple(change.decision for change in authority.history) == decisions
+    assert tuple(change.proposal for change in authority.history) == tuple(
+        item.proposal for item in evidence
+    )
+    assert reader.load("Catalogue") == expected_other
+    assert reader.load("CATALOGUE") == Authority("CATALOGUE")
+    assert reader.proposals("CATALOGUE") == ()
+    with pytest.raises(KeyError):
+        reader.proposal("catalogue", "PROPOSAL")
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+def test_read_only_rejects_missing_proposal_identity_constraint(tmp_path):
+    path = tmp_path / "ambiguous.sqlite"
+    originals, _ = saved_python_history(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("ALTER TABLE plaino_governing_proposals RENAME TO previous")
+        connection.execute("""CREATE TABLE plaino_governing_proposals (
+            scope TEXT NOT NULL, proposal_id TEXT NOT NULL, authority_revision INTEGER NOT NULL,
+            instruction_key TEXT NOT NULL, passage TEXT NOT NULL, original_record TEXT NOT NULL
+        )""")
+        connection.execute("INSERT INTO plaino_governing_proposals SELECT * FROM previous ORDER BY rowid")
+        connection.execute("UPDATE plaino_governing_proposals SET proposal_id = 'same-id'")
+        assert [json.loads(row[0])["text"] for row in connection.execute(
+            "SELECT original_record FROM plaino_governing_proposals ORDER BY rowid"
+        )] == [original.text for original in originals]
+    before = stored_text_snapshot(path), path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError, match="^incompatible GoverningStore schema$"):
+        GoverningStore(path, read_only=True)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("identity", [
+    "PRIMARY KEY (scope, proposal_id, authority_revision)",
+    "PRIMARY KEY (scope, proposal_id COLLATE NOCASE)",
+])
+def test_read_only_rejects_incompatible_proposal_identity_definitions(tmp_path, identity):
+    path = tmp_path / "identity.sqlite"
+    saved_python_history(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("ALTER TABLE plaino_governing_proposals RENAME TO previous")
+        connection.execute(f"""CREATE TABLE plaino_governing_proposals (
+            scope TEXT NOT NULL, proposal_id TEXT NOT NULL, authority_revision INTEGER NOT NULL,
+            instruction_key TEXT NOT NULL, passage TEXT NOT NULL, original_record TEXT NOT NULL,
+            {identity}
+        )""")
+        connection.execute("INSERT INTO plaino_governing_proposals SELECT * FROM previous ORDER BY rowid")
+    before = stored_text_snapshot(path), path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError, match="^incompatible GoverningStore schema$"):
+        GoverningStore(path, read_only=True)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("suffix", ["", " WITHOUT ROWID"])
+def test_read_only_rejects_shadowed_proposal_rowid(tmp_path, suffix):
+    path = tmp_path / "shadow-rowid.sqlite"
+    saved_python_history(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("ALTER TABLE plaino_governing_proposals RENAME TO previous")
+        connection.execute(f"""CREATE TABLE plaino_governing_proposals (
+            scope TEXT NOT NULL, proposal_id TEXT NOT NULL, authority_revision INTEGER NOT NULL,
+            instruction_key TEXT NOT NULL, passage TEXT NOT NULL, original_record TEXT NOT NULL,
+            RoWiD INTEGER, PRIMARY KEY (scope, proposal_id)
+        ){suffix}""")
+        connection.execute("""INSERT INTO plaino_governing_proposals
+            SELECT *, CASE WHEN proposal_id = 'python-0' THEN 200 ELSE 100 END
+            FROM previous ORDER BY rowid""")
+        assert connection.execute(
+            "SELECT proposal_id FROM previous ORDER BY rowid"
+        ).fetchall() == [("python-0",), ("python-1",)]
+        assert connection.execute(
+            "SELECT proposal_id FROM plaino_governing_proposals ORDER BY rowid"
+        ).fetchall() == [("python-1",), ("python-0",)]
+    before = stored_text_snapshot(path), path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError, match="^incompatible GoverningStore schema$"):
+        GoverningStore(path, read_only=True)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("rows", [
+    [], [(1, 2)], [(1, 1.0)], [(1, "1")], [(1, None)], [(1, b"1")], [(1, 1), (2, 1)],
+])
+def test_read_only_requires_complete_typed_version_one_metadata(tmp_path, rows):
+    path = tmp_path / "metadata.sqlite"
+    saved_python_history(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP TABLE plaino_governing_meta")
+        # No affinity: preserve invalid SQLite storage classes independently.
+        connection.execute("CREATE TABLE plaino_governing_meta (singleton, schema_version)")
+        connection.executemany("INSERT INTO plaino_governing_meta VALUES (?, ?)", rows)
+    before = path.read_bytes()
+    with pytest.raises(ValueError) as caught:
+        GoverningStore(path, read_only=True)
+    assert str(caught.value) == _UNSUPPORTED_SCHEMA
+    assert path.read_bytes() == before
+
+
+def test_read_only_malformed_text_still_fails_privately_without_empty_authority(tmp_path, capsys, caplog):
+    path = tmp_path / "saved.sqlite"
+    saved_python_history(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE plaino_governing_proposals SET passage = CAST(? AS TEXT) "
+                           "WHERE proposal_id = 'python-0'", (b"private-stored-body\xff",))
+    before = stored_text_snapshot(path)
+    reader = GoverningStore(path, read_only=True)
+    for operation in (
+        lambda: reader.load("catalogue"), lambda: reader.proposal("catalogue", "python-0"),
+        lambda: reader.proposals("catalogue"),
+    ):
+        assert_stored_text_rejection(operation, capsys, caplog)
+        assert stored_text_snapshot(path) == before
+
+
+def test_read_only_installed_package_reopens_and_prepares_without_source_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, environment = tmp_path / "wheels", tmp_path / "environment"
+
+    def run(executable, *arguments):
+        result = subprocess.run(
+            [str(executable), *map(str, arguments)], cwd=tmp_path,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    venv.EnvBuilder(with_pip=False).create(environment)
+    executable = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    run(sys.executable, "-B", "-m", "pip", "--python", executable, "install",
+        "--no-index", "--no-deps", wheel)
+    guide = (root / "docs/governing-state.md").read_text(encoding="utf-8")
+    example = guide.split("```python\n", 1)[1].split("```", 1)[0]
+    run(executable, "-I", "-B", "-X", "utf8", "-c", example)
+    # Reuse the behavioral scenario as source text, without importing tests,
+    # pytest or any module from the source checkout into the isolated process.
+    scenario = "\n".join(inspect.getsource(function) for function in (
+        record, whole, decision, saved_python_history, inspect_python_history,
+    ))
+    probe = """
+import json
+from importlib.metadata import metadata
+from pathlib import Path
+import sqlite3
+import sys
+import plaino.governing_state as module
+from plaino.authority import Authority, propose
+from plaino.context import Record, Source, select
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.governing_state import GoverningStore
+exec(sys.argv[1])
+path = Path('installed #100%25.sqlite')
+originals, decisions = saved_python_history(path)
+reader = inspect_python_history(path, originals, decisions)
+try:
+    reader.revoke('catalogue', 'python', expected_revision=2, decision=decisions[1])
+except PermissionError as error:
+    assert str(error) == 'GoverningStore is read-only'
+else:
+    raise AssertionError('read-only mutation admitted')
+assert reader.load('catalogue').revision == 2
+print(json.dumps({
+    'module': str(Path(module.__file__).resolve()),
+    'revision': reader.load('catalogue').revision,
+    'instructions': [p.text for p in reader.load('catalogue').instructions],
+    'runtime_dependencies': [r for r in metadata('plaino').get_all('Requires-Dist', [])
+                             if 'extra ==' not in r],
+}))
+"""
+    result = json.loads(run(executable, "-I", "-B", "-X", "utf8", "-c", probe, scenario))
+    assert Path(result["module"]).is_relative_to(environment)
+    assert result["runtime_dependencies"] == []
+    assert result["revision"] == 2
+    assert result["instructions"] == ["Use Python 3.14"]
