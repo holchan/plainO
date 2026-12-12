@@ -2,12 +2,16 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
+import inspect
 from typing import Literal
 
 from .context import ContextItem, Passage, assemble
 from .context_request import prepare_context_request
 
-_OmissionReason = Literal["byte_limit", "token_limit", "item_limit", "request_byte_limit"]
+_OmissionReason = Literal[
+    "byte_limit", "token_limit", "item_limit", "request_byte_limit", "request_token_limit",
+]
 
 
 def _limit(name: str, value: int) -> None:
@@ -43,12 +47,13 @@ class OmittedEvidence:
 
 @dataclass(frozen=True, slots=True)
 class ContextPlan:
-    """Chosen context and accounting for its exact passage text."""
+    """Chosen context with separate passage and prepared-request accounting."""
 
     items: tuple[ContextItem, ...]
     omitted: tuple[OmittedEvidence, ...]
     text_bytes: int
     token_count: int | None
+    request_token_count: int | None = None
 
     @property
     def context(self) -> tuple[ContextItem, ...]:
@@ -82,6 +87,39 @@ def _text_bytes(text: str) -> int:
     return count
 
 
+def _deferred_counter(counter: object) -> bool:
+    """Recognize deferred functions, bound methods, partials and callable objects."""
+    seen: list[object] = []
+    while not any(counter is value for value in seen):
+        seen.append(counter)
+        if isinstance(counter, partial):
+            counter = counter.func
+        elif inspect.ismethod(counter):
+            counter = counter.__func__
+        elif inspect.isfunction(counter) or inspect.isbuiltin(counter):
+            return any(check(counter) for check in (
+                inspect.iscoroutinefunction, inspect.isasyncgenfunction, inspect.isgeneratorfunction,
+            ))
+        else:
+            counter = getattr(type(counter), "__call__", None)
+            if counter is None or inspect.ismethoddescriptor(counter):
+                return False
+    return False
+
+
+def _count_request_tokens(
+    counter: Callable[[dict[str, object]], int], payload: dict[str, object],
+) -> int:
+    # The public builder creates fresh nested containers. This payload is used
+    # only by the counter, never retained as the plan or reused for preparation.
+    count = counter(payload)
+    if inspect.iscoroutine(count) and inspect.getcoroutinestate(count) == inspect.CORO_CREATED:
+        count.close()
+    if type(count) is not int or count < 0:
+        raise ValueError("request_token_counter must return a nonnegative integer synchronously")
+    return count
+
+
 def plan_context(
     scope: str,
     *,
@@ -95,6 +133,8 @@ def plan_context(
     tokenizer: Callable[[str], int] | None = None,
     model: str | None = None,
     max_request_bytes: int | None = None,
+    request_token_counter: Callable[[dict[str, object]], int] | None = None,
+    max_request_tokens: int | None = None,
 ) -> ContextPlan:
     """Reserve required instructions and messages, then fit optional evidence.
 
@@ -114,6 +154,10 @@ def plan_context(
     Supplying both ``model`` and ``max_request_bytes`` additionally fits the
     complete compact request through public request preparation. Its validation
     and message safety limits apply; this mode still performs no submission.
+    ``request_token_counter`` requires that request configuration and measures a
+    detached prepared payload, excluding local provenance. ``max_request_tokens``
+    optionally limits that separate count. Admission checks run in item, text
+    byte, text token, request byte, then request token order.
     """
     if not isinstance(scope, str) or not scope.strip():
         raise ValueError("scope must be a nonempty string")
@@ -128,14 +172,28 @@ def plan_context(
             raise ValueError("max_tokens requires a tokenizer callback")
     if tokenizer is not None and not callable(tokenizer):
         raise TypeError("tokenizer must be callable")
+    if max_request_tokens is not None:
+        _limit("max_request_tokens", max_request_tokens)
+        if request_token_counter is None:
+            raise ValueError("max_request_tokens requires a request_token_counter callback")
+    if request_token_counter is not None:
+        if not callable(request_token_counter) or _deferred_counter(request_token_counter):
+            raise TypeError("request_token_counter must be a synchronous callable")
+        if model is None or max_request_bytes is None:
+            raise ValueError("request_token_counter requires model and max_request_bytes")
     if (model is None) != (max_request_bytes is None):
         raise ValueError("model and max_request_bytes must be supplied together")
+    request_token_count = None
     if max_request_bytes is not None:
         _limit("max_request_bytes", max_request_bytes)
         # Validate configuration and empty framing before opening caller inputs.
-        prepare_context_request(
+        empty_request = prepare_context_request(
             scope, (), model=model, max_items=max_items, max_bytes=max_request_bytes,
         )
+        if request_token_counter is not None:
+            request_token_count = _count_request_tokens(request_token_counter, empty_request.payload)
+            if max_request_tokens is not None and request_token_count > max_request_tokens:
+                raise ValueError("empty request exceeds max_request_tokens")
 
     required = assemble(
         scope, instructions=instructions, messages=messages,
@@ -155,9 +213,13 @@ def plan_context(
             raise ValueError("required instructions exceed max_tokens")
     if max_request_bytes is not None:
         # Reserve every required occurrence before opening optional evidence.
-        prepare_context_request(
+        required_request = prepare_context_request(
             scope, required, model=model, max_items=max_items, max_bytes=max_request_bytes,
         )
+        if request_token_counter is not None and required:
+            request_token_count = _count_request_tokens(request_token_counter, required_request.payload)
+            if max_request_tokens is not None and request_token_count > max_request_tokens:
+                raise ValueError("required request exceeds max_request_tokens")
 
     candidates: list[tuple[int, OptionalEvidence]] = []
     for index, candidate in enumerate(selected):
@@ -205,7 +267,7 @@ def plan_context(
                     + tuple(ContextItem("message", passage) for passage in message_passages)
                 )
                 try:
-                    prepare_context_request(
+                    prospective_request = prepare_context_request(
                         scope, prospective_items, model=model,
                         max_items=max_items, max_bytes=max_request_bytes,
                     )
@@ -216,6 +278,14 @@ def plan_context(
                         raise
                     omitted[index] = OmittedEvidence(candidate, "request_byte_limit")
                     continue
+                if request_token_counter is not None:
+                    prospective_tokens = _count_request_tokens(
+                        request_token_counter, prospective_request.payload,
+                    )
+                    if max_request_tokens is not None and prospective_tokens > max_request_tokens:
+                        omitted[index] = OmittedEvidence(candidate, "request_token_limit")
+                        continue
+                    request_token_count = prospective_tokens
         accepted[index] = candidate
         used_bytes += passage_bytes
 
@@ -230,7 +300,10 @@ def plan_context(
         + tuple(item for item in required if item.kind == "message")
     )
     token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
-    return ContextPlan(items, tuple(omitted[index] for index in sorted(omitted)), used_bytes, token_count)
+    return ContextPlan(
+        items, tuple(omitted[index] for index in sorted(omitted)), used_bytes,
+        token_count, request_token_count,
+    )
 
 
 __all__ = ["ContextPlan", "OmittedEvidence", "OptionalEvidence", "plan_context"]
