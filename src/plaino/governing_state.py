@@ -166,13 +166,27 @@ class GoverningStore:
     Callers own authentication, explicit intent and current source selection.
     """
 
-    def __init__(self, db_path: str | PathLike[str]):
+    def __init__(self, db_path: str | PathLike[str], *, read_only: bool = False):
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool")
+        self._read_only = read_only
         path = fspath(db_path)
         _name("db_path", path)
         if path == ":memory:":
             raise ValueError("db_path must name an on-disk SQLite database")
         # Pin relative paths at construction, even if the caller later changes cwd.
         self._db_path = str(Path(path).absolute())
+        if read_only:
+            with self._transaction() as connection:
+                metadata = connection.execute("""
+                    SELECT typeof(singleton), singleton,
+                           typeof(schema_version), schema_version
+                    FROM plaino_governing_meta
+                """).fetchall()
+                if metadata != [(b"integer", 1, b"integer", 1)]:
+                    raise ValueError(_UNSUPPORTED_SCHEMA) from None
+                self._validate_schema(connection)
+            return
         with self._transaction(write=True) as connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS plaino_governing_meta (
@@ -218,9 +232,68 @@ class GoverningStore:
                 )
             """)
 
+    @staticmethod
+    def _validate_schema(connection: sqlite3.Connection) -> None:
+        """Require the version-1 read surface without creating or repairing it."""
+        required = {
+            "plaino_governing_meta": {"singleton": b"INTEGER", "schema_version": b"INTEGER"},
+            "plaino_governing_proposals": {
+                "scope": b"TEXT", "proposal_id": b"TEXT", "authority_revision": b"INTEGER",
+                "instruction_key": b"TEXT", "passage": b"TEXT", "original_record": b"TEXT",
+            },
+            "plaino_governing_changes": {
+                "scope": b"TEXT", "revision": b"INTEGER", "instruction_key": b"TEXT",
+                "decision": b"TEXT", "proposal_id": b"TEXT",
+            },
+        }
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table'"
+        )}
+        for table, columns in required.items():
+            if table.encode("ascii") not in tables:
+                raise sqlite3.DatabaseError("incompatible GoverningStore schema")
+            actual = {row[1]: row[2].upper()
+                      for row in connection.execute(f"PRAGMA table_info({table})")}
+            if any(actual.get(name.encode("ascii")) != kind for name, kind in columns.items()):
+                raise sqlite3.DatabaseError("incompatible GoverningStore schema")
+
+        # Public lookups require one original per exact scoped identity. A wider,
+        # partial or case-insensitive key cannot supply that version-1 contract.
+        primary_keys = [row for row in connection.execute(
+            "PRAGMA index_list(plaino_governing_proposals)"
+        ) if row[3] == b"pk" and row[2] == 1 and row[4] == 0]
+        if len(primary_keys) != 1:
+            raise sqlite3.DatabaseError("incompatible GoverningStore schema")
+        identity = connection.execute(
+            "SELECT name, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno",
+            (primary_keys[0][1].decode("utf-8"),),
+        ).fetchall()
+        if identity != [(b"scope", b"BINARY"), (b"proposal_id", b"BINARY")]:
+            raise sqlite3.DatabaseError("incompatible GoverningStore schema")
+
+        # Only an implicit rowid supports recording order. Reject declared
+        # shadow columns (including generated ones) before probing it; without
+        # a shadow, this query also rejects every WITHOUT ROWID table.
+        if any(row[1].lower() == b"rowid" for row in connection.execute(
+            "PRAGMA table_xinfo(plaino_governing_proposals)"
+        )):
+            raise sqlite3.DatabaseError("incompatible GoverningStore schema")
+        connection.execute("SELECT rowid FROM plaino_governing_proposals LIMIT 0")
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise PermissionError("GoverningStore is read-only")
+
     @contextmanager
     def _transaction(self, *, write: bool = False):
-        with closing(sqlite3.connect(self._db_path, isolation_level=None)) as connection:
+        if write:
+            self._require_writable()
+        # Escape literal URI delimiters and percent escapes in the pinned path.
+        # mode=ro never creates a missing database, including on later reads.
+        database = Path(self._db_path).as_uri() + "?mode=ro" if self._read_only else self._db_path
+        with closing(sqlite3.connect(
+            database, uri=self._read_only, isolation_level=None,
+        )) as connection:
             connection.text_factory = bytes
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -234,13 +307,16 @@ class GoverningStore:
     @staticmethod
     def _proposal(connection: sqlite3.Connection, scope: str, proposal_id: str) -> ProposalEvidence:
         _check_encoding(connection, (scope, proposal_id))
+        # Column collations can differ from the admitted binary primary key.
+        # Bind reads and joins to that exact identity rather than column defaults.
         row = connection.execute("""
             SELECT authority_revision,
                    typeof(proposal_id), proposal_id,
                    typeof(instruction_key), instruction_key,
                    typeof(passage), passage,
                    typeof(original_record), original_record
-            FROM plaino_governing_proposals WHERE scope = ? AND proposal_id = ?
+            FROM plaino_governing_proposals
+            WHERE scope COLLATE BINARY = ? AND proposal_id COLLATE BINARY = ?
         """, (scope, proposal_id)).fetchone()
         if row is None:
             raise KeyError((scope, proposal_id))
@@ -264,8 +340,9 @@ class GoverningStore:
                    typeof(p.original_record), p.original_record
             FROM plaino_governing_changes AS c
             LEFT JOIN plaino_governing_proposals AS p
-              ON p.scope = c.scope AND p.proposal_id = c.proposal_id
-            WHERE c.scope = ? ORDER BY c.revision
+              ON p.scope COLLATE BINARY = c.scope
+             AND p.proposal_id COLLATE BINARY = c.proposal_id
+            WHERE c.scope COLLATE BINARY = ? ORDER BY c.revision
         """, (scope,)).fetchall()
         admitted = []
         for revision, proposal_revision, *cells in rows:
@@ -310,6 +387,7 @@ class GoverningStore:
         IDs are immutable within a scope, including after supersession/revocation.
         An old revision may be archived, but cannot be adopted over newer state.
         """
+        self._require_writable()
         _name("proposal_id", proposal_id)
         if not isinstance(proposal, Proposal):
             raise TypeError("proposal must be a Proposal")
@@ -345,7 +423,7 @@ class GoverningStore:
             ids = connection.execute("""
                 SELECT typeof(proposal_id), proposal_id
                 FROM plaino_governing_proposals
-                WHERE scope = ? ORDER BY rowid
+                WHERE scope COLLATE BINARY = ? ORDER BY rowid
             """, (scope,)).fetchall()
             return tuple(self._proposal(connection, scope, _stored_text(*row)) for row in ids)
 
@@ -359,6 +437,7 @@ class GoverningStore:
         decision: Passage, current_record: Record,
     ) -> Authority:
         """Atomically check scope/revision and publish an explicit user adoption."""
+        self._require_writable()
         _name("scope", scope)
         _name("proposal_id", proposal_id)
         _expected_revision(expected_revision)
@@ -380,6 +459,7 @@ class GoverningStore:
         self, scope: str, key: str, *, expected_revision: int, decision: Passage,
     ) -> Authority:
         """Atomically revoke an active key; never revive an earlier adoption."""
+        self._require_writable()
         _name("scope", scope)
         _name("key", key)
         _expected_revision(expected_revision)
