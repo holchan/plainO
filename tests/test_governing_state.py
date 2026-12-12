@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 import inspect
 import json
 import os
@@ -28,6 +28,275 @@ def record(text, *, scope="catalogue", key="suggestion", revision="original-1", 
 
 def whole(original):
     return select(original, start=0, end=len(original.text))
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_proposal_catalogue_selects_original_after_reopen_without_changing_rules(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    originals = (
+        record("avant e\u0301 \U0001f9ed|Use Python 3.13|fin", revision="r313"),
+        record("avant \U00010000|Use Python 3.14|fin e\u0301", revision="r314"),
+    )
+    for revision, (proposal_id, original) in enumerate(zip(
+        ("python-313", "python-314"), originals, strict=True,
+    )):
+        start = original.text.index("Use Python")
+        candidate = propose(store.load("catalogue"), "python",
+                            select(original, start=start, end=start + 15))
+        store.record_proposal(proposal_id, candidate, original_record=original)
+        store.adopt("catalogue", proposal_id, expected_revision=revision,
+                    decision=decision(), current_record=original)
+    # Distinct case and canonically equivalent code points remain distinct.
+    pending_id, pending_key = "Python-e\u0301\U0001f9ed", "Python-\u00e9\U00010000"
+    archive(store, record("An unaccepted proposal."), proposal_id=pending_id, key=pending_key)
+    archive(store, record("Foreign original.", scope="Catalogue"), proposal_id="python-313")
+    expected = [
+        {"proposal_id": "python-313", "instruction_key": "python", "authority_revision": 0},
+        {"proposal_id": "python-314", "instruction_key": "python", "authority_revision": 1},
+        {"proposal_id": pending_id, "instruction_key": pending_key, "authority_revision": 2},
+    ]
+    allowance = sum(len(row[key].encode("utf-8")) for row in expected
+                    for key in ("proposal_id", "instruction_key"))
+    before = encoded_snapshot(path), path.read_bytes()
+    del store
+    for reader in (GoverningStore(path), GoverningStore(path, read_only=True)):
+        for _ in range(2):
+            summaries = reader.proposal_summaries(
+                "catalogue", max_proposals=3, max_metadata_bytes=allowance,
+            )
+            assert isinstance(summaries, tuple)
+            assert list(map(asdict, summaries)) == expected
+            with pytest.raises(FrozenInstanceError):
+                summaries[0].proposal_id = "changed"
+            selected = reader.proposal("catalogue", summaries[0].proposal_id)
+            assert selected.original_record == originals[0]
+            assert reader.proposal("catalogue", summaries[1].proposal_id).original_record == originals[1]
+            assert reader.load("catalogue").revision == 2
+            assert tuple(p.text for p in reader.load("catalogue").instructions) == ("Use Python 3.14",)
+            assert tuple(item.proposal_id for item in reader.proposals("catalogue")) == tuple(
+                row["proposal_id"] for row in expected
+            )
+        assert reader.proposal_summaries("unseen", max_proposals=0, max_metadata_bytes=0) == ()
+        for count, size, message in (
+            (2, allowance, "proposal_summaries exceeds max_proposals"),
+            (3, allowance - 1, "proposal_summaries exceeds max_metadata_bytes"),
+        ):
+            result = None
+            with pytest.raises(ValueError) as error:
+                result = reader.proposal_summaries("catalogue", max_proposals=count, max_metadata_bytes=size)
+            assert error.value.args == (message,)
+            assert result is None
+        assert (encoded_snapshot(path), path.read_bytes()) == before
+
+
+def test_proposal_catalogue_validates_required_limits_and_scope_before_database_access(tmp_path, monkeypatch):
+    path = tmp_path / "limits.sqlite"
+    store = GoverningStore(path)
+    reader = GoverningStore(path, read_only=True)
+
+    def forbidden_connection(*args, **kwargs):
+        pytest.fail("invalid catalogue arguments accessed SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden_connection)
+    for target in (store, reader):
+        for missing in ({}, {"max_proposals": 0}, {"max_metadata_bytes": 0}):
+            with pytest.raises(TypeError):
+                target.proposal_summaries("catalogue", **missing)
+        for name in ("max_proposals", "max_metadata_bytes"):
+            for invalid in (True, False, -1, 1.0, "1", None):
+                limits = {"max_proposals": 0, "max_metadata_bytes": 0, name: invalid}
+                with pytest.raises(ValueError) as error:
+                    target.proposal_summaries("catalogue", **limits)
+                assert error.value.args == (f"{name} must be a nonnegative integer",)
+        for scope in (None, " \t", "private-unicode-marker\ud800"):
+            with pytest.raises(ValueError):
+                target.proposal_summaries(scope, max_proposals=0, max_metadata_bytes=0)
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_proposal_catalogue_reads_no_bodies_and_preserves_deliberate_validation(tmp_path, monkeypatch, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    archive(store, record("Original \U0001f9ed e\u0301"), proposal_id="candidate")
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE plaino_governing_proposals SET original_record = ?",
+                           ("{private-unicode-marker" * 30_000,))
+    readers = (GoverningStore(path), GoverningStore(path, read_only=True))
+    before = encoded_snapshot(path), path.read_bytes()
+    connect = sqlite3.connect
+    reads, statements = [], []
+
+    def metadata_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+
+        def authorize(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ:
+                reads.append((table, column))
+                if column in ("passage", "original_record", "decision"):
+                    return sqlite3.SQLITE_DENY
+            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", metadata_connection)
+        for reader in readers:
+            summaries = reader.proposal_summaries("catalogue", max_proposals=1, max_metadata_bytes=16)
+            assert list(map(asdict, summaries)) == [
+                {"proposal_id": "candidate", "instruction_key": "storage", "authority_revision": 0},
+            ]
+            # Confirm that this authorizer really denies deliberate body reads.
+            with pytest.raises(sqlite3.DatabaseError):
+                reader.proposal("catalogue", "candidate")
+    assert ("plaino_governing_proposals", "proposal_id") in reads
+    assert ("plaino_governing_proposals", "authority_revision") in reads
+    assert statements.count("COMMIT") == statements.count("ROLLBACK") == 2
+    for reader in readers:
+        assert_payload_free_rejection(
+            lambda: reader.proposal("catalogue", "candidate"),
+            "stored governing JSON must be valid and have unique object members",
+        )
+        assert reader.load("catalogue") == Authority("catalogue")
+    assert (encoded_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_proposal_catalogue_rejects_invalid_metadata_without_leaks_or_writes(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    archive(store, record("Accepted rule."), proposal_id="accepted")
+    authority = store.adopt("catalogue", "accepted", expected_revision=0,
+                            decision=decision(), current_record=record("Accepted rule."))
+    archive(store, record("Pending original."), proposal_id="pending")
+    # INTEGER affinity still permits non-integer storage; bypass only CHECK for
+    # the negative revision fixture, independently of the store's validation.
+    cases = [(column, value, False) for column in ("proposal_id", "instruction_key")
+             for value in (b"private-unicode-marker", " \t\n")]
+    cases += [("authority_revision", value, False) for value in
+              (-1, 1.5, "private-unicode-marker", b"private-unicode-marker")]
+    if encoding == "UTF-8":
+        cases += [(column, b"private-unicode-marker\xed\xa0\x80", True)
+                  for column in ("proposal_id", "instruction_key")]
+    for column, value, cast in cases:
+        with sqlite3.connect(path) as connection:
+            connection.execute("PRAGMA ignore_check_constraints = ON")
+            expression = "CAST(? AS TEXT)" if cast else "?"
+            connection.execute(f"UPDATE plaino_governing_proposals SET {column} = {expression} WHERE rowid = 2",
+                               (value,))
+        before = encoded_snapshot(path), path.read_bytes()
+        for target in (GoverningStore(path), GoverningStore(path, read_only=True)):
+            assert_payload_free_rejection(
+                lambda: target.proposal_summaries("catalogue", max_proposals=10, max_metadata_bytes=1000),
+                "invalid stored governing proposal metadata",
+            )
+            assert target.load("catalogue") == authority
+        assert (encoded_snapshot(path), path.read_bytes()) == before
+        with sqlite3.connect(path) as connection:
+            connection.execute("UPDATE plaino_governing_proposals SET proposal_id = 'pending', "
+                               "instruction_key = 'storage', authority_revision = 1 WHERE rowid = 2")
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+def test_proposal_catalogue_rejects_raw_invalid_utf16_metadata(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    marker = "private-unicode-marker-X"
+    archive(store, record("Original."), proposal_id=marker, key=marker)
+    codec = "utf-16-le" if encoding == "UTF-16le" else "utf-16-be"
+    pristine = path.read_bytes()
+    for invalid in ("\ud800", "\ufffe", "\uffff"):
+        replacement = (marker[:-1] + invalid).encode(codec, errors="surrogatepass")
+        assert marker.encode(codec) in pristine
+        # Replace exact bytes in both table and primary-key index. SQL TEXT
+        # binding would replace these values before they reached storage.
+        path.write_bytes(pristine.replace(marker.encode(codec), replacement))
+        before = path.read_bytes()
+        for target in (GoverningStore(path), GoverningStore(path, read_only=True)):
+            assert_payload_free_rejection(
+                lambda: target.proposal_summaries("catalogue", max_proposals=1, max_metadata_bytes=1000),
+                "invalid stored governing proposal metadata",
+            )
+        assert path.read_bytes() == before
+
+
+def test_proposal_catalogue_stops_admitting_rows_at_first_budget_overflow(tmp_path, monkeypatch):
+    path = tmp_path / "incremental.sqlite"
+    store = GoverningStore(path)
+    for proposal_id in ("first", "second", "third"):
+        archive(store, record("Original."), proposal_id=proposal_id)
+    connect = sqlite3.connect
+    admitted = []
+
+    class ObservedCursor(sqlite3.Cursor):
+        def __next__(self):
+            row = super().__next__()
+            admitted.append(row)
+            return row
+
+        def fetchall(self):
+            pytest.fail("catalogue fetched every row before admission")
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            return self.cursor(factory=ObservedCursor).execute(sql, parameters)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(
+        *args, **kwargs, factory=ObservedConnection,
+    ))
+    for count, size, expected_rows, error in (
+        (1, 100, 2, "max_proposals"), (3, 11, 1, "max_metadata_bytes"),
+    ):
+        admitted.clear()
+        assert_payload_free_rejection(
+            lambda: store.proposal_summaries("catalogue", max_proposals=count, max_metadata_bytes=size),
+            f"proposal_summaries exceeds {error}",
+        )
+        assert len(admitted) == expected_rows
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_proposal_catalogue_snapshot_excludes_append_during_enumeration(tmp_path, monkeypatch, read_only):
+    path = tmp_path / "snapshot.sqlite"
+    store = GoverningStore(path)
+    archive(store, record("Original."), proposal_id="first")
+    reader = GoverningStore(path, read_only=read_only)
+    connect = sqlite3.connect
+    with closing(connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        committed = []
+
+        class InterleavingCursor(sqlite3.Cursor):
+            def __next__(self):
+                row = super().__next__()
+                if not committed:
+                    assert self.connection.in_transaction
+                    with writer:
+                        writer.execute("INSERT INTO plaino_governing_proposals "
+                                       "SELECT scope, 'late', authority_revision, instruction_key, passage, "
+                                       "original_record FROM plaino_governing_proposals")
+                    committed.append(True)
+                return row
+
+        class InterleavingConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                return self.cursor(factory=InterleavingCursor).execute(sql, parameters)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(
+                *args, **kwargs, factory=InterleavingConnection,
+            ))
+            summaries = reader.proposal_summaries("catalogue", max_proposals=2, max_metadata_bytes=100)
+            assert tuple(item.proposal_id for item in summaries) == ("first",)
+        assert committed == [True]
+        assert tuple(item.proposal_id for item in reader.proposal_summaries(
+            "catalogue", max_proposals=2, max_metadata_bytes=100,
+        )) == ("first", "late")
+        assert reader.proposal("catalogue", "late").original_record == record("Original.")
 
 
 @pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])

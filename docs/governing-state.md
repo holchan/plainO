@@ -47,10 +47,15 @@ with TemporaryDirectory() as directory:
     reopened = GoverningStore(path, read_only=True)
     projects = reopened.scopes(max_scopes=10, max_metadata_bytes=1024)
     assert projects == ("catalogue",)
-    # Deliberately choose a discovered project before inspecting rules/evidence.
+    # Choose a project, then browse metadata before acquiring one original.
     chosen = "catalogue"
+    catalogue = reopened.proposal_summaries(chosen, max_proposals=10,
+                                           max_metadata_bytes=1024)
+    assert [(item.proposal_id, item.instruction_key, item.authority_revision)
+            for item in catalogue] == [("suggestion-1", "storage", 0)]
+    selected_id = catalogue[0].proposal_id
+    original = reopened.proposal(chosen, selected_id).original_record
     current = reopened.load(chosen)
-    original = reopened.proposal(chosen, "suggestion-1").original_record
     assert current == accepted
     assert original == suggestion
     context = assemble(chosen, instructions=current.instructions,
@@ -143,6 +148,30 @@ with TemporaryDirectory() as directory:
 - `proposal(scope, proposal_id) -> ProposalEvidence` retrieves one original
   proposal. Missing or cross-scope IDs raise `KeyError`. `ProposalEvidence` has
   `proposal_id`, `proposal` and `original_record` fields, all immutable.
+- `proposal_summaries(scope, *, max_proposals, max_metadata_bytes) -> tuple[ProposalSummary, ...]`
+  browses metadata for exactly one explicit scope in proposal recording order,
+  including unaccepted and superseded proposals. Each immutable summary has
+  `proposal_id`, `instruction_key` and captured `authority_revision` fields.
+  It reads only metadata from one read snapshot on writable or read-only stores,
+  admitting rows incrementally without loading passage, original-record or
+  decision bodies. An unseen scope returns `()`.
+  Both limits are required nonnegative integers excluding `bool`, validated
+  before database access. Limits count summaries and the combined strict UTF-8
+  bytes of their proposal IDs and instruction keys, regardless of file encoding;
+  revisions do not count toward the byte allowance. Exact allowances succeed.
+  Overflow raises the fixed payload-free
+  `ValueError("proposal_summaries exceeds max_proposals")` or
+  `ValueError("proposal_summaries exceeds max_metadata_bytes")`, returning no
+  partial catalogue. Empty catalogues accept zero allowances.
+  Non-TEXT, blank or invalid Unicode IDs/keys and non-integer or negative captured
+  revisions raise `ValueError("invalid stored governing proposal metadata")`.
+  Identities preserve case and code points without normalization and follow the
+  same portable UTF-16 identity restrictions as other lookups.
+  Discovery performs no writes, provider calls, adoption or revocation. It is
+  neither body validation nor evidence of adoption eligibility: stale proposals
+  remain discoverable and later `proposal(scope, selected_id)` inspection can
+  fail on malformed bodies. Separate inspection or discovery calls may observe
+  subsequent appends; the catalogue does not pin later calls to its snapshot.
 - `proposals(scope) -> tuple[ProposalEvidence, ...]` returns proposals in recording
   order, including unaccepted and superseded proposals. It returns `()` for an
   unseen scope.
@@ -363,8 +392,11 @@ snapshot, so consequential consumers must recheck material current conditions.
 Full history and proposal evidence are retained with no pruning, encryption or
 redaction. Supply only evidence appropriate for this local database and protect
 the file. Loading and updating an authority validate its full history, with cost
-proportional to accepted changes; proposal listing returns the full scope's
-archive. This API targets local instruction histories, not an unbounded event
+proportional to accepted changes; `proposals` returns the full scope's archive.
+Use bounded `proposal_summaries` and deliberate `proposal` acquisition to browse
+without materializing every original. Metadata limits bound admitted results,
+not the size of an individual stored cell or SQLite's internal query work.
+This API targets local instruction histories, not an unbounded event
 stream. It provides no provider integration, model runtime, semantic conflict
 resolution between keys, or external-effect recovery.
 
