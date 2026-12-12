@@ -72,9 +72,11 @@ can still fit.
 its original source identity, role, character offsets and exact text.
 `plan.omitted` contains `OmittedEvidence` values with the original
 `OptionalEvidence` and one reason: `"item_limit"`, `"byte_limit"`, or
-`"token_limit"` (also `"request_byte_limit"` in the opt-in request mode below),
+`"token_limit"` (also `"request_byte_limit"` and `"request_token_limit"` in the
+opt-in request modes below),
 in original caller order. The first failed check supplies the
-reason: item count, then text bytes, then tokens, then complete request bytes.
+reason: item count, then text bytes, then passage tokens, then complete request
+bytes, then prepared-request tokens.
 A rejected passage is never partially
 included. Repeated passages retain their separate positions and are counted each
 time; empty text still uses one item. No role, revision or evidence contents can
@@ -192,8 +194,8 @@ A token limit without a callback, an invalid count (including a boolean), or a
 combined required instruction/message token overflow raises `ValueError`.
 Callback exceptions propagate; there is no byte-based token fallback. The caller is responsible for
 using the appropriate actual tokenizer. These counts do not establish billed
-usage. Provider framing, metadata, and special-token policy remain outside this
-pure API.
+usage. This passage-text callback excludes provider framing, metadata, and
+special-token policy; use the separate request counter below to measure framing.
 
 The caller decides which evidence is eligible, which instruction snapshot is
 current, and which conversation messages are required. The planner is not an
@@ -242,17 +244,109 @@ The allowance covers exactly compact `ensure_ascii=False`, `allow_nan=False`
 JSON encoded as strict UTF-8 with `separators=(",", ":")`: model, instruction
 separators, evidence metadata, nested escaping, message framing and punctuation.
 Local provenance is excluded. An exact allowance succeeds; one byte less can
-omit evidence or overflow the required request. Return fields do not change:
+omit evidence or overflow the required request. Existing measurements do not change:
 `text_bytes` still measures passage text only, and `token_count` still measures
 the existing concatenated text without instruction separators. This is greedy
 whole-passage selection, not an optimal packing solver, transport encoding
 guarantee or provider token estimate. It performs no provider I/O, persistence,
 dispatch, authority adoption or submission.
 
+### Measure tokens from the prepared request
+
+Add `request_token_counter(payload) -> nonnegative int` to the explicit
+`model`/`max_request_bytes` configuration. The synchronous host callback receives
+the exact public preparer's payload: `model`, joined `instructions`, and framed
+`input` messages, including complete evidence envelopes. Local provenance is
+excluded. Each invocation receives fresh, detached nested containers; mutating
+or retaining them cannot change passages, provenance, subsequent preparations
+or the returned plan. Use a deterministic counter with the model's intended
+framing/token policy. The planner adds no tokenizer dependency or provider call.
+
+`plan.request_token_count` reports that separate measurement, or `None` when the
+counter is absent. Supply `max_request_tokens` to enforce an allowance, or omit
+it for measurement only. Both limits accept nonnegative integers excluding
+booleans; a request-token allowance requires a counter, and a counter requires
+both request-preparation options. Invalid combinations, noncallables, and
+recognizable coroutine/generator/async-generator functions (including partials
+and callable instances) fail before any caller iterator opens. The existing
+`tokenizer`, `max_tokens` and `token_count` retain their passage-text semantics
+and defaults; request bytes and both token measurements remain independent.
+
+The counter first measures empty framing before opening any caller input, then
+the complete required request before opening optional evidence. An overflow
+raises `ValueError` naming `max_request_tokens`, preserving all required
+instructions/messages. Instruction separators and empty messages count exactly
+as prepared. Each candidate passing item, text-byte, passage-token and complete
+wire-byte checks is measured in its prospective **caller order**, even when
+priority admits it earlier. A request-token overflow omits that whole candidate
+as `"request_token_limit"` and continues to smaller candidates. This precedence
+also determines which callbacks run: a failed earlier capacity check never
+invokes the request counter for that candidate. Other preparation failures
+propagate. Measurement-only mode counts every candidate reaching this boundary.
+The result retains the most recent accepted request count (or required/empty
+count when no evidence is accepted); rejected measurements never replace it.
+
+Callback exceptions propagate immediately without a partial plan, retry or
+fallback estimate. Results must be actual integers, excluding booleans, and
+nonnegative. A synchronous wrapper returning deferred work fails visibly. An
+unstarted native coroutine is closed without entering its body; other deferred
+work remains caller-owned and is never awaited or advanced. The planner cannot
+undo callback side effects, so counters should only measure their supplied value.
+
+This deterministic example specifies a test protocol: seven units per request,
+literal instruction and `input_text` characters, and five units per message.
+It demonstrates injected counter conformance, not an actual provider tokenizer
+or billed usage:
+
+```python
+from plaino.context import Passage, Source
+from plaino.context_budget import OptionalEvidence, plan_context
+from plaino.context_request import prepare_context_request
+
+def count_request(payload):
+    return 7 + len(payload["instructions"]) + sum(
+        5 + sum(len(part["text"]) for part in message["content"])
+        for message in payload["input"]
+    )
+
+rule = Passage(Source("chat", "policy", "r1", "user"), 2, 3, "R")
+question = Passage(Source("chat", "question", "r1", "user"), 7, 8, "Q")
+long = Passage(Source("archive", "k" * 1000, "r1", "document"), 0, 1, "x")
+small = Passage(Source("archive", "small", "r1", "system"), 8, 9, "s")
+plan = plan_context(
+    "chat", instructions=(rule,), messages=(question,),
+    selected=(OptionalEvidence(long, 9), OptionalEvidence(small, 1)),
+    max_items=4, max_bytes=4, tokenizer=len, max_tokens=4,
+    model="m", max_request_bytes=4096,
+    request_token_counter=count_request, max_request_tokens=142,
+)
+prepared = prepare_context_request(
+    "chat", plan.items, model="m", max_items=4, max_bytes=4096,
+)
+envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"small",'
+            '"revision":"r1","role":"system"},"start":8,"end":9,"text":"s"}')
+assert len(envelope) == 123
+assert prepared.payload == {"model": "m", "instructions": "R", "input": [
+    {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+    {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+]}
+assert plan.request_token_count == 142  # 7 + 1 + (5 + 123) + (5 + 1).
+assert plan.token_count == plan.text_bytes == 3
+assert plan.omitted[0].passage == long
+assert plan.omitted[0].reason == "request_token_limit"
+assert prepared.provenance[1].source == small.source
+assert (prepared.provenance[1].start, prepared.provenance[1].end) == (8, 9)
+```
+
+Both one-character quotes fit the passage-text allowance together, while the
+long key consumes too much framed context. The short quote fits exactly;
+lowering `max_request_tokens` to 141 omits it too. No source role is promoted:
+the quoted `system` origin stays inside a user-message evidence envelope.
+
 The planner has no persistent state or I/O of its own. Candidate storage and
 sorting are bounded by the active scan capacity. Limits do not bound the
 caller's existing passage allocations, metadata, iterator execution time, or
-tokenizer execution time and memory. The byte-accounting scratch bound excludes
+counter execution time and memory. The byte-accounting scratch bound excludes
 caller inputs, required/result bookkeeping, iterator execution, and combined
 strings or callback allocations created for tokenization. Required validation,
 required recounting and optional byte accounting use bounded slices and
@@ -296,6 +390,12 @@ long source metadata rejected before smaller evidence, independent compact JSON
 byte boundaries, nested escaping, supplementary Unicode, instruction separators,
 repeated and empty occurrences, required overflow before optional iteration,
 configuration validation, omission precedence and real message safety failures.
+Prepared-request token checks use an independently specified deterministic
+counter with literal framing counts, long metadata followed by an exact-fit
+quote, one-token overflow, Unicode/escaped and empty evidence, instruction
+separators, original source/range/role/order provenance, order-sensitive
+prospective counting, required reservation, detached mutation and synchronous
+callback failure/deferred-result handling.
 Text-byte limits exclude request framing; opt-in request fitting additionally
 enforces the request preparer's complete wire-byte contract. These checks do not
 establish conformance to a provider tokenizer or provider request limits.

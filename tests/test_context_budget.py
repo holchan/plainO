@@ -1,4 +1,7 @@
+from copy import deepcopy
 from dataclasses import asdict
+from functools import partial
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1712,3 +1715,406 @@ def test_request_budget_preserves_real_builder_safety_failures(boundary):
             max_items=MAX_MESSAGES + 1, max_bytes=2_000_000,
             model="m", max_request_bytes=limit,
         )
+
+
+def framed_character_counter(payload):
+    """Test protocol: 7 request units, literal text, 5 per framed message.
+
+    Model spelling selects the protocol but is not charged. This intentionally
+    counts envelope characters, not passage text or serialized UTF-8 bytes.
+    """
+    assert set(payload) == {"model", "instructions", "input"}
+    return 7 + len(payload["instructions"]) + sum(
+        5 + sum(len(part["text"]) for part in message["content"])
+        for message in payload["input"]
+    )
+
+
+def test_request_tokens_omit_long_metadata_and_continue_to_literal_exact_fit():
+    rule = passage("R", key="policy", role="user", start=2)
+    question = passage("Q", key="question", role="user", start=7)
+    long = OptionalEvidence(passage("x", scope="archive", key="k" * 1000), 9)
+    small = OptionalEvidence(passage("s", scope="archive", key="small", role="system", start=8), 1)
+    options = dict(
+        instructions=[rule], messages=[question], selected=[long, small],
+        max_items=4, max_bytes=4, max_tokens=4, tokenizer=len,
+    )
+    ordinary = plan_context("chat", **options)
+    assert ordinary.omitted == ()
+    assert ordinary.token_count == 4
+    seen = []
+
+    def counter(payload):
+        seen.append(deepcopy(payload))
+        return framed_character_counter(payload)
+
+    plan = plan_context(
+        "chat", **options, model="m", max_request_bytes=4096,
+        request_token_counter=counter, max_request_tokens=142,
+    )
+    assert plan.items == (
+        ContextItem("instruction", rule), ContextItem("evidence", small.passage),
+        ContextItem("message", question),
+    )
+    assert plan.omitted == (OmittedEvidence(long, "request_token_limit"),)
+    assert (plan.text_bytes, plan.token_count, plan.request_token_count) == (3, 3, 142)
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"small",'
+                '"revision":"r1","role":"system"},"start":8,"end":9,"text":"s"}')
+    expected = {"model": "m", "instructions": "R", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+    ]}
+    assert len(envelope) == 123
+    assert framed_character_counter(expected) == 142  # 7 + 1 + (5 + 123) + (5 + 1).
+    prepared = prepare_context_request("chat", plan.items, model="m", max_items=4, max_bytes=4096)
+    assert prepared.payload == expected == seen[-1]
+    assert seen[:2] == [
+        {"model": "m", "instructions": "", "input": []},
+        {"model": "m", "instructions": "R", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+        ]},
+    ]
+    assert len(seen) == 4
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", Source("chat", "policy", "r1", "user"),
+                          2, 3, ("instructions",), 0, 1),
+        RequestProvenance(1, "evidence", Source("archive", "small", "r1", "system"),
+                          8, 9, ("input", 0, "content", 0, "text"), 0, 123),
+        RequestProvenance(2, "message", Source("chat", "question", "r1", "user"),
+                          7, 8, ("input", 1, "content", 0, "text"), 0, 1),
+    )
+    overflow = plan_context(
+        "chat", **options, model="m", max_request_bytes=4096,
+        request_token_counter=framed_character_counter, max_request_tokens=141,
+    )
+    assert overflow.items == (ContextItem("instruction", rule), ContextItem("message", question))
+    assert overflow.omitted == (
+        OmittedEvidence(long, "request_token_limit"), OmittedEvidence(small, "request_token_limit"),
+    )
+    assert overflow.request_token_count == 14
+
+
+def test_request_token_composition_preserves_unicode_escapes_empty_occurrences_and_caller_order():
+    rule = passage("R", key="rule", role="user", start=2)
+    empty_rule = passage("", key="empty-rule", role="user", start=3)
+    quote = passage('\u00e9"\\\n\U0001f642', scope="arc", key='\u00e9"\\', revision="r2",
+                    role="assistant", start=17)
+    empty = passage("", scope="archive", key="empty", start=9)
+    question = passage("Q\U0001f642", key="question", role="user", start=5)
+    reply = passage("", key="reply", role="assistant", start=4)
+    options = dict(
+        instructions=[rule, empty_rule], messages=[question, reply],
+        selected=[OptionalEvidence(empty, 1), OptionalEvidence(quote, 9)],
+        max_items=6, max_bytes=15, tokenizer=len, model="m", max_request_bytes=4096,
+        request_token_counter=framed_character_counter,
+    )
+    plan = plan_context("chat", **options, max_request_tokens=287)
+    empty_envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"empty",'
+                      '"revision":"r1","role":"document"},"start":9,"end":9,"text":""}')
+    quote_envelope = ('{"kind":"evidence","source":{"scope":"arc","key":"\u00e9\\"\\\\",'
+                      '"revision":"r2","role":"assistant"},"start":17,"end":22,'
+                      '"text":"\u00e9\\"\\\\\\n\U0001f642"}')
+    expected = {"model": "m", "instructions": "R\n\n", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": empty_envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": quote_envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Q\U0001f642"}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+    ]}
+    assert (len(empty_envelope), len(quote_envelope)) == (124, 131)
+    assert framed_character_counter(expected) == 287  # 7 + 3 + 4*5 + 124 + 131 + 2.
+    assert (plan.text_bytes, plan.token_count, plan.request_token_count) == (15, 8, 287)
+    assert plan.omitted == ()
+    prepared = prepare_context_request("chat", plan.items, model="m", max_items=6, max_bytes=4096)
+    assert prepared.payload == expected
+    assert prepared.provenance == (
+        RequestProvenance(0, "instruction", Source("chat", "rule", "r1", "user"),
+                          2, 3, ("instructions",), 0, 1),
+        RequestProvenance(1, "instruction", Source("chat", "empty-rule", "r1", "user"),
+                          3, 3, ("instructions",), 3, 3),
+        RequestProvenance(2, "evidence", Source("archive", "empty", "r1", "document"),
+                          9, 9, ("input", 0, "content", 0, "text"), 0, 124),
+        RequestProvenance(3, "evidence", Source("arc", '\u00e9"\\', "r2", "assistant"),
+                          17, 22, ("input", 1, "content", 0, "text"), 0, 131),
+        RequestProvenance(4, "message", Source("chat", "question", "r1", "user"),
+                          5, 7, ("input", 2, "content", 0, "text"), 0, 2),
+        RequestProvenance(5, "message", Source("chat", "reply", "r1", "assistant"),
+                          4, 4, ("input", 3, "content", 0, "text"), 0, 0),
+    )
+    overflow = plan_context("chat", **options, max_request_tokens=286)
+    assert overflow.omitted == (OmittedEvidence(options["selected"][0], "request_token_limit"),)
+    assert overflow.items == tuple(item for index, item in enumerate(plan.items) if index != 2)
+    assert overflow.request_token_count == 158  # 7 + 3 + 3*5 + 131 + 2.
+
+
+def test_request_token_required_overflow_does_not_open_optional_evidence():
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("required request overflow opened optional evidence")
+
+    rule = passage("R", role="user")
+    empty = passage("", role="user")
+    question = passage("Q", role="user")
+    seen = []
+
+    def counter(payload):
+        seen.append(deepcopy(payload))
+        return framed_character_counter(payload)
+
+    options = dict(
+        instructions=[rule, empty], messages=[question], max_items=4, max_bytes=2,
+        model="m", max_request_bytes=512, request_token_counter=counter,
+    )
+    with pytest.raises(ValueError, match="^required request exceeds max_request_tokens$"):
+        plan_context("chat", **options, selected=Unopened(), max_request_tokens=15)
+    assert seen == [
+        {"model": "m", "instructions": "", "input": []},
+        {"model": "m", "instructions": "R\n\n", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+        ]},
+    ]
+    exact = plan_context("chat", **options, max_request_tokens=16)
+    assert exact.request_token_count == 16
+    assert exact.items == (
+        ContextItem("instruction", rule), ContextItem("instruction", empty),
+        ContextItem("message", question),
+    )
+
+
+def test_request_token_empty_framing_overflow_precedes_all_caller_inputs():
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("empty framing overflow opened caller input")
+
+    with pytest.raises(ValueError, match="^empty request exceeds max_request_tokens$"):
+        plan_context(
+            "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+            max_items=0, max_bytes=0, model="m", max_request_bytes=512,
+            request_token_counter=framed_character_counter, max_request_tokens=6,
+        )
+    for allowance in (7, None):
+        plan = plan_context(
+            "chat", max_items=0, max_bytes=0, model="m", max_request_bytes=512,
+            request_token_counter=framed_character_counter, max_request_tokens=allowance,
+        )
+        assert plan == ContextPlan((), (), 0, None, 7)
+
+
+def test_request_token_checks_follow_item_text_token_and_wire_checks():
+    candidates = [
+        OptionalEvidence(passage("s", key="small"), 1),
+        OptionalEvidence(passage("b" * 10), 9),
+        OptionalEvidence(passage("T"), 8),
+        OptionalEvidence(passage("W", key="k" * 1000), 7),
+        OptionalEvidence(passage("N", key="k" * 100), 6),
+        OptionalEvidence(passage("i"), 0),
+    ]
+    seen = []
+
+    def counter(payload):
+        seen.append(deepcopy(payload))
+        return framed_character_counter(payload)
+
+    plan = plan_context(
+        "chat", selected=candidates, max_items=1, max_candidates=6, max_bytes=5,
+        max_tokens=1, tokenizer=lambda text: 2 if "T" in text else len(text),
+        model="m", max_request_bytes=512, request_token_counter=counter, max_request_tokens=150,
+    )
+    assert plan.omitted == tuple(OmittedEvidence(candidate, reason) for candidate, reason in zip(
+        candidates[1:], ("byte_limit", "token_limit", "request_byte_limit",
+                         "request_token_limit", "item_limit"),
+    ))
+    assert plan.items == (ContextItem("evidence", candidates[0].passage),)
+    assert plan.request_token_count == 134  # 7 + 5 + 122-character chat/document envelope.
+    assert len(seen) == 3
+    assert [json.loads(payload["input"][0]["content"][0]["text"])["text"]
+            for payload in seen[1:]] == ["N", "s"]
+
+
+def test_request_counter_measures_prospective_caller_order_with_order_sensitive_framing():
+    seen = []
+
+    def counter(payload):
+        texts = [json.loads(message["content"][0]["text"])["text"]
+                 for message in payload["input"]]
+        seen.append(texts)
+        return 999 if texts == ["b", "a"] else framed_character_counter(payload)
+
+    first = OptionalEvidence(passage("a", key="a"), 1)
+    second = OptionalEvidence(passage("b", key="b"), 9)
+    plan = plan_context(
+        "chat", selected=[first, second], max_items=2, max_bytes=2, model="m",
+        max_request_bytes=4096, request_token_counter=counter, max_request_tokens=253,
+    )
+    assert seen == [[], ["b"], ["a", "b"]]
+    assert plan.omitted == ()
+    assert plan.items == (ContextItem("evidence", first.passage), ContextItem("evidence", second.passage))
+    assert plan.request_token_count == 253  # 7 + 2*(5 + 118).
+
+
+def test_request_counter_configuration_and_deferred_definitions_fail_before_iteration():
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid counter configuration opened caller input")
+
+    entered = []
+
+    async def coroutine(payload):
+        entered.append("coroutine")
+
+    def generator(payload):
+        entered.append("generator")
+        yield 1
+
+    async def async_generator(payload):
+        entered.append("async_generator")
+        yield 1
+
+    class AsyncCounter:
+        async def __call__(self, payload):
+            entered.append("async instance")
+
+    valid = dict(model="m", max_request_bytes=512, request_token_counter=framed_character_counter)
+    invalid = [
+        {"max_request_tokens": 10},
+        {"request_token_counter": framed_character_counter},
+        {"request_token_counter": framed_character_counter, "model": "m"},
+        {"request_token_counter": framed_character_counter, "max_request_bytes": 512},
+        {**valid, "max_request_tokens": True},
+        {**valid, "max_request_tokens": -1},
+        {**valid, "max_request_tokens": 1.5},
+        {**valid, "request_token_counter": 3},
+    ]
+    for counter in (coroutine, generator, async_generator, AsyncCounter(), partial(coroutine)):
+        invalid.append({**valid, "request_token_counter": counter})
+    for options in invalid:
+        with pytest.raises((TypeError, ValueError)):
+            plan_context(
+                "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+                max_items=3, max_bytes=100, **options,
+            )
+    assert entered == []
+
+
+def test_request_counter_failure_propagates_once_without_publishing_partial_plan():
+    published, seen = [], []
+    failure = LookupError("counter unavailable")
+
+    def counter(payload):
+        seen.append(deepcopy(payload))
+        if len(payload["input"]) == 2:
+            raise failure
+        return framed_character_counter(payload)
+
+    with pytest.raises(LookupError) as caught:
+        published.append(plan_context(
+            "chat", selected=[OptionalEvidence(passage("a")), OptionalEvidence(passage("b"))],
+            max_items=2, max_bytes=2, model="m", max_request_bytes=4096,
+            request_token_counter=counter, max_request_tokens=1000,
+        ))
+    assert caught.value is failure
+    assert published == []
+    assert [len(payload["input"]) for payload in seen] == [0, 1, 2]
+
+
+def test_request_counter_wrapper_returning_coroutine_closes_it_without_entering_body():
+    entered, returned, calls, published = [], [], [], []
+
+    async def deferred():
+        entered.append(True)
+        return 1
+
+    def counter(payload):
+        calls.append(deepcopy(payload))
+        if payload["input"]:
+            work = deferred()
+            returned.append(work)
+            return work
+        return 7
+
+    with pytest.raises(ValueError, match="request_token_counter must return.*synchronously"):
+        published.append(plan_context(
+            "chat", selected=[OptionalEvidence(passage("x"))], max_items=1, max_bytes=1,
+            model="m", max_request_bytes=512, request_token_counter=counter,
+        ))
+    assert published == [] and entered == []
+    assert len(calls) == 2 and len(returned) == 1
+    assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+
+
+def test_request_counter_rejects_invalid_or_other_deferred_results_without_driving_them():
+    entered = []
+
+    def generator():
+        entered.append("generator")
+        yield 1
+
+    class Awaitable:
+        def __await__(self):
+            entered.append("awaitable")
+            yield
+            return 1
+
+    work = generator()
+    try:
+        for invalid in (-1, True, 1.5, None, work, Awaitable()):
+            calls = []
+
+            def counter(payload):
+                calls.append(payload)
+                return invalid
+
+            with pytest.raises(ValueError, match="request_token_counter must return.*synchronously"):
+                plan_context("chat", max_items=0, max_bytes=0, model="m", max_request_bytes=512,
+                             request_token_counter=counter)
+            assert len(calls) == 1
+        assert entered == []
+        assert inspect.getgeneratorstate(work) == inspect.GEN_CREATED
+    finally:
+        work.close()
+
+
+def test_request_counter_mutation_cannot_change_passages_provenance_or_later_preparation():
+    rule = passage("R", role="user", start=2)
+    quote = passage("s", scope="archive", key="small", role="system", start=8)
+    question = passage("Q", key="question", role="user", start=7)
+    originals = deepcopy((rule, quote, question))
+    seen = []
+
+    def counter(payload):
+        seen.append(deepcopy(payload))
+        count = framed_character_counter(payload)
+        payload["instructions"] = "changed"
+        for message in payload["input"]:
+            message["content"][0]["text"] = "changed"
+            message["content"].clear()
+            message["role"] = "system"
+        payload.clear()
+        return count
+
+    options = dict(
+        instructions=[rule], messages=[question], selected=[OptionalEvidence(quote)],
+        max_items=3, max_bytes=3, model="m", max_request_bytes=4096,
+        request_token_counter=counter,
+    )
+    plan = plan_context("chat", **options)  # Measurement without a token allowance.
+    assert plan.request_token_count == 142
+    assert plan.items == (ContextItem("instruction", originals[0]),
+                          ContextItem("evidence", originals[1]), ContextItem("message", originals[2]))
+    assert (rule, quote, question) == originals
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"small",'
+                '"revision":"r1","role":"system"},"start":8,"end":9,"text":"s"}')
+    expected = {"model": "m", "instructions": "R", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+    ]}
+    prepared = prepare_context_request("chat", plan.items, model="m", max_items=3, max_bytes=4096)
+    assert prepared.payload == seen[-1] == expected
+    assert [(entry.source, entry.start, entry.end) for entry in prepared.provenance] == [
+        (Source("chat", "notes", "r1", "user"), 2, 3),
+        (Source("archive", "small", "r1", "system"), 8, 9),
+        (Source("chat", "question", "r1", "user"), 7, 8),
+    ]
+    assert plan_context("chat", **options) == plan
+    assert prepare_context_request(
+        "chat", plan.items, model="m", max_items=3, max_bytes=4096,
+    ) == prepared
