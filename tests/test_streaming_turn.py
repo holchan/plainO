@@ -22,6 +22,7 @@ import pytest
 
 from plaino.streaming_turn import (
     StreamingTurn, StreamingTurnLimits, compose_streamed_turn,
+    run_streaming_turn, stream_turn,
 )
 
 
@@ -53,6 +54,14 @@ def completed(text="Hello"):
         }], "usage": {"input_tokens": 7, "output_tokens": 2,
                          "input_tokens_details": {"cached_tokens": 3}},
     }}
+
+
+def detailed_completed(text="Hello"):
+    event = completed(text)
+    event["response"]["usage"].update({
+        "total_tokens": 9, "output_tokens_details": {"reasoning_tokens": 1},
+    })
+    return event
 
 
 class ProviderStream:
@@ -1154,6 +1163,147 @@ def test_raw_and_payload_values_are_detached():
     assert client.payloads[0]["input"][0]["content"] == "x"
 
 
+@pytest.mark.parametrize("invalid", [None, 0, 1, "true"])
+def test_usage_details_option_rejects_before_clock_or_stream(invalid):
+    samples = []
+    stream = ProviderStream([detailed_completed()])
+    client = Client(stream)
+    with pytest.raises(TypeError, match="^include_usage_details must be a bool$"):
+        StreamingTurn(client, {"model": "m", "input": "labels"},
+                      clock=lambda: samples.append(0), include_usage_details=invalid)
+    assert samples == []
+    assert client.stream_constructions == stream.pull_count == stream.close_count == 0
+
+
+@pytest.mark.parametrize("options,expected_usage", [
+    ({}, {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}),
+    ({"include_usage_details": False},
+     {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}),
+    ({"include_usage_details": True},
+     {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3,
+      "total_tokens": 9, "reasoning_tokens": 1}),
+])
+def test_streaming_turn_reports_usage_without_changing_answer_or_evidence(options, expected_usage):
+    events = [created(), delta("Preview"), detailed_completed("Complete answer")]
+    stream = ProviderStream(events)
+    client = Client(stream)
+    turn = StreamingTurn(client, {"model": "m", "input": "labels"},
+                         clock=collector(), origin="fixture", turn="turn-usage", **options)
+    result = turn.run()
+    assert result.status == result.terminal_status == "completed"
+    assert result.usage == expected_usage
+    assert result.raw_evidence == tuple(events)
+    assert [item.event.reference.source for item in result.output_events] == [
+        "events/0", "events/1", "events/2", "events/2/response/output/0",
+        "events/2/response/output/0/content/0",
+    ]
+    assert all(item.event.reference.origin == "fixture"
+               and item.event.reference.turn == "turn-usage" for item in result.output_events)
+    assert json.loads(result.output_events[2].event.raw) == events[2]
+    assert result.output_events[-1].event.text == "Complete answer"
+    assert result.output_events[-1].event.complete
+    assert result.telemetry == {
+        "status": "completed", "time_to_first_event_seconds": 0.25,
+        "time_to_first_text_seconds": 0.5, "total_latency_seconds": 0.75,
+        "usage": expected_usage, "event_count": 3,
+        "event_counts": {"response.created": 1, "response.output_text.delta": 1,
+                         "response.completed": 1},
+    }
+    result.usage["total_tokens"] = 999
+    assert turn.telemetry.snapshot()["usage"] == expected_usage
+    assert turn.run() is turn.close() is result
+    assert client.payloads == [{"model": "m", "input": "labels"}]
+    assert client.stream_constructions == stream.close_count == 1
+    assert stream.pull_count == 3
+
+
+@pytest.mark.parametrize("entrypoint", [compose_streamed_turn, run_streaming_turn, stream_turn])
+def test_streaming_helpers_forward_usage_details(entrypoint):
+    stream = ProviderStream([detailed_completed()])
+    result = entrypoint(Client(stream), {"model": "m", "input": "labels"},
+                        include_usage_details=True)
+    assert result.status == "completed"
+    assert result.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3,
+                            "total_tokens": 9, "reasoning_tokens": 1}
+    assert stream.pull_count == stream.close_count == 1
+
+
+@pytest.mark.parametrize("usage,expected_usage", [
+    (None, {"input_tokens": None, "output_tokens": None, "cached_tokens": None,
+            "total_tokens": None, "reasoning_tokens": None}),
+    ({"input_tokens": 7, "output_tokens": 2},
+     {"input_tokens": 7, "output_tokens": 2, "cached_tokens": None,
+      "total_tokens": None, "reasoning_tokens": None}),
+    ({"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}},
+     {"input_tokens": None, "output_tokens": None, "cached_tokens": None,
+      "total_tokens": 0, "reasoning_tokens": 0}),
+    ({"input_tokens": 7, "output_tokens": 2, "total_tokens": 99,
+      "output_tokens_details": None},
+     {"input_tokens": 7, "output_tokens": 2, "cached_tokens": None,
+      "total_tokens": 99, "reasoning_tokens": None}),
+])
+def test_detailed_stream_usage_preserves_missing_zero_and_independent_reports(usage, expected_usage):
+    terminal = completed()
+    terminal["response"]["usage"] = usage
+    result = StreamingTurn(Client(ProviderStream([terminal])),
+                           {"model": "m", "input": "labels"}, include_usage_details=True).run()
+    assert result.status == result.terminal_status == "completed"
+    assert result.usage == expected_usage
+    assert result.raw_evidence == (terminal,)
+
+
+@pytest.mark.parametrize("malformed", [
+    {"total_tokens": True},
+    {"output_tokens_details": {"reasoning_tokens": -1}},
+    {"output_tokens_details": []},
+])
+def test_invalid_detailed_usage_retains_exact_prefix_while_default_completes(malformed):
+    earlier = [created(), delta("Accepted preview")]
+    terminal = detailed_completed("Complete answer")
+    terminal["response"]["usage"].update(malformed)
+    partial = StreamingTurn(Client(ProviderStream(earlier)),
+                            {"model": "m", "input": "labels"}, include_usage_details=True).run()
+    default = StreamingTurn(Client(ProviderStream([*earlier, terminal])),
+                            {"model": "m", "input": "labels"}).run()
+    assert default.status == default.terminal_status == "completed"
+    assert default.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}
+    assert default.raw_evidence == (*earlier, terminal)
+    assert default.output_events[-1].event.text == "Complete answer"
+    assert default.output_events[-1].event.complete
+
+    stream = ProviderStream([*earlier, terminal, detailed_completed("Never consume")])
+    client = Client(stream)
+    turn = StreamingTurn(client, {"model": "m", "input": "labels"},
+                         clock=collector(), include_usage_details=True)
+    result = turn.run()
+    assert partial.status == "partial"
+    assert result.status == result.telemetry["status"] == "failed"
+    assert result.error == "telemetry_failure" and result.cleanup_error is None
+    assert result.terminal_status is None
+    assert result.raw_evidence == partial.raw_evidence == tuple(earlier)
+    assert result.output_events == partial.output_events
+    assert not any(item.event.complete for item in result.output_events)
+    assert result.telemetry["event_counts"] == {
+        "response.created": 1, "response.output_text.delta": 1,
+    }
+    assert result.telemetry["event_count"] == 2
+    assert result.telemetry["total_latency_seconds"] == 0.75
+    assert result.usage == {"input_tokens": None, "output_tokens": None, "cached_tokens": None,
+                            "total_tokens": None, "reasoning_tokens": None}
+    assert turn.run() is turn.close() is result
+    assert client.stream_constructions == stream.close_count == 1
+    assert stream.pull_count == 3
+    recovered_stream = ProviderStream([detailed_completed()])
+    client.stream_object = recovered_stream
+    recovered = StreamingTurn(client, {"model": "m", "input": "new explicit turn"},
+                              include_usage_details=True).run()
+    assert recovered.status == recovered.terminal_status == "completed"
+    assert recovered.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3,
+                               "total_tokens": 9, "reasoning_tokens": 1}
+    assert client.stream_constructions == 2
+    assert recovered_stream.pull_count == recovered_stream.close_count == 1
+
+
 @pytest.mark.parametrize("key,collision", [
     (7349281, False), (True, False), (7349281.625, False), (None, False), (1, True),
 ], ids=["integer", "bool", "finite-float", "null", "collision"])
@@ -1951,7 +2101,7 @@ def test_identity_conflicting_sse_fails_without_admitting_or_retrying(conflict):
 
 
 @contextmanager
-def loopback_provider(wire):
+def loopback_provider(wire, *, request_bodies=None):
     """Observe one real HTTP request and the peer closing its connection."""
     requests, errors = [], []
     peer_closed = threading.Event()
@@ -1964,7 +2114,10 @@ def loopback_provider(wire):
 
         def do_POST(self):
             try:
-                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if request_bodies is not None:
+                    request_bodies.append(body)
+                requests.append(json.loads(body))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(wire)))
@@ -1989,6 +2142,83 @@ def loopback_provider(wire):
             thread.join(timeout=3)
             assert not thread.is_alive()
     assert not errors, errors
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_detailed_usage_over_real_http_preserves_request_provenance_and_cleanup(malformed):
+    from plaino.responses import ResponsesClient
+
+    earlier = [created(), delta("Accepted preview")]
+    terminal = detailed_completed("Complete answer")
+    if malformed:
+        terminal["response"]["usage"]["output_tokens_details"] = []
+    events = [*earlier, terminal]
+    bodies, constructions, closes = [], [], []
+
+    class ObservedStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.stream)
+
+        def close(self):
+            closes.append("close")
+            self.stream.close()
+
+    class ObservedClient(ResponsesClient):
+        def stream(self, payload):
+            constructions.append(copy.deepcopy(payload))
+            return ObservedStream(super().stream(payload))
+
+    wire = b"".join(sse_frame(event) for event in events)
+    with loopback_provider(wire, request_bodies=bodies) as (base, requests, peer_closed):
+        turn = StreamingTurn(ObservedClient(base, timeout=3), {"model": "m", "input": "labels"},
+                             include_usage_details=True, origin="loopback", turn="usage-turn")
+        result = turn.run()
+        assert peer_closed.wait(timeout=3), "provider did not observe connection release"
+        assert result.raw_evidence == tuple(earlier if malformed else events)
+        assert [json.loads(item.event.raw) for item in result.output_events[:3]] == (
+            earlier if malformed else events
+        )
+        assert all(item.event.reference.origin == "loopback"
+                   and item.event.reference.turn == "usage-turn" for item in result.output_events)
+        if malformed:
+            assert result.status == result.telemetry["status"] == "failed"
+            assert result.error == "telemetry_failure"
+            assert result.terminal_status is None
+            assert [item.event.reference.source for item in result.output_events] == [
+                "events/0", "events/1",
+            ]
+            assert result.output_events[-1].event.text == "Accepted preview"
+            assert not any(item.event.complete for item in result.output_events)
+            assert result.telemetry["event_count"] == 2
+            assert result.usage == {
+                "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+                "total_tokens": None, "reasoning_tokens": None,
+            }
+        else:
+            assert result.status == result.terminal_status == "completed"
+            assert result.error is None
+            assert result.output_events[-1].event.reference.source == (
+                "events/2/response/output/0/content/0"
+            )
+            assert result.output_events[-1].event.text == "Complete answer"
+            assert result.output_events[-1].event.complete
+            assert result.telemetry["event_count"] == 3
+            assert result.usage == {
+                "input_tokens": 7, "output_tokens": 2, "cached_tokens": 3,
+                "total_tokens": 9, "reasoning_tokens": 1,
+            }
+        assert result.cleanup_error is None
+        assert turn.run() is turn.close() is result
+        assert constructions == [{"model": "m", "input": "labels"}]
+        assert requests == [{"model": "m", "input": "labels", "stream": True}]
+        assert bodies == [b'{"model": "m", "input": "labels", "stream": true}']
+        assert closes == ["close"]
 
 
 def test_hidden_deferred_probe_releases_real_http_after_exact_prefix(capsys, caplog):
@@ -2247,7 +2477,8 @@ def test_error_categories_never_copy_arbitrary_exception_messages():
     assert "private-data" not in repr(result)
 
 
-def test_installed_composition_runs_real_http_stream_outside_checkout(tmp_path):
+@pytest.mark.parametrize("include_usage_details", [False, True])
+def test_installed_composition_runs_real_http_stream_outside_checkout(tmp_path, include_usage_details):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
 
@@ -2268,17 +2499,28 @@ sys.path.insert(0, sys.argv[1])
 import plaino.streaming_turn as composition
 from plaino.responses import ResponsesClient
 assert Path(composition.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+include_usage_details = json.loads(sys.argv[3])
 result = composition.compose_streamed_turn(
-    ResponsesClient(sys.argv[2], timeout=3), {'model': 'installed', 'input': 'labels'})
+    ResponsesClient(sys.argv[2], timeout=3), {'model': 'installed', 'input': 'labels'},
+    include_usage_details=include_usage_details)
 assert result.status == result.terminal_status == 'completed'
 assert result.output_events[-1].event.text == 'Installed output'
 assert result.output_events[-1].event.reference.source == 'events/1/response/output/0/content/0'
-assert result.usage == {'input_tokens': 7, 'output_tokens': 2, 'cached_tokens': 3}
+if include_usage_details:
+    assert result.usage == {'input_tokens': 7, 'output_tokens': 2, 'cached_tokens': 3,
+                            'total_tokens': 9, 'reasoning_tokens': 1}
+else:
+    assert result.usage == {'input_tokens': 7, 'output_tokens': 2, 'cached_tokens': 3}
+assert result.raw_evidence[-1]['response']['usage'] == {
+    'input_tokens': 7, 'output_tokens': 2, 'input_tokens_details': {'cached_tokens': 3},
+    'total_tokens': 9, 'output_tokens_details': {'reasoning_tokens': 1}}
+assert result.output_events[-1].event.complete
 print(json.dumps(result.telemetry, allow_nan=False))
 """
-    wire = sse_frame(created()) + sse_frame(completed("Installed output"))
+    wire = sse_frame(created()) + sse_frame(detailed_completed("Installed output"))
     with loopback_provider(wire) as (base, requests, peer_closed):
-        metrics = json.loads(run(sys.executable, "-I", "-S", "-c", probe, target, base))
+        metrics = json.loads(run(sys.executable, "-I", "-S", "-c", probe, target, base,
+                                 json.dumps(include_usage_details)))
         assert metrics["event_count"] == 2
         assert metrics["total_latency_seconds"] >= metrics["time_to_first_event_seconds"] >= 0
         assert peer_closed.wait(timeout=3)
