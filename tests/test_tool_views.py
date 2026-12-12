@@ -4,9 +4,11 @@ The search/edit handlers below are deterministic test fixtures, not production
 search/edit implementations or evidence of real-model tool competence.
 """
 
+import asyncio
 from copy import deepcopy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -52,6 +54,315 @@ def simple_registry():
     registry.register("search", "Search selected text", schema(path="string", query="string"), search)
     registry.register("hidden", "An inactive operation", schema(), lambda: entries.append("hidden"))
     return registry, entries, events
+
+
+class NameReader:
+    def __init__(self, names):
+        self.names = iter(names)
+        self.iter_calls = 0
+        self.next_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        assert self.iter_calls == 1, "reader was acquired again"
+        return self
+
+    def __next__(self):
+        self.next_calls += 1
+        return next(self.names)
+
+    def close(self):
+        self.close_calls += 1
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_acquired_name_reader_closes_once_on_success_or_unknown_name(reject):
+    entries, events = [], []
+    registry = ToolRegistry(observe=events.append)
+    registry.register("lookup", "Look up a record", schema(), lambda: entries.append("lookup"))
+    reader = NameReader(["lookup", "unregistered"] if reject else ["lookup"])
+    if reject:
+        with pytest.raises(ValueError, match="not registered"):
+            ToolView(registry, reader, presentation="responses")
+    else:
+        view = ToolView(registry, reader, presentation="responses")
+        assert view.specifications() == [{
+            "type": "function", "name": "lookup", "description": "Look up a record",
+            "parameters": {"type": "object", "properties": {}, "required": [],
+                           "additionalProperties": False},
+            "strict": False,
+        }]
+    assert entries == events == []
+    assert reader.iter_calls == 1
+    assert reader.next_calls == 2
+    assert reader.close_calls == 1
+
+
+def test_selection_closes_only_the_acquired_reader_from_a_distinct_iterable():
+    registry, entries, events = simple_registry()
+    reader = NameReader(["hidden", "search"])
+
+    class Catalogue:
+        iter_calls = 0
+
+        def __iter__(self):
+            self.iter_calls += 1
+            assert self.iter_calls == 1, "catalogue was acquired again"
+            return reader
+
+        def close(self):
+            pytest.fail("the catalogue is not the acquired reader")
+
+    catalogue = Catalogue()
+    view = ToolView(registry, catalogue, presentation="chat_completions")
+    assert [spec["function"]["name"] for spec in view.specifications()] == ["hidden", "search"]
+    assert catalogue.iter_calls == reader.close_calls == 1
+    assert reader.iter_calls == 0
+    assert reader.next_calls == 3
+    assert entries == events == []
+
+
+def test_iterator_acquisition_failure_propagates_without_cleanup():
+    registry, entries, events = simple_registry()
+    failure = OSError("catalogue unavailable")
+
+    class Catalogue:
+        def __iter__(self):
+            raise failure
+
+        def close(self):
+            pytest.fail("no reader was acquired")
+
+    with pytest.raises(OSError) as caught:
+        ToolView(registry, Catalogue(), presentation="responses")
+    assert caught.value is failure
+    assert caught.value.__cause__ is None
+    assert traceback.extract_tb(caught.value.__traceback__)[-1].name == "__iter__"
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("names", [[], (), ("hidden", "search")])
+def test_noncloseable_selections_remain_supported(names):
+    registry, entries, events = simple_registry()
+    view = ToolView(registry, names, presentation="responses")
+    assert [spec["name"] for spec in view.specifications()] == list(names)
+    assert entries == events == []
+
+
+class FileNameReader:
+    """A catalogue handle stays open even at EOF until explicitly closed."""
+
+    def __init__(self, path, failure=None):
+        self.handle = path.open(encoding="utf-8")
+        self.failure = failure
+        self.next_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.next_calls += 1
+        if self.failure is not None and self.next_calls == 2:
+            raise self.failure
+        line = self.handle.readline()
+        if not line:
+            raise StopIteration
+        return json.loads(line)
+
+    def close(self):
+        self.close_calls += 1
+        self.handle.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "duplicate", "unknown", "non-string", "iteration-error"])
+def test_file_name_reader_releases_handle_before_return_or_rejection(tmp_path, outcome):
+    registry, entries, events = simple_registry()
+    path = tmp_path / "catalogue.jsonl"
+    names = ["search"]
+    if outcome in ("duplicate", "unknown", "non-string"):
+        names += [{"duplicate": "search", "unknown": "unregistered", "non-string": []}[outcome],
+                  "hidden"]  # The invalid tail must not be exhausted.
+    path.write_text("".join(json.dumps(name) + "\n" for name in names), encoding="utf-8")
+    failure = RuntimeError("reader failed") if outcome == "iteration-error" else None
+    reader = FileNameReader(path, failure)
+    try:
+        if outcome == "success":
+            view = ToolView(registry, reader, presentation="responses")
+            assert [spec["name"] for spec in view.specifications()] == ["search"]
+        else:
+            with pytest.raises(RuntimeError if failure else ValueError) as caught:
+                ToolView(registry, reader, presentation="responses")
+            if failure is not None:
+                assert caught.value is failure
+                assert traceback.extract_tb(caught.value.__traceback__)[-1].name == "__next__"
+        assert reader.close_calls == 1
+        assert reader.next_calls == 2
+        assert reader.handle.closed
+        # On Windows this rename independently fails if the reader holds its
+        # handle. Retain the reader (and failure traceback), without collecting it.
+        moved = path.rename(tmp_path / "released.jsonl")
+        assert moved.read_text(encoding="utf-8").splitlines() == [json.dumps(name) for name in names]
+        assert entries == events == []
+    finally:
+        reader.handle.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "validation", "iteration"])
+def test_cleanup_failure_prevents_publication_and_keeps_selection_failure_primary(outcome):
+    registry, entries, events = simple_registry()
+    selection_failure = RuntimeError("selection failed")
+    cleanup_failure = OSError("release failed")
+
+    class FailingReader(NameReader):
+        def __next__(self):
+            if outcome == "iteration":
+                raise selection_failure
+            return super().__next__()
+
+        def close(self):
+            super().close()
+            raise cleanup_failure
+
+    reader = FailingReader(["search", "unregistered"] if outcome == "validation" else ["search"])
+    view = ToolView.__new__(ToolView)
+    with pytest.raises((ValueError, RuntimeError, OSError)) as caught:
+        view.__init__(registry, reader, presentation="responses")
+    if outcome == "success":
+        assert caught.value is cleanup_failure
+    else:
+        if outcome == "validation":
+            assert type(caught.value) is ValueError
+            assert str(caught.value) == "active tool is not registered"
+        else:
+            assert caught.value is selection_failure
+            assert traceback.extract_tb(caught.value.__traceback__)[-1].name == "__next__"
+        assert caught.value.__cause__ is cleanup_failure
+    assert not hasattr(view, "_specifications")
+    assert reader.close_calls == 1
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "awaitable", "generator", "async-generator"])
+def test_deferred_cleanup_results_fail_without_executing_their_bodies(kind):
+    registry, entries, events = simple_registry()
+    executed = []
+
+    async def coroutine():
+        executed.append("FAKE_PRIVATE coroutine")
+
+    def generator():
+        executed.append("FAKE_PRIVATE generator")
+        yield
+
+    async def async_generator():
+        executed.append("FAKE_PRIVATE async generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            executed.append("FAKE_PRIVATE awaitable")
+            yield
+
+        def close(self):
+            pytest.fail("only fresh native coroutines may be disposed")
+
+        def __repr__(self):
+            pytest.fail("cleanup diagnostics must not inspect returned payloads")
+
+    returned = {"coroutine": coroutine, "awaitable": Awaitable,
+                "generator": generator, "async-generator": async_generator}[kind]()
+
+    class DeferredReader(NameReader):
+        def close(self):
+            super().close()
+            return returned
+
+    # Also exercise a deferred cleanup failure as a validation failure's cause.
+    reader = DeferredReader(["search", "unregistered"] if kind == "awaitable" else ["search"])
+    try:
+        with pytest.raises((TypeError, ValueError)) as caught:
+            ToolView(registry, reader, presentation="responses")
+        cleanup_error = caught.value.__cause__ if kind == "awaitable" else caught.value
+        assert type(cleanup_error) is TypeError
+        assert str(cleanup_error) == "active-name iterator cleanup must be synchronous"
+        assert "FAKE_PRIVATE" not in "".join(traceback.format_exception(caught.value))
+        assert reader.close_calls == 1
+        assert executed == entries == events == []
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(returned) == inspect.CORO_CLOSED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(returned) == inspect.GEN_CREATED
+        elif kind == "async-generator":
+            assert returned.ag_frame is not None
+    finally:
+        if kind in ("coroutine", "generator"):
+            returned.close()
+        elif kind == "async-generator":
+            asyncio.run(returned.aclose())
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+def test_started_deferred_cleanup_remains_owned_by_its_producer(kind):
+    registry, entries, events = simple_registry()
+    finalized = []
+
+    class Pause:
+        def __await__(self):
+            yield
+
+    async def coroutine():
+        try:
+            await Pause()
+        finally:
+            finalized.append("coroutine")
+
+    def generator():
+        try:
+            yield
+        finally:
+            finalized.append("generator")
+
+    async def async_generator():
+        try:
+            yield
+        finally:
+            finalized.append("async-generator")
+
+    returned = {"coroutine": coroutine, "generator": generator,
+                "async-generator": async_generator}[kind]()
+    if kind == "coroutine":
+        returned.send(None)
+    elif kind == "generator":
+        next(returned)
+    else:
+        with pytest.raises(StopIteration):
+            returned.__anext__().send(None)
+
+    class DeferredReader(NameReader):
+        def close(self):
+            super().close()
+            return returned
+
+    reader = DeferredReader(["search"])
+    try:
+        with pytest.raises(TypeError, match="^active-name iterator cleanup must be synchronous$"):
+            ToolView(registry, reader, presentation="responses")
+        assert reader.close_calls == 1
+        assert finalized == entries == events == []
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(returned) == inspect.CORO_SUSPENDED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(returned) == inspect.GEN_SUSPENDED
+        else:
+            assert returned.ag_frame is not None
+    finally:
+        if kind == "async-generator":
+            asyncio.run(returned.aclose())
+        else:
+            returned.close()
+    assert finalized == [kind]
 
 
 @pytest.mark.parametrize("presentation", FORMATS)

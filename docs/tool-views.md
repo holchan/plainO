@@ -83,6 +83,23 @@ checks each name against a finite registry snapshot and rejects the first
 duplicate, non-string or unregistered name with a payload-free `ValueError`,
 without requesting another name. Iterator failures propagate without retries.
 
+After taking the registry snapshot, selection acquires one iterator with
+`iter(names)` and owns that reader until selection ends. Its optional `close()`
+is called exactly once, synchronously, on exhaustion, name rejection or iteration
+failure, before the view is constructed. If the iterable returns a distinct
+reader, only that reader is closed. Iterator acquisition failure propagates
+without cleanup; ordinary lists, tuples and empty selections remain supported.
+
+A close exception prevents construction. If selection and cleanup both fail,
+the original selection exception remains primary, with the cleanup exception as
+its explicit cause. A close return that is awaitable, a generator or an async
+generator raises the fixed, payload-free
+`TypeError("active-name iterator cleanup must be synchronous")`. The view does
+not await, iterate, schedule or retry that work. Only a fresh native coroutine
+return is closed to avoid an unawaited-coroutine warning; other deferred work,
+including started coroutines and generators, remains owned by its producer.
+Cleanup failure never publishes a partially constructed view or dispatches work.
+
 The optional keyword `max_call_bytes` admits only native envelopes whose compact
 `ensure_ascii=True` JSON snapshot fits that allowance. For example,
 `ToolView(registry, ["inspect_file"], presentation="responses", max_call_bytes=4096)`
@@ -165,7 +182,11 @@ The tests exercise both formats over the same registered deterministic
 search/edit **fixtures**, real temporary file readback, real scoped file tools,
 permission decisions, consumed identities, and SQLite reopen with an unknown
 effect. A loopback HTTP fixture exercises the public Responses client without a
-live model. Literal serialized envelopes test exact-fit byte admission in both
+live model. Closeable-reader tests cover synchronous release on selection and
+rejection, cleanup failures and producer ownership of deferred work. Real file
+readers are retained while their files are renamed after success or failure,
+checking Windows handle release before garbage collection. Literal serialized
+envelopes test exact-fit byte admission in both
 formats, and an isolated `tracemalloc` regression checks rejection of an existing
 4 MiB argument with less than 256 KiB of admission scratch. These tests establish
 adapter protocol behavior, not real-model competence. Production search/edit
