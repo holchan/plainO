@@ -85,12 +85,11 @@ and its traceback.
 
 `read_only=True` requires an existing compatible version-1 GrantStore database.
 It opens SQLite with read-only access, validates the schema without creating or
-migrating tables, and permits `get`, `get_receipt`, `list_grants`, and
-`list_receipts`. A missing,
-incompatible, or unavailable database fails visibly; no file or alternate store
-is created. `create`, `claim`, and `revoke` on that instance raise
-`PermissionError`. Reopen a normal `GrantStore(path)` when a current decision
-requires an existing mutation/CAS operation.
+migrating tables, and permits `get`, `get_receipt`, `list_grants`, `list_receipts`,
+and `page_receipts`. A missing, incompatible, or unavailable database fails
+visibly; no file or alternate store is created. `create`, `claim`, and `revoke`
+on that instance raise `PermissionError`. Reopen a normal `GrantStore(path)` when
+a current decision requires an existing mutation/CAS operation.
 
 Schema validation requires the grant columns and version plus complete unique
 keys for `grant_id`, `(conversation_id, user_event_id)`, and the receipt pair
@@ -164,6 +163,94 @@ only retained local admission; absence and presence do not prove external succes
 failure or remote quiescence. Use discovered identities for reconciliation with
 the effect owner, never as new permission to dispatch or retry.
 
+## Page through a long admission history
+
+Use `page_receipts` when a complete `list_receipts` inventory would exceed the
+host's response budget. Reopen with the retained conversation identity and read
+bounded pages without raising the complete-inventory allowance:
+
+```python
+reader = GrantStore("permissions.sqlite", read_only=True)
+page = reader.page_receipts("chat-7", max_receipts=2, max_bytes=16_000)
+boundary = page.boundary
+while True:
+    for receipt in page.receipts:
+        print(receipt.attempt_id, receipt.call_id, receipt.revision, receipt.claimed_at)
+    if page.continuation is None:
+        break
+    page = reader.page_receipts(
+        "chat-7", max_receipts=2, max_bytes=16_000, cursor=page.continuation,
+    )
+```
+
+`ReceiptPage` is immutable and contains `receipts` (a tuple), `boundary` (a
+`ReceiptCursor` with no position), and `continuation` (a positioned cursor or
+`None` when exhausted). Order is binary attempt ID, then binary call ID, as in
+`list_receipts`. A continuation resumes strictly after the last returned pair;
+there is no offset or requirement to retain all earlier results. Page count and
+byte limits may change between calls. `max_receipts` and `max_bytes` are required
+positive exact integers, excluding `bool`, floats, infinity and NaN. Even an
+empty receipt array needs two bytes. Invalid limits or malformed/mismatched
+cursors raise `ValueError` before row enumeration.
+
+Byte accounting uses the same stable receipt representation as `list_receipts`:
+`len(json.dumps([asdict(r) for r in page.receipts], ensure_ascii=False,
+allow_nan=False, separators=(",", ":")).encode("utf-8"))`. Dataclass field order,
+all nested grant fields, UTF-8 strings, array brackets and commas count. Page and
+cursor metadata are outside this receipt-byte budget. `claimed_at` is the numeric
+value read back from SQLite's REAL column, so an integer claim time reads back
+and encodes as a float. Any request with `max_bytes < 2` raises
+`ValueError("receipt page exceeds max_bytes; allow at least 2 bytes")`.
+A count or byte boundary returns a nonempty prefix and an explicit continuation.
+If the next single receipt cannot fit an otherwise empty page, the fixed error is
+`ValueError("next receipt exceeds max_bytes; increase max_bytes")`; retry that
+same cursor with a larger byte budget. No nonadvancing empty page is returned.
+
+The first page captures the receipt table's maximum SQLite insertion `rowid`
+inside its read transaction. Both returned cursors retain it as `upper_rowid`,
+plus the exact `conversation_id`; a continuation also retains `after_attempt_id`
+and `after_call_id`. Later admissions have larger rowids and are excluded even
+if their binary IDs sort before the position. Pass `boundary` to restart the
+same captured traversal; omit `cursor` to capture a new one including later
+admissions. A zero upper boundary represents an initially empty receipt table.
+The position must contain either both nonblank Unicode scalar IDs or neither;
+the upper boundary must be an integer from 0 through SQLite's signed 64-bit
+maximum, and a zero boundary cannot have a position. A different conversation,
+including different case or Unicode spelling, is rejected with
+`ValueError("invalid receipt cursor")`.
+
+Before capturing or resuming a boundary, paging checks that the receipts table
+has a physical SQLite rowid with no declared column named `rowid` (case
+insensitive, including generated columns). A shadowed rowid or `WITHOUT ROWID`
+layout raises `sqlite3.DatabaseError("receipt paging requires an unshadowed
+SQLite insertion rowid")` without enumerating receipts or changing storage.
+Use a compatible retained database for paging; this API does not migrate it.
+These additional layout checks apply to `page_receipts`; existing complete
+inventory and admission APIs retain their schema contracts.
+
+Cursor fields can be retained by the host across restart without saving a
+connection or transaction. For example, serialize `asdict(page.continuation)` as
+JSON, then reconstruct `ReceiptCursor(**saved_fields)` from
+`plaino.grant_store` and pass it to a newly opened reader. Cursors describe read
+positions, not authenticated credentials; the host still authorizes conversation
+access. They are valid only for the same retained database. Normal GrantStore
+writes preserve receipts and their rowids. External rowid changes, database
+replacement/restore or maintenance that renumbers rowids invalidate captured
+boundaries; no cross-file or tamper-proof snapshot is promised.
+
+Each page owns a separate read snapshot and releases its cursor and transaction
+before returning or raising, even with retained failure tracebacks. There is no
+transaction spanning host think time. Revocation and expiry between pages do not
+change the immutable historical snapshots, and browsing never authorizes
+dispatch. Selected receipts use the existing private readback checks. Count
+lookahead and an exhausted byte budget check only existence, without decoding
+later receipt identities or payloads. Byte accounting otherwise validates each
+candidate needed to find the byte boundary. Corruption encountered there raises
+the fixed consistency error without a partial result or storage changes.
+Unselected conversations and receipt data beyond count or exhausted-byte
+boundaries are not reconstructed. `list_receipts` keeps its
+complete-inventory overflow behavior and existing CAS operations are unchanged.
+
 ## API
 
 - `create(grant) -> StoredGrant` accepts a fresh `PermissionGrant`, with neither
@@ -192,6 +279,9 @@ the effect owner, never as new permission to dispatch or retry.
 - `list_receipts(conversation_id, *, max_receipts, max_bytes)` returns the complete
   bounded tuple of historical admissions described above, without needing saved
   attempt/call identities or changing authority.
+- `page_receipts(conversation_id, *, max_receipts, max_bytes, cursor=None)` returns
+  a bounded `ReceiptPage`, with a reusable captured boundary and any continuation.
+  It works on writable or read-only instances without changing authority.
 
 Assign the attempt and call IDs before claiming. Their pair is unique across this
 database, including across grants. A reusable grant (`one_use=False`) also records
@@ -453,3 +543,11 @@ and malformed selected JSON/TEXT; case-distinct grant and receipt histories veri
 exact readback and CAS with nonbinary column defaults and binary unique keys.
 These tests do not establish live tool/provider behavior or a combined TurnStore
 integration.
+Receipt-page tests reopen and traverse interleaved one-use/reusable histories in
+all three encodings, compare original snapshots with independent SQLite rows,
+serialize continuations, and retain the insertion boundary while later claims,
+revocation and expiry occur. Exact UTF-8 prefix limits, repeated oversize and
+corrupt-read failures with retained tracebacks, independent exclusive locks,
+deferred corruption after a count boundary, and a concurrent WAL commit exercise
+the bounded read contract. The installed-wheel smoke pages and resumes serialized
+cursors outside the checkout using an isolated installation target.
