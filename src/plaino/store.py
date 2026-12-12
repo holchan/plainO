@@ -9,6 +9,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from .transcript import Evidence, Limits, export_jsonl
+
 
 def _identifier(name: str, value: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -265,6 +267,73 @@ class TurnStore:
                 }
                 for row in rows
             ]
+
+    def export_transcript(
+        self, session_id: str, path: str | Path, *, limits: Limits,
+        include_hashes: bool = False,
+    ) -> int:
+        """Export messages, then original events, from one read snapshot.
+
+        Each group retains its own source IDs/order, without inferred chronology
+        between tables. Import yields inert evidence, not recovered authority.
+        The transcript exporter owns budgets, staging and iterator finalization.
+        """
+        session_id = _identifier("session_id", session_id)
+        destination = Path(path).absolute()
+        with closing(self._connection.execute("PRAGMA database_list")) as databases:
+            source = next(row["file"] for row in databases if row["name"] == "main")
+        if source and (destination.resolve() == Path(source).resolve()
+                       or (destination.exists() and destination.samefile(source))):
+            raise ValueError("transcript destination identifies the source database")
+
+        def originals():
+            owns_snapshot = not self._connection.in_transaction
+            if owns_snapshot:
+                self._connection.execute("SAVEPOINT plaino_export")
+            try:
+                with closing(self._connection.cursor()) as rows:
+                    rows.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,))
+                    if rows.fetchone() is None:
+                        raise KeyError(f"unknown session_id: {session_id}")
+                    rows.execute(
+                        "SELECT message_id, CAST(session_id AS BLOB) AS session_id, "
+                        "typeof(session_id) AS session_id_type, "
+                        "CAST(role AS BLOB) AS role, typeof(role) AS role_type, "
+                        "CAST(content AS BLOB) AS content, typeof(content) AS content_type "
+                        "FROM messages WHERE session_id = ? ORDER BY message_id", (session_id,),
+                    )
+                    for row in rows:
+                        yield Evidence(
+                            f"message:{row['message_id']}", "message",
+                            _stored_text(row, "role", self._text_encoding), row["message_id"], "recorded",
+                            {"message_id": row["message_id"],
+                             "session_id": _stored_text(row, "session_id", self._text_encoding),
+                             "content": _stored_text(row, "content", self._text_encoding)},
+                        )
+                    rows.execute(
+                        "SELECT event_id, CAST(session_id AS BLOB) AS session_id, "
+                        "typeof(session_id) AS session_id_type, "
+                        "CAST(turn_id AS BLOB) AS turn_id, typeof(turn_id) AS turn_id_type, "
+                        "CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
+                        "CAST(kind AS BLOB) AS kind, typeof(kind) AS kind_type, "
+                        "CAST(payload_json AS BLOB) AS payload_json, typeof(payload_json) AS payload_json_type "
+                        "FROM events WHERE session_id = ? ORDER BY event_id", (session_id,),
+                    )
+                    for row in rows:
+                        yield Evidence(
+                            f"event:{row['event_id']}", "event", "store", row["event_id"],
+                            _stored_text(row, "kind", self._text_encoding),
+                            {"event_id": row["event_id"],
+                             "session_id": _stored_text(row, "session_id", self._text_encoding),
+                             "turn_id": _stored_text(row, "turn_id", self._text_encoding, nullable=True),
+                             "effect_id": _stored_text(row, "effect_id", self._text_encoding, nullable=True),
+                             "data": _stored_json(_stored_text(row, "payload_json", self._text_encoding))},
+                        )
+            finally:
+                if owns_snapshot:
+                    self._connection.execute("RELEASE SAVEPOINT plaino_export")
+
+        return export_jsonl(originals(), destination, limits=limits, include_hashes=include_hashes)
 
     def begin_turn(self, session_id: str, turn_id: str, request: dict[str, Any]) -> dict[str, Any]:
         session_id = _identifier("session_id", session_id)
