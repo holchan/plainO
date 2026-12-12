@@ -57,14 +57,59 @@ exact original source revision, role, character range and wire location for each
 admitted occurrence. Only current rules appear in `instructions`; evidence uses
 JSON envelopes in user messages. Historical source roles remain envelope data.
 
-For exact historical readback, use a `pinned` query with the original `Source`.
+For exact historical readback without loading unrelated history, use
+`MemoryContext.acquire_pinned(query, provider)` with a `pinned` query and the
+original `Source`. It also accepts `current` queries with explicit head pins:
+
+```python
+# index is an existing provider; acquisition does not rebuild it.
+historical = Source("chat-1", "discussion", "r1", "user")
+selected_limits = RetrievalLimits(1, 1000, 20, 1, 500)
+pinned_query = RetrievalQuery("Python 3.13", ("chat-1",), "pinned",
+                              selected_limits, (historical,))
+acquired = memory.acquire_pinned(pinned_query, index)
+prepared = memory.prepare(binding, acquisitions=(acquired,), **options)
+```
+
+Selective acquisition rejects `all` policy before archive or provider access.
+It checks every allowed scope against the archive allowlist, then admits the
+unique requested pin count against `max_records` before reading any original.
+`RetrievalQuery` rejects duplicate revision identities. Originals are loaded
+through public `EvidenceStore.get` calls in query pin order; no `records` call,
+unrelated original read, revision substitution or implicit index rebuild occurs.
+The byte allowance counts the aggregate strict UTF-8 bytes of all five fields
+(scope, key, revision, role and complete original text) for selected originals,
+including repeated metadata. Unrelated history does not consume this allowance.
+An exact fit succeeds. An empty pin tuple reads no original and admits no
+evidence, even if a provider offers other claims.
+
+Existing `retrieve` validates selected originals and their aggregate byte budget
+before provider search, then validates candidate digests, character ranges and
+output budgets. Claims outside the pins are filtered; result ordering and metrics
+follow retrieval ranking, independently of original read order. An existing
+index can miss a selected original; acquisition does not synthesize a hit.
+Missing pins, role conflicts and selected-original count/byte overflow raise
+without an acquisition receipt or provider search. Scope denial also precedes
+original reads. These failures change neither governing state nor a prior
+preparation. A later deliberate valid call can succeed without widening scope
+or advancing to a newer revision.
+
+Each `get` reads one immutable original. Individual calls may observe different
+concurrent appends; selective acquisition does **not** provide a multi-pin
+database snapshot. `get` may materialize one whole selected original before
+aggregate byte rejection. This reduces unrelated materialization, but is not
+a bounded-scratch storage API or a limit on SQLite cache, I/O or execution time.
+Use the archive's bounded `select` API when bounded passage storage is needed.
+
 For current *evidence*, `current` requires caller-supplied head pins; labels are
 opaque and are never sorted to infer currentness. Neither policy confers
 instruction authority. Source correction uses a new archive revision; an old
 index can miss that revision until explicitly rebuilt, while the old original
 remains available by its exact pin.
 
-`MemoryContext.records(query)` reads only the query's explicitly allowed scopes.
+The existing `MemoryContext.records(query)` and `MemoryContext.acquire(query,
+provider)` retain their all-scope accounting, including for pinned queries.
+`records` reads only the query's explicitly allowed scopes.
 Record and metadata-inclusive UTF-8 archive byte allowances are aggregate across
 all those scopes. Each scope read uses one SQLite snapshot; several scope reads
 are not a cross-scope transaction. Archive originals are immutable through the
@@ -162,7 +207,14 @@ ordinary runner fences new work without replay. Clearing the evidence context
 cache and rebuilding retrieval
 leaves the file with exactly one write. An isolated interpreter runs the example
 against an offline wheel installed into its own temporary environment, outside
-the source checkout.
+the source checkout, including selective acquisition from a reopened archive
+whose unrelated originals exceed its allowance. Selective regressions observe
+public archive calls backed by real SQLite, verify literal old instructions as
+evidence under corrected governing instructions, and cover empty pins, denied
+scopes, pre-read count admission, metadata-inclusive UTF-8 byte overflow,
+missing/role-conflicting pins, stale provider claims and subsequent valid calls.
+A commit between two exact reads demonstrates the absence of a multi-pin
+snapshot while preserving the first immutable original.
 These fixtures establish protocol, persistence and composition behavior. They
 do not establish real-model competence, semantic recall, model obedience to
 quoted instructions or remote effect outcomes, and do not replace configured

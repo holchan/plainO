@@ -86,6 +86,28 @@ class MemoryContext:
         """
         return EvidenceAcquisition(query, retrieve(self.records(query), query, provider))
 
+    def acquire_pinned(
+        self, query: RetrievalQuery, provider: RetrievalProvider,
+    ) -> EvidenceAcquisition:
+        """Acquire only exact pins from a ``pinned`` or ``current`` query.
+
+        Admit scopes and the unique pin count before reading any original.
+        Retrieval charges all five original fields against the aggregate byte
+        budget before provider search. A get may materialize one whole selected
+        original before byte rejection; this is not a bounded-scratch read API.
+        Immutable originals are read in pin order, without a multi-pin snapshot.
+        """
+        if not isinstance(query, RetrievalQuery):
+            raise TypeError("query must be a RetrievalQuery")
+        if query.revision_policy not in ("pinned", "current"):
+            raise ValueError("selective acquisition requires pinned or current policy")
+        if not set(query.allowed_scopes) <= self.archive.allowed_scopes:
+            raise ScopeDeniedError("query scope is not allowed")
+        if len(query.pins) > query.limits.max_records:
+            raise ValueError("archive exceeds max_records")
+        originals = (self.archive.get(pin) for pin in query.pins)
+        return EvidenceAcquisition(query, retrieve(originals, query, provider))
+
     def prepare(
         self,
         binding: ConversationBinding,
