@@ -10,12 +10,14 @@ from functools import partial
 import hashlib
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 
 import pytest
 
+from plaino.cancellation import CancellationToken
 from plaino.file_tools import ScopedFiles
 from plaino.grant_store import GrantStore
 from plaino.responses import ResponsesClient
@@ -220,6 +222,321 @@ def test_deep_dispatch_is_rejected_before_accessing_a_store():
     with pytest.raises(ValueError) as failure:
         world.dispatch(item)
     assert str(failure.value) == "JSON value exceeds maximum depth"
+
+
+def test_invalid_cancellation_is_rejected_before_definitions_or_boundaries():
+    def definitions():
+        pytest.fail("invalid cancellation consumed tool definitions")
+        yield
+
+    class Boundary:
+        def __getattr__(self, name):
+            pytest.fail("invalid cancellation touched a boundary")
+
+    for invalid in (False, object(), {"requested": True}):
+        with pytest.raises(TypeError, match="CancellationToken or None"):
+            WorldTools(session_id="chat", store=Boundary(), grants=Boundary(),
+                       tools=definitions(), select_grant=Boundary(), observations=Boundary(),
+                       cancellation=invalid)
+
+
+@pytest.mark.parametrize("boundary", ["dispatch", "selection", "admission", "final_clock", None])
+def test_cancellation_admission_checkpoints_preserve_exact_receipts(harness, monkeypatch, boundary):
+    h = harness
+    token = CancellationToken(turn_id="turn-1")
+    item = call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"})
+    counts = {"preflight": 0, "selection": 0, "clock": 0, "entry": 0}
+    native = h.providers.tools()[2]
+
+    def preflight(**arguments):
+        counts["preflight"] += 1
+        native.preflight(**arguments)
+
+    def execute(**arguments):
+        counts["entry"] += 1
+        return native.execute(**arguments)
+
+    def select(item):
+        counts["selection"] += 1
+        if boundary == "selection":
+            token.request("host stopped during grant selection")
+        return h.selected[item["call_id"]]
+
+    def clock():
+        counts["clock"] += 1
+        if boundary == "final_clock" and counts["clock"] == 2:
+            assert counts["preflight"] == 2
+            token.request("host stopped at final lifecycle read")
+        return 110
+
+    record = h.store.record_observation
+
+    def observe(turn_id, effect_id, result):
+        receipt = record(turn_id, effect_id, result)
+        if boundary == "admission" and result.get("type") == "world_admission":
+            with TurnStore(h.db, read_only=True) as independent:
+                admission = independent.recover("chat")[0]["effects"][-1]
+                assert admission["effect_id"] == "effect-1:world-admission"
+                assert admission["status"] == "observed"
+            token.request("host stopped after admission committed")
+        return receipt
+
+    monkeypatch.setattr(h.store, "record_observation", observe)
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[replace(native, preflight=preflight, execute=execute)],
+                         select_grant=select, observations=h.observations, clock=clock,
+                         cancellation=token)
+    grant_id = h.permit(item)
+    assert h.tools.specifications()[0]["name"] == "edit"
+    assert not token.requested
+    assert counts == {"preflight": 0, "selection": 0, "clock": 0, "entry": 0}
+    assert h.store.events("chat") == []
+    if boundary == "dispatch":
+        token.request("host stopped before dispatch")
+    result = h.owned_dispatch(item)
+    expected = ({"path": "note.txt", "revision": file_revision(b"new\n"), "applied": True}
+                if boundary is None else refusal("cancelled"))
+    assert result == {"type": "function_call_output", "call_id": "call-1",
+                      "output": json.dumps(expected, separators=(",", ":"))}
+    expected_counts = {
+        "dispatch": (0, 0, 0, 0), "selection": (1, 1, 0, 0),
+        "admission": (1, 1, 1, 0), "final_clock": (2, 1, 2, 0), None: (2, 1, 2, 1),
+    }
+    assert tuple(counts.values()) == expected_counts[boundary]
+    assert (h.root / "note.txt").read_bytes() == (b"new\n" if boundary is None else b"old\n")
+    assert not token.snapshot().stopped
+    assert not token.snapshot().external_outcome_unknown
+    h.reopen()
+    turn, = h.store.recover("chat")
+    original = turn["effects"][0]
+    assert (turn["turn_id"], original["effect_id"], original["tool_call"]) == ("turn-1", "effect-1", item)
+    assert (original["status"], original["result"]) == ("observed", result)
+    receipt = h.grants.get_receipt("effect-1", "call-1")
+    if boundary in ("dispatch", "selection"):
+        assert receipt is None
+        assert h.grants.get(grant_id).grant.consumed_at is None
+        assert len(turn["effects"]) == 1
+    else:
+        assert (receipt.attempt_id, receipt.call_id, receipt.grant.grant_id,
+                receipt.revision, receipt.claimed_at, receipt.grant.consumed_at) == (
+                    "effect-1", "call-1", grant_id, 2, 110, 110)
+        assert h.grants.get(grant_id).grant.consumed_at == 110
+        admission, = turn["effects"][1:]
+        assert (admission["effect_id"], admission["status"]) == ("effect-1:world-admission", "observed")
+        evidence = admission["result"]["evidence"]
+        assert evidence == admission["tool_call"]["arguments"]
+        assert (evidence["effect_id"], evidence["attempt_id"], evidence["call_id"]) == (
+            "effect-1", "effect-1", "call-1")
+        assert evidence["arguments"] == json.loads(item["arguments"])
+        assert evidence["claim"]["grant"]["grant_id"] == grant_id
+    with pytest.raises(WorldDispatchError, match="already_observed"):
+        h.tools.dispatch(item)
+    assert counts["entry"] == (1 if boundary is None else 0)
+
+
+def test_cancellation_after_provider_entry_keeps_real_edit_unknown_after_reopen(harness):
+    h = harness
+    token = CancellationToken()
+    entered = []
+    native = h.providers.tools()[2]
+
+    def lose_ack(**arguments):
+        entered.append(arguments)
+        token.request("stop after provider entry")
+        native.execute(**arguments)
+        raise TimeoutError("lost acknowledgement after file change")
+
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=[replace(native, execute=lose_ack)],
+                         select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110, cancellation=token)
+    item = call("edit", {"path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"})
+    grant_id = h.permit(item)
+    model = FixtureModel(item)
+    with pytest.raises(TurnError, match="reconciliation"):
+        h.runner(model).run("chat", "Apply the approved edit")
+    assert len(model.requests) == len(entered) == 1
+    assert (h.root / "note.txt").read_bytes() == b"new\n"
+    assert token.requested and not token.snapshot().stopped
+    h.reopen()
+    turn, = h.store.recover("chat")
+    original, = [e for e in turn["effects"] if e["tool_call"] == item]
+    assert (original["status"], original["result"]) == ("unknown", None)
+    admission, = [e for e in turn["effects"] if e["tool_call"]["type"] == "world_admission"]
+    assert admission["status"] == "observed"
+    assert h.grants.get_receipt(original["effect_id"], "call-1").grant.grant_id == grant_id
+    successor = call("edit", {"path": "note.txt", "revision": file_revision(b"new\n"), "text": "new\n"}, "call-2")
+    successor_grant = h.permit(successor)
+    next_model = FixtureModel(successor)
+    with pytest.raises(TurnError, match="reconciliation"):
+        h.runner(next_model).run("chat", "Try a conflicting successor")
+    with pytest.raises(WorldDispatchError, match="needs_reconciliation"):
+        h.tools.dispatch(item)
+    assert next_model.requests == []
+    assert h.grants.get(successor_grant).grant.consumed_at is None
+    assert len(entered) == 1
+    assert (h.root / "note.txt").read_bytes() == b"new\n"
+
+
+def test_shared_stream_token_cancels_admission_without_settling_publication(harness, monkeypatch):
+    h = harness
+    token = CancellationToken()
+    h.tools = WorldTools(session_id="chat", store=h.store, grants=h.grants,
+                         tools=h.providers.tools(), select_grant=lambda item: h.selected[item["call_id"]],
+                         observations=h.observations, clock=lambda: 110, cancellation=token)
+    item = tool_call("edit-1", "edit", json.dumps({
+        "path": "note.txt", "revision": file_revision(b"old\n"), "text": "new\n"}))
+    grant_id = h.permit(item)
+    record = h.store.record_observation
+
+    def observe(turn_id, effect_id, result):
+        receipt = record(turn_id, effect_id, result)
+        if result.get("type") == "world_admission":
+            token.request("stop after admission commit")
+        return receipt
+
+    monkeypatch.setattr(h.store, "record_observation", observe)
+    stream = tool_stream(item)
+    with round_provider(stream) as (base, requests):
+        durable = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), h.store, tools=h.tools,
+                                             tool_observations=h.observations)
+        with h.tools.bind_stream(durable), pytest.raises(DurableStreamingTurnError) as caught:
+            durable.run("chat", "Apply this edit", cancellation=token)
+        assert caught.value.code == "cancelled"
+        assert len(requests) == 1
+        assert h.providers.executed == []
+        assert (h.root / "note.txt").read_bytes() == b"old\n"
+        h.reopen()
+        turn, = h.store.recover("chat")
+        models = [e for e in turn["effects"] if e["tool_call"]["type"] == "model_request"]
+        assert models[0]["result"]["raw_evidence"] == stream
+        assert models[0]["status"] == "observed"
+        # The runner can retain an unentered continuation attempt; it sends none.
+        assert all(e["status"] == "unknown" for e in models[1:])
+        original, = [e for e in turn["effects"] if e["tool_call"] == item]
+        expected = {"type": "function_call_output", "call_id": "edit-1",
+                    "output": json.dumps(refusal("cancelled"), separators=(",", ":"))}
+        assert original["status"] == "observed"
+        assert original["result"]["result"] == expected
+        admission, = [e for e in turn["effects"] if e["tool_call"]["type"] == "world_admission"]
+        assert admission["status"] == "observed"
+        evidence = admission["result"]["evidence"]
+        assert evidence == admission["tool_call"]["arguments"]
+        assert evidence["effect_id"] == evidence["attempt_id"] == original["effect_id"]
+        assert evidence["call_id"] == "edit-1"
+        receipt = h.grants.get_receipt(original["effect_id"], "edit-1")
+        assert (receipt.grant.grant_id, receipt.grant.consumed_at) == (grant_id, 110)
+        marker, = [e for e in turn["effects"] if e["tool_call"]["type"] == "stream_publication"]
+        assert (marker["status"], marker["result"], turn["response"]) == ("unknown", None, None)
+        assert evidence["active_publication"]["effect_id"] == marker["effect_id"]
+        assert h.store.messages("chat") == []
+        assert publication_counts(h.db) == (0, 0)
+        reopened = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), h.store, tools=h.tools,
+                                              tool_observations=h.observations)
+        with pytest.raises(DurableStreamingTurnError, match="reconciliation"):
+            reopened.run("chat", "Do not replay")
+        assert len(requests) == 1
+        assert not token.snapshot().stopped
+
+
+def test_installed_world_cancellation_reopens_admission_outside_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*arguments):
+        result = subprocess.run([sys.executable, *map(str, arguments)], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run("-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run("-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target, wheel)
+    probe = r'''
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.cancellation as cancellation
+import plaino.world_tools as world
+from plaino.grant_store import GrantStore
+from plaino.session import ToolObservations
+from plaino.store import TurnStore
+from plaino.tool_permissions import grant_permission
+assert not Path.cwd().is_relative_to(Path(sys.argv[2]))
+for module in (world, cancellation):
+    assert Path(module.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+token = cancellation.CancellationToken(turn_id="turn")
+entered = []
+original = b"literal original\r\n\x00\xff"
+path = Path("note.bin")
+path.write_bytes(original)
+
+class AdmissionStore(TurnStore):
+    def record_observation(self, turn_id, effect_id, result):
+        receipt = super().record_observation(turn_id, effect_id, result)
+        if result.get("type") == "world_admission":
+            with TurnStore("turns.sqlite", read_only=True) as independent:
+                admission = independent.recover("chat")[0]["effects"][-1]
+                assert admission["status"] == "observed"
+            token.request("host stopped after commit")
+        return receipt
+
+def execute(text):
+    entered.append(text)
+    path.write_bytes(text.encode())
+    return {"applied": True}
+
+definition = world.WorldTool("edit", "Edit one file", {
+    "type": "object", "properties": {"text": {"type": "string"}},
+    "required": ["text"], "additionalProperties": False},
+    "write", "installed-edit-v1", lambda text: None, execute)
+item = {"type": "function_call", "call_id": "call", "name": "edit", "arguments": '{"text":"new"}'}
+grants = GrantStore("grants.sqlite")
+def compose(store):
+    return world.WorldTools(session_id="chat", store=store, grants=grants, tools=[definition],
+        select_grant=lambda call: world.GrantSelection("grant", 1),
+        observations=ToolObservations(), clock=lambda: 110, cancellation=token)
+
+with AdmissionStore("turns.sqlite") as store:
+    store.create_session("chat")
+    tools = compose(store)
+    proposal = tools.proposal("edit", {"text": "new"})
+    grants.create(grant_permission(proposal, source="user", user_event_id="authorize",
+        grant_id="grant", now=100, expires_at=200, one_use=True))
+    store.begin_turn("chat", "turn", {"model": "fixture"})
+    store.record_attempt("turn", "effect", item)
+    result = tools.dispatch(item)
+    assert result["type"] == "function_call_output" and result["call_id"] == "call"
+    assert json.loads(result["output"]) == {"error": {"code": "cancelled",
+        "message": "World tool refused before provider execution."}}
+    store.record_observation("turn", "effect", result)
+grants = GrantStore("grants.sqlite")
+with TurnStore("turns.sqlite") as store:
+    turn, = store.recover("chat")
+    effect, admission = turn["effects"]
+    assert (turn["turn_id"], effect["effect_id"], effect["tool_call"]) == ("turn", "effect", item)
+    assert (effect["status"], effect["result"]) == ("observed", result)
+    assert (admission["effect_id"], admission["status"]) == ("effect:world-admission", "observed")
+    evidence = admission["result"]["evidence"]
+    assert evidence == admission["tool_call"]["arguments"]
+    assert (evidence["effect_id"], evidence["attempt_id"], evidence["call_id"]) == ("effect", "effect", "call")
+    assert evidence["arguments"] == {"text": "new"}
+    receipt = grants.get_receipt("effect", "call")
+    assert (receipt.grant.grant_id, receipt.revision, receipt.grant.consumed_at) == ("grant", 2, 110)
+    assert grants.get("grant").grant.consumed_at == 110
+    try:
+        compose(store).dispatch(item)
+    except world.WorldDispatchError as error:
+        assert error.code == "already_observed"
+    else:
+        raise AssertionError("reopened call replayed")
+assert entered == [] and path.read_bytes() == original
+assert token.requested and not token.snapshot().stopped
+print("installed cancellation: zero entries; original bytes; admission and spent receipt retained")
+'''
+    assert run("-I", "-S", "-c", probe, target, root).strip() == (
+        "installed cancellation: zero entries; original bytes; admission and spent receipt retained")
 
 
 def test_capture_has_inclusive_depth_limits_for_scalars_containers_and_keys():
