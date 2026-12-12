@@ -118,7 +118,8 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
     turns = store.recover("chat")
 ```
 
-Read-only stores support `sessions`, `messages`, `events`, `recover` and `export_transcript` with their normal
+Read-only stores support `sessions`, `messages`, `events`, `message_page`,
+`event_page`, `recover` and `export_transcript` with their normal
 detached return values and ordering. Except for `sessions`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
@@ -183,6 +184,102 @@ authentication, authority, grants or evidence that an external effect completed.
 Catalogue discovery does not search other files, validate their payloads, create
 sessions, change schema, reconcile effects or execute model/tool work. Hosts own
 file selection, identity presentation and subsequent deliberate selection.
+
+## Browse bounded pages
+
+After selecting one session, use either public read:
+
+```python
+message_page(session_id, *, limit, max_bytes, after_id=0, upper_id=None)
+event_page(session_id, *, limit, max_bytes, after_id=0, upper_id=None)
+```
+
+Both return a detached dictionary with `rows`, `upper_id`, `next_after_id` and
+`exhausted`. Message rows have the same `{id, role, content}` shape as `messages`;
+event rows have the same `{id, turn_id, effect_id, type, data}` shape as `events`.
+IDs are the original database row IDs, ordered ascending, with possible gaps
+from other sessions. Assistant content remains its exact original response
+string; event `data` preserves decoded JSON values, including extension fields
+and opaque tool argument strings. Neither API derives outcomes or current
+instructions: an unresolved attempt remains an `attempt`, without an invented
+observation. Mutating returned rows does not modify storage or later reads.
+
+`after_id` is exclusive and defaults to zero. With `upper_id=None`, the call
+captures the selected session's maximum message or event ID (zero when empty)
+in its read snapshot. An explicit `upper_id` is inclusive and returned unchanged.
+Reuse that boundary for each subsequent page of the same table/session. When
+more matching rows exist within the boundary, `exhausted` is `False` and
+`next_after_id` is the last returned ID. Otherwise `exhausted` is `True` and
+`next_after_id` is `None`, even if the final page fills `limit` exactly. Unknown
+sessions, empty sessions and ranges with no matching rows yield empty exhausted
+pages. `after_id >= upper_id` also yields an empty exhausted page.
+
+```python
+from plaino.store import TurnStore
+
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    page = store.message_page("chat", limit=2, max_bytes=16_384)
+    boundary = page["upper_id"]
+    while True:
+        for message in page["rows"]:
+            print(message["role"], message["content"])
+        if page["exhausted"]:
+            break
+        page = store.message_page(
+            "chat", after_id=page["next_after_id"], upper_id=boundary,
+            limit=2, max_bytes=16_384,
+        )
+```
+
+Use `event_page` identically, capturing its own boundary. Later appends through
+other connections are excluded when the boundary is reused. Start a new
+traversal explicitly with `upper_id=None` to include them. Boundaries are local
+locators for append-only traversal, not authentication, a transaction spanning
+page calls, or protection against external database rewrites/deletion/replacement.
+There is no total ordering between message and event IDs. Keep the selected
+file, session and table associated with each boundary.
+
+`limit` must be a positive integer. `max_bytes`, `after_id` and explicit
+`upper_id` must be nonnegative integers. All exclude `bool`; invalid arguments
+raise `ValueError` naming the argument before any SQL, including snapshot setup.
+Limits and bounds accept arbitrary Python integers, including values beyond
+SQLite's signed 64-bit row ID range. Session validation matches `messages` and
+`events`.
+
+The byte charge is the sum of the strict UTF-8 byte lengths of each complete
+returned row envelope serialized with Python
+`json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":"))`.
+It includes IDs, field names, punctuation, nullable identities, escaped text
+and complete nested JSON. It excludes the outer page dictionary and list
+delimiters/separators. This rule is independent of the database encoding and
+stored JSON whitespace/escape spelling. Row keys use the order shown above;
+nested objects retain stored member order. Exact-fit allowances succeed. A zero
+allowance permits only an empty page. Accounting traverses containers iteratively
+and uses the standard encoder only for scalars, preserving this byte charge
+throughout the stored JSON decoder's admitted nesting range without changing
+runtime recursion settings. The selected row budget is the next
+`limit` matching rows, or all remaining rows if fewer exist. If those rows do
+not fit, the call raises `ValueError('page exceeds max_bytes')`, returning no
+successful prefix and truncating no text. Callers can deliberately request a
+smaller row limit or larger byte allowance.
+
+Only those selected payload rows are read/decoded, followed by an identity-only
+lookahead to determine continuation. Payloads outside the page, before the
+exclusive lower bound, beyond the upper bound, or in another session are not
+decoded. Each selected row uses the existing strict raw TEXT and JSON admission;
+malformed selected values raise the same private `invalid stored turn text` or
+`invalid stored turn JSON` errors described above. SQLite errors propagate.
+Returned bytes/row count are bounded, but one stored row and its decoding and
+serialization can require proportional memory before budget rejection.
+
+Each call uses one read snapshot for boundary capture, selected rows and
+lookahead. When it owns the snapshot, it closes cursors and releases its
+savepoint on success, overflow or failure; no writer transaction or journal-mode
+change is issued. A surrounding caller transaction supplies its own snapshot,
+including local changes, and retains its lifetime. Subsequent calls normally
+see newer commits while still honoring an explicitly reused upper boundary.
+These reads do not create a second journal, reconcile, publish, or execute work.
+Existing complete reads and transcript export retain their contracts.
 
 ## Export original session evidence
 

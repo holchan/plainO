@@ -19,6 +19,326 @@ EXPORT_LIMITS = Limits(max_records=100, max_bytes=100_000, max_record_bytes=10_0
 
 
 @pytest.fixture
+def paged_database(tmp_path):
+    path = tmp_path / "pages.sqlite"
+    with TurnStore(path) as store:
+        for session in ("chat", "other", "empty"):
+            store.create_session(session)
+        store.append_user_message("chat", "caf\u00e9 e\u0301 \U0001f680\r\n")
+        store.append_user_message("other", "excluded")
+        store.begin_turn("chat", "t1", {"input": "caf\u00e9", "extra": [None, True]})
+        store.begin_turn("other", "ot", {"input": "excluded"})
+        store.record_attempt("t1", "e1", tool_call())
+        store.record_attempt("ot", "oe", tool_call("other-call"))
+        store.record_observation("t1", "e1", {"output": "found\r\n", "extra": {"n": 1.5}})
+        store.record_observation("ot", "oe", {"output": "excluded"})
+        store.publish_turn("t1", {"output": [{"text": "caf\u00e9 \U0001f680\r\n"}], "provider": "receipt"})
+        store.publish_turn("ot", {"output": "excluded"})
+        store.append_user_message("chat", "later")
+        store.append_user_message("other", "excluded again")
+        store.begin_turn("chat", "pending", {"input": "later"})
+        store.begin_turn("other", "other-pending", {"input": "excluded"})
+        store.record_attempt("pending", "unknown", tool_call("pending-call"))
+    return path
+
+
+# Literal expected values do not depend on complete-read/page implementations.
+PAGE_MESSAGES = [
+    {"id": 1, "role": "user", "content": "caf\u00e9 e\u0301 \U0001f680\r\n"},
+    {"id": 3, "role": "assistant",
+     "content": '{"output":[{"text":"caf\u00e9 \U0001f680\\r\\n"}],"provider":"receipt"}'},
+    {"id": 5, "role": "user", "content": "later"},
+]
+PAGE_EVENTS = [
+    {"id": 1, "turn_id": "t1", "effect_id": None, "type": "proposal",
+     "data": {"input": "caf\u00e9", "extra": [None, True]}},
+    {"id": 3, "turn_id": "t1", "effect_id": "e1", "type": "attempt",
+     "data": {"type": "function_call", "call_id": "call-1", "name": "lookup", "arguments": {"key": "cafe"}}},
+    {"id": 5, "turn_id": "t1", "effect_id": "e1", "type": "observation",
+     "data": {"output": "found\r\n", "extra": {"n": 1.5}}},
+    {"id": 7, "turn_id": "t1", "effect_id": None, "type": "published",
+     "data": {"output": [{"text": "caf\u00e9 \U0001f680\r\n"}], "provider": "receipt"}},
+    {"id": 9, "turn_id": "pending", "effect_id": None, "type": "proposal", "data": {"input": "later"}},
+    {"id": 11, "turn_id": "pending", "effect_id": "unknown", "type": "attempt",
+     "data": {"type": "function_call", "call_id": "pending-call", "name": "lookup", "arguments": {"key": "cafe"}}},
+]
+
+
+@pytest.mark.parametrize("method,expected,upper", [
+    ("message_page", PAGE_MESSAGES, 5), ("event_page", PAGE_EVENTS, 11),
+])
+def test_pages_reopen_selected_interleaved_history_and_remain_detached(paged_database, method, expected, upper):
+    before = raw_database_snapshot(paged_database)
+    with TurnStore(paged_database, read_only=True) as store:
+        read = getattr(store, method)
+        found, after = [], 0
+        while True:
+            page = read("chat", after_id=after, upper_id=upper, limit=2, max_bytes=10_000)
+            assert page["upper_id"] == upper
+            assert len(page["rows"]) <= 2
+            found.extend(page["rows"])
+            if page["exhausted"]:
+                assert page["next_after_id"] is None
+                break
+            assert page["next_after_id"] == page["rows"][-1]["id"] > after
+            after = page["next_after_id"]
+        assert found == expected
+        assert store.messages("chat") == PAGE_MESSAGES
+        assert store.events("chat") == PAGE_EVENTS
+        if method == "event_page":
+            found[0]["data"]["extra"].append("changed")
+        else:
+            found[0]["content"] = "changed"
+        assert read("chat", limit=20, max_bytes=10_000)["rows"] == expected
+        assert store.recover("chat")[1]["status"] == "needs_reconciliation"
+    assert raw_database_snapshot(paged_database) == before
+
+
+def test_page_boundaries_exclude_concurrent_appends_until_explicit_new_traversal(paged_database):
+    with TurnStore(paged_database, read_only=True) as reader:
+        messages = reader.message_page("chat", limit=2, max_bytes=10_000)
+        events = reader.event_page("chat", limit=2, max_bytes=10_000)
+        assert messages["upper_id"] == 5
+        assert events["upper_id"] == 11
+        with TurnStore(paged_database) as writer:
+            writer.append_user_message("chat", "new")
+            writer.begin_turn("chat", "new-turn", {"input": "new"})
+        for method, first, expected in (
+            (reader.message_page, messages, PAGE_MESSAGES), (reader.event_page, events, PAGE_EVENTS),
+        ):
+            page, rows = first, list(first["rows"])
+            while not page["exhausted"]:
+                page = method("chat", after_id=page["next_after_id"], upper_id=first["upper_id"],
+                              limit=2, max_bytes=10_000)
+                assert page["upper_id"] == first["upper_id"]
+                rows.extend(page["rows"])
+            assert rows == expected
+            fresh = method("chat", limit=100, max_bytes=10_000)
+            assert fresh["rows"][:-1] == expected
+            assert fresh["upper_id"] == fresh["rows"][-1]["id"] > first["upper_id"]
+        assert reader.message_page("chat", after_id=5, limit=2, max_bytes=10_000)["rows"] == [
+            {"id": 7, "role": "user", "content": "new"},
+        ]
+        assert reader.event_page("chat", after_id=11, limit=2, max_bytes=10_000)["rows"] == [
+            {"id": 12, "turn_id": "new-turn", "effect_id": None, "type": "proposal", "data": {"input": "new"}},
+        ]
+
+
+@pytest.mark.parametrize("method", ["message_page", "event_page"])
+def test_page_arguments_validate_before_sql_and_empty_ranges_are_explicit(paged_database, method):
+    with TurnStore(paged_database, read_only=True) as store:
+        read, statements = getattr(store, method), []
+        store._connection.set_trace_callback(statements.append)
+        for name in ("limit", "max_bytes", "after_id", "upper_id"):
+            invalid_values = (-1, True, False, 1.5, "2", None)
+            if name == "limit":
+                invalid_values += (0,)
+            for invalid in invalid_values:
+                if name == "upper_id" and invalid is None:
+                    continue
+                arguments = {"limit": 2, "max_bytes": 10_000, name: invalid}
+                with pytest.raises(ValueError, match=f"^{name} must be a (nonnegative|positive) integer$"):
+                    read("chat", **arguments)
+        for invalid in (None, "", " \t", 3):
+            with pytest.raises(ValueError, match="^session_id must be a nonempty string$"):
+                read(invalid, limit=2, max_bytes=0)
+        assert statements == []
+        for session in ("empty", "missing"):
+            assert read(session, limit=1, max_bytes=0) == {
+                "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True,
+            }
+        assert read("chat", upper_id=0, limit=1, max_bytes=0) == {
+            "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True,
+        }
+        assert read("chat", after_id=10**100, upper_id=10**100, limit=10**100, max_bytes=0) == {
+            "rows": [], "upper_id": 10**100, "next_after_id": None, "exhausted": True,
+        }
+        assert not store._connection.in_transaction
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_page_budgets_charge_complete_compact_utf8_envelopes(tmp_path, encoding):
+    path = tmp_path / "bytes.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding = '{encoding}'")
+        sql.execute("CREATE TABLE encoding_marker (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.append_user_message("chat", "\u00e9\U0001f680\n")
+        store.append_user_message("chat", "next")
+        store.begin_turn("chat", "t", {"input": "\u00e9\U0001f680\n"})
+    # Literal wire envelopes include identities, keys, punctuation, escaped LF
+    # and multi-byte scalars; expected budgets are not computed by the encoder.
+    message_bytes = b'{"id":1,"role":"user","content":"\xc3\xa9\xf0\x9f\x9a\x80\\n"}'
+    next_bytes = b'{"id":2,"role":"user","content":"next"}'
+    event_bytes = (b'{"id":1,"turn_id":"t","effect_id":null,"type":"proposal",'
+                   b'"data":{"input":"\xc3\xa9\xf0\x9f\x9a\x80\\n"}}')
+    with TurnStore(path, read_only=True) as reader:
+        for method, size in ((reader.message_page, len(message_bytes)), (reader.event_page, len(event_bytes))):
+            exact = method("chat", limit=1, max_bytes=size)
+            assert len(exact["rows"]) == 1
+            for budget in (0, size - 1):
+                with pytest.raises(ValueError, match="^page exceeds max_bytes$") as caught:
+                    method("chat", limit=1, max_bytes=budget)
+                assert caught.value.__traceback__ is not None
+                assert not reader._connection.in_transaction
+                with closing(sqlite3.connect(path, timeout=0)) as writer:
+                    writer.execute("UPDATE messages SET content = content")
+                    writer.commit()
+        assert len(reader.message_page("chat", limit=2, max_bytes=len(message_bytes + next_bytes))["rows"]) == 2
+        # The first row fits, but the selected second row does not: no prefix.
+        with pytest.raises(ValueError, match="^page exceeds max_bytes$"):
+            reader.message_page("chat", limit=2, max_bytes=len(message_bytes + next_bytes) - 1)
+
+
+def test_pages_decode_only_selected_payloads_and_release_failed_readers(paged_database):
+    with closing(sqlite3.connect(paged_database)) as sql:
+        sql.execute("PRAGMA ignore_check_constraints = ON")
+        sql.execute("UPDATE messages SET content = CAST(x'ff' AS TEXT) WHERE message_id IN (2, 3)")
+        sql.execute("UPDATE events SET payload_json = ? WHERE event_id IN (2, 3)",
+                    ('{"fake-private-member":"fake-private-body","fake-private-member":2}',))
+        sql.execute("UPDATE events SET kind = CAST(x'ff' AS TEXT) WHERE event_id = 5")
+        sql.commit()
+    before = raw_database_snapshot(paged_database)
+    with TurnStore(paged_database, read_only=True) as reader:
+        # Invalid payloads occupy the identity-only lookahead and later rows.
+        for method, expected in ((reader.message_page, PAGE_MESSAGES[0]), (reader.event_page, PAGE_EVENTS[0])):
+            page = method("chat", limit=1, max_bytes=10_000)
+            assert page["rows"] == [expected]
+            assert page["next_after_id"] == 1 and not page["exhausted"]
+        error = assert_private_decode_failure(
+            lambda: reader.event_page("chat", after_id=1, limit=2, max_bytes=10_000),
+        )
+        assert error.__traceback__ is not None
+        for method, after in ((reader.message_page, 1), (reader.event_page, 3)):
+            with pytest.raises(ValueError, match="^invalid stored turn text$") as caught:
+                method("chat", after_id=after, limit=2, max_bytes=10_000)
+            assert caught.value.__suppress_context__
+            assert not reader._connection.in_transaction
+            with closing(sqlite3.connect(paged_database, timeout=0)) as writer:
+                writer.execute("UPDATE messages SET content = content WHERE message_id = 1")
+                writer.commit()
+        assert reader.message_page("chat", after_id=3, limit=2, max_bytes=10_000)["rows"] == PAGE_MESSAGES[2:]
+        assert reader.event_page("chat", after_id=5, limit=4, max_bytes=10_000)["rows"] == PAGE_EVENTS[3:]
+    assert raw_database_snapshot(paged_database)[1:] == before[1:]
+
+
+@pytest.mark.parametrize("method", ["message_page", "event_page"])
+def test_pages_preserve_caller_snapshot_on_success_and_failure(paged_database, method):
+    with TurnStore(paged_database) as reader:
+        connection = reader._connection
+        connection.execute("SAVEPOINT caller")
+        if method == "message_page":
+            connection.execute("INSERT INTO messages(session_id, role, content) VALUES ('chat', 'user', 'local')")
+        else:
+            connection.execute("INSERT INTO events(session_id, kind, payload_json) VALUES ('chat', 'proposal', '{}')")
+        read = getattr(reader, method)
+        assert read("chat", limit=100, max_bytes=10_000)["rows"][-1]["id"] in (7, 12)
+        with pytest.raises(ValueError, match="^page exceeds max_bytes$"):
+            read("chat", limit=2, max_bytes=0)
+        assert connection.in_transaction
+        connection.execute("ROLLBACK TO caller")
+        assert connection.in_transaction
+        connection.execute("RELEASE caller")
+        assert read("chat", limit=100, max_bytes=10_000)["rows"] == (
+            PAGE_MESSAGES if method == "message_page" else PAGE_EVENTS
+        )
+
+
+def test_event_page_preserves_admitted_deep_json_and_exact_byte_budget(tmp_path):
+    # Probe in an isolated child: decoder nesting budgets differ by Python
+    # version and call depth. Never alter the interpreter's recursion settings.
+    script = r'''
+import sqlite3, sys
+from contextlib import closing
+from plaino.store import TurnStore
+
+path = sys.argv[1]
+recursion_limit = sys.getrecursionlimit()
+with TurnStore(path) as store:
+    store.create_session("chat")
+    store.begin_turn("chat", "t", {})
+
+def payload(depth):
+    return ('{"items":' + '[' * depth + '0' + ']' * depth
+            + ',"\u00e9\\n":[null,true,false,-0.0,1e+30,"\U0001f680\\t",{},[]]}')
+
+with closing(sqlite3.connect(path)) as sql, TurnStore(path, read_only=True) as reader:
+    def replace(depth):
+        sql.execute("UPDATE events SET payload_json = ?", (payload(depth),))
+        sql.commit()
+
+    # Find the unchanged complete reader's admission boundary, so the test
+    # exercises the extra envelope depth on every supported decoder runtime.
+    low, high = 0, max(4000, recursion_limit * 4)
+    replace(high)
+    try:
+        reader.events("chat")
+    except ValueError as error:
+        assert str(error) == "invalid stored turn JSON"
+    else:
+        raise AssertionError("probe must exceed the stored decoder limit")
+    while low + 1 < high:
+        middle = (low + high) // 2
+        replace(middle)
+        try:
+            reader.events("chat")
+        except ValueError as error:
+            assert str(error) == "invalid stored turn JSON"
+            high = middle
+        else:
+            low = middle
+    assert low > 100
+    replace(low)
+
+# Reopen the real file before testing the selected page and its byte allowance.
+with TurnStore(path, read_only=True) as reader:
+    complete = reader.events("chat")
+    assert len(complete) == 1
+    envelope = ('{"id":1,"turn_id":"t","effect_id":null,"type":"proposal","data":'
+                + payload(low) + '}')
+    exact_size = len(envelope.encode("utf-8"))
+    for allowance in (100_000, exact_size):
+        page = reader.event_page("chat", limit=1, max_bytes=allowance)
+        assert page.keys() == {"rows", "upper_id", "next_after_id", "exhausted"}
+        assert page["upper_id"] == 1 and page["exhausted"]
+        assert page["next_after_id"] is None
+        row, = page["rows"]
+        assert {key: value for key, value in row.items() if key != "data"} == {
+            "id": 1, "turn_id": "t", "effect_id": None, "type": "proposal",
+        }
+        # Inspect iteratively; ordinary deep equality can itself recurse.
+        for data in (complete[0]["data"], row["data"]):
+            assert list(data) == ["items", "\u00e9\n"]
+            assert data["\u00e9\n"] == [None, True, False, -0.0, 1e30, "\U0001f680\t", {}, []]
+            leaf = data["items"]
+            for _ in range(low):
+                assert isinstance(leaf, list) and len(leaf) == 1
+                leaf = leaf[0]
+            assert leaf == 0
+        assert not reader._connection.in_transaction
+    try:
+        reader.event_page("chat", limit=1, max_bytes=exact_size - 1)
+    except ValueError as error:
+        assert str(error) == "page exceeds max_bytes"
+    else:
+        raise AssertionError("one-byte-short allowance must fail the page")
+    assert not reader._connection.in_transaction
+    with closing(sqlite3.connect(path, timeout=0)) as writer:
+        writer.execute("UPDATE events SET payload_json = payload_json")
+        writer.commit()
+assert sys.getrecursionlimit() == recursion_limit
+'''
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tmp_path / "deep-page.sqlite")],
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout == completed.stderr == ""
+
+
+@pytest.fixture
 def catalogue_database(tmp_path):
     path = tmp_path / "catalogue.sqlite"
     with TurnStore(path) as store:
@@ -475,7 +795,7 @@ def test_export_atomic_publication_cannot_split_messages_and_events(export_datab
         assert not reader._connection.in_transaction
 
 
-def test_catalogue_and_export_from_isolated_installed_wheel(export_database, catalogue_database, tmp_path):
+def test_catalogue_pages_and_export_from_isolated_installed_wheel(export_database, catalogue_database, tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
     wheels.mkdir()
@@ -507,6 +827,27 @@ with TurnStore(catalogue, read_only=True) as store:
     assert store.recover(identities[1]) == []
 limits = Limits(100, 100_000, 10_000)
 with TurnStore(database, read_only=True) as store:
+    def traverse(read):
+        page = read('chat', limit=2, max_bytes=10_000)
+        upper, rows = page['upper_id'], list(page['rows'])
+        while not page['exhausted']:
+            page = read('chat', after_id=page['next_after_id'], upper_id=upper, limit=2, max_bytes=10_000)
+            assert page['upper_id'] == upper
+            rows.extend(page['rows'])
+        assert page['next_after_id'] is None
+        return rows
+    assert traverse(store.message_page) == [
+        {'id': 1, 'role': 'user', 'content': 'Q'},
+        {'id': 2, 'role': 'assistant',
+         'content': '{"output":[{"text":"caf\u00e9 e\u0301 \U0001f680\\r\\n"}],"provider":"receipt"}'},
+    ]
+    events = traverse(store.event_page)
+    assert [event['id'] for event in events] == [1, 2, 3, 4, 5, 6]
+    assert [event['type'] for event in events] == ['proposal', 'attempt', 'observation', 'published', 'proposal', 'attempt']
+    assert events[-1]['effect_id'] == 'e2'
+    assert events[-1]['data'] == {
+        'type': 'function_call', 'call_id': 'later-call', 'name': 'lookup', 'arguments': {'key': 'cafe'},
+    }
     assert store.export_transcript('chat', archive, limits=limits) == 8
     evidence = import_jsonl(archive, limits=limits)
     assert evidence[0].content == {'message_id': 1, 'session_id': 'chat', 'content': 'Q'}
@@ -514,7 +855,7 @@ with TurnStore(database, read_only=True) as store:
     assert evidence[-1].state == 'attempt'
     assert evidence[-1].content['effect_id'] == 'e2'
     assert store.recover('chat')[1]['status'] == 'needs_reconciliation'
-print('installed wheel catalogue and export/import passed')
+print('installed wheel catalogue, pages and export/import passed')
 '''
     before = raw_database_snapshot(export_database)
     catalogue_before = raw_database_snapshot(catalogue_database)
@@ -524,7 +865,7 @@ print('installed wheel catalogue and export/import passed')
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )
     assert smoke.returncode == 0, smoke.stdout + smoke.stderr
-    assert smoke.stdout.strip() == "installed wheel catalogue and export/import passed"
+    assert smoke.stdout.strip() == "installed wheel catalogue, pages and export/import passed"
     assert raw_database_snapshot(export_database) == before
     assert raw_database_snapshot(catalogue_database) == catalogue_before
 
