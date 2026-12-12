@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import inspect
 import json
+import math
 from typing import Protocol
 
 from .responses import ResponsesProtocolError, ResponsesProviderError
@@ -31,9 +32,10 @@ class ProviderOutcomeUnknown(ResponsesProtocolError):
     Callers own evidence retention, inspection and eventual reconciliation.
     """
 
-    def __init__(self, response_id: str, provider_evidence: dict):
+    def __init__(self, response_id: str, provider_evidence: dict, *,
+                 snapshot_limits: SnapshotLimits | None = None):
         self.response_id = response_id
-        self.provider_evidence = _snapshot(provider_evidence)
+        self.provider_evidence = _snapshot(provider_evidence, snapshot_limits or SnapshotLimits())
         super().__init__("Provider submission outcome is unknown; reconcile before resubmitting")
 
 
@@ -95,29 +97,112 @@ class FixtureProtocol(Protocol):
     def inspect(self, turn: str) -> dict: ...
 
 
-def _snapshot(value):
-    """Admit detached finite JSON without coercing keys or leaking payloads."""
-    def validate(item):
-        if type(item) is dict:
-            for key, child in item.items():
-                if type(key) is not str:
-                    raise ValueError
-                validate(key)
-                validate(child)
-        elif type(item) is list:
-            for child in item:
-                validate(child)
-        elif type(item) is str:
-            if any(0xD800 <= ord(c) <= 0xDFFF for c in item):
+@dataclass(frozen=True, slots=True)
+class SnapshotLimits:
+    """Per-value JSON admission budgets; root depth is zero, aliases count again."""
+
+    max_depth: int = 64
+    max_occurrences: int = 100_000
+    max_bytes: int = 8 * 1024 * 1024
+
+    def __post_init__(self):
+        for name in ("max_depth", "max_occurrences", "max_bytes"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError("snapshot allowances must be finite nonnegative integers")
+
+
+def _snapshot(value, limits: SnapshotLimits):
+    """Bound expanded JSON before copying, with iterative, chunked admission.
+
+    Count the ASCII spelling of json.dumps(allow_nan=False, ensure_ascii=True)
+    with its default separators. No complete serialized string is necessary.
+    """
+    def members(item):
+        for key, child in item.items():
+            if type(key) is not str:
                 raise ValueError
-        elif type(item) not in (int, float, bool, type(None)):
+            yield key
+            yield child
+
+    size = occurrences = 0
+
+    def charge(amount):
+        nonlocal size
+        size += amount
+        if size > limits.max_bytes:
             raise ValueError
 
+    active = set()
+    stack = [(iter((value,)), 0, None)]
     try:
-        validate(value)
-        return json.loads(json.dumps(value, allow_nan=False, ensure_ascii=True))
+        while stack:
+            children, depth, identity = stack[-1]
+            try:
+                item = next(children)
+            except StopIteration:
+                stack.pop()
+                if identity is not None:
+                    active.remove(identity)
+                continue
+            occurrences += 1
+            if occurrences > limits.max_occurrences or depth > limits.max_depth:
+                raise ValueError
+            kind = type(item)
+            if kind in (dict, list):
+                identity = id(item)
+                if identity in active:
+                    raise ValueError
+                # Brackets/braces, comma-space separators, and colon-space pairs.
+                charge(2 + max(0, len(item) - 1) * 2 + (len(item) * 2 if kind is dict else 0))
+                active.add(identity)
+                stack.append((members(item) if kind is dict else iter(item), depth + 1, identity))
+            elif kind is str:
+                # Every scalar needs at least one ASCII byte; reject huge source
+                # strings before even slicing them. Escaping uses fixed chunks.
+                if len(item) + 2 > limits.max_bytes - size:
+                    raise ValueError
+                charge(2)
+                for start in range(0, len(item), 1024):
+                    chunk = item[start:start + 1024]
+                    if any(0xD800 <= ord(c) <= 0xDFFF for c in chunk):
+                        raise ValueError
+                    charge(len(json.dumps(chunk, ensure_ascii=True)) - 2)
+            elif kind in (int, float, bool, type(None)):
+                if kind is float and not math.isfinite(item):
+                    raise ValueError
+                # Avoid decimal conversion of a giant integer under a tiny cap.
+                if kind is int and (item.bit_length() - 1) * 3 // 10 + 1 > limits.max_bytes - size:
+                    raise ValueError
+                charge(len(json.dumps(item, allow_nan=False)))
+            else:
+                raise ValueError
+
+        # Only admitted graphs are expanded. Iterative copying also supports
+        # explicitly larger depth budgets without relying on Python recursion.
+        def shell(item):
+            return {} if type(item) is dict else [] if type(item) is list else item
+
+        result = shell(value)
+        copies = []
+        if type(value) in (dict, list):
+            copies.append((value, result, iter(value.items()) if type(value) is dict else enumerate(value)))
+        while copies:
+            source, target, children = copies[-1]
+            try:
+                key, child = next(children)
+            except StopIteration:
+                copies.pop()
+                continue
+            detached = shell(child)
+            if type(source) is dict:
+                target[key] = detached
+            else:
+                target.append(detached)
+            if type(child) in (dict, list):
+                copies.append((child, detached, iter(child.items()) if type(child) is dict else enumerate(child)))
+        return result
     except (ValueError, TypeError, RecursionError):
-        raise ValueError("Provider values must be finite scalar-Unicode JSON with string keys") from None
+        raise ValueError("Provider values must be finite scalar-Unicode JSON with string keys within snapshot allowances") from None
 
 
 def _identifier(value):
@@ -128,7 +213,7 @@ def _identifier(value):
     return value
 
 
-def _remote_observation(value) -> dict:
+def _remote_observation(value, limits: SnapshotLimits) -> dict:
     """Admit completed callback evidence without entering deferred work."""
     if type(value) is not dict:
         # Dispose only fresh native coroutines, without running body or finalizer
@@ -137,16 +222,23 @@ def _remote_observation(value) -> dict:
             value.close()
         raise ResponsesProtocolError("Invalid provider remote operation evidence") from None
     try:
-        return _snapshot(value)
+        return _snapshot(value, limits)
     except ValueError:
         raise ResponsesProtocolError("Invalid provider remote operation evidence") from None
 
 
 class _CapabilityBoundary:
-    def __init__(self, capabilities):
+    def __init__(self, capabilities, snapshot_limits):
         if not isinstance(capabilities, ProviderCapabilities):
             raise TypeError("capabilities must be ProviderCapabilities")
         self._capabilities = capabilities
+        if not isinstance(snapshot_limits, SnapshotLimits):
+            raise TypeError("snapshot_limits must be SnapshotLimits")
+        self._snapshot_limits = snapshot_limits
+
+    @property
+    def snapshot_limits(self) -> SnapshotLimits:
+        return self._snapshot_limits
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -157,7 +249,7 @@ class _CapabilityBoundary:
 
     def validate_request(self, payload: dict, *, streaming: bool = False) -> dict:
         """Return an admitted copy without I/O; use before durable runners too."""
-        payload = _snapshot(payload)
+        payload = _snapshot(payload, self.snapshot_limits)
         if type(payload) is not dict:
             raise TypeError("payload must be a dict")
         if not isinstance(payload.get("model"), str) or not payload["model"].strip():
@@ -208,9 +300,10 @@ class ResponsesProvider(_CapabilityBoundary):
     """
 
     def __init__(self, client: ResponsesProtocol, *, capabilities: ProviderCapabilities,
+                 snapshot_limits: SnapshotLimits = SnapshotLimits(),
                  cancel: Callable[[str], dict] | None = None,
                  inspect: Callable[[str], dict] | None = None):
-        super().__init__(capabilities)
+        super().__init__(capabilities, snapshot_limits)
         if not callable(getattr(client, "create", None)):
             raise TypeError("client must provide create(payload)")
         if capabilities.streaming and not callable(getattr(client, "stream", None)):
@@ -235,12 +328,12 @@ class ResponsesProvider(_CapabilityBoundary):
         """Return detached acknowledgement evidence; do not assert quiescence."""
         if not self.capabilities.cancellation:
             raise UnsupportedCapability("cancellation")
-        return _remote_observation(self._cancel(_identifier(response_id)))
+        return _remote_observation(self._cancel(_identifier(response_id)), self.snapshot_limits)
 
     def inspect_response(self, response_id: str) -> dict:
         if not self.capabilities.outcome_inspection:
             raise UnsupportedCapability("outcome_inspection")
-        result = _remote_observation(self._inspect(_identifier(response_id)))
+        result = _remote_observation(self._inspect(_identifier(response_id)), self.snapshot_limits)
         if result.get("id") != response_id:
             raise ResponsesProtocolError("Inspection response identity mismatch")
         return result
@@ -258,8 +351,9 @@ class FixtureProvider(_CapabilityBoundary):
     commercial service. The injected protocol owns fixture replies and effects.
     """
 
-    def __init__(self, protocol: FixtureProtocol, *, capabilities: ProviderCapabilities):
-        super().__init__(capabilities)
+    def __init__(self, protocol: FixtureProtocol, *, capabilities: ProviderCapabilities,
+                 snapshot_limits: SnapshotLimits = SnapshotLimits()):
+        super().__init__(capabilities, snapshot_limits)
         for needed, method in ((True, "submit"), (capabilities.streaming, "events"),
                                (capabilities.cancellation, "cancel"),
                                (capabilities.outcome_inspection, "inspect")):
@@ -311,7 +405,7 @@ class FixtureProvider(_CapabilityBoundary):
 
     def _decode(self, raw):
         try:
-            raw = _snapshot(raw)
+            raw = _snapshot(raw, self.snapshot_limits)
         except ValueError:
             raise ResponsesProtocolError("Invalid fixture JSON result") from None
         if (type(raw) is not dict or not isinstance(raw.get("state"), str)
@@ -362,7 +456,8 @@ class FixtureProvider(_CapabilityBoundary):
         request = self._encode(self.validate_request(payload))
         result = self._decode(self._protocol.submit(request))
         if result["status"] == "unknown":
-            raise ProviderOutcomeUnknown(result["id"], result["provider_evidence"])
+            raise ProviderOutcomeUnknown(result["id"], result["provider_evidence"],
+                                         snapshot_limits=self.snapshot_limits)
         if result["status"] in ("failed", "cancelled"):
             raise ResponsesProviderError(response=result)
         return result
@@ -376,7 +471,7 @@ class FixtureProvider(_CapabilityBoundary):
             try:
                 for raw in stream:
                     try:
-                        raw = _snapshot(raw)
+                        raw = _snapshot(raw, self.snapshot_limits)
                     except ValueError:
                         raise ResponsesProtocolError("Invalid fixture event JSON") from None
                     if type(raw) is not dict:
@@ -443,7 +538,7 @@ class FixtureProvider(_CapabilityBoundary):
         if not self.capabilities.cancellation:
             raise UnsupportedCapability("cancellation")
         # Acknowledgement is original evidence, not a fabricated terminal result.
-        return _snapshot(self._protocol.cancel(_identifier(response_id)))
+        return _snapshot(self._protocol.cancel(_identifier(response_id)), self.snapshot_limits)
 
     def inspect_response(self, response_id: str) -> dict:
         if not self.capabilities.outcome_inspection:

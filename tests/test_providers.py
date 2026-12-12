@@ -7,7 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc
 import inspect
 import json
+import os
+from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import threading
 import traceback
@@ -16,7 +19,8 @@ import warnings
 import pytest
 
 from plaino.providers import (
-    FixtureProvider, ProviderCapabilities, ProviderOutcomeUnknown, ResponsesProvider, UnsupportedCapability,
+    FixtureProvider, ProviderCapabilities, ProviderOutcomeUnknown, ResponsesProvider, SnapshotLimits,
+    UnsupportedCapability,
 )
 from plaino.responses import (
     ResponsesClient, ResponsesProtocolError, ResponsesProviderError, ResponsesTransportError,
@@ -1572,3 +1576,325 @@ def test_invalid_request_json_fails_without_submission_or_payload_in_error(bad):
         provider.create({"model": "any-id", "input": "private-source-marker", **bad})
     assert "private-source-marker" not in str(caught.value)
     assert service.requests == []
+
+
+class IdleCreateOnly:
+    def __init__(self):
+        self.calls = []
+
+    def create(self, payload):
+        self.calls.append(payload)
+        raise AssertionError("Admission must remain idle")
+
+
+def shared_snapshot_graph():
+    shared = ["x"]
+    originals = [shared]
+    for _ in range(16):
+        shared = [shared, shared]
+        originals.append(shared)
+    return shared, originals
+
+
+def test_shared_snapshot_regression_rejects_expansion_without_touching_original_or_client():
+    """3276e154 admitted 17 lists as 589862 bytes, peaking at 12125062 traced bytes.
+
+    The pre-change isolated probe used this create-only boundary and no calls.
+    Counting distinct objects would miss the 196607 metadata occurrences.
+    """
+    shared, originals = shared_snapshot_graph()
+    payload = {"model": "m", "input": "Q", "metadata": shared}
+    assert len(json.dumps(payload, allow_nan=False, ensure_ascii=True)) == 589862
+    client = IdleCreateOnly()
+    provider = ResponsesProvider(client, capabilities=ProviderCapabilities(message_roles={"user"}),
+                                 snapshot_limits=SnapshotLimits(max_occurrences=100))
+    with pytest.raises(ValueError, match="snapshot allowances"):
+        provider.validate_request(payload)
+    with pytest.raises(ValueError):
+        provider.create(payload)
+    with pytest.raises(ValueError):
+        provider.stream(payload)
+    assert client.calls == [] and originals[0] == ["x"]
+    assert payload["metadata"] is originals[-1]
+    assert all(parent[0] is child and parent[1] is child
+               for child, parent in zip(originals, originals[1:]))
+    service = FixtureService()
+    fixture = FixtureProvider(service, capabilities=CAPABILITIES,
+                              snapshot_limits=provider.snapshot_limits)
+    for operation in (fixture.validate_request, fixture.create, fixture.stream):
+        with pytest.raises(ValueError):
+            operation(payload)
+    assert service.requests == service.operations == [] and service.opened == 0
+
+
+def test_snapshot_exact_byte_occurrence_and_depth_limits_include_keys_and_escaped_unicode():
+    payload = {"model": "m", "input": "Q", "metadata": {"k": [None, True, 0, -0.0, "e\u0301 \U0001f680"]}}
+    wire = ('{"model": "m", "input": "Q", "metadata": {"k": '
+            '[null, true, 0, -0.0, "e\\u0301 \\ud83d\\ude80"]}}')
+    assert json.dumps(payload, allow_nan=False, ensure_ascii=True) == wire
+    # Root + three keys + two strings + metadata object + key + array + five scalars.
+    limits = SnapshotLimits(max_depth=3, max_occurrences=14, max_bytes=len(wire))
+    client = IdleCreateOnly()
+    for candidate in (limits, replace(limits, max_bytes=limits.max_bytes - 1),
+                      replace(limits, max_occurrences=13), replace(limits, max_depth=2)):
+        provider = ResponsesProvider(client, capabilities=replace(CAPABILITIES, streaming=False),
+                                     snapshot_limits=candidate)
+        if candidate == limits:
+            result = provider.validate_request(payload)
+            assert result == payload and result is not payload
+            assert [type(v) for v in result["metadata"]["k"]] == [type(None), bool, int, float, str]
+            assert str(result["metadata"]["k"][3]) == "-0.0"
+        else:
+            with pytest.raises(ValueError):
+                provider.validate_request(payload)
+    # A key is itself an occurrence, including in otherwise empty nested objects.
+    key_provider = ResponsesProvider(client, capabilities=replace(CAPABILITIES, streaming=False),
+                                    snapshot_limits=SnapshotLimits(max_depth=1))
+    with pytest.raises(ValueError):
+        key_provider.validate_request({"model": "m", "input": "Q", "metadata": {"key": 1}})
+    assert client.calls == []
+
+
+def test_snapshot_zero_allowances_and_empty_containers_have_exact_boundaries():
+    service = FixtureService()
+    # A cancellation acknowledgement has no required fields, exposing root limits.
+    service.cancel = lambda identity: {}
+    for limits, accepted in ((SnapshotLimits(0, 1, 2), True), (SnapshotLimits(0, 0, 2), False),
+                             (SnapshotLimits(0, 1, 1), False)):
+        provider = FixtureProvider(service, capabilities=replace(CAPABILITIES, cancellation=True),
+                                   snapshot_limits=limits)
+        if accepted:
+            assert provider.cancel_response("t") == {}
+        else:
+            with pytest.raises(ValueError):
+                provider.cancel_response("t")
+
+
+def test_snapshot_allowances_validate_before_looking_up_protocol_operations():
+    class Unopened:
+        def __getattribute__(self, name):
+            raise AssertionError("Invalid configuration must precede protocol access")
+
+    for field in ("max_depth", "max_occurrences", "max_bytes"):
+        for invalid in (True, False, -1, 1.0, float("inf"), None, "10"):
+            with pytest.raises(ValueError):
+                SnapshotLimits(**{field: invalid})
+    for adapter in (ResponsesProvider, FixtureProvider):
+        with pytest.raises(TypeError, match="snapshot_limits"):
+            adapter(Unopened(), capabilities=CAPABILITIES, snapshot_limits=None)
+
+
+def test_snapshot_deep_values_and_cycles_reject_iteratively_but_aliases_are_independent():
+    client = IdleCreateOnly()
+    provider = ResponsesProvider(client, capabilities=replace(CAPABILITIES, streaming=False))
+    deep = []
+    for _ in range(2000):
+        deep = [deep]
+    cycle = {}
+    cycle["self"] = cycle
+    for value in (deep, cycle):
+        with pytest.raises(ValueError):
+            provider.validate_request({"model": "m", "input": "Q", "metadata": value})
+    shared = {"text": "e\u0301 \U0001f680", "values": [None, False, 0, 1.25]}
+    result = provider.validate_request({"model": "m", "input": "Q", "metadata": [shared, shared]})
+    left, right = result["metadata"]
+    assert left == right == shared and left is not right and left is not shared
+    left["values"].append("edit")
+    assert right["values"] == shared["values"] == [None, False, 0, 1.25]
+    assert client.calls == []
+
+
+def test_snapshot_small_budgets_reject_without_graph_or_body_sized_scratch_in_isolated_process():
+    script = '''
+import json, tracemalloc
+from plaino.providers import ResponsesProvider, ProviderCapabilities, SnapshotLimits
+class Idle:
+    def create(self, payload):
+        raise AssertionError("Unexpected submission")
+shared = ["x"]
+for _ in range(24):
+    shared = [shared, shared]
+payloads = [{"model": "m", "input": "Q", "metadata": shared},
+            {"model": "m", "input": "Q", "metadata": "x" * (8 * 1024 * 1024)},
+            {"model": "m", "input": "Q", "metadata": "\\U0001f680" * (2 * 1024 * 1024)}]
+limits = [SnapshotLimits(max_occurrences=100), SnapshotLimits(max_bytes=4096),
+          SnapshotLimits(max_bytes=4096)]
+peaks = []
+for payload, allowance in zip(payloads, limits):
+    provider = ResponsesProvider(Idle(), capabilities=ProviderCapabilities(message_roles={"user"}),
+                                 snapshot_limits=allowance)
+    tracemalloc.start()
+    try:
+        provider.validate_request(payload)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Oversized value admitted")
+    peaks.append(tracemalloc.get_traced_memory()[1])
+    tracemalloc.stop()
+assert all(peak < 128 * 1024 for peak in peaks), peaks
+print(json.dumps(peaks))
+'''
+    completed = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True,
+                               timeout=30, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    peaks = json.loads(completed.stdout)
+    assert len(peaks) == 3 and max(peaks) < 128 * 1024
+
+
+def test_oversized_native_direct_reply_leaves_unknown_attempt_and_fences_reopened_successor(tmp_path):
+    raw = {"turn": "native-identity", "state": "done", "segments": [
+        {"kind": "call", "key": "item", "correlation": "call", "function": "lookup", "json": '{"order":42}'}],
+        "extra": "private-marker" * 1024}
+    original = deepcopy(raw)
+    service = FixtureService([raw])
+    provider = FixtureProvider(service, capabilities=CAPABILITIES,
+                               snapshot_limits=SnapshotLimits(max_bytes=4096))
+    effects, observations = [], ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("lookup", "Look up an order", FUNCTIONS[0]["parameters"],
+                   lambda order: effects.append(order) or {"order": order})
+    path = tmp_path / "rejected-evidence.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("s")
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(provider, tools, store, tool_observations=observations).run("s", "Q", model="m")
+        assert type(caught.value.__cause__) is ResponsesProtocolError
+        assert str(caught.value.__cause__) == "Invalid fixture JSON result"
+        assert caught.value.result.telemetry["status"] == "unknown"
+        assert caught.value.result.responses == caught.value.result.messages == ()
+    with TurnStore(path) as store:
+        original_recovery = store.recover("s")
+        assert original_recovery[0]["status"] == "needs_reconciliation"
+        assert original_recovery[0]["effects"][0]["status"] == "unknown"
+        assert original_recovery[0]["effects"][0]["result"] is None
+        with pytest.raises(TurnError) as blocked:
+            TurnRunner(provider, store=store).run("s", "Successor")
+        assert blocked.value.code == "needs_reconciliation"
+        assert store.recover("s") == original_recovery and store.messages("s") == []
+        assert not any(event["type"] == "published" for event in store.events("s"))
+    assert len(service.requests) == 1 and service.operations == effects == []
+    assert raw == original
+
+
+def test_oversized_fixture_stream_keeps_exact_prefix_and_closes_without_further_pulls():
+    events, expected = cleanup_script()
+    events[1]["value"] = "e\u0301 \U0001f680"
+    expected[1]["delta"] = events[1]["value"]
+    events[2]["result"]["extra"] = "private-marker" * 1024
+    original = deepcopy(events)
+    service = CountedFixtureService(events, stop_before=3)
+    provider = FixtureProvider(service, capabilities=CAPABILITIES,
+                               snapshot_limits=SnapshotLimits(max_bytes=512))
+    result = StreamingTurn(provider, {"model": "m", "input": "Q"}).run()
+    assert result.status == "failed" and result.error == "malformed_event"
+    assert result.terminal_status is None and result.response_id == "stream-1"
+    assert result.raw_evidence == tuple(expected[:2])
+    assert [json.loads(o.event.raw) for o in result.output_events if o.event.raw] == expected[:2]
+    assert service.native.pulls == 3 and service.native.closes == service.opened == 1
+    assert len(service.requests) == 1 and service.submissions == 0 and service.operations == []
+    assert events == original
+
+
+@pytest.mark.parametrize("shape", ["responses", "fixture"])
+def test_configured_remote_observations_obey_the_same_snapshot_allowance_once(shape):
+    calls = []
+    raw = {"id": "t", **fixture_reply("t"), "extra": ["x" * 2048]}
+    original = deepcopy(raw)
+
+    def callback(identity):
+        calls.append(identity)
+        return raw
+
+    caps = replace(CAPABILITIES, streaming=False, cancellation=True, outcome_inspection=True)
+    if shape == "responses":
+        client = IdleCreateOnly()
+        provider = ResponsesProvider(client, capabilities=caps, cancel=callback, inspect=callback,
+                                     snapshot_limits=SnapshotLimits(max_bytes=512))
+    else:
+        client = FixtureService()
+        client.cancel = client.inspect = callback
+        provider = FixtureProvider(client, capabilities=caps, snapshot_limits=SnapshotLimits(max_bytes=512))
+    for operation in (provider.cancel_response, provider.inspect_response):
+        error = ValueError if shape == "fixture" and operation == provider.cancel_response else ResponsesProtocolError
+        with pytest.raises(error) as caught:
+            operation("t")
+        assert "private" not in str(caught.value)
+    assert calls == ["t", "t"] and raw == original
+    assert (client.calls if shape == "responses" else client.requests) == []
+
+
+def test_responses_return_values_remain_pass_through_under_snapshot_limits():
+    reply = {"native": "x" * 1000}
+    events = iter([reply])
+    requests = []
+
+    class Client:
+        def create(self, payload):
+            requests.append(payload)
+            return reply
+
+        def stream(self, payload):
+            requests.append(payload)
+            return events
+
+    provider = ResponsesProvider(Client(), capabilities=CAPABILITIES,
+                                 snapshot_limits=SnapshotLimits(max_bytes=128))
+    assert provider.create({"model": "m", "input": "Q"}) is reply
+    assert provider.stream({"model": "m", "input": "Q"}) is events
+    assert requests == [{"model": "m", "input": "Q"}] * 2
+
+
+def test_chunked_json_byte_count_matches_exact_wire_across_escape_boundaries():
+    text = 'a' * 1023 + '\U0001f680' + 'e\u0301\n\t\b\f\r"\\\x00' + 'z' * 1025
+    payload = {"model": "m", "input": text}
+    wire_bytes = len(json.dumps(payload, allow_nan=False, ensure_ascii=True).encode("ascii"))
+    provider = ResponsesProvider(IdleCreateOnly(), capabilities=ProviderCapabilities(message_roles={"user"}),
+                                 snapshot_limits=SnapshotLimits(max_bytes=wire_bytes))
+    assert provider.validate_request(payload) == payload
+    short = ResponsesProvider(IdleCreateOnly(), capabilities=provider.capabilities,
+                              snapshot_limits=replace(provider.snapshot_limits, max_bytes=wire_bytes - 1))
+    with pytest.raises(ValueError):
+        short.validate_request(payload)
+
+
+def test_fixture_unknown_preserves_explicit_allowance_above_default_depth():
+    extension = []
+    for _ in range(70):
+        extension = [extension]
+    raw = {**fixture_reply("unknown-id", state="unknown"), "extension": extension}
+    service = FixtureService([raw])
+    provider = FixtureProvider(service, capabilities=CAPABILITIES,
+                               snapshot_limits=SnapshotLimits(max_depth=80))
+    with pytest.raises(ProviderOutcomeUnknown) as caught:
+        provider.create({"model": "m", "input": "Q"})
+    assert caught.value.response_id == "unknown-id"
+    assert caught.value.provider_evidence == raw and len(service.requests) == 1
+    assert caught.value.provider_evidence["extension"] is not extension
+
+
+def test_fixture_direct_and_stream_preserve_exact_unicode_and_native_evidence_under_explicit_limits():
+    text = "e\u0301 \U0001f680"
+    raw = fixture_reply("unicode-turn", text=text)
+    events = [{"event": "opened", "turn": "unicode-turn"},
+              {"event": "text", "turn": "unicode-turn", "key": "answer-2", "value": text},
+              {"event": "ended", "result": raw}]
+    service = FixtureService([raw], events)
+    provider = FixtureProvider(service, capabilities=CAPABILITIES,
+                               snapshot_limits=SnapshotLimits(8, 100, 2048))
+    payload = {"model": "requested-model", "input": [
+        {"type": "function_call_output", "call_id": "exact-call", "output": text}],
+        "instructions": INSTRUCTIONS}
+    assert provider.validate_request(payload) == payload
+    assert service.requests == [] and service.operations == [] and service.opened == 0
+    direct = provider.create(payload)
+    streamed = compose_streamed_turn(provider, payload)
+    assert direct["provider_evidence"] == streamed.raw_evidence[-1]["response"]["provider_evidence"] == raw
+    assert direct["output"][0]["content"][0]["text"] == streamed.raw_evidence[1]["delta"] == text
+    assert streamed.status == streamed.terminal_status == "completed"
+    assert streamed.response_id == direct["id"] == "unicode-turn"
+    assert streamed.raw_evidence[-1]["provider_evidence"] == events[-1]
+    assert streamed.usage == {"input_tokens": 11, "output_tokens": 4, "cached_tokens": 3}
+    assert service.requests == [{"model": "requested-model", "governing": INSTRUCTIONS, "dialogue": [
+        {"speaker": "tool", "correlation": "exact-call", "value": text}]}] * 2
+    assert service.closed == 1 and service.operations == []

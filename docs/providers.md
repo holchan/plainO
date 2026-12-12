@@ -86,6 +86,63 @@ They do not infer from that exception that a request was never submitted.
 Inspect/reconcile retained attempts through the existing recovery APIs before
 another run; these adapters do not clear durable fences.
 
+## Bound snapshots
+
+Both adapters accept an optional immutable `snapshot_limits=SnapshotLimits(...)`
+from `plaino.providers` and expose it as `client.snapshot_limits`. Defaults are
+`max_depth=64`, `max_occurrences=100_000`, and `max_bytes=8 * 1024 * 1024`.
+These finite defaults admit the documented direct, tool and stream examples;
+previously unbounded larger values now fail admission. Each allowance must be
+an exact nonnegative integer; booleans, floats, infinity and `None` are invalid.
+Zero is a real limit, not a request to disable checking. Configuration validation
+and request validation remain idle.
+
+Depth starts at zero for the root. Each object key and value and each array
+element is one level deeper than its container. Occurrences count every
+container, scalar and object key, including the root and every repeated alias
+at each serialized position. A shared subtree does not get a one-time discount.
+Cycles fail, while admitted aliases become independent container copies.
+Strings retain exact scalar Unicode, including combining and supplementary
+characters; scalar types are preserved, without coercing keys or numbers.
+
+Bytes count the strict finite JSON ASCII spelling of
+`json.dumps(value, allow_nan=False, ensure_ascii=True)` with default separators
+`, ` and `: `, insertion order, and no trailing newline. Thus a supplementary
+character counts as two six-byte surrogate escapes; this is accounting, not a
+normalization of the returned Unicode string. Admission walks iteratively,
+checks structural budgets per expanded occurrence, and counts string escaping
+in chunks of at most 1,024 source characters. It does not construct a complete
+serialized body before checking its size or recursively expand a shared graph.
+Only admitted values are copied. Caller-owned inputs must remain stable during
+this synchronous check/copy boundary; the adapter does not lock external objects.
+
+The owning adapter applies these per-value allowances to the incoming request,
+each fixture-native reply/event, fixture cancellation/inspection evidence, and
+configured Responses cancellation/inspection observations. They are separate
+from cumulative stream, output and durable-storage budgets. A fixture terminal
+event includes its nested native result in the event budget; result decoding
+also uses the same limits. Responses replies and iterators remain pass-through:
+their transport limits and validation stay in `ResponsesClient` and the runner.
+
+Request overflow raises a payload-free `ValueError` before create/stream or
+submit/events; no cancel or inspect operation is triggered. Incoming evidence
+overflow occurs after at most the already-requested operation, without retry or
+tool dispatch. Fixture replies/events retain their `ResponsesProtocolError`
+categories (`Invalid fixture JSON result` / `Invalid fixture event JSON`);
+fixture cancellation retains `ValueError`, and configured Responses remote
+observations retain `Invalid provider remote operation evidence`. A stream
+failure retains the exact admitted prefix and invokes existing iterator cleanup;
+the rejected event cannot establish a completed answer.
+
+A provider may already have accepted work before its evidence is rejected.
+The direct durable runner therefore retains an unknown attempt, publishes no
+answer, and fences a successor after SQLite reopen. Validation before durable
+submission can avoid a local request rejection after an attempt is recorded;
+it cannot settle an incoming-evidence failure. Existing caller-owned inspection
+and reconciliation still establish the outcome before further work. No local
+budget failure proves remote failure, cancellation or quiescence. Deterministic
+fixtures establish these local boundaries, not live-service conformance.
+
 ## Instructions, identity and outcomes
 
 For Responses, the admitted payload is passed through unchanged: separate
