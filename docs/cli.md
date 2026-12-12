@@ -388,6 +388,50 @@ python examples/durable_chat.py --help
 python examples/durable_chat.py --model YOUR_MODEL --base-url https://api.openai.com/v1 --state example.sqlite3 --session-id notes --governing-state rules.sqlite3 --project-scope catalogue "Where do drafts go?"
 ```
 
+## Discover and export saved conversations
+
+List session identities in an existing TurnStore, then export one session's
+original evidence without submitting another prompt:
+
+```console
+python -m plaino.cli --state chat.sqlite3 --list-sessions
+python -m plaino.cli --state chat.sqlite3 --session-id "caf?" --export-transcript saved.jsonl
+```
+
+Both actions open the database read-only and require no model, base URL or
+credential. They never read stdin or load the provider. Listing prints one UTF-8
+JSON object, such as `{"session_ids": ["alpha", "caf?"]}`, in session insertion
+order, without conversation bodies. An empty store prints `{"session_ids": []}`.
+Export prints `{"session_id": "caf?", "records": 8}` after writing the file;
+the count excludes the format header. It uses the selected `--session-id`
+(default `chat`).
+
+The exported file uses the versioned `plaino.transcript` JSONL format owned by
+`plaino.transcript`, importable with `import_jsonl(path, limits=Limits(...))`.
+It contains original messages followed by original events, preserving each
+source's order, Unicode text, embedded line endings and effect identities.
+Unresolved attempts remain unresolved in the database. Import yields inert
+evidence; it does not resume chat, reconcile effects or adopt instructions.
+
+Positive limits bound each operation. Listing defaults to `--max-sessions 1000`
+and `--max-session-metadata-bytes 65536` (the sum of UTF-8 session ID bytes).
+Export defaults to `--max-export-records 100000`, `--max-export-bytes 67108864`
+and `--max-export-record-bytes 1048576`. Byte limits include JSONL framing;
+the total and line limits also cover the header. Supply larger positive values
+explicitly when needed. Limits belong only to their corresponding action.
+Overflow fails without partial output or replacing an existing export.
+
+These actions are mutually exclusive with each other and `--state-status`.
+Prompts, streaming, instructions, governing/evidence configuration and
+reconciliation options are rejected before file or stdin access. Missing or
+incompatible databases, unknown sessions, invalid stored evidence, permission
+errors and limit overflow exit nonzero with payload-free diagnostics. Export
+validation/write failures preserve an existing destination. Exporting over the
+source database (including an alias) is rejected. Successful export replaces an
+existing destination atomically; protect the exported evidence as you would
+the original conversation. A later stdout failure can occur after the file has
+been written.
+
 ## Options and output
 
 | Option | Meaning |
@@ -409,6 +453,13 @@ python examples/durable_chat.py --model YOUR_MODEL --base-url https://api.openai
 | `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
 | `--state FILE` | Optional local `TurnStore` file. |
 | `--state-status` | Inspect recovery metadata only; requires an existing `--state FILE`. |
+| `--list-sessions` | List saved IDs only; requires an existing `--state FILE`. |
+| `--max-sessions COUNT` | Positive inventory count limit; default `1000`; requires `--list-sessions`. |
+| `--max-session-metadata-bytes BYTES` | Positive aggregate UTF-8 ID byte limit; default `65536`; requires `--list-sessions`. |
+| `--export-transcript FILE` | Export original evidence for `--session-id`; requires an existing `--state FILE`. |
+| `--max-export-records COUNT` | Positive evidence record limit; default `100000`; requires export. |
+| `--max-export-bytes BYTES` | Positive total JSONL byte limit; default `67108864`; requires export. |
+| `--max-export-record-bytes BYTES` | Positive JSONL line byte limit; default `1048576`; requires export. |
 | `--session-id ID` | Conversation identity; default `chat`. |
 
 Chat stdout contains completed assistant text, with a final newline for each turn.
@@ -418,13 +469,13 @@ go to stderr. Piped input has no prompts. By default this command uses atomic
 `create` calls. With `--stream`, a composed streamed turn supplies the runner's
 response. Neither mode prints provider telemetry. The command
 registers no executable tools. Explicit evidence options acquire only selected
-file ranges through `ScopedFiles`; the CLI provides no shell execution or file writes.
+file ranges through `ScopedFiles`; chat provides no shell execution or file writes.
 Applications needing tools should explicitly register handlers and use
 `TurnRunner` directly.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Successful state inspection (including empty or ambiguous recovery); all submitted prompts completed; a validated incomplete stream stopped chat; or EOF without input. |
+| `0` | Successful saved-state inspection or transcript export (including empty or ambiguous recovery); all submitted prompts completed; a validated incomplete stream stopped chat; or EOF without input. |
 | `1` | Input/output (including oversized prompts), component, state or turn failure. Interactive processing stops. |
 | `2` | Invalid command arguments or missing/invalid credential configuration. |
 | `130` | Interrupted by Ctrl-C. Remote completion can remain unknown. |

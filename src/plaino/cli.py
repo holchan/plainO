@@ -118,8 +118,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
                         help="environment variable containing the credential (default: OPENAI_API_KEY)")
     parser.add_argument("--state", metavar="FILE", help="optional local TurnStore database")
-    parser.add_argument("--state-status", action="store_true",
-                        help="inspect saved recovery IDs and statuses without sending work; requires --state")
+    saved_actions = parser.add_mutually_exclusive_group()
+    saved_actions.add_argument("--state-status", action="store_true",
+                               help="inspect saved recovery IDs and statuses without sending work; requires --state")
+    saved_actions.add_argument("--list-sessions", action="store_true",
+                               help="list saved session IDs without bodies; requires --state")
+    saved_actions.add_argument("--export-transcript", metavar="FILE",
+                               help="export original evidence for --session-id as JSONL; requires --state")
+    parser.add_argument("--max-sessions", type=_positive_integer, metavar="COUNT",
+                        help="session inventory limit (default: 1000); requires --list-sessions")
+    parser.add_argument("--max-session-metadata-bytes", type=_positive_integer, metavar="BYTES",
+                        help="total UTF-8 session ID limit (default: 65536); requires --list-sessions")
+    parser.add_argument("--max-export-records", type=_positive_integer, metavar="COUNT",
+                        help="transcript record limit (default: 100000); requires --export-transcript")
+    parser.add_argument("--max-export-bytes", type=_positive_integer, metavar="BYTES",
+                        help="total transcript byte limit (default: 67108864); requires --export-transcript")
+    parser.add_argument("--max-export-record-bytes", type=_positive_integer, metavar="BYTES",
+                        help="JSONL line byte limit (default: 1048576); requires --export-transcript")
     parser.add_argument("--session-id", default="chat", metavar="ID",
                         help="conversation identity (default: chat); reuse with --state to continue")
     return parser
@@ -758,6 +773,35 @@ def _state_status(path: str, session_id: str, *, durable=False) -> int:
         return 1
 
 
+def _saved_conversations(args) -> int:
+    """Read saved identities or export inert originals, without chat/recovery I/O."""
+    try:
+        _configure_stdio()
+        from plaino.store import TurnStore
+        from plaino.transcript import Limits
+
+        with TurnStore(args.state, read_only=True) as store:
+            if args.list_sessions:
+                result = {"session_ids": store.sessions(
+                    max_sessions=args.max_sessions or 1000,
+                    max_metadata_bytes=args.max_session_metadata_bytes or 65536,
+                )}
+            else:
+                count = store.export_transcript(
+                    args.session_id, args.export_transcript,
+                    limits=Limits(args.max_export_records or 100000,
+                                  args.max_export_bytes or 67108864,
+                                  args.max_export_record_bytes or 1048576),
+                )
+                result = {"session_id": args.session_id, "records": count}
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception:
+        print("plaino: saved conversation action failed; check the state file, session ID, "
+              "destination, permissions and limits.", file=sys.stderr)
+        return 1
+
+
 def main(argv=None, *, components=None) -> int:
     """Run the CLI; components optionally supplies explicit atomic test boundaries.
 
@@ -766,6 +810,23 @@ def main(argv=None, *, components=None) -> int:
     """
     parser = _parser()
     args = parser.parse_args(argv)
+    inventory_limits = args.max_sessions is not None or args.max_session_metadata_bytes is not None
+    export_limits = any(value is not None for value in (
+        args.max_export_records, args.max_export_bytes, args.max_export_record_bytes,
+    ))
+    if ((inventory_limits and not args.list_sessions)
+            or (export_limits and args.export_transcript is None)):
+        parser.error("saved conversation limits require their corresponding action")
+    if args.list_sessions or args.export_transcript is not None:
+        if (not args.state or not args.state.strip() or not args.session_id.strip()
+                or (args.export_transcript is not None and not args.export_transcript.strip())
+                or args.prompt is not None or args.stream or args.durable_stream
+                or args.instructions is not None or args.governing_state is not None
+                or args.project_scope is not None or args.evidence or args.evidence_root is not None
+                or args.max_evidence_bytes is not None or args.max_evidence_source_bytes is not None
+                or args.reconcile_turn is not None or args.reconciliation is not None):
+            parser.error("saved conversation actions require --state and cannot send or reconcile")
+        return _saved_conversations(args)
     if args.durable_stream and not args.state:
         parser.error("--durable-stream requires --state")
     if (args.governing_state is None) != (args.project_scope is None):
