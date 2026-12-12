@@ -9,7 +9,7 @@ import time
 import uuid
 
 from .cancellation import CancellationRequested
-from .session import prepare_conversation_history
+from .session import _pending_context_turns, _prepare_submission, prepare_conversation_history
 from .store import TurnStore
 from .streaming_turn import StreamingTurn, StreamingTurnLimits, StreamingTurnResult
 
@@ -259,7 +259,8 @@ class DurableStreamingTurnRunner:
         self.store.record_observation(turn_id, evidence_id, {"type": "stream_evidence_recorded"})
 
     def run(self, session_id, user_input, *, model="gpt-4.1",
-            instructions: str | None = None, cancellation=None):
+            instructions: str | None = None, prepared_context=None, authority=None,
+            cancellation=None):
         if instructions is not None:
             if not isinstance(instructions, str):
                 raise TypeError("instructions must be a string or None") from None
@@ -271,16 +272,22 @@ class DurableStreamingTurnRunner:
         _name(model, "model")
         if not isinstance(user_input, str):
             raise TypeError("user_input must be a string")
-        if any(turn["status"] == "needs_reconciliation" for turn in self.recover(session_id)):
+        context = _prepare_submission(prepared_context, authority, session_id, user_input,
+                                      model, instructions, self.max_request_chars)
+        if (any(turn["status"] == "needs_reconciliation" for turn in self.recover(session_id))
+                or _pending_context_turns(self.store.events(session_id))):
             raise DurableStreamingTurnError("needs_reconciliation")
-        request = {"model": model, "stream": True,
-                   "input": [*self._history(session_id),
-                             {"role": "user", "content": user_input}]}
+        request = ({"model": model, "input": [*self._history(session_id),
+                                             {"role": "user", "content": user_input}]}
+                   if context is None else context["request"])
+        request = {**request, "stream": True}
         if instructions is not None:
             request["instructions"] = instructions
         request = _snapshot(request, self.max_request_chars)
-        proposal = _snapshot({"schema": _PROPOSAL, "request": request,
-                              "limits": asdict(self.limits)}, self.max_stored_chars)
+        proposal = {"schema": _PROPOSAL, "request": request, "limits": asdict(self.limits)}
+        if context is not None:
+            proposal["context"] = context
+        proposal = _snapshot(proposal, self.max_stored_chars)
         turn_id, effect_id, publication_id = (uuid.uuid4().hex for _ in range(3))
         stream, observation, publication = None, None, None
         stage = "proposal_write_failed"

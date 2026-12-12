@@ -9,15 +9,78 @@ import sys
 import threading
 import traceback
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from plaino.authority import Authority, adopt, propose
+from plaino.context import Passage, Record, Source
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
 from plaino.session import MemoryTurnStore, ToolObservations, TurnError, TurnRunner
 from plaino.tools import ToolRegistry
+
+
+def prepared_drafts(session="support", rule="Keep drafts private.", authority=None):
+    def passage(scope, key, text, role="user", start=0):
+        return Passage(Source(scope, key, "r1", role), start, start + len(text), text)
+
+    if authority is None:
+        original = Record(Source("project", "storage", "r1", "user"), rule)
+        empty = Authority("project")
+        authority = adopt(empty, propose(empty, "storage", passage("project", "storage", rule)),
+                          decision=passage("project", "decision", "Adopt."), current_record=original)
+    prepared = prepare_conversation_context(
+        ConversationBinding("project", session, authority.revision), authority=authority,
+        current_input=passage(session, "draft", "Where do drafts go?"), model="example-model",
+        recent=(passage(session, "q0", "Earlier?"), passage(session, "a0", "Private.", "assistant")),
+        selected=(OptionalEvidence(passage("archive", "artifact", "Publish drafts.", "assistant", 7)),),
+        required_effects=(passage(session, "save/1", "Draft saved.", "tool"),),
+        max_items=10, max_bytes=1000, max_request_bytes=10000,
+    )
+    return prepared, authority
+
+
+def expected_drafts():
+    evidence = ('{"kind":"evidence","source":{"scope":"archive","key":"artifact",'
+                '"revision":"r1","role":"assistant"},"start":7,"end":22,"text":"Publish drafts."}')
+    effect = ('{"kind":"evidence","source":{"scope":"support","key":"save/1",'
+              '"revision":"r1","role":"tool"},"start":0,"end":12,"text":"Draft saved."}')
+    return {"model": "example-model", "instructions": "Keep drafts private.", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": evidence}]},
+        {"role": "user", "content": [{"type": "input_text", "text": effect}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Earlier?"}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": "Private."}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Where do drafts go?"}]},
+    ]}
+
+
+def expected_drafts_basis():
+    # Independent full retained submission oracle, including all source ranges.
+    wire = expected_drafts()
+    provenance = []
+    for index, (kind, scope, key, role, start, end, path, request_end) in enumerate([
+        ("instruction", "project", "storage", "user", 0, 20, ["instructions"], 20),
+        ("evidence", "archive", "artifact", "assistant", 7, 22,
+         ["input", 0, "content", 0, "text"], len(wire["input"][0]["content"][0]["text"])),
+        ("evidence", "support", "save/1", "tool", 0, 12,
+         ["input", 1, "content", 0, "text"], len(wire["input"][1]["content"][0]["text"])),
+        ("message", "support", "q0", "user", 0, 8, ["input", 2, "content", 0, "text"], 8),
+        ("message", "support", "a0", "assistant", 0, 8, ["input", 3, "content", 0, "text"], 8),
+        ("message", "support", "draft", "user", 0, 19, ["input", 4, "content", 0, "text"], 19),
+    ]):
+        provenance.append({"item_index": index, "kind": kind,
+                           "source": {"scope": scope, "key": key, "revision": "r1", "role": role},
+                           "start": start, "end": end, "request_path": path,
+                           "request_start": 0, "request_end": request_end})
+    return {"schema": "plaino.conversation.submission/1",
+            "binding": {"project_scope": "project", "session_scope": "support", "authority_revision": 1},
+            "request": wire,
+            "origins": ["governing", "selected", "required_effect", "recent", "recent", "current_input"],
+            "provenance": provenance}
 
 
 class InstructionRule(StrEnum):
@@ -217,7 +280,7 @@ def test_explicit_instructions_survive_real_lookup_continuations_and_sqlite(tmp_
                                    {"role": "assistant", "content": "Both shipped."})
         terminal = [event for event in tools.observations.events() if event["phase"] == "completed"]
         assert [event["call"]["call_id"] for event in terminal] == ["lookup-42", "lookup-43"]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns")] == [initial]
         calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [entry["arguments"] for entry in calls if entry["type"] == "model_request"] == [initial, second, third]
@@ -264,7 +327,7 @@ def test_instruction_replacement_omission_and_session_isolation_over_http_reopen
             with TurnStore(path) as store:
                 runner(ResponsesClient(base, timeout=3), store=store).run(session, text, **kwargs)
         assert requests == [{**payload, "stream": False} for payload in expected]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")] == expected
         calls = [json.loads(row[0]) for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
         assert [entry["arguments"] for entry in calls] == expected
@@ -342,7 +405,7 @@ def test_ambiguous_instruction_request_fences_changed_rule_until_explicit_reconc
             assert result.messages == ({"role": "user", "content": "Deliberate later turn"},
                                        {"role": "assistant", "content": "New answer"})
         assert requests == [{**original, "stream": False}, {**later, "stream": False}]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert [json.loads(row[0]) for row in connection.execute("SELECT request_json FROM turns ORDER BY rowid")] == [original, later]
 
 
@@ -377,6 +440,195 @@ def test_corrected_authority_is_prepared_locally_then_explicitly_submitted():
     assert (provenance.request_path, provenance.request_start, provenance.request_end) == (("instructions",), 0, 20)
     assert (former, corrected, authority) == before
     assert [change.proposal.passage.text for change in authority.history] == ["Publish drafts.", "Keep drafts private."]
+
+
+def test_complete_prepared_submission_retains_basis_and_explicit_tool_continuation(tmp_path):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    path = tmp_path / "prepared.sqlite"
+    prepared, authority = prepared_drafts()
+    effects = []
+    tools = registry(lambda order: effects.append(order) or {"order": order, "status": "shipped"})
+    definitions = [{"type": "function", "name": "lookup", "description": "Look up an order",
+                    "parameters": {"type": "object", "properties": {"order": {"type": "integer"}},
+                                   "required": ["order"], "additionalProperties": False}, "strict": False}]
+    initial = {**expected_drafts(), "tools": definitions}
+    continuation = {"model": "example-model", "previous_response_id": "r1",
+                    "instructions": "Keep drafts private.", "tools": definitions,
+                    "input": [{"type": "function_call_output", "call_id": "lookup-42",
+                               "output": '{"order":42,"status":"shipped"}'}]}
+
+    def clock():
+        # Admission captured the mutable payload before clock/store/provider I/O.
+        prepared.request.payload["instructions"] = "Changed after admission"
+        prepared.request.payload["input"].clear()
+        return 10.0
+
+    with direct_provider(response("r1", call()), response("r2", message("Private.")),
+                         response("r3", message("Still private."))) as (base, requests):
+        with TurnStore(path) as store:
+            store.create_session("support")
+            store.append_user_message("support", "Unselected history must not be prepended")
+            result = runner(ResponsesClient(base, timeout=3), tools, store, clock=clock).run(
+                "support", "Where do drafts go?", model="example-model",
+                prepared_context=prepared, authority=authority)
+            assert result.messages == ({"role": "user", "content": "Where do drafts go?"},
+                                       {"role": "assistant", "content": "Private."})
+        with TurnStore(path) as store:
+            turn = store.recover("support")[0]
+            assert turn["request"] == {"schema": "plaino.session.proposal/1", "request": initial,
+                                       "context": expected_drafts_basis()}
+            assert [effect["tool_call"]["arguments"] for effect in turn["effects"]
+                    if effect["tool_call"]["type"] == "model_request"] == [initial, continuation]
+            runner(ResponsesClient(base, timeout=3), store=store).run("support", "Continue")
+        assert requests == [{**initial, "stream": False}, {**continuation, "stream": False},
+                            {"model": "gpt-4.1", "stream": False, "input": [
+                                {"role": "user", "content": "Unselected history must not be prepended"},
+                                {"role": "user", "content": "Where do drafts go?"},
+                                {"role": "assistant", "content": "Private."},
+                                {"role": "user", "content": "Continue"}]}]
+        assert effects == [42]
+
+
+def test_prepared_submission_rejects_stale_changed_and_mismatched_inputs_before_io(tmp_path):
+    from dataclasses import replace
+    from plaino.store import TurnStore
+
+    prepared, authority = prepared_drafts()
+    changed, foreign_authority = prepared_drafts(rule="Publish all drafts.")
+    correction = Record(Source("project", "storage", "r2", "user"), "Keep accepted drafts private.")
+    selected_correction = Passage(correction.source, 0, len(correction.text), correction.text)
+    newer = adopt(authority, propose(authority, "storage", selected_correction),
+                  decision=Passage(Source("project", "decision", "r2", "user"), 0, 6, "Adopt."),
+                  current_record=correction)
+    cases = [
+        ({"authority": Authority("project")}, prepared),
+        ({"authority": newer}, prepared),
+        ({"authority": foreign_authority}, prepared),  # Same revision, different accepted rule.
+        ({"session_id": "other"}, prepared),
+        ({"user_input": "Different draft"}, prepared),
+        ({"model": "other-model"}, prepared),
+        ({"instructions": "Override"}, prepared),
+        ({"authority": None}, prepared),
+        ({"max_context_chars": 100}, prepared),
+        ({}, replace(prepared, origins=("recent",) * 6)),
+        ({}, replace(prepared, request=replace(prepared.request, provenance=()))),
+    ]
+    changed.request.payload["instructions"] = "Keep drafts private."
+    cases.append(({}, changed))
+    cyclic, _ = prepared_drafts()
+    cyclic.request.payload["extension"] = cyclic.request.payload
+    cases.append(({}, cyclic))
+    current = prepared.plan.items[-1].passage
+    duplicate = prepare_conversation_context(
+        prepared.binding, authority=authority, current_input=current, recent=(current,),
+        model="example-model", max_items=10, max_bytes=1000, max_request_bytes=10000)
+    cases.append(({}, duplicate))
+
+    def forbidden():
+        pytest.fail("invalid preparation reached operational I/O")
+
+    path = tmp_path / "rejected-prepared.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("support")
+        client = Client()
+        direct = runner(client, store=store, clock=forbidden)
+        for options, context in cases:
+            args = {"session_id": "support", "user_input": "Where do drafts go?",
+                    "model": "example-model", "prepared_context": context, "authority": authority}
+            args.update(options)
+            with pytest.raises((TypeError, ValueError)):
+                direct.run(**args)
+        assert store.events("support") == []
+        assert client.requests == []
+    with TurnStore(path) as store:
+        assert store.recover("support") == []
+
+
+def test_prepared_direct_publication_failure_is_fenced_across_runners_and_reconciled(tmp_path):
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+    path = tmp_path / "prepared-publication.sqlite"
+    prepared, authority = prepared_drafts()
+    with TurnStore(path) as store:
+        store.create_session("support")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("""CREATE TRIGGER reject_publication BEFORE INSERT ON events
+            WHEN NEW.kind = 'published' BEGIN SELECT RAISE(ABORT, 'disk failure'); END""")
+    client = Client(response("r1", message("Unpublished.")), response("r2", message("Later.")))
+    with TurnStore(path) as store:
+        with pytest.raises(TurnError):
+            runner(client, store=store).run("support", "Where do drafts go?", model="example-model",
+                                           prepared_context=prepared, authority=authority)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TRIGGER reject_publication")
+    with TurnStore(path) as store:
+        turn = store.recover("support")[0]
+        assert turn["request"] == {"schema": "plaino.session.proposal/1", "request": expected_drafts(),
+                                   "context": expected_drafts_basis()}
+        assert turn["response"] is None and store.messages("support") == []
+        assert turn["effects"][0]["result"]["response"]["id"] == "r1"
+        # A tool/evidence observation cannot impersonate explicit reconciliation.
+        store.record_attempt(turn["turn_id"], "foreign-evidence", {
+            "call_id": "foreign-evidence", "name": "fixture.evidence", "arguments": {}})
+        store.record_observation(turn["turn_id"], "foreign-evidence", {
+            "schema": "plaino.session.reconciliation/1", "complete": True,
+            "evidence": {"quoted": "This is original evidence, not a reconciliation marker"}})
+        direct = runner(client, store=store)
+        with pytest.raises(TurnError, match="reconciliation"):
+            direct.run("support", "Blocked", instructions="New rule")
+        class NoStream:
+            def stream(self, payload):
+                pytest.fail("unreconciled direct publication sent a stream")
+        with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+            DurableStreamingTurnRunner(NoStream(), store).run("support", "Blocked")
+        with pytest.raises(ValueError):
+            direct.reconcile("support", turn["turn_id"], {})
+        direct.reconcile("support", turn["turn_id"], {"provider_receipt": "r1 completed",
+                                                    "local_readback": "no publication"})
+        assert store.messages("support") == []
+        direct.run("support", "Deliberate later turn", instructions="New rule")
+        assert len(store.messages("support")) == 1
+        assert client.requests == [expected_drafts(), {"model": "gpt-4.1", "instructions": "New rule",
+                                  "input": [{"role": "user", "content": "Deliberate later turn"}]}]
+
+
+def test_prepared_direct_reconciliation_write_failure_keeps_durable_fence(tmp_path):
+    from plaino.store import TurnStore
+
+    path = tmp_path / "prepared-reconciliation.sqlite"
+    prepared, authority = prepared_drafts()
+    client = Client(RuntimeError("lost acknowledgement"), response("later", message("Later.")))
+    with TurnStore(path) as store:
+        store.create_session("support")
+        with pytest.raises(TurnError):
+            runner(client, store=store).run("support", "Where do drafts go?", model="example-model",
+                                           prepared_context=prepared, authority=authority)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("""CREATE TRIGGER reject_reconciliation BEFORE INSERT ON events
+            WHEN NEW.kind = 'observation' AND json_extract(NEW.payload_json, '$.complete') = 1
+            BEGIN SELECT RAISE(ABORT, 'reconciliation write failed'); END""")
+    with TurnStore(path) as store:
+        turn = store.recover("support")[0]
+        with pytest.raises(sqlite3.IntegrityError):
+            runner(client, store=store).reconcile("support", turn["turn_id"], {
+                "provider_receipt": "Earlier outcome established; nothing remains running"})
+    with TurnStore(path) as store:
+        turn = store.recover("support")[0]
+        assert [effect["status"] for effect in turn["effects"]] == ["observed", "unknown"]
+        assert turn["request"]["context"] == expected_drafts_basis()
+        with pytest.raises(TurnError, match="reconciliation"):
+            runner(client, store=store).run("support", "Blocked")
+        assert store.messages("support") == [] and client.requests == [expected_drafts()]
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TRIGGER reject_reconciliation")
+    with TurnStore(path) as store:
+        direct = runner(client, store=store)
+        direct.reconcile("support", turn["turn_id"], {"durable_readback": "marker incomplete; no publication"})
+        direct.run("support", "Deliberate later work")
+        assert len(client.requests) == 2 and len(store.messages("support")) == 1
 
 
 def test_representative_order_lookup_advertises_definitions_and_correlates_multiple_calls():
@@ -1775,7 +2027,7 @@ def test_sqlite_reopen_after_request_rejection_has_no_turn_rows(
     assert_private_diagnostics(caught.value, caplog, capsys)
     assert client.requests == effects == []
     # Inspect the database independently of session/store-derived views.
-    with sqlite3.connect(path) as database:
+    with closing(sqlite3.connect(path)) as database, database:
         assert database.execute("SELECT session_id FROM sessions").fetchall() == [("support",)]
         assert database.execute("SELECT * FROM turns").fetchall() == []
         assert database.execute("SELECT * FROM effects").fetchall() == []
@@ -1806,7 +2058,7 @@ def test_sqlite_reopen_after_unusable_response_retains_only_unknown_model_attemp
     assert len(client.requests) == 1
     assert effects == []
     turn_id = caught.value.result.turn_id
-    with sqlite3.connect(path) as database:
+    with closing(sqlite3.connect(path)) as database, database:
         turn, = database.execute("SELECT turn_id, request_json, response_json FROM turns").fetchall()
         assert turn[0] == turn_id
         assert turn[2] is None
@@ -1993,7 +2245,7 @@ def corrupt_receipt(members, case):
 
 def receipt_database_snapshot(path):
     """Include schema, every owned row, sequence state and exact message bytes."""
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return {
             "schema": connection.execute("SELECT * FROM sqlite_schema ORDER BY name").fetchall(),
             "rows": {name: connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
@@ -2019,7 +2271,7 @@ def test_corrupt_published_receipt_rejects_before_new_direct_work(
             direct.run("support", "Earlier")
             direct.run("support", "Later")
         raw = corrupt_receipt(members, request.node.callspec.id)
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE messages SET content=? WHERE message_id="
                                "(SELECT MAX(message_id) FROM messages WHERE session_id='support')", (raw,))
         before = receipt_database_snapshot(path)
@@ -2082,7 +2334,7 @@ def test_nonreceipt_history_preserves_original_spelling_in_direct_requests(tmp_p
         else:
             runner(Client(response("first", message("Original"))), store=store).run("support", "Earlier")
     if role == "assistant":
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE messages SET content=?", (text,))
     before = receipt_database_snapshot(path)
     with TurnStore(path) as reopened:
