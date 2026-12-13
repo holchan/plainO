@@ -8,7 +8,10 @@ order are preserved, including output text, function-call arguments, usage,
 unknown event types, and provider `error` events. The caller owns transport,
 turn lifecycle, and interpretation of those events.
 
-The API is `iter_sse(chunks: Iterable[bytes]) -> Iterator[dict]`. It is lazy:
+The API is `iter_sse(chunks: Iterable[bytes], *, close_chunks: bool = False)
+-> Iterator[dict]`. The keyword-only ownership option requires an actual bool;
+other values raise `TypeError("close_chunks must be a bool")` immediately,
+before acquiring or advancing the input. Valid construction is lazy:
 the caller advances the iterator to request events, and completed events are
 yielded before later frames are examined. Transport chunk boundaries do not
 change which completed events precede a later frame's failure. Payload
@@ -29,6 +32,53 @@ for event in iter_sse(wire_chunks):
     if event["type"] == "response.output_text.delta":
         print(event["delta"], end="", flush=True)
 ```
+
+By default, the parser borrows its input reader. Neither exhaustion, `[DONE]`,
+failure nor closing the parser closes that reader. The caller keeps ownership
+and may deliberately consume remaining chunks after `[DONE]` or parser closure.
+Only unrequested chunks remain available; the parser may already have read
+trailing bytes in the current chunk.
+
+```python
+# The caller owns the file, including cleanup after parsing stops at DONE.
+with open("response.sse", "rb") as reader:
+    events = list(iter_sse(reader))
+    remaining_bytes = reader.read()
+```
+
+Pass `close_chunks=True` to delegate synchronous reader cleanup. On first
+advancement, the parser acquires `iter(chunks)` exactly once. It calls only that
+iterator's optional `close()` once before EOF or `[DONE]` exhaustion, a parsing
+or input failure, or an already-started parser's `close()` returns. A separate
+iterable's own `close()` is never called. An iterator without `close` is supported.
+An unstarted parser acquires and closes nothing, even if its `close()` is called.
+Construction never performs transport work or a provider request.
+
+```python
+from contextlib import closing
+
+reader = open("response.sse", "rb")
+# Start parsing deliberately. Ensure an early break also closes the parser.
+with closing(iter_sse(reader, close_chunks=True)) as events:
+    for event in events:
+        print(event)
+        break
+# A started parser has synchronously closed reader; local resources are reusable.
+assert reader.closed
+```
+
+Cleanup failures propagate instead of reporting successful release. When parsing
+or input and cleanup both fail, the parsing/input exception remains primary and
+its `__cause__` holds the cleanup exception. When closing a suspended parser,
+a cleanup failure propagates from `events.close()` as well. Cleanup must finish
+synchronously: recognizably async or generator close callables are rejected with
+`TypeError("SSE chunk reader close must complete synchronously")` without running
+their bodies. Returned awaitables, generators and async generators are also
+rejected rather than treated as evidence of release. A returned fresh native
+coroutine is closed without executing its body to avoid an unawaited-coroutine
+warning; other returned deferred objects remain caller-owned. The parser does
+not retry failed cleanup. Reader ownership does not transfer response, provider
+request or turn lifecycle management to this parser.
 
 The parser accepts LF, CRLF and lone-CR line endings, and buffers UTF-8 sequences
 split across chunks. SSE comment lines and fields other than `data` are ignored.
