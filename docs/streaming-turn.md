@@ -1,8 +1,9 @@
 # Streamed turn composition
 
 `plaino.streaming_turn.StreamingTurn` owns one explicit `ResponsesClient.stream`
-iterator. It routes each provider dictionary, in arrival order, through the
-existing `ResponsesEventAdapter` and `TurnTelemetry` boundaries. The result
+stream and the event iterator acquired from it. It routes each provider dictionary,
+in arrival order, through the existing `ResponsesEventAdapter` and `TurnTelemetry`
+boundaries. The result
 keeps detached raw event dictionaries beside source-linked `OutputEvent` values
 and a content-free telemetry snapshot.
 
@@ -194,11 +195,21 @@ With the default option, these detailed fields are ignored even when malformed,
 and usage keeps its original three-field shape. This option is exposed by this
 composition API; durable-runner and CLI integration are outside this change.
 
-The provider iterator is closed on normal terminal completion, partial EOF,
-transport/provider/parser failure, cancellation, budget rejection, and explicit
-`turn.close()`. Closing before the first iteration does not start a retry or
-external effect. `run()` defaults to returning a failed result with a
-content-free `error` category; pass `raise_errors=True` when the caller also
+The acquired event reader and provider stream are released on normal terminal
+completion, partial EOF, transport/provider/parser failure, cancellation, budget
+rejection, and explicit `turn.close()`. `run()` records `iter(stream)` exactly once. Cleanup calls the
+reader's `close()` when available, then the distinct stream owner's `close()`;
+a wrapper's close may release only wrapper resources. If the stream is its own
+iterator, it is closed once. Iterators without a close method remain supported.
+Both distinct releases are attempted even if the first raises or returns deferred
+work. The first cleanup exception is retained unless a later process-control
+exception must propagate. A primary iteration or observer exception remains the
+exception re-raised with `raise_errors=True`; process-control exceptions always
+propagate after both cleanup attempts and local result recording.
+If iterator acquisition fails, only the already-owned stream is closed and the
+acquisition exception remains primary. Closing before `run()` never acquires or
+pulls a reader and closes only the stream. `run()` defaults to returning a failed
+result with a content-free `error` category; pass `raise_errors=True` when the caller also
 wants the original exception re-raised after cleanup. The partial detached
 result remains available as `turn.result`. Process-control exceptions such as
 `KeyboardInterrupt` always propagate after cleanup and recording the local
@@ -208,7 +219,7 @@ submission or close attempt.
 `cleanup_error="stream_close_failure"` records a failed close attempt separately
 from the primary `error`. Cleanup failure makes an otherwise completed turn
 `failed`, while preserving validated terminal evidence and provider telemetry.
-The owned iterator's `close()` is invoked at most once and must finish
+Each distinct owned object's `close()` is invoked at most once and must finish
 synchronously. A returned coroutine, generator, async generator or other
 awaitable is a cleanup failure; nothing returned is awaited, scheduled or
 iterated. Unstarted native coroutines and generators are disposed by synchronous
@@ -327,6 +338,13 @@ completion, parser/provider failure, cancellation and budget rejection. A wheel
 is installed into a temporary target and exercised outside the checkout with
 site packages disabled. These are offline provider simulations, not live
 provider conformance or billing evidence.
+
+A strongly retained file-backed reader regression checks the literal completed
+answer, response identity and source locators, reader closure before return,
+wrapper notification and immediate file reuse. Counted fixtures cover distinct
+reader cleanup on EOF, malformed events, cancellation, observer/iteration
+failures, acquisition failure and synchronous/deferred cleanup failures. These
+fixtures establish local resource release, not remote quiescence.
 
 Detailed-usage fixtures compare literal five-counter reports with unchanged
 default telemetry, missing/zero values and independently reported totals.

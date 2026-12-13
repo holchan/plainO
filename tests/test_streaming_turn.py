@@ -110,6 +110,270 @@ def collector():
     return iter([10.0, 10.25, 10.5, 10.75, 11.0, 11.25]).__next__
 
 
+class ReaderStream:
+    """Retain a separate reader; close releases only the wrapper's resources."""
+
+    def __init__(self, reader, releases, *, acquisition_error=None, close_error=None):
+        self.reader = reader
+        self.releases = releases
+        self.acquisition_error = acquisition_error
+        self.close_error = close_error
+        self.acquisitions = 0
+
+    def __iter__(self):
+        self.acquisitions += 1
+        if self.acquisition_error is not None:
+            raise self.acquisition_error
+        return self.reader
+
+    def close(self):
+        self.releases.append("wrapper")
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class TrackedReader(ProviderStream):
+    def __init__(self, events, releases, *, error=None, close_error=None):
+        super().__init__(events, error=error)
+        self.releases = releases
+        self.close_error = close_error
+
+    def close(self):
+        super().close()
+        self.releases.append("reader")
+        if self.close_error is not None:
+            raise self.close_error
+
+
+def test_completed_turn_releases_distinct_file_reader_before_return(tmp_path):
+    path = tmp_path / "events.jsonl"
+    values = [created(), delta("Checking notes"), completed("Use Python 3.14")]
+    path.write_text("".join(json.dumps(event) + "\n" for event in [
+        *values, completed("Must not be pulled"),
+    ]), encoding="utf-8")
+    releases = []
+
+    class FileReader:
+        def __init__(self):
+            self.file = path.open(encoding="utf-8")
+            self.pulls = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.pulls += 1
+            return json.loads(next(self.file))
+
+        def close(self):
+            releases.append("reader")
+            self.file.close()
+
+    reader = FileReader()
+    stream = ReaderStream(reader, releases)
+    observed = []
+    turn = StreamingTurn(Client(stream), {"model": "m"}, origin="provider-a",
+                         turn="turn-a", on_output=observed.append)
+    try:
+        result = turn.run()
+        assert reader.file.closed  # Strong references rule out GC as cleanup.
+        assert releases == ["reader", "wrapper"]
+        assert result.status == result.terminal_status == "completed"
+        assert result.error is result.cleanup_error is None
+        assert result.response_id == "resp-1"
+        assert result.raw_evidence == tuple(values)
+        answer = result.output_events[-1]
+        assert answer.event.text == "Use Python 3.14" and answer.event.complete
+        assert (answer.response_id, answer.item_id, answer.output_index,
+                answer.content_index) == ("resp-1", "msg-1", 0, 0)
+        assert asdict(answer.event.reference) == {
+            "origin": "provider-a", "turn": "turn-a", "sequence": None,
+            "source": "events/2/response/output/0/content/0",
+        }
+        assert [item.event.reference.source for item in result.output_events] == [
+            "events/0", "events/1", "events/2", "events/2/response/output/0",
+            "events/2/response/output/0/content/0",
+        ]
+        assert turn.run() is turn.close() is result
+        assert len(observed) == 5
+        assert stream.acquisitions == 1 and reader.pulls == 3
+        assert releases == ["reader", "wrapper"]
+        # Windows permits immediate reuse only after the consumed file closes.
+        path.rename(tmp_path / "released.jsonl")
+    finally:
+        reader.file.close()
+
+
+@pytest.mark.parametrize("mode,status,category,pulls", [
+    ("eof", "partial", None, 2),
+    ("malformed", "failed", "malformed_event", 2),
+    ("cancelled", "cancelled", "cancelled", 1),
+    ("observer", "failed", "output_callback_failure", 1),
+    ("iteration", "failed", "transport_failure", 2),
+])
+def test_distinct_reader_is_released_on_each_nonterminal_exit(mode, status, category, pulls):
+    releases, observed = [], []
+    cancellation = threading.Event()
+    primary = ConnectionError("private iteration error")
+    reader = TrackedReader(
+        [delta("Earlier preview"), *([None, completed()] if mode == "malformed" else [])],
+        releases, error=primary if mode == "iteration" else None,
+    )
+    stream = ReaderStream(reader, releases)
+
+    def observe(output):
+        observed.append(output)
+        if mode == "cancelled":
+            cancellation.set()
+        if mode == "observer":
+            raise RuntimeError("private observer error")
+
+    turn = StreamingTurn(Client(stream), {"model": "m"}, cancellation=cancellation,
+                         on_output=observe)
+    result = turn.run()
+    assert result.status == status and result.error == category
+    assert result.cleanup_error is None and result.terminal_status is None
+    assert result.raw_evidence == (delta("Earlier preview"),)
+    assert result.output_events[-1].event.text == "Earlier preview"
+    assert not result.output_events[-1].event.complete
+    assert result.telemetry["event_count"] == 1
+    assert turn.run() is turn.close() is result
+    assert stream.acquisitions == reader.close_count == len(observed) == 1
+    assert reader.pull_count == pulls
+    assert releases == ["reader", "wrapper"]
+
+
+def test_iterator_acquisition_failure_releases_only_the_wrapper():
+    releases = []
+    primary = RuntimeError("private acquisition error")
+    reader = TrackedReader([completed()], releases)
+    stream = ReaderStream(reader, releases, acquisition_error=primary,
+                          close_error=OSError("private cleanup error"))
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    with pytest.raises(RuntimeError) as caught:
+        turn.run(raise_errors=True)
+    assert caught.value is primary
+    result = turn.result
+    assert result.status == "failed" and result.error == "failed"
+    assert result.cleanup_error == "stream_close_failure"
+    assert result.raw_evidence == result.output_events == ()
+    assert turn.run() is turn.close() is result
+    assert stream.acquisitions == 1
+    assert reader.pull_count == reader.close_count == 0
+    assert releases == ["wrapper"]
+
+
+def test_close_before_run_never_acquires_distinct_reader():
+    releases = []
+    reader = TrackedReader([completed()], releases)
+    stream = ReaderStream(reader, releases, acquisition_error=AssertionError("must stay lazy"))
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    result = turn.close()
+    assert result.status == "cancelled"
+    assert result.raw_evidence == result.output_events == ()
+    assert turn.run() is turn.close() is result
+    assert stream.acquisitions == reader.pull_count == reader.close_count == 0
+    assert releases == ["wrapper"]
+
+
+@pytest.mark.parametrize("reader_fails,wrapper_fails", [(True, False), (False, True), (True, True)])
+def test_distinct_cleanup_failures_preserve_terminal_and_attempt_both_releases(
+    reader_fails, wrapper_fails,
+):
+    releases = []
+    reader_error = OSError("private reader close") if reader_fails else None
+    wrapper_error = RuntimeError("private wrapper close") if wrapper_fails else None
+    reader = TrackedReader([completed("Use Python 3.14"), None], releases,
+                           close_error=reader_error)
+    stream = ReaderStream(reader, releases, close_error=wrapper_error)
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    with pytest.raises(type(reader_error or wrapper_error)) as caught:
+        turn.run(raise_errors=True)
+    assert caught.value is (reader_error or wrapper_error)
+    result = turn.result
+    assert result.status == "failed"
+    assert result.error == result.cleanup_error == "stream_close_failure"
+    assert result.terminal_status == result.telemetry["status"] == "completed"
+    assert result.raw_evidence == (completed("Use Python 3.14"),)
+    assert result.output_events[-1].event.text == "Use Python 3.14"
+    assert result.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}
+    assert turn.close() is turn.run() is result
+    assert stream.acquisitions == reader.pull_count == reader.close_count == 1
+    assert releases == ["reader", "wrapper"]
+
+
+@pytest.mark.parametrize("mode", ["iteration", "observer"])
+def test_primary_error_survives_both_distinct_cleanup_failures(mode):
+    releases = []
+    primary = RuntimeError("private primary error")
+    reader = TrackedReader([delta("Earlier preview")], releases,
+                           error=primary if mode == "iteration" else None,
+                           close_error=OSError("private reader close"))
+    stream = ReaderStream(reader, releases, close_error=OSError("private wrapper close"))
+
+    def observe(output):
+        raise primary
+
+    turn = StreamingTurn(Client(stream), {"model": "m"},
+                         on_output=observe if mode == "observer" else None)
+    with pytest.raises(RuntimeError) as caught:
+        turn.run(raise_errors=True)
+    assert caught.value is primary
+    assert turn.result.raw_evidence == (delta("Earlier preview"),)
+    assert turn.result.error == ("output_callback_failure" if mode == "observer" else "failed")
+    assert turn.result.cleanup_error == "stream_close_failure"
+    assert turn.result.telemetry["event_count"] == 1
+    assert turn.close() is turn.run() is turn.result
+    assert reader.pull_count == (1 if mode == "observer" else 2)
+    assert releases == ["reader", "wrapper"]
+
+
+@pytest.mark.parametrize("interrupt_at", ["iteration", "reader", "wrapper"])
+def test_process_control_propagates_after_both_distinct_releases(interrupt_at):
+    releases = []
+    primary = KeyboardInterrupt()
+    reader = TrackedReader(
+        [delta("Earlier preview")], releases,
+        error=primary if interrupt_at == "iteration" else None,
+        close_error=primary if interrupt_at == "reader" else OSError("reader close"),
+    )
+    stream = ReaderStream(reader, releases,
+                          close_error=primary if interrupt_at == "wrapper" else OSError("wrapper close"))
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    with pytest.raises(KeyboardInterrupt) as caught:
+        turn.run()
+    assert caught.value is primary
+    assert turn.result.raw_evidence == (delta("Earlier preview"),)
+    assert turn.result.cleanup_error == "stream_close_failure"
+    assert turn.close() is turn.run() is turn.result
+    assert stream.acquisitions == reader.close_count == 1 and reader.pull_count == 2
+    assert releases == ["reader", "wrapper"]
+
+
+def test_self_iterating_stream_is_acquired_and_released_once():
+    class CountedStream(ProviderStream):
+        acquisitions = 0
+
+        def __iter__(self):
+            self.acquisitions += 1
+            return self
+
+    stream = CountedStream([completed(), None])
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    result = turn.run()
+    assert result.status == "completed"
+    assert turn.close() is turn.run() is result
+    assert stream.acquisitions == stream.pull_count == stream.close_count == 1
+
+
+def test_distinct_iterator_without_close_keeps_existing_stream_contract():
+    releases = []
+    stream = ReaderStream(iter([completed(), None]), releases)
+    result = StreamingTurn(Client(stream), {"model": "m"}).run()
+    assert result.status == "completed" and result.cleanup_error is None
+    assert stream.acquisitions == 1 and releases == ["wrapper"]
+
+
 def test_output_observer_receives_admitted_preview_before_next_pull():
     observed = []
 
@@ -1880,6 +2144,124 @@ def assert_close_diagnostic(error):
     for marker in (*PRIVATE_PROBE_MARKERS, "fake-private-stream", "fake-private-deferred"):
         assert marker not in diagnostic
     assert error.__cause__ is None and error.__suppress_context__
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("owner", ["reader", "wrapper"])
+def test_distinct_deferred_cleanup_releases_both_owners_without_entering_body(kind, owner):
+    releases = []
+    deferred = DeferredCloseStream([], kind)
+
+    class Reader(TrackedReader):
+        def close(self):
+            super().close()
+            if owner == "reader":
+                return deferred.close()
+
+    class Wrapper(ReaderStream):
+        def close(self):
+            super().close()
+            if owner == "wrapper":
+                return deferred.close()
+
+    reader = Reader([completed("Use Python 3.14"), None], releases)
+    stream = Wrapper(reader, releases)
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError) as caught:
+            turn.run(raise_errors=True)
+        assert_close_diagnostic(caught.value)
+        result = turn.result
+        assert result.status == "failed"
+        assert result.error == result.cleanup_error == "stream_close_failure"
+        assert result.terminal_status == result.telemetry["status"] == "completed"
+        assert result.raw_evidence == (completed("Use Python 3.14"),)
+        assert result.output_events[-1].event.text == "Use Python 3.14"
+        assert result.output_events[-1].event.reference.source == (
+            "events/0/response/output/0/content/0"
+        )
+        assert result.usage == {"input_tokens": 7, "output_tokens": 2, "cached_tokens": 3}
+        assert turn.close() is turn.run() is result
+        assert stream.acquisitions == reader.pull_count == reader.close_count == 1
+        assert releases == ["reader", "wrapper"]
+        assert deferred.close_count == 1 and deferred.entries == []
+        value, = deferred.returned
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(value) == inspect.CORO_CLOSED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(value) == inspect.GEN_CLOSED
+        elif kind == "async-generator":
+            assert value.ag_frame is not None  # Caller still owns async finalization.
+        deferred.returned.clear()
+        del value
+        gc.collect()
+    assert recorded == []
+
+
+def test_deferred_reader_cleanup_retains_partial_eof_evidence():
+    releases, entries = [], []
+
+    class Reader(TrackedReader):
+        def close(self):
+            super().close()
+            return deferred_probe("generator", entries)()
+
+    reader = Reader([delta("Earlier preview")], releases)
+    stream = ReaderStream(reader, releases)
+    turn = StreamingTurn(Client(stream), {"model": "m"})
+    result = turn.run()
+    assert result.status == "failed" and result.terminal_status is None
+    assert result.error == result.cleanup_error == "stream_close_failure"
+    assert result.raw_evidence == (delta("Earlier preview"),)
+    assert result.output_events[-1].event.text == "Earlier preview"
+    assert not result.output_events[-1].event.complete
+    assert result.telemetry["event_count"] == 1
+    assert result.usage == {"input_tokens": None, "output_tokens": None, "cached_tokens": None}
+    assert turn.close() is turn.run() is result
+    assert entries == [] and releases == ["reader", "wrapper"]
+    assert stream.acquisitions == reader.close_count == 1 and reader.pull_count == 2
+
+
+def test_started_deferred_reader_cleanup_preserves_primary_and_caller_ownership():
+    releases, finalizations = [], []
+    primary = RuntimeError("private observer error")
+
+    def deferred():
+        try:
+            yield
+        finally:
+            finalizations.append("caller finalization")
+
+    owned = deferred()
+    next(owned)
+
+    class Reader(TrackedReader):
+        def close(self):
+            super().close()
+            return owned
+
+    reader = Reader([delta("Earlier preview"), completed()], releases)
+    stream = ReaderStream(reader, releases, close_error=OSError("private wrapper close"))
+
+    def observe(output):
+        raise primary
+
+    turn = StreamingTurn(Client(stream), {"model": "m"}, on_output=observe)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            turn.run(raise_errors=True)
+        assert caught.value is primary
+        assert turn.result.error == "output_callback_failure"
+        assert turn.result.cleanup_error == "stream_close_failure"
+        assert turn.result.raw_evidence == (delta("Earlier preview"),)
+        assert inspect.getgeneratorstate(owned) == inspect.GEN_SUSPENDED
+        assert finalizations == [] and releases == ["reader", "wrapper"]
+        assert turn.close() is turn.run() is turn.result
+        assert stream.acquisitions == reader.pull_count == reader.close_count == 1
+    finally:
+        owned.close()
+    assert finalizations == ["caller finalization"]
 
 
 @pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
