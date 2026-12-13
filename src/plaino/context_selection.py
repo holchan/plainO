@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import inspect
 from typing import TypeVar
 
+from .cancellation import CancellationToken
 from .context import Passage, Record, select
 
 _Entry = TypeVar("_Entry")
@@ -84,6 +85,7 @@ def select_records(
     max_records: int = 1000,
     max_selections: int = 1000,
     max_selected_bytes: int = 1_000_000,
+    cancellation: CancellationToken | None = None,
 ) -> tuple[Passage, ...]:
     """Return explicitly allowlisted ranges in selection order.
 
@@ -105,7 +107,12 @@ def select_records(
     Each acquired iterator's optional synchronous close runs before continuing
     or returning. Source admission and release precede opening selections.
     A cleanup failure is raised, or chained as the original failure's cause.
+    Optional cancellation is checked before acquiring inputs, around iterator
+    pulls, between encoding chunks and before publication. It releases acquired
+    iterators without returning a prefix or recording stop on the caller's token.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
     for name, value in (
         ("max_records", max_records),
         ("max_selections", max_selections),
@@ -114,15 +121,23 @@ def select_records(
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer")
 
+    if cancellation is not None:
+        cancellation.checkpoint()
     by_identity: dict[tuple[str, str, str], Record] = {}
     revisions_by_source: dict[tuple[str, str], set[str]] = {}
     with _acquired_iterator(records) as record_iterator:
         count = 0
         while True:
+            if cancellation is not None:
+                cancellation.checkpoint()
             try:
                 record = next(record_iterator)
             except StopIteration:
+                if cancellation is not None:
+                    cancellation.checkpoint()
                 break
+            if cancellation is not None:
+                cancellation.checkpoint()
             if count >= max_records:
                 raise ValueError("source scan exceeds max_records; supply fewer records")
             count += 1
@@ -138,13 +153,21 @@ def select_records(
 
     passages: list[Passage] = []
     selected_bytes = 0
+    if cancellation is not None:
+        cancellation.checkpoint()
     with _acquired_iterator(selections) as selection_iterator:
         count = 0
         while True:
+            if cancellation is not None:
+                cancellation.checkpoint()
             try:
                 selection = next(selection_iterator)
             except StopIteration:
+                if cancellation is not None:
+                    cancellation.checkpoint()
                 break
+            if cancellation is not None:
+                cancellation.checkpoint()
             if count >= max_selections:
                 raise ValueError("selection exceeds max_selections; select fewer passages")
             count += 1
@@ -172,12 +195,19 @@ def select_records(
                 # Finish admission even after byte overflow: an invalid tail must
                 # retain precedence over the byte-limit diagnostic.
                 for offset in range(selection.start, selection.end, 4096):
+                    if cancellation is not None:
+                        cancellation.checkpoint()
                     chunk_end = min(offset + 4096, selection.end)
                     selected_bytes += len(record.text[offset:chunk_end].encode("utf-8", errors="strict"))
+                    if cancellation is not None:
+                        cancellation.checkpoint()
             except UnicodeEncodeError:
                 # The encoding exception retains selected text in its repr.
                 raise ValueError("selected text must be valid UTF-8") from None
             if selected_bytes > max_selected_bytes:
                 raise ValueError("selection exceeds max_selected_bytes; select less text")
             passages.append(select(record, start=selection.start, end=selection.end))
-    return tuple(passages)
+    result = tuple(passages)
+    if cancellation is not None:
+        cancellation.checkpoint()
+    return result

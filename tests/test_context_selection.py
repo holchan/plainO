@@ -10,6 +10,7 @@ import traceback
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Passage, Record, Source, assemble, select
 from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.context_selection import (
@@ -93,6 +94,197 @@ class ObservedInput:
 
     def close(self):
         raise AssertionError("close the acquired iterator, not the iterable")
+
+
+def test_invalid_or_requested_cancellation_does_not_acquire_inputs():
+    class UnsupportedToken:
+        def checkpoint(self):
+            raise AssertionError("unsupported token must not be called")
+
+    for invalid in (False, "cancel", UnsupportedToken()):
+        with pytest.raises(TypeError, match="cancellation must be a CancellationToken or None"):
+            select_records(Unreadable(), Unreadable(), cancellation=invalid)
+
+    token = CancellationToken(turn_id="selection-7")
+    token.request("  stop \U0001f642e\u0301  ")
+    before = token.snapshot()
+    with pytest.raises(CancellationRequested) as caught:
+        select_records(Unreadable(), Unreadable(), cancellation=token)
+    assert caught.value.reason == str(caught.value) == "  stop \U0001f642e\u0301  "
+    assert caught.value.turn_id == "selection-7"
+    assert token.snapshot() == before
+
+
+@pytest.mark.parametrize("phase", ["records", "selections"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_cancellation_on_first_yield_releases_only_acquired_readers(tmp_path, phase, cleanup_fails):
+    path = tmp_path / "reader.txt"
+    path.write_text("original", encoding="utf-8")
+    original = record("archive", "opaque/nonexistent.txt", "r1", "original", "assistant")
+    criterion = pin(original.source, 0, 8)
+    token = CancellationToken(turn_id="reader-turn")
+    cleanup = OSError("reader cleanup failed")
+    readers, finalized, tail = {}, [], []
+
+    def entries(kind, value):
+        with path.open(encoding="utf-8") as reader:
+            readers[kind] = reader
+            try:
+                assert reader.read() == "original"
+                if kind == phase:
+                    token.request("stop reader")
+                yield value
+                if kind == phase:
+                    tail.append(kind)
+                    raise IteratorOverconsumed("later entry requested after cancellation")
+            finally:
+                finalized.append(kind)
+                if kind == phase and cleanup_fails:
+                    raise cleanup
+
+    # Retain the real generators: GC cannot stand in for explicit release.
+    record_generator = entries("records", original)
+    selection_generator = entries("selections", criterion)
+    record_iterator = ObservedIterator(record_generator)
+    selection_iterator = ObservedIterator(selection_generator)
+    records = ObservedInput(record_iterator)
+
+    def source_released():
+        assert readers["records"].closed
+        assert record_iterator.close_calls == 1
+        assert finalized == ["records"]
+
+    selections = ObservedInput(selection_iterator, source_released)
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(select_records(records, selections, cancellation=token))
+    assert (caught.value.reason, caught.value.turn_id) == ("stop reader", "reader-turn")
+    assert caught.value.__cause__ is (cleanup if cleanup_fails else None)
+    assert published == tail == []
+    assert all(reader.closed for reader in readers.values())
+    assert records.iter_calls == record_iterator.close_calls == 1
+    assert (selections.iter_calls, selection_iterator.close_calls) == (
+        (0, 0) if phase == "records" else (1, 1)
+    )
+    assert (record_iterator.next_calls, selection_iterator.next_calls) == (
+        (1, 0) if phase == "records" else (2, 1)
+    )
+    assert finalized == (["records"] if phase == "records" else ["records", "selections"])
+    assert not token.snapshot().stopped
+    assert not token.snapshot().external_outcome_unknown
+    assert not token.snapshot().closed
+
+
+def test_cancellation_between_unicode_encoding_chunks_preserves_inputs_and_previous_result():
+    token = CancellationToken(turn_id="unicode-turn")
+    encoded = []
+
+    class CountingText(str):
+        def __getitem__(self, key):
+            chunk = super().__getitem__(key)
+            if isinstance(key, slice) and len(chunk) == 4096:
+                class EncodingChunk(str):
+                    def encode(self, *args, **kwargs):
+                        result = super().encode(*args, **kwargs)
+                        encoded.append(result)
+                        token.request("stop counting")
+                        return result
+
+                return EncodingChunk(chunk)
+            return chunk
+
+    text = CountingText("ok|" + "\U0001f642e\u0301" * 5000 + "|tail")
+    original = record("archive", "no/such/path", "v3", text, "assistant")
+    criteria = (pin(original.source, 0, 2), pin(original.source, 3, len(text) - 5))
+    before = (asdict(original), tuple(asdict(criterion) for criterion in criteria))
+    previous = select_records((original,), criteria[:1])
+    selections = ObservedIterator(iter(criteria))
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(select_records((original,), selections, cancellation=token))
+    assert (caught.value.reason, caught.value.turn_id) == ("stop counting", "unicode-turn")
+    assert encoded == [("\U0001f642e\u0301" * 1365 + "\U0001f642").encode("utf-8")]
+    assert selections.next_calls == 2 and selections.close_calls == 1
+    assert published == []
+    assert (asdict(original), tuple(asdict(criterion) for criterion in criteria)) == before
+    assert previous == (Passage(original.source, 0, 2, "ok"),)
+    assert not token.snapshot().stopped and not token.snapshot().external_outcome_unknown
+
+
+@pytest.mark.parametrize("phase", ["records", "selections"])
+@pytest.mark.parametrize("boundary", ["open", "exhaustion", "close"])
+def test_cancellation_at_reader_boundaries_prevents_continuation(phase, boundary):
+    token = CancellationToken()
+    pulls = []
+
+    def entries():
+        pulls.append("end")
+        if boundary == "exhaustion":
+            token.request("stop at end")
+        return
+        yield
+
+    class ClosingIterator(ObservedIterator):
+        def close(self):
+            super().close()
+            if boundary == "close":
+                token.request("stop at end")
+
+    def opening():
+        if boundary == "open":
+            token.request("stop at end")
+
+    iterator = ClosingIterator(entries())
+    values = ObservedInput(iterator, opening)
+    inputs = (values, Unreadable()) if phase == "records" else ((), values)
+    published = []
+    with pytest.raises(CancellationRequested, match="^stop at end$"):
+        published.append(select_records(*inputs, cancellation=token))
+    assert iterator.next_calls == (0 if boundary == "open" else 1)
+    assert pulls == ([] if boundary == "open" else ["end"])
+    assert values.iter_calls == iterator.close_calls == 1
+    assert published == []
+
+
+def test_active_and_none_cancellation_keep_exact_historical_quotes_as_evidence():
+    original = record("archive", "policy", "r13", "\U0001f642|Use Python 3.13|tail", "assistant")
+    current = record("chat", "policy", "r14", "Use Python 3.14", "user")
+    criteria = (pin(original.source, 2, 17), pin(original.source, 17, 17), pin(original.source, 2, 17))
+    expected = (
+        Passage(original.source, 2, 17, "Use Python 3.13"),
+        Passage(original.source, 17, 17, ""),
+        Passage(original.source, 2, 17, "Use Python 3.13"),
+    )
+    token = CancellationToken()
+    for options in ({}, {"cancellation": None}, {"cancellation": token}):
+        passages = select_records((original,), criteria, max_selected_bytes=30, **options)
+        assert passages == expected
+        assert all(passage.source is original.source for passage in passages)
+        with pytest.raises(ValueError, match="max_selected_bytes"):
+            select_records((original,), criteria, max_selected_bytes=29, **options)
+        with pytest.raises(ValueError, match="max_selections"):
+            select_records((original,), criteria, max_selections=2, **options)
+
+    items = assemble(
+        "chat", instructions=(select(current, start=0, end=15),), selected=passages,
+        max_items=4, max_bytes=45,
+    )
+    assert [item.kind for item in items] == ["instruction", "evidence", "evidence", "evidence"]
+    prepared = prepare_context_request("chat", items, model="m", max_items=4, max_bytes=2000)
+    assert prepared.payload["instructions"] == "Use Python 3.14"
+    envelopes = [json.loads(message["content"][0]["text"]) for message in prepared.payload["input"]]
+    assert envelopes == [
+        {"kind": "evidence", "source": {"scope": "archive", "key": "policy", "revision": "r13",
+                                         "role": "assistant"}, "start": start, "end": end, "text": text}
+        for start, end, text in ((2, 17, "Use Python 3.13"), (17, 17, ""), (2, 17, "Use Python 3.13"))
+    ]
+    assert [(p.kind, p.source, p.start, p.end) for p in prepared.provenance] == [
+        ("instruction", current.source, 0, 15),
+        ("evidence", original.source, 2, 17),
+        ("evidence", original.source, 17, 17),
+        ("evidence", original.source, 2, 17),
+    ]
+    assert not token.requested
 
 
 def test_finalized_readers_compose_exact_repeated_unicode_evidence(tmp_path):
