@@ -339,6 +339,296 @@ assert sys.getrecursionlimit() == recursion_limit
 
 
 @pytest.fixture
+def recovery_pages_database(tmp_path):
+    path = tmp_path / "recovery-pages.sqlite"
+    with TurnStore(path) as store:
+        for session in ("chat", "other", "empty"):
+            store.create_session(session)
+        store.begin_turn("chat", "z\u00e9", {"input": "caf\u00e9\r\n", "extra": [None, True]})
+        store.begin_turn("other", "excluded-1", {"input": "excluded"})
+        store.begin_turn("chat", "a\U0001f680", {"input": "uncertain"})
+        store.record_attempt("a\U0001f680", "unknown", {
+            "call_id": "c-u", "name": "send", "arguments": '{"to":"caf\u00e9"}',
+        })
+        store.begin_turn("other", "excluded-2", {})
+        store.begin_turn("chat", "m\u0301", {"input": "observed"})
+        store.record_attempt("m\u0301", "seen", {"call_id": "c-o", "name": "read", "arguments": {}})
+        store.record_observation("m\u0301", "seen", {"output": "found", "extra": [1.5]})
+        store.begin_turn("chat", "b\u03b2", {"input": "published"})
+        store.record_attempt("b\u03b2", "published", {"call_id": "c-p", "name": "read", "arguments": {}})
+        store.record_observation("b\u03b2", "published", {"output": "done"})
+        store.publish_turn("b\u03b2", {"output": ["answer"], "receipt": "original"})
+    return path
+
+
+RECOVERY_ROWS = [
+    {"id": 1, "turn_id": "z\u00e9", "session_id": "chat", "status": "proposed",
+     "request": {"input": "caf\u00e9\r\n", "extra": [None, True]}, "response": None, "effects": []},
+    {"id": 3, "turn_id": "a\U0001f680", "session_id": "chat", "status": "needs_reconciliation",
+     "request": {"input": "uncertain"}, "response": None, "effects": [
+         {"effect_id": "unknown", "call_id": "c-u", "status": "unknown",
+          "tool_call": {"call_id": "c-u", "name": "send", "arguments": '{"to":"caf\u00e9"}'}, "result": None},
+     ]},
+    {"id": 5, "turn_id": "m\u0301", "session_id": "chat", "status": "proposed",
+     "request": {"input": "observed"}, "response": None, "effects": [
+         {"effect_id": "seen", "call_id": "c-o", "status": "observed",
+          "tool_call": {"call_id": "c-o", "name": "read", "arguments": {}},
+          "result": {"output": "found", "extra": [1.5]}},
+     ]},
+    {"id": 6, "turn_id": "b\u03b2", "session_id": "chat", "status": "published",
+     "request": {"input": "published"}, "response": {"output": ["answer"], "receipt": "original"}, "effects": [
+         {"effect_id": "published", "call_id": "c-p", "status": "observed",
+          "tool_call": {"call_id": "c-p", "name": "read", "arguments": {}}, "result": {"output": "done"}},
+     ]},
+]
+
+
+def test_recovery_pages_reopen_complete_records_and_preserve_originals(recovery_pages_database):
+    before = raw_database_snapshot(recovery_pages_database), recovery_pages_database.read_bytes()
+    with TurnStore(recovery_pages_database, read_only=True) as reader:
+        first = reader.recovery_page("chat", limit=2, max_effects=1, max_bytes=10_000)
+        assert first == {"rows": RECOVERY_ROWS[:2], "upper_id": 6, "next_after_id": 3, "exhausted": False}
+        second = reader.recovery_page("chat", limit=2, max_effects=2, max_bytes=10_000,
+                                      after_id=first["next_after_id"], upper_id=first["upper_id"])
+        assert second == {"rows": RECOVERY_ROWS[2:], "upper_id": 6, "next_after_id": None, "exhausted": True}
+        assert first["rows"] + second["rows"] == RECOVERY_ROWS
+        assert reader.recover("chat") == [{k: v for k, v in row.items() if k != "id"} for row in RECOVERY_ROWS]
+        first["rows"][0]["request"]["extra"].clear()
+        second["rows"][-1]["effects"][0]["result"].clear()
+        assert reader.recovery_page("chat", limit=4, max_effects=3, max_bytes=10_000)["rows"] == RECOVERY_ROWS
+        assert not reader._connection.in_transaction
+    assert (raw_database_snapshot(recovery_pages_database), recovery_pages_database.read_bytes()) == before
+
+
+def test_recovery_page_boundary_fences_membership_but_not_later_observations(recovery_pages_database):
+    with TurnStore(recovery_pages_database, read_only=True) as reader:
+        first = reader.recovery_page("chat", limit=1, max_effects=0, max_bytes=10_000)
+        assert first["upper_id"] == 6
+        with TurnStore(recovery_pages_database) as writer:
+            writer.begin_turn("chat", "new", {"input": "later"})
+            writer.record_observation("a\U0001f680", "unknown", {"output": "independent readback"})
+        changed = {**RECOVERY_ROWS[1], "status": "proposed", "effects": [
+            {**RECOVERY_ROWS[1]["effects"][0], "status": "observed", "result": {"output": "independent readback"}},
+        ]}
+        second = reader.recovery_page("chat", limit=2, max_effects=2, max_bytes=10_000,
+                                      after_id=1, upper_id=first["upper_id"])
+        assert second["rows"] == [changed, RECOVERY_ROWS[2]]
+        last = reader.recovery_page("chat", limit=2, max_effects=1, max_bytes=10_000,
+                                    after_id=second["next_after_id"], upper_id=first["upper_id"])
+        assert last["rows"] == RECOVERY_ROWS[3:] and last["exhausted"]
+        assert reader.recovery_page("chat", limit=10, max_effects=3, max_bytes=10_000)["rows"][-1] == {
+            "id": 7, "turn_id": "new", "session_id": "chat", "status": "proposed",
+            "request": {"input": "later"}, "response": None, "effects": [],
+        }
+
+
+def test_recovery_page_validates_before_sql_and_handles_empty_and_huge_ranges(recovery_pages_database):
+    with TurnStore(recovery_pages_database, read_only=True) as reader:
+        statements = []
+        reader._connection.set_trace_callback(statements.append)
+        for name in ("limit", "max_effects", "max_bytes", "after_id", "upper_id"):
+            for invalid in (-1, True, False, 1.5, float("inf"), "2", None, 0):
+                if (invalid is None and name == "upper_id") or (type(invalid) is int and invalid == 0 and name != "limit"):
+                    continue
+                arguments = {"limit": 2, "max_effects": 3, "max_bytes": 10_000, name: invalid}
+                with pytest.raises(ValueError, match=f"^{name} must be a (positive|nonnegative) integer$"):
+                    reader.recovery_page("chat", **arguments)
+        for session in (None, "", " \t", 2):
+            with pytest.raises(ValueError, match="^session_id must be a nonempty string$"):
+                reader.recovery_page(session, limit=1, max_effects=0, max_bytes=0)
+        assert statements == []
+        for session in ("empty", "missing"):
+            assert reader.recovery_page(session, limit=1, max_effects=0, max_bytes=0) == {
+                "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True,
+            }
+        for after, upper in ((0, 0), (6, 6), (10**100, 10**100)):
+            assert reader.recovery_page("chat", after_id=after, upper_id=upper, limit=10**100,
+                                        max_effects=0, max_bytes=0) == {
+                "rows": [], "upper_id": upper, "next_after_id": None, "exhausted": True,
+            }
+        assert reader.recovery_page("chat", limit=10**100, upper_id=10**100,
+                                    max_effects=10**100, max_bytes=10**100)["rows"] == RECOVERY_ROWS
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_recovery_page_exact_compact_utf8_and_aggregate_effect_budgets(tmp_path, encoding):
+    path = tmp_path / "recovery-bytes.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding = '{encoding}'")
+        sql.execute("CREATE TABLE encoding_marker (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "\u00e9", {"input": "\U0001f680\n"})
+        store.record_attempt("\u00e9", "e", {"call_id": "c", "name": "n", "arguments": {}})
+        store.begin_turn("chat", "next", {})
+        store.record_attempt("next", "e2", {"call_id": "c2", "name": "n", "arguments": {}})
+    # Independent literal byte envelopes include positions and every effect field.
+    first = (b'{"id":1,"turn_id":"\xc3\xa9","session_id":"chat","status":"needs_reconciliation",'
+             b'"request":{"input":"\xf0\x9f\x9a\x80\\n"},"response":null,"effects":['
+             b'{"effect_id":"e","call_id":"c","status":"unknown","tool_call":'
+             b'{"call_id":"c","name":"n","arguments":{}},"result":null}]}')
+    second = (b'{"id":2,"turn_id":"next","session_id":"chat","status":"needs_reconciliation",'
+              b'"request":{},"response":null,"effects":[{"effect_id":"e2","call_id":"c2",'
+              b'"status":"unknown","tool_call":{"call_id":"c2","name":"n","arguments":{}},"result":null}]}')
+    with TurnStore(path, read_only=True) as reader:
+        assert reader.recovery_page("chat", limit=1, max_effects=1, max_bytes=len(first))["rows"] == [json.loads(first)]
+        assert reader.recovery_page("chat", limit=2, max_effects=2, max_bytes=len(first + second))["rows"] == [
+            json.loads(first), json.loads(second),
+        ]
+        for limit, effects, size, error in (
+            (1, 1, len(first) - 1, "max_bytes"), (1, 1, 0, "max_bytes"),
+            (1, 0, len(first), "max_effects"), (2, 1, len(first + second), "max_effects"),
+            (2, 2, len(first + second) - 1, "max_bytes"),
+        ):
+            with pytest.raises(ValueError, match=f"^recovery page exceeds {error}$") as caught:
+                reader.recovery_page("chat", limit=limit, max_effects=effects, max_bytes=size)
+            assert caught.value.__traceback__ is not None
+            assert not reader._connection.in_transaction
+            with closing(sqlite3.connect(path, timeout=0)) as writer:
+                writer.execute("UPDATE turns SET request_json = request_json")
+                writer.commit()
+
+
+def test_recovery_page_stops_before_later_corruption_and_releases_failed_snapshots(recovery_pages_database):
+    path = recovery_pages_database
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute("UPDATE turns SET request_json = ? WHERE rowid IN (2, 5)",
+                    ('{"fake-private-member":"fake-private-body","fake-private-member":2}',))
+        sql.execute("UPDATE turns SET response_json = CAST(x'ff' AS TEXT) WHERE rowid = 6")
+        sql.execute("UPDATE effects SET result_json = CAST(x'7b7d' AS BLOB) WHERE effect_id = 'published'")
+        sql.commit()
+    before = raw_database_snapshot(path)
+
+    def assert_released(reader):
+        assert not reader._connection.in_transaction
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("UPDATE turns SET request_json = request_json WHERE rowid = 1")
+            writer.commit()
+
+    with TurnStore(path, read_only=True) as reader:
+        assert reader.recovery_page("chat", limit=2, max_effects=1, max_bytes=10_000)["rows"] == RECOVERY_ROWS[:2]
+        assert_private_decode_failure(lambda: reader.recovery_page(
+            "chat", after_id=3, limit=1, max_effects=1, max_bytes=10_000,
+        ))
+        assert_released(reader)
+        assert_private_text_failure(lambda: reader.recovery_page(
+            "chat", after_id=5, limit=1, max_effects=1, max_bytes=10_000,
+        ))
+        assert_released(reader)
+        for budget, expected in (({"max_bytes": 0}, "max_bytes"), ({"max_effects": 0}, "max_effects")):
+            with pytest.raises(ValueError, match=f"^recovery page exceeds {expected}$") as caught:
+                reader.recovery_page("chat", limit=4, **{"max_effects": 3, "max_bytes": 10_000, **budget})
+            assert not reader._connection.in_transaction
+            with closing(sqlite3.connect(path, timeout=0)) as writer:
+                writer.execute("UPDATE turns SET request_json = request_json WHERE rowid = 1")
+                writer.commit()
+        # SQL failures retain their category and release the partially read page.
+        reader._connection.set_authorizer(lambda action, table, *_: (
+            sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "effects" else sqlite3.SQLITE_OK
+        ))
+        try:
+            with pytest.raises(sqlite3.DatabaseError) as caught:
+                reader.recovery_page("chat", limit=2, max_effects=1, max_bytes=10_000)
+        finally:
+            reader._connection.set_authorizer(None)
+        assert not reader._connection.in_transaction
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("UPDATE turns SET request_json = request_json WHERE rowid = 1")
+            writer.commit()
+        # After repairing response TEXT, the corrupt effect is still rejected.
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("UPDATE turns SET response_json = NULL WHERE rowid = 6")
+            writer.commit()
+        assert_private_text_failure(lambda: reader.recovery_page(
+            "chat", after_id=5, limit=1, max_effects=1, max_bytes=10_000,
+        ))
+        assert_released(reader)
+        with pytest.raises(ValueError, match="^recovery page exceeds max_effects$"):
+            reader.recovery_page("chat", after_id=5, limit=1, max_effects=0, max_bytes=10_000)
+        assert_released(reader)
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("UPDATE turns SET response_json = CAST(x'ff' AS TEXT) WHERE rowid = 6")
+            writer.commit()
+    # Deliberate repair commits can change SQLite header counters.
+    assert raw_database_snapshot(path)[1:] == before[1:]
+
+
+@pytest.mark.parametrize("outcome", ["success", "bytes", "effects", "decode", "sql"])
+def test_recovery_page_preserves_caller_savepoint_and_local_evidence(recovery_pages_database, outcome):
+    path = recovery_pages_database
+    before = database_snapshot(path)
+    with TurnStore(path) as reader:
+        connection = reader._connection
+        connection.execute("SAVEPOINT plaino_recovery_page")
+        connection.execute("INSERT INTO turns VALUES ('local', 'chat', '{}', NULL)")
+        if outcome == "decode":
+            connection.execute("UPDATE turns SET request_json = '{' WHERE rowid = 1")
+        if outcome == "sql":
+            connection.set_authorizer(lambda action, table, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "effects" else sqlite3.SQLITE_OK
+            ))
+        statements = []
+        connection.set_trace_callback(statements.append)
+        arguments = {"limit": 10, "max_effects": 3, "max_bytes": 10_000}
+        if outcome in ("bytes", "effects"):
+            arguments["max_" + outcome] = 0
+        try:
+            if outcome == "success":
+                assert reader.recovery_page("chat", **arguments)["rows"][-1] == {
+                    "id": 7, "turn_id": "local", "session_id": "chat", "status": "proposed",
+                    "request": {}, "response": None, "effects": [],
+                }
+            else:
+                with pytest.raises(sqlite3.DatabaseError if outcome == "sql" else ValueError):
+                    reader.recovery_page("chat", **arguments)
+        finally:
+            connection.set_authorizer(None)
+            connection.set_trace_callback(None)
+        assert connection.in_transaction
+        assert not any(sql.split()[0] in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"} for sql in statements)
+        assert connection.execute("SELECT turn_id FROM turns WHERE turn_id = 'local'").fetchone()
+        connection.execute("ROLLBACK TO plaino_recovery_page")
+        connection.execute("RELEASE plaino_recovery_page")
+    assert database_snapshot(path) == before
+
+
+def test_recovery_page_publication_cannot_split_response_and_observations(tmp_path, publication_recovery_states):
+    path = tmp_path / "page-publication.sqlite"
+    old, new = publication_recovery_states
+    with TurnStore(path) as store:
+        assert store._connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+        store.create_session("chat")
+        store.begin_turn("chat", "turn-1", {"input": ["question"]})
+        store.record_attempt("turn-1", "publication", {
+            "type": "stream_publication", "call_id": "publish-1", "name": "stream.publish", "arguments": {},
+        })
+    with TurnStore(path, read_only=True) as reader, closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE effects SET result_json = '{\"type\":\"stream_publication_recorded\"}'")
+        writer.execute("UPDATE turns SET response_json = '{\"output\":[\"answer\"]}'")
+        commits, errors = [], []
+
+        def commit_before_effects(statement):
+            if "FROM effects WHERE turn_id" in statement and not commits:
+                try:
+                    writer.commit()
+                    commits.append(True)
+                except BaseException as error:
+                    errors.append(error)
+
+        reader._connection.set_trace_callback(commit_before_effects)
+        try:
+            page = reader.recovery_page("chat", limit=2, max_effects=1, max_bytes=10_000)
+        finally:
+            reader._connection.set_trace_callback(None)
+        assert commits == [True] and errors == []
+        assert page == {"rows": [{"id": 1, **old[0]}], "upper_id": 1, "next_after_id": None, "exhausted": True}
+        assert not reader._connection.in_transaction
+        assert reader.recovery_page("chat", limit=1, max_effects=1, max_bytes=10_000,
+                                    upper_id=page["upper_id"])["rows"] == [{"id": 1, **new[0]}]
+
+
+@pytest.fixture
 def catalogue_database(tmp_path):
     path = tmp_path / "catalogue.sqlite"
     with TurnStore(path) as store:
@@ -827,11 +1117,11 @@ with TurnStore(catalogue, read_only=True) as store:
     assert store.recover(identities[1]) == []
 limits = Limits(100, 100_000, 10_000)
 with TurnStore(database, read_only=True) as store:
-    def traverse(read):
-        page = read('chat', limit=2, max_bytes=10_000)
+    def traverse(read, *, limit=2, **budgets):
+        page = read('chat', limit=limit, max_bytes=10_000, **budgets)
         upper, rows = page['upper_id'], list(page['rows'])
         while not page['exhausted']:
-            page = read('chat', after_id=page['next_after_id'], upper_id=upper, limit=2, max_bytes=10_000)
+            page = read('chat', after_id=page['next_after_id'], upper_id=upper, limit=limit, max_bytes=10_000, **budgets)
             assert page['upper_id'] == upper
             rows.extend(page['rows'])
         assert page['next_after_id'] is None
@@ -848,6 +1138,22 @@ with TurnStore(database, read_only=True) as store:
     assert events[-1]['data'] == {
         'type': 'function_call', 'call_id': 'later-call', 'name': 'lookup', 'arguments': {'key': 'cafe'},
     }
+    recovery = traverse(store.recovery_page, limit=1, max_effects=1)
+    assert recovery == [
+        {'id': 1, 'turn_id': 't1', 'session_id': 'chat', 'status': 'published',
+         'request': {'input': 'Q', 'extra': [None, True, 3]},
+         'response': {'output': [{'text': 'caf\u00e9 e\u0301 \U0001f680\r\n'}], 'provider': 'receipt'},
+         'effects': [{'effect_id': 'e1', 'call_id': 'call-1', 'status': 'observed',
+                      'tool_call': {'type': 'function_call', 'call_id': 'call-1', 'name': 'lookup',
+                                    'arguments': {'key': 'cafe'}},
+                      'result': {'output': 'found\r\nline\rline\n', 'extra': {'n': 1.5}}}]},
+        {'id': 2, 'turn_id': 't2', 'session_id': 'chat', 'status': 'needs_reconciliation',
+         'request': {'input': 'later'}, 'response': None,
+         'effects': [{'effect_id': 'e2', 'call_id': 'later-call', 'status': 'unknown',
+                      'tool_call': {'type': 'function_call', 'call_id': 'later-call', 'name': 'lookup',
+                                    'arguments': {'key': 'cafe'}}, 'result': None}]},
+    ]
+    assert store.recovery_page('chat', limit=1, max_effects=1, max_bytes=10_000)['next_after_id'] == 1
     assert store.export_transcript('chat', archive, limits=limits) == 8
     evidence = import_jsonl(archive, limits=limits)
     assert evidence[0].content == {'message_id': 1, 'session_id': 'chat', 'content': 'Q'}
