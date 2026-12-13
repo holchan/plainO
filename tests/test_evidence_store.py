@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 import json
 import os
@@ -36,7 +37,7 @@ def child(code, directory, *args):
 
 def sqlite_snapshot(path):
     """Observe all persisted owners, schema and file settings independently."""
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.text_factory = bytes
         schema = db.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall()
         tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall()
@@ -189,7 +190,7 @@ def test_sources_reject_malformed_metadata_without_exposing_contents(tmp_path, f
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([record()])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("ALTER TABLE plaino_evidence_records RENAME TO previous_records")
         db.execute("CREATE TABLE plaino_evidence_records (scope, source_key, revision, role, original_text)")
         db.execute("INSERT INTO plaino_evidence_records SELECT * FROM previous_records")
@@ -209,7 +210,7 @@ def test_sources_browse_does_not_attest_original_body_validity(encoded_database)
     store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
     original = record("a" * 12288)
     store.archive([original])
-    with sqlite3.connect(encoded_database) as db:
+    with closing(sqlite3.connect(encoded_database)) as db, db:
         encoding = db.execute("PRAGMA encoding").fetchone()[0]
         rowid = db.execute("SELECT rowid FROM plaino_evidence_records").fetchone()[0]
         with db.blobopen("plaino_evidence_records", "original_text", rowid) as blob:
@@ -230,7 +231,7 @@ def test_sources_use_one_snapshot_and_stop_at_first_excess(tmp_path, monkeypatch
     store = EvidenceStore(path, allowed_scopes=["archive"])
     originals = (record(key="a"), record(key="b"))
     store.archive(originals)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
     measure = evidence_store._stored_fields_size
     committed = []
@@ -238,7 +239,7 @@ def test_sources_use_one_snapshot_and_stop_at_first_excess(tmp_path, monkeypatch
     def measure_with_commit(*args):
         size = measure(*args)
         if not committed:
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("UPDATE plaino_evidence_records SET role = 'changed' WHERE source_key = 'a'")
                 db.execute("UPDATE plaino_evidence_records SET role = X'FF' WHERE source_key = 'b'")
             committed.append(True)
@@ -575,7 +576,7 @@ def test_bounded_select_validates_outside_range_even_after_overflow(encoded_data
     original = record("a" * 12288)
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([original])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         encoding = db.execute("PRAGMA encoding").fetchone()[0]
         rowid = db.execute("SELECT rowid FROM plaino_evidence_records").fetchone()[0]
         with db.blobopen("plaino_evidence_records", "original_text", rowid) as blob:
@@ -632,7 +633,7 @@ def test_bounded_select_snapshot_survives_concurrent_identity_role_and_body_rewr
     store = EvidenceStore(path, allowed_scopes=["archive"])
     original = record("prefix|Pinned quote|" + "z" * 8192)
     store.archive([original])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
     decode = evidence_store._record
     committed = []
@@ -640,7 +641,7 @@ def test_bounded_select_snapshot_survives_concurrent_identity_role_and_body_rewr
     def decode_with_concurrent_commit(row):
         value = decode(row)
         if not committed:
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("""UPDATE plaino_evidence_records SET revision = '2', role = 'system',
                               original_text = CAST(X'FF' AS TEXT)""")
             committed.append(True)
@@ -688,7 +689,7 @@ def test_records_preserve_malformed_row_precedence_with_small_byte_budget(tmp_pa
     store = EvidenceStore(path, allowed_scopes=["archive"])
     original = record()
     store.archive([original])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE plaino_evidence_records SET original_text = CAST(? AS TEXT)",
                    (b"a" * 8192 + b"\xed\xa0\x80",))
     before = sqlite_snapshot(path)
@@ -739,7 +740,7 @@ def test_records_read_one_sqlite_snapshot_during_concurrent_archive(tmp_path, mo
     store = EvidenceStore(path, allowed_scopes=["archive"])
     originals = (record("A", key="a"), record("Z", key="z"))
     store.archive(originals)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
     late = record("Written during read", key="m")
     decode = evidence_store._record
@@ -766,7 +767,7 @@ def test_records_stop_at_first_excess_without_reading_later_malformed_row(tmp_pa
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([record("A", key="a"), record("B", key="b"), record("C", key="c")])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE plaino_evidence_records SET original_text = X'FF' WHERE source_key = 'c'")
     before = sqlite_snapshot(path)
     # The malformed third row must not replace the second row's limit failure.
@@ -786,7 +787,7 @@ def test_records_reject_malformed_stored_fields(tmp_path, field, expression):
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([record()])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("ALTER TABLE plaino_evidence_records RENAME TO previous_records")
         db.execute("CREATE TABLE plaino_evidence_records (scope, source_key, revision, role, original_text)")
         db.execute("INSERT INTO plaino_evidence_records SELECT * FROM previous_records")
@@ -804,7 +805,7 @@ def test_records_reject_malformed_stored_fields(tmp_path, field, expression):
 def test_records_preserve_sqlite_errors(tmp_path):
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE plaino_evidence_records")
     with pytest.raises(sqlite3.OperationalError, match="no such table: plaino_evidence_records"):
         store.records("archive", max_records=1, max_archive_bytes=1000)
@@ -813,7 +814,7 @@ def test_records_preserve_sqlite_errors(tmp_path):
 @pytest.fixture(params=["UTF-8", "UTF-16le", "UTF-16be"])
 def encoded_database(tmp_path, request):
     path = tmp_path / "encoded.sqlite"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute(f"PRAGMA encoding = '{request.param}'")
         # Persist the selected encoding before the archive initializes its tables.
         db.execute("CREATE TABLE other_owner (text TEXT)")
@@ -829,7 +830,7 @@ def test_database_encoding_preserves_original_ranges_and_revision_pins(encoded_d
     original = Record(source, "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end")
     store = EvidenceStore(path, allowed_scopes=["\u4e2d"])
     assert store.archive([original, Record(newer, "Later original")]) == 2
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT * FROM plaino_evidence_records ORDER BY revision").fetchall() == [
             ("\u4e2d", "notes\x00\U0001f642", "v1-\u00e9", "assistant-\u4e2d",
              "start|caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d|end"),
@@ -874,7 +875,7 @@ def test_database_encoding_preserves_duplicate_and_conflict_checks(encoded_datab
                     replace(original, source=replace(original.source, role="user"))):
         with pytest.raises(SourceConflictError):
             reopened.archive([record(key="pending"), changed])
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             assert db.execute("SELECT * FROM plaino_evidence_records").fetchall() == [
                 ("archive", "note", "1", "assistant", "caf\u00e9 e\u0301 \U0001f642\x00\r\n\u4e2d"),
             ]
@@ -889,7 +890,7 @@ def test_noncharacter_encoding_policy_is_atomic_and_repeatable(encoded_database,
              else replace(record(), source=replace(record().source, **{field: label})))
     store = EvidenceStore(path, allowed_scopes=["archive", value.source.scope])
     assert store.archive([record(key="retained")]) == 1
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         encoding = db.execute("PRAGMA encoding").fetchone()[0]
         before = db.execute("SELECT * FROM plaino_evidence_records").fetchall()
 
@@ -917,7 +918,7 @@ def test_noncharacter_encoding_policy_is_atomic_and_repeatable(encoded_database,
             reopened.archive([value])
         expected = before
 
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT * FROM plaino_evidence_records ORDER BY rowid").fetchall() == expected
         assert db.execute("SELECT text FROM other_owner").fetchall() == [("retained \u4e2d",)]
         assert db.execute("PRAGMA encoding").fetchone() == (encoding,)
@@ -933,7 +934,7 @@ def test_noncharacter_pins_never_alias_replacement_characters(encoded_database, 
     replacement_reader = EvidenceStore(path, allowed_scopes=[replacement.scope])
     assert replacement_reader.archive([Record(replacement, "Separate original")]) == 1
     reader = EvidenceStore(path, allowed_scopes=[source.scope])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         encoding = db.execute("PRAGMA encoding").fetchone()[0]
 
     if encoding == "UTF-8" and field == "role":
@@ -1152,7 +1153,7 @@ def test_exact_duplicate_archive_is_idempotent_across_reopen(tmp_path):
     assert reopened.archive([original, record(key="new"), original]) == 1
     assert reopened.archive([original]) == 0
     assert reopened.archive([]) == 0
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT source_key, original_text FROM plaino_evidence_records ORDER BY source_key").fetchall() == [
             ("new", "Original observation"), ("note", "Original observation"),
         ]
@@ -1162,7 +1163,7 @@ def test_sqlite_failure_rolls_back_partial_batch_and_allows_later_write(tmp_path
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([record(key="retained")])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TRIGGER fail_insert BEFORE INSERT ON plaino_evidence_records
             WHEN NEW.source_key = 'blocked' BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
     with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
@@ -1213,7 +1214,7 @@ def test_concurrent_writers_serialize_duplicates_and_conflicts(tmp_path, same_te
         assert sum(result[0] == "conflict" for result in results) == 1
         expected = next(value.text for result, value in results if result == 1)
     assert EvidenceStore(path, allowed_scopes=["archive"]).get(record().source).text == expected
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT COUNT(*) FROM plaino_evidence_records").fetchone() == (1,)
 
 
@@ -1272,13 +1273,13 @@ def test_relative_database_path_is_pinned_and_source_keys_are_not_opened(tmp_pat
 
 def test_future_schema_is_rejected_without_creating_records_or_changing_other_state(tmp_path):
     path = tmp_path / "evidence.sqlite"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE plaino_evidence_meta (singleton INTEGER, schema_version INTEGER)")
         db.execute("INSERT INTO plaino_evidence_meta VALUES (1, 2)")
         before = tuple(db.iterdump())
     with pytest.raises(ValueError, match="unsupported evidence schema version"):
         EvidenceStore(path, allowed_scopes=[])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert tuple(db.iterdump()) == before
 
 
@@ -1288,7 +1289,7 @@ def test_invalid_stored_text_is_visible_without_leaking_payload(tmp_path, expres
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([record()])
     # Use a real malformed SQLite cell, retaining NULL via a table without NOT NULL.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("ALTER TABLE plaino_evidence_records RENAME TO previous_records")
         db.execute("CREATE TABLE plaino_evidence_records (scope, source_key, revision, role, original_text)")
         db.execute("INSERT INTO plaino_evidence_records SELECT * FROM previous_records")
@@ -1321,7 +1322,7 @@ def test_archive_coexists_with_other_sqlite_owners_without_changing_their_rows(t
     with TurnStore(path) as turns:
         turns.create_session("chat")
         turns.append_user_message("chat", "What is retained?")
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         names = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
         before = {name: db.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
         db.execute("PRAGMA user_version = 73")
@@ -1337,7 +1338,7 @@ def test_archive_coexists_with_other_sqlite_owners_without_changing_their_rows(t
         "chat", max_records=1, max_archive_bytes=1000,
     ) == (suggestion,)
     assert sqlite_snapshot(path) == snapshot
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert {name: db.execute(f'SELECT * FROM "{name}"').fetchall() for name in names} == before
         assert db.execute("PRAGMA user_version").fetchone() == (73,)
         new_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")} - set(names)

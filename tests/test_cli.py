@@ -6,6 +6,7 @@ Separate product checks below run without any injected runtime components.
 """
 
 from collections import deque
+from contextlib import closing
 from copy import deepcopy
 import importlib.util
 import hashlib
@@ -27,6 +28,75 @@ from plaino.cli import _ReplyClient, _prompts, main
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "cli-fixture-credential-71d8b9"
+
+
+@pytest.mark.parametrize("outcome", ["commit", "error", "cancel"])
+def test_project_binding_closes_connection_and_preserves_transaction(tmp_path, outcome):
+    # Isolate the allocation owner and delay automatic GC until the assertion.
+    script = """
+from contextlib import closing
+import gc
+from pathlib import Path
+import sqlite3
+import sys
+import warnings
+from plaino.cli import _bind_project
+from plaino.store import TurnStore
+
+gc.disable()
+path = Path('state.sqlite3')
+governing = Path('governing.sqlite3').resolve()
+with TurnStore(path) as store:
+    store.create_session('chat')
+
+outcome = sys.argv[1]
+failure = {'error': RuntimeError, 'cancel': KeyboardInterrupt}.get(outcome)
+connect = sqlite3.connect
+
+class BindingConnection(sqlite3.Connection):
+    def execute(self, sql, *args, **kwargs):
+        result = super().execute(sql, *args, **kwargs)
+        if failure and sql.startswith('INSERT INTO plaino_cli_bindings'):
+            # Interrupt an actual SQLite write before transaction commit.
+            raise failure('binding interrupted')
+        return result
+
+def binding_connect(*args, **kwargs):
+    if failure:
+        kwargs['factory'] = BindingConnection
+    return connect(*args, **kwargs)
+
+with warnings.catch_warnings(record=True) as recorded:
+    warnings.simplefilter('always')
+    sqlite3.connect = binding_connect
+    try:
+        try:
+            _bind_project(path, 'chat', governing, 'catalogue')
+        except (RuntimeError, KeyboardInterrupt) as error:
+            assert failure is not None and type(error) is failure
+        else:
+            assert failure is None
+    finally:
+        sqlite3.connect = connect
+    # Reopen independently: both schema and data must commit or roll back.
+    with closing(connect(path)) as db:
+        if outcome == 'commit':
+            assert db.execute('SELECT * FROM plaino_cli_bindings').fetchall() == [
+                ('chat', str(governing), 'catalogue'),
+            ]
+        else:
+            assert db.execute("SELECT name FROM sqlite_schema WHERE name='plaino_cli_bindings'").fetchall() == []
+        assert db.execute('SELECT session_id FROM sessions').fetchall() == [('chat',)]
+    gc.collect()
+assert recorded == [], [(warning.category.__name__, str(warning.message)) for warning in recorded]
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, outcome], cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(sys.modules[main.__module__].__file__).resolve().parents[1])},
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
 
 # Only test subprocesses explicitly opt into these temporary modules. The
 # shipped CLI never chooses substitutes or imports this test harness.
@@ -274,7 +344,7 @@ def test_utf8_piped_chat_preserves_unicode_through_http_and_reopened_state(comma
         {"role": "assistant", "content": reply},
         {"role": "user", "content": "Continue"},
     ]
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         assert connection.execute("SELECT role, content FROM messages ORDER BY rowid LIMIT 2").fetchall() == [
             ("user", prompt), ("assistant", reply),
         ]
@@ -334,7 +404,7 @@ def test_boundary_state_reopens_across_processes_and_sessions_stay_separate(comm
         {"role": "user", "content": "Which colour?"},
     ]
     assert provider[1][2]["body"]["input"] == [{"role": "user", "content": "New question."}]
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         assert connection.execute("SELECT count(*) FROM messages").fetchone() == (6,)
     assert KEY.encode() not in state.read_bytes()
 
@@ -345,7 +415,7 @@ def test_echoed_credential_is_redacted_before_output_and_boundary_persistence(co
     result = command("--state", state, "Question")
     assert result.returncode == 0, result.stderr
     assert result.stdout == "Echo: [redacted]\n"
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         body = connection.execute("SELECT body FROM responses").fetchone()[0]
     assert "[redacted]" in body
     assert KEY.encode() not in state.read_bytes()
@@ -382,7 +452,7 @@ def test_fragmented_echoed_credential_is_redacted_before_output_and_persistence(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == "Echo [redacted] safely.\n"
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         response = json.loads(connection.execute("SELECT body FROM responses").fetchone()[0])
         messages = connection.execute("SELECT role, content FROM messages ORDER BY rowid").fetchall()
     assert messages[0] == ("user", "Question")
@@ -563,7 +633,7 @@ def test_provider_error_is_redacted_in_reopened_boundary_state(command, provider
     assert len(provider[1]) == 2
     # Reopen after the failing child exits; a failed observation must survive,
     # but it must neither leak the credential nor become a published reply.
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         observations = [json.loads(row[0]) for row in connection.execute(
             "SELECT body FROM responses ORDER BY rowid"
         )]
@@ -674,7 +744,7 @@ def test_invalid_state_path_fails_before_provider_io(command, provider, tmp_path
 
 def test_state_session_constraint_failure_is_not_treated_as_existing_session(command, provider, tmp_path):
     state = tmp_path / "constrained.sqlite3"
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         connection.execute("CREATE TABLE sessions (session TEXT PRIMARY KEY CHECK(session = 'allowed'))")
     result = command("--state", state, "Question")
     assert result.returncode == 1
@@ -948,7 +1018,7 @@ def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
     provider[2].append(completed("Earlier answer."))
     first = command("--state", state, "Earlier question?", inject=False)
     assert first.returncode == 0, first.stderr
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         before = {
             table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
             for table in ("turns", "effects", "events", "messages")
@@ -993,7 +1063,7 @@ def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
 
     # Independent SQL readback after process exit, without TurnStore's recovery
     # or projection helpers: no accepted observation or publication exists.
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         after = {
             table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
             for table in ("turns", "effects", "events", "messages")
@@ -1015,7 +1085,7 @@ def test_product_redaction_collision_keeps_attempt_unknown_and_fences_new_work(
     assert fenced.stdout == ""
     assert "No automatic retry." in fenced.stderr
     assert len(provider[1]) == posts_before + 1
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         for table, rows in after.items():
             assert connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows
     retained = json.dumps(after, ensure_ascii=False)
@@ -1083,7 +1153,7 @@ def test_product_unique_redaction_preserves_exact_metadata_after_publication(
     assert result.stdout == "Ol\u00e1 [redacted] \u4e16\u754c\n"
     assert result.stderr == ""
     assert len(provider[1]) == 1
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         publication = json.loads(connection.execute("SELECT response_json FROM turns").fetchone()[0])
         observation = json.loads(connection.execute("SELECT result_json FROM effects").fetchone()[0])
         events = connection.execute("SELECT kind, payload_json FROM events ORDER BY event_id").fetchall()
@@ -1204,7 +1274,7 @@ def test_product_incomplete_stream_does_not_hide_an_observation_write_failure(
     state = tmp_path / "write-failure.sqlite3"
     with TurnStore(state) as store:
         store.create_session("chat")
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         connection.executescript("""
             CREATE TRIGGER reject_observation BEFORE INSERT ON events
             WHEN NEW.kind = 'observation'
@@ -1473,7 +1543,7 @@ def test_product_stream_terminal_failure_never_displays_unpublished_answer(
     provider[2].append(completed("Earlier answer."))
     earlier = command("--state", state, "Earlier question?", inject=False)
     assert (earlier.returncode, earlier.stdout, earlier.stderr) == (0, "Earlier answer.\n", "")
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         before = {
             table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
             for table in ("turns", "effects", "events", "messages")
@@ -1524,7 +1594,7 @@ def test_product_stream_terminal_failure_never_displays_unpublished_answer(
         ]},
     ]
     observed = failure in ("publication-write", "invalid-message")
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         after = {
             table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
             for table in before
@@ -1551,7 +1621,7 @@ def test_product_stream_terminal_failure_never_displays_unpublished_answer(
         fenced = command("--stream", "--state", state, "Later invocation", inject=False)
         assert (fenced.returncode, fenced.stdout, fenced.stderr) == (1, "", diagnostic)
         assert len(provider[1]) == 2
-        with sqlite3.connect(state) as connection:
+        with closing(sqlite3.connect(state)) as connection, connection:
             for table, rows in after.items():
                 assert connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows
     assert KEY not in json.dumps(after)
@@ -1778,7 +1848,7 @@ def test_product_installed_cli_runs_outside_checkout_with_utf8_and_state(
 
 def saved_state_snapshot(path):
     """Read schema and all rows directly, outside the TurnStore implementation."""
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         schema = connection.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
         rows = {table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                 for table in ("sessions", "messages", "turns", "effects", "events", "sqlite_sequence")}
@@ -2052,7 +2122,7 @@ def test_saved_conversation_invalid_exports_preserve_destination_and_database(
         assert destination.read_bytes() == b"PRIVATE previous export"
         assert state.read_bytes() == before
     assert not (tmp_path / "PRIVATE-missing.sqlite3").exists()
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         connection.execute("UPDATE events SET payload_json = 'PRIVATE-invalid-json' WHERE event_id = 12")
     before = state.read_bytes()
     code, output, errors = collect_status(status_process(
@@ -2194,7 +2264,7 @@ def test_state_status_failures_are_payload_free_and_do_not_change_files(status_p
     elif kind == "not-sqlite":
         path.write_bytes(b"FAKE-PRIVATE-INVALID-DATABASE")
     elif kind in ("empty", "incompatible"):
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             if kind == "incompatible":
                 connection.execute("CREATE TABLE private_data (payload TEXT)")
                 connection.execute("INSERT INTO private_data VALUES ('FAKE-PRIVATE-DATA')")
@@ -2203,7 +2273,7 @@ def test_state_status_failures_are_payload_free_and_do_not_change_files(status_p
         with TurnStore(path) as store:
             store.create_session("chat")
             store.begin_turn("chat", "turn", {})
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE turns SET request_json = 'FAKE-PRIVATE-BAD-JSON'")
     before = path.read_bytes() if path.is_file() else None
     code, output, errors = collect_status(status_process("--state-status", "--state", path))
@@ -2532,7 +2602,7 @@ def test_product_later_prompt_overflow_preserves_only_the_published_turn_after_r
         turns = store.recover("chat")
         assert len(turns) == 1 and turns[0]["status"] == "published"
         assert turns[0]["request"]["input"] == [{"role": "user", "content": "First"}]
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         assert connection.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM turns").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (1,)
@@ -2556,7 +2626,7 @@ def test_product_prompt_limit_does_not_bound_history_or_reply(command, provider,
 
 def assert_instruction_evidence(path, session, requests, conversations):
     """Read original requests and published text independently after CLI exit."""
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         turns = connection.execute(
             "SELECT turn_id, request_json FROM turns WHERE session_id = ? ORDER BY rowid", (session,),
         ).fetchall()
@@ -2765,7 +2835,7 @@ def test_product_instructed_failures_preserve_evidence_and_recovery_boundaries(
         store.create_session("chat")
     if failure in ("observation-write", "publication-write"):
         kind = "observation" if failure == "observation-write" else "published"
-        with sqlite3.connect(state) as connection:
+        with closing(sqlite3.connect(state)) as connection, connection:
             connection.executescript(f"""
                 CREATE TRIGGER reject_write BEFORE INSERT ON events
                 WHEN NEW.kind = '{kind}'
@@ -2866,7 +2936,7 @@ def test_product_durable_rejects_credentials_before_submission_writes(command, p
     assert provider[1] == []
     # Read every durable evidence table independently:
     # transport rejection after attempt persistence is already too late.
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         for table in ("turns", "effects", "events", "messages"):
             assert connection.execute(f"SELECT * FROM {table}").fetchall() == []
     before = saved_state_snapshot(state)
@@ -2918,7 +2988,7 @@ def test_product_durable_governing_chat_reloads_rules_and_binds_sessions(command
         for message in request["input"]:
             message["content"] = [{"type": "input_text", "text": message["content"]}]
     assert [post["body"] for post in provider[1]] == expected
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         proposals = [json.loads(row[0]) for row in connection.execute(
             "SELECT request_json FROM turns ORDER BY rowid"
         )]
@@ -2994,7 +3064,7 @@ def test_product_durable_file_evidence_reacquires_exact_ranges_and_preserves_ori
         history += [{"role": role, "content": [{"type": "input_text", "text": text}]}
                     for role, text in [("user", prompt), ("assistant", answer)]]
     assert [post["body"] for post in provider[1]] == expected_requests
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         proposals = [json.loads(row[0]) for row in connection.execute(
             "SELECT request_json FROM turns ORDER BY rowid"
         )]
@@ -3049,7 +3119,7 @@ def test_product_durable_file_evidence_rejection_precedes_any_turn(
         "character ranges, byte limits and source revisions. No work sent; no automatic retry.\n",
     )
     assert provider[1] == []
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         for table in ("turns", "effects", "events", "messages"):
             assert connection.execute(f"SELECT * FROM {table}").fetchall() == []
 
@@ -3127,7 +3197,7 @@ def test_durable_file_evidence_wire_omission_keeps_current_rules_and_history(
                        "input": [{"role": role, "content": [{"type": "input_text", "text": text}]}
                                  for role, text in [("user", "First?"), ("assistant", "First answer."),
                                                     ("user", "Second?")]]}
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         proposal = json.loads(connection.execute("SELECT request_json FROM turns ORDER BY rowid DESC").fetchone()[0])
     assert_governing_basis(proposal, "chat", 1, "Required rule.", request, 2)
 
@@ -3143,7 +3213,7 @@ def test_product_durable_file_evidence_rejects_credentials_before_recording(
                        "--evidence", f"notes.txt:0:{len(KEY)}", "Question?", inject=False)
     assert rejected.returncode == 1 and rejected.stdout == ""
     assert provider[1] == []
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         for table in ("turns", "effects", "events", "messages"):
             assert connection.execute(f"SELECT * FROM {table}").fetchall() == []
     assert KEY.encode() not in state.read_bytes()
@@ -3218,7 +3288,7 @@ def test_product_archive_evidence_keeps_historical_pin_and_combines_file_allowan
     reopened = command(*args, "Again?", inject=False)
     assert (reopened.returncode, reopened.stdout, reopened.stderr) == (0, "Second answer.\n", "")
     assert archive.read_bytes() == later_bytes
-    with sqlite3.connect(state) as db:
+    with closing(sqlite3.connect(state)) as db, db:
         proposals = [json.loads(row[0]) for row in db.execute("SELECT request_json FROM turns ORDER BY rowid")]
         assert len(proposals) == 2
         for index, (post, proposal) in enumerate(zip(provider[1], proposals, strict=True)):
@@ -3402,7 +3472,7 @@ def test_product_archive_evidence_credentials_rejected_before_submission(
                      "--archive-evidence", json.dumps(pin), "Question?", credential=credential, inject=False)
     assert result.returncode == 1 and result.stdout == "" and credential not in result.stderr
     assert provider[1] == [] and archive.read_bytes() == before
-    with sqlite3.connect(state) as db:
+    with closing(sqlite3.connect(state)) as db, db:
         for table in ("turns", "effects", "events", "messages"):
             assert db.execute(f"SELECT * FROM {table}").fetchall() == []
     assert credential.encode() not in state.read_bytes()
@@ -3453,7 +3523,7 @@ def test_archive_evidence_request_budget_omission_preserves_current_rules(
     assert len(omitted) == 1 and omitted[0].reason == "request_byte_limit"
     body = provider[1][0]["body"]
     assert body["instructions"] == "Use Python 3.14" and "3.13" not in json.dumps(body)
-    with sqlite3.connect(state) as db:
+    with closing(sqlite3.connect(state)) as db, db:
         proposal = json.loads(db.execute("SELECT request_json FROM turns").fetchone()[0])
     assert_governing_basis(proposal, "chat", 1, "Use Python 3.14", body)
     assert archive.read_bytes() == before
@@ -3486,7 +3556,7 @@ def test_product_installed_cli_selects_archived_original_with_provenance(
             envelope, ensure_ascii=False, separators=(",", ":"))}]},
                   {"role": "user", "content": [{"type": "input_text", "text": "Question?"}]}],
     }
-    with sqlite3.connect(state) as db:
+    with closing(sqlite3.connect(state)) as db, db:
         proposal = json.loads(db.execute("SELECT request_json FROM turns").fetchone()[0])
     assert proposal["context"]["provenance"][1] == {
         "item_index": 1, "kind": "evidence", "source": source, "start": 7, "end": 22,
@@ -3508,7 +3578,7 @@ def test_product_durable_partial_reentry_requires_identified_reconciliation(comm
     assert "displayed text is partial" in stopped.stderr
     before = saved_state_snapshot(state)
     assert before[1]["messages"] == []
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         rows = connection.execute("SELECT effect_id, tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
     assert len(rows) == 3 and rows[0][2] is rows[1][2] is None
     partial = json.loads(rows[2][1])["arguments"]["observation"]
@@ -3516,7 +3586,7 @@ def test_product_durable_partial_reentry_requires_identified_reconciliation(comm
     assert partial["raw_evidence"] == stream_events("Partial text.")[:-1]
     original_request = {"model": "fixture-model", "stream": True, "instructions": "Rule A.",
                         "input": [{"role": "user", "content": [{"type": "input_text", "text": "First?"}]}]}
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         original_proposal = json.loads(connection.execute("SELECT request_json FROM turns").fetchone()[0])
     assert_governing_basis(original_proposal, "chat", 1, "Rule A.", original_request)
     assert [p["body"] for p in provider[1]] == [original_request]
@@ -3555,7 +3625,7 @@ def test_product_durable_partial_reentry_requires_identified_reconciliation(comm
     assert reconciled.returncode == 0 and reconciled.stderr == ""
     assert json.loads(reconciled.stdout)["turns"][0]["status"] == "reconciled"
     assert len(provider[1]) == 1
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         assert connection.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (4,)
         assert connection.execute("SELECT COUNT(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
@@ -3569,7 +3639,7 @@ def test_product_durable_partial_reentry_requires_identified_reconciliation(comm
         "model": "fixture-model", "stream": True, "instructions": "Corrected rule B.",
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "New deliberate question?"}]}],
     }
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         proposals = [json.loads(r[0]) for r in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
         assert proposals[0] == original_proposal
         assert_governing_basis(proposals[1], "chat", 2, "Corrected rule B.", provider[1][1]["body"])
@@ -3599,7 +3669,7 @@ def test_product_durable_process_instructions_keep_project_and_history_ownership
                            ("assistant", "Two."), ("user", "Third?"))
     ]
     assert GoverningStore(governing).load("catalogue").revision == 1
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         contexts = [json.loads(r[0])["context"] for r in connection.execute("SELECT request_json FROM turns ORDER BY rowid")]
         assert [c["binding"]["authority_revision"] for c in contexts] == [1, 1, 1]
         assert contexts[0]["provenance"][1]["source"] == {
@@ -3645,7 +3715,7 @@ def test_product_durable_provider_failure_redacts_reopened_evidence(command, pro
     before = saved_state_snapshot(state)
     rows = before[1]
     assert len(rows["turns"]) == 1 and rows["turns"][0][-1] is None and rows["messages"] == []
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         effects = connection.execute("SELECT tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
     assert len(effects) == 3 and effects[0][1] is effects[1][1] is None
     observation = json.loads(effects[2][0])["arguments"]["observation"]
@@ -3678,7 +3748,7 @@ def test_product_durable_provider_failure_rejects_unadmitted_evidence(
     assert (stopped.returncode, stopped.stdout) == (1, "")
     assert "displayed text is partial" in stopped.stderr
     before = saved_state_snapshot(state)
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         effects = connection.execute("SELECT tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
     assert len(effects) == 3 and effects[0][1] is effects[1][1] is None
     observation = json.loads(effects[2][0])["arguments"]["observation"]
@@ -3710,7 +3780,7 @@ def test_product_durable_rejects_tool_proposal_before_publication(command, provi
         "model": "fixture-model", "stream": True, "input": [{"role": "user", "content": "Question?"}],
     }]
     before = saved_state_snapshot(state)
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         assert connection.execute("SELECT COUNT(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
         calls = [json.loads(row[0])["type"] for row in connection.execute("SELECT tool_call_json FROM effects ORDER BY rowid")]
@@ -3782,7 +3852,7 @@ def test_product_installed_durable_example_previews_without_work_and_sends_expli
         "model": "fixture-model", "stream": True, "instructions": "Keep drafts private.",
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "Where do drafts go?"}]}],
     }]
-    with sqlite3.connect(state) as connection:
+    with closing(sqlite3.connect(state)) as connection, connection:
         assert connection.execute("SELECT COUNT(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM effects").fetchone() == (2,)
         proposal = json.loads(connection.execute("SELECT request_json FROM turns").fetchone()[0])

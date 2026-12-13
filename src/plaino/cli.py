@@ -576,7 +576,7 @@ def _bind_project(path, session_id, governing_path, project_scope):
     """CLI-owned immutable binding, separate from governing decisions/history."""
     desired = ((str(Path(governing_path).resolve()), project_scope)
                if governing_path is not None else None)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         exists = connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plaino_cli_bindings'"

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict, replace
 import json
@@ -42,7 +43,7 @@ def claim(store, **changes):
 
 def database_records(path):
     """Read exact persisted rows independently of GrantStore decoding."""
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.text_factory = bytes
         storage_types = []
         for table, order in (("plaino_grants", "grant_id"),
@@ -64,7 +65,7 @@ def database_records(path):
 
 def initialize_encoded_database(path, encoding):
     # Encoding is selected by an independent owner before GrantStore exists.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute(f"PRAGMA encoding = '{encoding}'")
         db.execute("PRAGMA user_version = 42")
         db.execute("CREATE TABLE unrelated_records (value TEXT, body BLOB)")
@@ -81,7 +82,7 @@ def encoded_database(tmp_path, request):
 
 
 def shared_database_records(path):
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         return (database_records(path), db.execute("PRAGMA encoding").fetchone(),
                 db.execute("PRAGMA user_version").fetchone(),
                 db.execute("SELECT * FROM unrelated_records").fetchall())
@@ -134,7 +135,7 @@ def test_selected_sqlite_encoding_preserves_public_authority_lifecycle(
     historical = replace(admitted.receipt, claimed_at=rounded)
     current = store.get(grant_id)
     assert (current.grant, current.revision, current.revocation_user_event_id) == (consumed, 2, None)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         row = db.execute("SELECT attempt_id, call_id, grant_id, revision, claimed_at, "
                          "typeof(claimed_at), payload FROM plaino_grant_receipts").fetchone()
         assert row[:6] == (attempt, call_id, grant_id, 2, rounded, "real")
@@ -188,7 +189,7 @@ def test_selected_sqlite_encoding_preserves_public_authority_lifecycle(
 @pytest.mark.parametrize("noncharacter", ["\ufffe", "\uffff"])
 def test_sqlite_noncharacter_conversion_is_encoding_specific(encoded_database, noncharacter):
     path, encoding = encoded_database
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE conversion_probe (value TEXT)")
         value = "private_indexed_marker-" + noncharacter
         db.execute("INSERT INTO conversion_probe VALUES (?)", (value,))
@@ -298,7 +299,7 @@ def test_noncharacters_preserved_in_escaped_payloads_and_exact_utf8_identities(
     if identity != replacement_identity:
         assert store.get(replacement_identity) == replacement_saved
         assert store.get_receipt(replacement_identity, replacement_identity) == replacement_receipt
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         payload = db.execute("SELECT payload FROM plaino_grants WHERE grant_id = ?", (identity,)).fetchone()[0]
         assert json.loads(payload)["proposal"]["tool_name"] == "tool-" + noncharacter
         assert payload.isascii()
@@ -422,7 +423,7 @@ def test_invalid_indexed_grant_identity_is_private_and_does_not_mutate(
     store.create(original)
     assert claim(store, call_id="historical-call").allowed
     unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         payload_before = db.execute("SELECT payload FROM plaino_grants WHERE grant_id = 'grant-1'"
                                     ).fetchone()[0]
@@ -466,7 +467,7 @@ def test_invalid_receipt_grant_identity_preserves_evidence_and_denial_order(
     # Keep the public history on its original parent. A distinct parent with the
     # corrupt primary identity must exist before the referencing receipt is added.
     store.create(grant(grant_id="corrupt-parent", user_event_id="corrupt-parent-event"))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         payload = db.execute("SELECT payload FROM plaino_grant_receipts"
                              ).fetchone()[0]
@@ -528,7 +529,7 @@ def test_blob_grant_payload_rejects_valid_json_without_mutation(
     assert historical.allowed
     unrelated = replace(unrelated, revision=2)
     assert GrantStore(path).get("grant-1") == original
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         text = db.execute("SELECT payload FROM plaino_grants WHERE grant_id = 'grant-1'").fetchone()[0]
         payload = text.encode("utf-8")
         assert json.loads(payload)["user_event_id"] == original.grant.user_event_id
@@ -568,7 +569,7 @@ def test_blob_receipt_payload_preserves_evidence_and_denial_order(
     assert historical.allowed
     current = store.get("grant-1")
     unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         snapshot = db.execute("SELECT grant_id, revision, claimed_at, payload "
                               "FROM plaino_grant_receipts").fetchone()
@@ -625,7 +626,7 @@ def test_blob_receipt_payload_preserves_evidence_and_denial_order(
 def test_strict_stored_grant_json_rejects_without_mutation(store, payload, operation, capsys, caplog):
     store.create(grant(one_use=False))
     unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("UPDATE plaino_grants SET payload = CAST(? AS TEXT) WHERE grant_id = 'grant-1'",
                    (payload,))
         if isinstance(payload, bytes):
@@ -652,7 +653,7 @@ def test_strict_stored_grant_json_rejects_without_mutation(store, payload, opera
 @pytest.mark.parametrize(("store", "payload"), STORED_JSON_CASES, indirect=["store"])
 def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, payload, capsys, caplog):
     store.create(grant(one_use=False))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, CAST(? AS TEXT))",
                    ("attempt-1", "call-1", "grant-1", 2, 105, payload))
@@ -662,7 +663,7 @@ def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, 
                               "FROM plaino_grant_receipts").fetchone() == ("text", payload)
     for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
                       "DELETE FROM plaino_grant_receipts"):
-        with sqlite3.connect(store.db_path) as db:
+        with closing(sqlite3.connect(store.db_path)) as db, db:
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 db.execute(statement)
     reopened = GrantStore(store.db_path)
@@ -681,7 +682,7 @@ def test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims(store, 
 def test_invalid_receipt_preserves_cas_and_permission_denial_precedence(store):
     store.create(grant(one_use=False))
     payload = GRANT_JSON.replace('"one_use":false', '"one_use":true,"one_use":false')
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
                    ("attempt-1", "call-1", "grant-1", 2, 105, payload))
@@ -790,7 +791,7 @@ def test_unicode_scalar_grants_and_indexed_identifiers_round_trip_after_reopen(s
     assert reopened.get(original.grant_id) == revoked
     assert revoked.grant == replace(expected_grant, revoked_at=201)
     assert reopened.get_receipt("attempt-" + suffix, "call-" + suffix) == result.receipt
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("SELECT version FROM plaino_grant_schema").fetchall() == [(1,)]
         assert db.execute("SELECT grant_id, user_event_id, revocation_user_event_id FROM plaino_grants"
                           ).fetchall() == [(original.grant_id, "event-" + suffix, "revocation-" + suffix)]
@@ -806,14 +807,14 @@ def test_get_boundary_rejects_nontext_or_blank_grant_primary_identity(
     store, capsys, caplog, grant_id,
 ):
     store.create(grant(user_event_id="private_payload_marker"))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("UPDATE plaino_grants SET grant_id = ?", (grant_id,))
     before = database_records(store.db_path)
     # Public lookup disallows blank strings and cannot bind malformed Unicode.
     # Exercise the same read boundary with a real connection for stored PKs that
     # are addressable by SQLite but cannot be supplied through that public API.
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.text_factory = bytes  # Match the store's SQLite UTF-8 read interface.
         with pytest.raises(ValueError) as error:
             GrantStore._get(db, grant_id)
@@ -841,7 +842,7 @@ def test_inconsistent_grant_records_reject_without_mutation(
                              user_event_id="rev-1", now=105)
 
     lookup_id = "grant-1"
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         if location == "index":
             column = "revocation_user_event_id" if field == "revocation" else field
@@ -885,7 +886,7 @@ def test_inconsistent_grant_records_reject_without_mutation(
 def test_receipt_with_another_grants_payload_rejects_read_and_repeated_claims(store):
     store.create(grant())
     store.create(grant(grant_id="grant-2", user_event_id="user-13"))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         payload = json.loads(db.execute(
             "SELECT payload FROM plaino_grants WHERE grant_id = 'grant-2'",
@@ -896,7 +897,7 @@ def test_receipt_with_another_grants_payload_rejects_read_and_repeated_claims(st
     # Production immutability triggers remain active even on this inconsistent row.
     for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
                       "DELETE FROM plaino_grant_receipts"):
-        with sqlite3.connect(store.db_path) as db:
+        with closing(sqlite3.connect(store.db_path)) as db, db:
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 db.execute(statement)
 
@@ -967,7 +968,7 @@ def test_invalid_grant_row_metadata_rejects_without_mutation(
     if column == "revocation_user_event_id":
         saved = store.revoke("grant-1", expected_revision=1, source="user",
                              user_event_id="revocation-1", now=105)
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         expression = "CAST(? AS TEXT)" if isinstance(value, bytes) and storage_type == "text" else "?"
         db.execute(f"UPDATE plaino_grants SET {column} = {expression} WHERE grant_id = 'grant-1'",
@@ -1024,7 +1025,7 @@ def test_invalid_receipt_admission_metadata_preserves_rows_and_precedence(
     original = store.create(grant(one_use=False))
     unrelated = store.create(grant(grant_id="unrelated-grant", user_event_id="unrelated-event"))
     payload = {**json.loads(GRANT_JSON), **snapshot_changes}
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         revision_expression = "CAST(? AS TEXT)" if text_column == "revision" else "?"
         claimed_at_expression = "CAST(? AS TEXT)" if text_column == "claimed_at" else "?"
@@ -1038,7 +1039,7 @@ def test_invalid_receipt_admission_metadata_preserves_rows_and_precedence(
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     for statement in ("UPDATE plaino_grant_receipts SET claimed_at = 111",
                       "DELETE FROM plaino_grant_receipts"):
-        with sqlite3.connect(store.db_path) as db:
+        with closing(sqlite3.connect(store.db_path)) as db, db:
             db.execute("PRAGMA foreign_keys = ON")
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 db.execute(statement)
@@ -1103,7 +1104,7 @@ def test_out_of_window_current_consumption_rejects_without_mutation(
     assert (decision.allowed, decision.reason, decision.next_grant) == (False, "expired", original)
 
     # Change only exact JSON consumption; retain all public indexes and history.
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         payload = json.loads(db.execute("SELECT payload FROM plaino_grants WHERE grant_id = ?",
                                         (original.grant_id,)).fetchone()[0])
@@ -1158,7 +1159,7 @@ def test_out_of_window_receipt_consumption_preserves_evidence_and_denial_order(
     decision = authorize(CALL, permission=parent, now=consumed_at)
     assert (decision.allowed, decision.reason, decision.next_grant) == (False, "expired", parent)
 
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         payload = json.loads(db.execute("SELECT payload FROM plaino_grant_receipts "
                                         "WHERE attempt_id = 'historical-attempt'").fetchone()[0])
@@ -1202,7 +1203,7 @@ def test_out_of_window_receipt_consumption_preserves_evidence_and_denial_order(
                 claim(reopened, expected_revision=2)
         assert_private_identity_error(error, capsys, caplog)
         assert database_records(store.db_path) == before
-        with sqlite3.connect(store.db_path) as db:
+        with closing(sqlite3.connect(store.db_path)) as db, db:
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     deliberate = claim(reopened, expected_revision=2, call_id="deliberate-call", now=120)
     assert (deliberate.allowed, deliberate.reason, deliberate.revision) == (True, "granted", 3)
@@ -1234,7 +1235,7 @@ def test_outlying_reusable_receipt_time_preserves_evidence_and_denial_order(
     store.create(grant(one_use=False))
     unrelated_history = claim(store, call_id="unrelated-history")
     assert unrelated_history.allowed
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         # Copy a real public admission, changing only its pair and claimed_at.
         snapshot = db.execute("SELECT grant_id, revision, payload FROM plaino_grant_receipts "
@@ -1314,7 +1315,7 @@ def test_valid_reusable_receipt_survives_complete_lifecycle(
     assert (admitted.allowed, admitted.reason, admitted.revision) == (True, "granted", 2)
     assert admitted.receipt.grant == original
     assert admitted.receipt.claimed_at == timestamp
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("SELECT typeof(claimed_at), claimed_at FROM plaino_grant_receipts"
                           ).fetchone() == ("real", claimed_at)
         payload = json.loads(db.execute("SELECT payload FROM plaino_grant_receipts").fetchone()[0])
@@ -1360,7 +1361,7 @@ def test_reusable_receipt_rounded_endpoints_retain_precision_ambiguity(
     store.create(original)
     admitted = claim(store, now=granted_at)
     assert admitted.allowed
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("""INSERT INTO plaino_grant_receipts
                       SELECT attempt_id, 'ambiguous-call', grant_id, revision, ?, payload
@@ -1402,7 +1403,7 @@ def test_valid_original_consumption_window_survives_complete_lifecycle(
     assert (admitted.allowed, admitted.reason, admitted.revision) == (True, "granted", 2)
     assert admitted.receipt.grant == expected
     assert admitted.receipt.claimed_at == consumed_at
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("SELECT typeof(claimed_at), claimed_at FROM plaino_grant_receipts"
                           ).fetchone() == ("real", claimed_at)
         for table in ("plaino_grants", "plaino_grant_receipts"):
@@ -1445,7 +1446,7 @@ def test_large_integer_admission_keeps_json_precision_and_sqlite_real_timestamp(
     assert (admitted.allowed, admitted.revision, admitted.receipt.claimed_at) == (True, 2, timestamp)
     expected_grant = replace(original, consumed_at=timestamp) if one_use else original
     assert admitted.receipt.grant == expected_grant
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("SELECT typeof(claimed_at), claimed_at FROM plaino_grant_receipts"
                           ).fetchone() == ("real", 9007199254740992.0)
         stored_payload = json.loads(db.execute("SELECT payload FROM plaino_grant_receipts").fetchone()[0])
@@ -1486,7 +1487,7 @@ def test_relative_path_keeps_authority_after_cwd_change(
         alternate = GrantStore(alternate_path)
         alternate.create(grant(user_event_id="alternate-user", one_use=False))
         claim(alternate, now=105)
-        with sqlite3.connect(alternate_path) as db:
+        with closing(sqlite3.connect(alternate_path)) as db, db:
             alternate_before = list(db.iterdump())
 
     monkeypatch.chdir(original_dir)
@@ -1522,7 +1523,7 @@ def test_relative_path_keeps_authority_after_cwd_change(
     repeated = claim(reopened, expected_revision=3, now=121)
     assert (repeated.allowed, repeated.reason, repeated.revision) == (False, "revoked", 3)
     assert reopened.get("grant-1") == revoked
-    with sqlite3.connect(original_path) as db:
+    with closing(sqlite3.connect(original_path)) as db, db:
         assert db.execute(
             "SELECT grant_id, revision, revocation_user_event_id FROM plaino_grants ORDER BY grant_id"
         ).fetchall() == [("grant-1", 3, "rev-1"), ("grant-2", 1, None)]
@@ -1543,7 +1544,7 @@ def test_relative_path_keeps_authority_after_cwd_change(
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             db.execute("UPDATE plaino_grant_receipts SET claimed_at = 121")
     if alternate_exists:
-        with sqlite3.connect(alternate_path) as db:
+        with closing(sqlite3.connect(alternate_path)) as db, db:
             assert list(db.iterdump()) == alternate_before
     else:
         assert not alternate_path.exists()
@@ -1575,7 +1576,7 @@ def test_claim_commits_exact_real_permission_transition_and_immutable_receipt(st
     assert store.get_receipt("attempt-1", "call-1") == result.receipt
     with pytest.raises(FrozenInstanceError):
         result.receipt.revision = 4
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone() == (1,)
         for statement in ("DELETE FROM plaino_grant_receipts",
                           "UPDATE plaino_grant_receipts SET claimed_at = 120"):
@@ -1654,7 +1655,7 @@ def test_concurrent_connections_admit_only_one_cas_winner(store, one_use):
         results = list(workers.map(contender, range(8)))
     assert results.count(True) == 1
     assert store.get("grant-1").revision == 2
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone() == (1,)
 
 
@@ -1720,7 +1721,7 @@ def test_invalid_claim_inputs_do_not_spend_authority(store, changes):
 
 def test_insertion_failure_rolls_back_consumption(store):
     store.create(grant())
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("""CREATE TRIGGER reject_receipt BEFORE INSERT ON plaino_grant_receipts
                    BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END""")
     with pytest.raises(sqlite3.IntegrityError, match="injected storage failure"):
@@ -1735,7 +1736,7 @@ def test_insertion_failure_rolls_back_consumption(store):
 def test_sqlite_failures_remain_visible_through_grant_read_boundaries(store, operation, failure):
     store.create(grant(one_use=False))
     assert claim(store).allowed
-    with sqlite3.connect(store.db_path, isolation_level=None) as db:
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         if failure == "missing-column":
             table = "plaino_grant_receipts" if operation == "get_receipt" else "plaino_grants"
@@ -1839,20 +1840,20 @@ def test_claim_and_revocation_serialize_without_restoring_consumption(store):
 
 def test_namespaced_schema_preserves_other_storage_and_rejects_unknown_version(tmp_path):
     path = tmp_path / "shared.sqlite"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA user_version = 42")
         db.execute("CREATE TABLE unrelated_records (value TEXT)")
         db.execute("INSERT INTO unrelated_records VALUES ('retained')")
     store = GrantStore(path)
     store.create(grant())
     claim(store)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT * FROM unrelated_records").fetchall() == [("retained",)]
         assert db.execute("PRAGMA user_version").fetchone() == (42,)
         db.execute("UPDATE plaino_grant_schema SET version = 99")
     with pytest.raises(ValueError, match="unsupported grant schema"):
         GrantStore(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT version FROM plaino_grant_schema").fetchone() == (99,)
         assert db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone() == (1,)
 
@@ -1890,11 +1891,11 @@ def test_read_only_inventory_rediscovers_current_conversation_without_writes(tmp
     revoked = writer.revoke("z-\U0001f680", expected_revision=1, source="user",
                             user_event_id="revocation-event", now=120)
     # An unrelated malformed payload must not be admitted or decoded by this inventory.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
                    ("{private malformed payload", "other"))
     before = database_records(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         user_version = db.execute("PRAGMA user_version").fetchone()
 
     # No grant IDs are carried into the read-only instance: it discovers the rows
@@ -1924,7 +1925,7 @@ def test_read_only_inventory_rediscovers_current_conversation_without_writes(tmp
     with pytest.raises(ValueError, match="max_bytes"):
         reader.list_grants("no-grants", max_grants=0, max_bytes=1)
     assert before == database_records(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("PRAGMA user_version").fetchone() == user_version
 
     with pytest.raises(PermissionError, match="read-only"):
@@ -1964,18 +1965,18 @@ def test_read_only_open_rejects_missing_or_incompatible_schema_without_writes(tm
     assert not missing.exists()
 
     path = tmp_path / "incompatible.sqlite"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE plaino_grant_schema(version INTEGER NOT NULL)")
         db.execute("INSERT INTO plaino_grant_schema VALUES(99)")
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         before = list(db.iterdump())
     with pytest.raises(sqlite3.DatabaseError, match="incompatible GrantStore schema"):
         GrantStore(path, read_only=True)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert list(db.iterdump()) == before
 
     initialized = GrantStore(path.with_name("unknown-version.sqlite"))
-    with sqlite3.connect(initialized.db_path) as db:
+    with closing(sqlite3.connect(initialized.db_path)) as db, db:
         db.execute("UPDATE plaino_grant_schema SET version = 99")
     before = database_records(initialized.db_path)
     with pytest.raises(ValueError, match="unsupported grant schema"):
@@ -1988,7 +1989,7 @@ def test_read_only_open_rejects_missing_or_incompatible_schema_without_writes(tm
 def test_read_only_open_rejects_duplicate_grant_ids_without_unique_key(tmp_path):
     path = tmp_path / "ambiguous-grants.sqlite"
     GrantStore(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE plaino_grants")
         db.execute("""CREATE TABLE plaino_grants (
             grant_id TEXT, conversation_id TEXT NOT NULL, user_event_id TEXT NOT NULL,
@@ -2013,7 +2014,7 @@ def test_read_only_open_rejects_duplicate_grant_ids_without_unique_key(tmp_path)
 def test_read_only_open_requires_complete_unique_identity_keys(tmp_path, missing_key):
     path = tmp_path / "incompatible-keys.sqlite"
     GrantStore(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         if missing_key == "receipt":
             db.execute("DROP TABLE plaino_grant_receipts")
             db.execute("""CREATE TABLE plaino_grant_receipts (
@@ -2046,7 +2047,7 @@ def test_read_only_open_requires_complete_unique_identity_keys(tmp_path, missing
 def test_read_only_open_accepts_equivalent_named_unique_indexes(tmp_path):
     path = tmp_path / "named-keys.sqlite"
     GrantStore(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE plaino_grants")
         db.execute("""CREATE TABLE plaino_grants (
             grant_id TEXT, conversation_id TEXT NOT NULL, user_event_id TEXT NOT NULL,
@@ -2070,7 +2071,7 @@ def test_read_only_open_accepts_equivalent_named_unique_indexes(tmp_path):
 def test_inventory_identities_remain_exact_with_nocase_column_defaults(tmp_path):
     path = tmp_path / "column-collations.sqlite"
     GrantStore(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE plaino_grant_receipts")
         db.execute("DROP TABLE plaino_grants")
         db.execute("""CREATE TABLE plaino_grants (
@@ -2138,7 +2139,7 @@ def test_inventory_identities_remain_exact_with_nocase_column_defaults(tmp_path)
 def test_inventory_failure_releases_snapshot_while_exception_is_retained(store, failure):
     for identity in ("a", "b", "c", "d"):
         store.create(grant(grant_id=identity, user_event_id="event-" + identity))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         if failure == "json":
             db.execute("UPDATE plaino_grants SET payload = 'not-json' WHERE grant_id = 'b'")
@@ -2190,7 +2191,7 @@ def test_inventory_malformed_selected_record_returns_no_partial_tuple_and_releas
     if corruption == "text":
         store.revoke("z-invalid", expected_revision=1, source="user",
                      user_event_id="revocation-z", now=120)
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         if corruption == "json":
             db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
                        ("not-json", "z-invalid"))
@@ -2202,7 +2203,7 @@ def test_inventory_malformed_selected_record_returns_no_partial_tuple_and_releas
         reader.list_grants("conversation-7", max_grants=10, max_bytes=100_000)
     # The failed operation closed its transaction; no partial tuple escaped and a
     # corrected selected row can be read through the same instance afterward.
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         if corruption == "json":
             db.execute("UPDATE plaino_grants SET payload = ? WHERE grant_id = ?",
                        (json.dumps(asdict(grant(grant_id="z-invalid", user_event_id="user-z"))),
@@ -2216,7 +2217,7 @@ def test_inventory_malformed_selected_record_returns_no_partial_tuple_and_releas
 def test_read_only_inventory_surfaces_sqlite_read_failure_and_recovers(store):
     store.create(grant())
     reader = GrantStore(store.db_path, read_only=True)
-    with sqlite3.connect(store.db_path, isolation_level=None) as blocker:
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as blocker, blocker:
         blocker.execute("BEGIN EXCLUSIVE")
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             reader.list_grants("conversation-7", max_grants=1, max_bytes=100_000)
@@ -2229,7 +2230,7 @@ def test_read_only_inventory_surfaces_sqlite_read_failure_and_recovers(store):
 @pytest.mark.parametrize("mutation", ["claim", "revoke"])
 def test_inventory_uses_one_snapshot_across_concurrent_commit(store, monkeypatch, mutation):
     store.create(grant(one_use=(mutation == "claim")))
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA journal_mode = WAL")
     reader = GrantStore(store.db_path, read_only=True)
     selected = Barrier(2)
@@ -2342,7 +2343,7 @@ def test_read_only_receipts_discover_historical_admissions_without_writes(encode
         writer.revoke(identity, expected_revision=2, source="user",
                       user_event_id="revoke-" + identity, now=210)
     # Unselected malformed evidence cannot poison another conversation's discovery.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
                    ("bad", "other", "other", 2, 110, "private invalid JSON"))
     del writer
@@ -2351,7 +2352,7 @@ def test_read_only_receipts_discover_historical_admissions_without_writes(encode
     expected = (admitted[1], admitted[0])
     receipts = reader.list_receipts("conversation-7", max_receipts=2, max_bytes=100_000)
     assert receipts == expected
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         records = db.execute("""SELECT r.attempt_id, r.call_id, r.revision, r.claimed_at, r.payload
             FROM plaino_grant_receipts r JOIN plaino_grants g ON g.grant_id = r.grant_id
             WHERE g.conversation_id = ? ORDER BY r.attempt_id COLLATE BINARY,
@@ -2385,7 +2386,7 @@ def test_receipt_inventory_failure_is_private_and_releases_retained_snapshot(sto
     if failure == "owner":
         payload["proposal"]["conversation_id"] = "private-other-conversation"
     payload = "private invalid JSON" if failure == "json" else json.dumps(payload)
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("""INSERT INTO plaino_grant_receipts
             SELECT CASE WHEN ? = 'attempt' THEN CAST(x'7a00ff' AS TEXT) ELSE 'z' END,
@@ -2436,7 +2437,7 @@ def test_receipt_inventory_keeps_one_snapshot_during_claim_and_revocation(store,
     store.create(grant(one_use=False))
     first = claim(store, attempt_id="a").receipt
     second = claim(store, expected_revision=2, attempt_id="z", now=111).receipt
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA journal_mode = WAL")
     reader = GrantStore(store.db_path, read_only=True)
     selected, committed = Barrier(2), Barrier(2)

@@ -1595,6 +1595,53 @@ def test_responses_remote_direct_deferred_callbacks_never_enter(operation, kind)
     assert entries == [] and recorded == []
 
 
+@pytest.mark.parametrize("predecessor, target", [
+    ("test_cli.py::test_product_archive_evidence_keeps_historical_pin_and_combines_file_allowance",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_cli.py::test_product_archive_evidence_credentials_rejected_before_submission[text]",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_cli.py::test_archive_evidence_request_budget_omission_preserves_current_rules",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_cli.py::test_product_installed_cli_selects_archived_original_with_provenance",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_cli.py::test_product_stream_ctrl_c_preserves_partial_output_and_closes_the_socket",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_grant_store.py::test_receipt_inventory_keeps_one_snapshot_during_claim_and_revocation",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_responses.py::test_interrupted_stream_inspection_preserves_durable_unknown_until_caller_reconciles",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_grant_store.py::test_strict_receipt_json_rejects_reads_and_reusable_duplicate_claims[revoked-equal-UTF-8]",
+     "test_messages.py::test_deferred_cleanup_is_rejected_without_execution_or_coroutine_warnings"),
+    ("test_cli.py::test_state_status_failures_are_payload_free_and_do_not_change_files[bad-json]",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_evidence_store.py::test_records_read_one_sqlite_snapshot_during_concurrent_archive",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+    ("test_governing_state.py::test_malformed_proposal_shapes_cannot_return_evidence_or_extend_history[active-original_record-source-boolean]",
+     "test_providers.py::test_responses_remote_direct_deferred_callbacks_never_enter[coroutine-cancel_response]"),
+])
+def test_database_predecessors_close_resources_before_deferred_callback_check(tmp_path, predecessor, target):
+    # Keep the real test fixtures, SQLite transactions and HTTP boundary. Delay
+    # automatic collection so the unchanged callback assertion must observe any
+    # connection left open by its predecessor, regardless of shard scheduling.
+    tests = Path(__file__).resolve().parent
+    package_root = Path(sys.modules[TurnStore.__module__].__file__).resolve().parents[1]
+    script = """
+import gc, pytest, sys
+gc.disable()
+raise SystemExit(pytest.main([
+    sys.argv[1], sys.argv[2], '-q', '-p', 'no:cacheprovider', '-W', 'always',
+    '--basetemp=' + sys.argv[3],
+]))
+"""
+    checked = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tests / predecessor),
+         str(tests / target), str(tmp_path / "pytest")],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(package_root)},
+        capture_output=True, text=True, encoding="utf-8", timeout=90,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
 @pytest.mark.parametrize("operation", ["cancel_response", "inspect_response"])
 def test_responses_remote_wrappers_run_once_without_entering_returned_work(operation):
     entries, calls, owned = [], [], []
