@@ -11,6 +11,7 @@ import traceback
 import pytest
 
 from plaino.authority import Authority
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Record, Source, assemble, select
 from plaino.context_request import prepare_context_request
 from plaino.context_selection import MissingSourceError, RecordSelection, StaleSourceError, select_records
@@ -1033,6 +1034,267 @@ def test_catalogue_iterator_without_close_remains_compatible():
     assert not hasattr(iter(entries), "close")
     assert list_skills(provider, scope="reports", max_skills=2) == entries
     assert provider.reads == []
+
+
+@pytest.mark.parametrize("operation,kwargs", [
+    (list_skills, {"scope": "reports"}),
+    (discover_skills, {"scope": "reports", "applicability": "csv-total"}),
+    (acquire_skill, {"descriptor": skill().descriptor, "applicability": "csv-total"}),
+])
+def test_cancellation_admission_never_enters_provider(operation, kwargs):
+    entries = []
+
+    class UntouchedProvider:
+        @property
+        def identity(self):
+            entries.append("identity")
+            pytest.fail("cancellation admission entered provider")
+
+        def list(self, scope):
+            entries.append("list")
+
+        def read(self, source):
+            entries.append("read")
+
+    with pytest.raises(TypeError, match="CancellationToken or None"):
+        operation(UntouchedProvider(), cancellation=object(), **kwargs)
+    token = CancellationToken(turn_id="skill-turn")
+    token.request("  stop literal e\u0301\n")
+    with pytest.raises(CancellationRequested) as caught:
+        operation(UntouchedProvider(), cancellation=token, **kwargs)
+    assert caught.value.reason == "  stop literal e\u0301\n"
+    assert caught.value.turn_id == "skill-turn"
+    assert entries == []
+
+
+@pytest.mark.parametrize("operation", [list_skills, discover_skills])
+@pytest.mark.parametrize("cleanup", ["synchronous", "failure", "deferred"])
+def test_cancelled_file_catalogue_stops_after_first_pull_and_releases_owned_iterator(
+    file_catalogue_provider, monkeypatch, deferred_catalogue_close, operation, cleanup,
+):
+    token = CancellationToken(turn_id="catalogue-turn")
+    failure = OSError("release failed")
+    provider = file_catalogue_provider((skill().descriptor, GUARDED_ENTRY), wrapped=True,
+                                       close_error=failure if cleanup == "failure" else None)
+    if cleanup == "deferred":
+        install, state, retained = deferred_catalogue_close
+        install("coroutine")
+    original_next = FileCatalogue.__next__
+
+    def cancelling_next(catalogue):
+        descriptor = original_next(catalogue)
+        token.request("stop catalogue")
+        return descriptor
+
+    monkeypatch.setattr(FileCatalogue, "__next__", cancelling_next)
+    kwargs = {"applicability": "csv-total"} if operation is discover_skills else {}
+    result = None
+    with pytest.raises(CancellationRequested) as caught:
+        result = operation(provider, scope="reports", cancellation=token, **kwargs)
+    assert result is None
+    assert (caught.value.reason, caught.value.turn_id) == ("stop catalogue", "catalogue-turn")
+    catalogue, = provider.catalogues
+    assert (catalogue.pulls, catalogue.closes) == (1, 1)
+    assert catalogue.handle.closed is (cleanup != "deferred")
+    if cleanup == "failure":
+        assert caught.value.__cause__ is failure
+    elif cleanup == "deferred":
+        assert type(caught.value.__cause__) is TypeError
+        assert str(caught.value.__cause__) == "skill catalogue cleanup must be synchronous"
+        assert state["entered"] == state["awaited"] == 0 and len(retained) == 1
+    else:
+        assert caught.value.__cause__ is None
+    assert provider.list_calls == provider.iter_calls == 1 and provider.reads == []
+    assert provider.closes == provider.wrappers[0].closes == 0
+
+
+@pytest.mark.parametrize("operation", [list_skills, discover_skills])
+@pytest.mark.parametrize("boundary", ["identity", "list", "iter", "exhaustion", "close"])
+def test_catalogue_cancellation_at_consumption_boundaries(operation, boundary):
+    token, events = CancellationToken(), []
+
+    def enter(event):
+        events.append(event)
+        if event == boundary:
+            token.request("stop at " + event)
+
+    class Iterator:
+        def __next__(self):
+            enter("exhaustion")
+            raise StopIteration
+
+        def close(self):
+            enter("close")
+
+    class Catalogue:
+        def __iter__(self):
+            enter("iter")
+            return Iterator()
+
+        def close(self):
+            pytest.fail("closed unowned wrapper")
+
+    class Provider:
+        @property
+        def identity(self):
+            enter("identity")
+            return "handbook"
+
+        def list(self, scope):
+            enter("list")
+            return Catalogue()
+
+    kwargs = {"applicability": "csv-total"} if operation is discover_skills else {}
+    with pytest.raises(CancellationRequested, match="stop at " + boundary):
+        operation(Provider(), scope="reports", cancellation=token, **kwargs)
+    expected = {
+        "identity": ["identity"], "list": ["identity", "list"],
+        "iter": ["identity", "list", "iter", "close"],
+        "exhaustion": ["identity", "list", "iter", "exhaustion", "close"],
+        "close": ["identity", "list", "iter", "exhaustion", "close"],
+    }
+    assert events == expected[boundary]
+
+
+@pytest.mark.parametrize("location", ["descriptor", "supporting", "body"])
+def test_acquisition_checks_between_metadata_and_body_chunks(location):
+    token, slices = CancellationToken(), []
+
+    class CancellingText(str):
+        def __getitem__(self, key):
+            slices.append((key.start, key.stop))
+            assert len(slices) == 1, "consumed another chunk after cancellation"
+            value = super().__getitem__(key)
+            token.request("stop validation")
+            return value
+
+    original = skill(text=CancellingText("x" * 9000) if location == "body" else "procedure")
+    if location == "descriptor":
+        source = Source("reports", CancellingText("k" * 9000), "1", "document")
+        original = Skill(SkillDescriptor("handbook", source, ("csv-total",)), Record(source, "procedure"))
+    elif location == "supporting":
+        original = Skill(original.descriptor, original.record, (
+            Record(Source("examples", CancellingText("k" * 9000), "1", "user"), "support"),
+            Record(Source("examples", "later", "1", "user"), "later evidence"),
+        ))
+    provider = FixtureProvider(value=original)
+    with pytest.raises(CancellationRequested, match="stop validation"):
+        acquire_skill(provider, original.descriptor, applicability="csv-total", cancellation=token)
+    assert slices == [(0, 4096)]
+    assert provider.reads == ([] if location == "descriptor" else [original.descriptor.source])
+
+
+def test_cancellable_acquisition_preserves_selector_errors_and_utf8_admission():
+    original = skill(text="\U0001f642" * 4097)
+    invalid = Skill(original.descriptor, Record(original.record.source, "\U0001f642" * 4096 + "\ud800"))
+    ambiguous = Skill(invalid.descriptor, invalid.record, (invalid.record,))
+    for value, limit, diagnostic in (
+        (original, 20000, None), (original, 5000, "selection exceeds max_selected_bytes"),
+        (invalid, 5000, "selected text must be valid UTF-8"),
+        (ambiguous, 5000, "duplicate record identity"),
+    ):
+        provider = MemorySkillProvider("handbook", (value,))
+        for token in (None, CancellationToken()):
+            if diagnostic is None:
+                assert acquire_skill(provider, value.descriptor, applicability="csv-total",
+                                     max_bytes=limit, cancellation=token) == value
+            else:
+                with pytest.raises(ValueError, match=diagnostic):
+                    acquire_skill(provider, value.descriptor, applicability="csv-total",
+                                  max_bytes=limit, cancellation=token)
+
+
+def test_acquisition_checks_after_identity_and_completed_selection(monkeypatch):
+    token, reads = CancellationToken(), []
+
+    class Provider:
+        @property
+        def identity(self):
+            token.request("stop before read")
+            return "handbook"
+
+        def read(self, source):
+            reads.append(source)
+            return skill()
+
+    with pytest.raises(CancellationRequested, match="stop before read"):
+        acquire_skill(Provider(), skill().descriptor, applicability="csv-total", cancellation=token)
+    assert reads == []
+
+    token = CancellationToken()
+    original = skill(text="procedure")
+    original = Skill(original.descriptor, original.record)
+    provider = FixtureProvider(value=original)
+    selected_bodies = []
+
+    def cancelling_selection(records, selections, **kwargs):
+        # Keep real validation: request cancellation only after a body is admitted.
+        passages = select_records(records, selections, **kwargs)
+        if passages:
+            selected_bodies.extend(p.text for p in passages)
+            token.request("stop after selection")
+        return passages
+
+    monkeypatch.setattr("plaino.skills.select_records", cancelling_selection)
+    with pytest.raises(CancellationRequested, match="stop after selection"):
+        acquire_skill(provider, original.descriptor, applicability="csv-total", cancellation=token)
+    assert selected_bodies == ["procedure"] and provider.reads == [original.descriptor.source]
+
+
+def test_cancelled_archive_read_keeps_exact_old_evidence_without_adoption(tmp_path, monkeypatch):
+    old = skill("old", text="Use the first amount only.\r\n\U0001f642 e\u0301")
+    corrected = skill("corrected", text="Sum every row.")
+    path = tmp_path / "skills.jsonl"
+    export_jsonl((skill_evidence(old, identity="old"), skill_evidence(corrected, identity="new", order=1)),
+                 path, limits=ARCHIVE_LIMITS, include_hashes=True)
+    before = path.read_bytes()
+    provider = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+    pins = discover_skills(provider, scope="reports", applicability="csv-total", cancellation=CancellationToken())
+    assert [pin.source.revision for pin in pins] == ["old", "corrected"]
+    reopened = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+    token, reads = CancellationToken(turn_id="archive-turn"), []
+    original_read = reopened.read
+
+    def cancelling_read(source):
+        reads.append(source)
+        value = original_read(source)
+        assert value == old
+        token.request("  keep old evidence\n")
+        return value
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("skill acquisition executed or adopted a procedure")
+
+    for target in ("plaino.authority.adopt", "plaino.authority.propose", "plaino.authority.revoke",
+                   "plaino.tools.ToolRegistry.dispatch", "subprocess.Popen",
+                   "plaino.responses.ResponsesClient.create", "plaino.responses.ResponsesClient.stream"):
+        monkeypatch.setattr(target, forbidden)
+    monkeypatch.setattr(reopened, "read", cancelling_read)
+    result = None
+    with pytest.raises(CancellationRequested) as caught:
+        result = acquire_skill(reopened, pins[0], applicability="csv-total", cancellation=token)
+    assert result is None and reads == [Source("reports", "totals", "old", "document")]
+    assert (caught.value.reason, caught.value.turn_id) == ("  keep old evidence\n", "archive-turn")
+    assert path.read_bytes() == before
+    acquired = acquire_skill(TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS),
+                             pins[0], applicability="csv-total", cancellation=CancellationToken())
+    assert acquired.record.text == "Use the first amount only.\r\n\U0001f642 e\u0301"
+    assert acquired.supporting == (Record(Source("examples", "ledger", "3", "user"), "19 + 23 = 42"),)
+    passages = select_records((acquired.record, *acquired.supporting), (
+        RecordSelection("reports", "totals", "old", 0, len(acquired.record.text)),
+        RecordSelection("examples", "ledger", "3", 5, 7),
+    ))
+    instruction = Record(Source("chat", "current", "7", "system"), "Keep current rules.")
+    context = assemble("chat", instructions=(select(instruction, start=0, end=len(instruction.text)),),
+                       selected=passages, max_items=3, max_bytes=4096)
+    prepared = prepare_context_request("chat", context, model="fixture", max_items=3, max_bytes=8192)
+    assert prepared.payload["instructions"] == "Keep current rules."
+    assert [item.kind for item in context] == ["instruction", "evidence", "evidence"]
+    assert [(p.source, p.start, p.end) for p in prepared.provenance[1:]] == [
+        (Source("reports", "totals", "old", "document"), 0, len(acquired.record.text)),
+        (Source("examples", "ledger", "3", "user"), 5, 7),
+    ]
+    assert passages[1].text == "23" and path.read_bytes() == before
 
 
 @pytest.mark.parametrize("descriptors", [

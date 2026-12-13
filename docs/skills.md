@@ -71,7 +71,8 @@ only the supplied dedicated JSONL archive, using [transcript limits and integrit
 checks](transcript.md). It rereads the archive at each list/read boundary, so a
 correction after listing cannot silently replace the selected revision.
 
-`list_skills(provider, *, scope, max_skills=100, max_metadata_bytes=65536)` returns
+`list_skills(provider, *, scope, max_skills=100, max_metadata_bytes=65536,
+cancellation=None)` returns
 descriptors for exactly the requested scope. It does not acquire contents. Multiple
 revisions of the same source remain separate entries; duplicate scope/key/revision
 pins fail as ambiguous, even with different roles. There is no latest-revision
@@ -79,7 +80,7 @@ ordering or automatic search across providers/scopes. The caller explicitly pick
 a descriptor and provider, including when choosing alongside world-access tools.
 
 `discover_skills(provider, *, scope, applicability, max_scanned=100,
-max_skills=100, max_metadata_bytes=65536)` is an opt-in, metadata-only exact-tag
+max_skills=100, max_metadata_bytes=65536, cancellation=None)` is an opt-in, metadata-only exact-tag
 filter over `provider.list(scope)`. It returns matching descriptors in catalogue
 order, preserving provider, source role, scope and opaque revision. For example,
 `drawing/r1` tagged `draw`, followed by `totals/r1` and `totals/r2` tagged
@@ -88,7 +89,7 @@ It does not rank, choose a latest revision, read contents or activate procedures
 The host explicitly chooses a returned descriptor for `acquire_skill`.
 
 `acquire_skill(provider, descriptor, *, applicability, max_records=100,
-max_bytes=1000000)` requires exact applicability tag membership before reading.
+max_bytes=1000000, cancellation=None)` requires exact applicability tag membership before reading.
 Tags are provider declarations, not a semantic suitability judgment. A changed
 provider, scope, role, revision or applicability declaration is rejected. The old
 pinned skill can coexist with its correction without either overwriting the other.
@@ -98,6 +99,37 @@ changes relative to their digest, not authenticity. Provider identity is retaine
 and checked for consistency, not cryptographically attested.
 
 ## Bounds and failures
+
+All three operations accept an optional keyword-only `CancellationToken` from
+`plaino.cancellation`. Other values raise `TypeError` before provider identity,
+listing, reading or iterator access. An already requested token raises
+`CancellationRequested` with its literal `reason` and `turn_id`, without entering
+the provider. Omitting the token preserves ordinary calls and provider protocols.
+For example, a host can pass its existing token as
+`acquire_skill(provider, descriptor, applicability="csv-total", cancellation=token)`.
+
+Listing and discovery check before listing, acquiring the catalogue iterator,
+each iterator pull, consuming a yielded descriptor and returning. Cancellation
+releases only an acquired iterator through the same single synchronous `close`
+boundary described below; it returns no partial catalogue. A cleanup failure,
+including deferred cleanup rejection, remains the cancellation exception's
+explicit cause. Cancellation requested during successful cleanup is checked
+before returning, too. Cancellation before iterator acquisition leaves resource
+ownership with the provider.
+
+Acquisition checks before and immediately after `read`, between supporting
+records, between 4,096-character metadata/body validation chunks, around existing
+selection validation and before returning. A provider that requests cancellation
+while returning the selected old revision yields no completed skill, retry or
+latest-revision fallback. Selection validation still owns pin ambiguity, Unicode
+and range admission. Original records and archive bytes remain unchanged.
+
+These checkpoints stop local consumption cooperatively. They do not interrupt
+blocking synchronous provider code, `list`, `read`, iterator pulls or cleanup;
+a request made during such a call is observed after it returns successfully.
+Provider failures still propagate. The host owns the token and any local-stop
+observation; these APIs neither close it nor claim remote stop. Cancellation does
+not execute procedures, adopt instructions or undo provider side effects.
 
 All limits accept nonnegative integers, excluding booleans. Invalid limits fail
 before adapter calls; listing also validates scope and provider identity before
@@ -222,6 +254,15 @@ iteration/cleanup failures and deferred cleanup. A real exported and reopened
 transcript retains old and corrected applicable pins; explicit acquisition and
 request preparation preserve the literal old procedure as evidence without
 changing current instructions. Removing the selected pin fails without fallback.
+
+Cancellation checks cover admission before provider entry, consumption and
+return boundaries, first-yield cancellation with retained real file readers,
+cleanup failures and deferred cleanup rejection. Chunk tests stop within large
+metadata and bodies. A reopened archive retains old and corrected procedures:
+cancellation after an exact old-pin read returns no skill, while uncancelled
+acquisition preserves its literal text, supporting pins and selected evidence
+ranges under current instructions. Archive bytes remain unchanged, and execution
+and adoption boundaries are guarded.
 
 Deterministic custom-provider tests retain file-backed catalogue iterators and
 count listing, iteration, pulls, close and content reads independently. They

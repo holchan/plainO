@@ -6,6 +6,7 @@ import inspect
 from pathlib import Path
 from typing import Protocol
 
+from .cancellation import CancellationToken
 from .context import Record, Source
 from .context_selection import MissingSourceError, RecordSelection, StaleSourceError, select_records
 from .transcript import Evidence, Limits, import_jsonl
@@ -23,11 +24,26 @@ def _bound(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a nonnegative integer")
 
 
-def _charge(strings: Iterable[str], remaining: int) -> int:
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
+def _validate_cancellation(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
+
+
+def _charge(
+    strings: Iterable[str], remaining: int, cancellation: CancellationToken | None = None,
+) -> int:
     for value in strings:
+        _checkpoint(cancellation)
         if len(value) > remaining:
             raise ValueError("skill metadata exceeds byte allowance")
         for start in range(0, len(value), 4096):
+            _checkpoint(cancellation)
             part = value[start:start + 4096]
             if any("\ud800" <= char <= "\udfff" for char in part):
                 raise ValueError("skill metadata must contain only Unicode scalar values")
@@ -107,26 +123,28 @@ def _descriptor_strings(descriptor: SkillDescriptor) -> tuple[str, ...]:
 
 def list_skills(
     provider: SkillProvider, *, scope: str, max_skills: int = 100,
-    max_metadata_bytes: int = 65_536,
+    max_metadata_bytes: int = 65_536, cancellation: CancellationToken | None = None,
 ) -> tuple[SkillDescriptor, ...]:
     """Inspect a bounded, scope-specific catalogue; never acquire or activate it.
 
     Different revisions remain separate entries. Duplicate pins are ambiguous.
     Limits count all returned descriptors and their UTF-8 string fields.
     Release the obtained iterator synchronously before returning or raising.
+    Cancellation is cooperative; blocking provider calls are not interrupted.
     """
+    _validate_cancellation(cancellation)
     _bound("max_skills", max_skills)
     _bound("max_metadata_bytes", max_metadata_bytes)
     return _inspect_catalogue(
         provider, scope=scope, applicability=None, max_scanned=max_skills,
-        max_skills=max_skills, max_metadata_bytes=max_metadata_bytes,
+        max_skills=max_skills, max_metadata_bytes=max_metadata_bytes, cancellation=cancellation,
     )
 
 
 def discover_skills(
     provider: SkillProvider, *, scope: str, applicability: str,
     max_scanned: int = 100, max_skills: int = 100,
-    max_metadata_bytes: int = 65_536,
+    max_metadata_bytes: int = 65_536, cancellation: CancellationToken | None = None,
 ) -> tuple[SkillDescriptor, ...]:
     """Discover exact-tag descriptors without reading procedural contents.
 
@@ -135,35 +153,42 @@ def discover_skills(
     Preserve catalogue order and opaque revisions without ranking or activation.
     Iterator ownership and synchronous cleanup match list_skills.
     """
+    _validate_cancellation(cancellation)
     _bound("max_scanned", max_scanned)
     _bound("max_skills", max_skills)
     _bound("max_metadata_bytes", max_metadata_bytes)
     _name("applicability", applicability)
     return _inspect_catalogue(
         provider, scope=scope, applicability=applicability, max_scanned=max_scanned,
-        max_skills=max_skills, max_metadata_bytes=max_metadata_bytes,
+        max_skills=max_skills, max_metadata_bytes=max_metadata_bytes, cancellation=cancellation,
     )
 
 
 def _inspect_catalogue(
     provider: SkillProvider, *, scope: str, applicability: str | None,
     max_scanned: int, max_skills: int, max_metadata_bytes: int,
+    cancellation: CancellationToken | None,
 ) -> tuple[SkillDescriptor, ...]:
     _name("scope", scope)
+    _checkpoint(cancellation)
     _name("provider identity", provider.identity)
     descriptors: list[SkillDescriptor] = []
     seen: set[tuple[str, str, str]] = set()
     scanned = 0
     remaining = max_metadata_bytes
+    _checkpoint(cancellation)
     catalogue = provider.list(scope)
+    _checkpoint(cancellation)
     iterator = iter(catalogue)
     inspection_error: BaseException | None = None
     try:
         while True:
+            _checkpoint(cancellation)
             try:
                 descriptor = next(iterator)
             except StopIteration:
                 break
+            _checkpoint(cancellation)
             if scanned >= max_scanned:
                 limit = "max_skills" if applicability is None else "max_scanned"
                 raise ValueError(f"catalogue exceeds {limit}")
@@ -176,13 +201,13 @@ def _inspect_catalogue(
             pin = (source.scope, source.key, source.revision)
             if pin in seen:
                 raise ValueError("duplicate skill source pin")
-            remaining = _charge(_descriptor_strings(descriptor), remaining)
+            remaining = _charge(_descriptor_strings(descriptor), remaining, cancellation)
             seen.add(pin)
             if applicability is None or applicability in descriptor.applicability:
                 if len(descriptors) >= max_skills:
                     raise ValueError("catalogue exceeds max_skills")
                 descriptors.append(descriptor)
-        return tuple(descriptors)
+        _checkpoint(cancellation)
     except BaseException as error:
         inspection_error = error
         raise
@@ -203,11 +228,60 @@ def _inspect_catalogue(
                 # Keep inspection primary while exposing a failed local release.
                 raise inspection_error from cleanup_error
             raise
+    _checkpoint(cancellation)
+    return tuple(descriptors)
+
+
+def _validate_records(
+    records: tuple[Record, ...], *, max_records: int, remaining: int,
+    cancellation: CancellationToken | None,
+) -> None:
+    def selection(record, start, end):
+        return RecordSelection(record.source.scope, record.source.key, record.source.revision, start, end)
+
+    _checkpoint(cancellation)
+    if cancellation is None:
+        select_records(
+            records, (selection(record, 0, len(record.text)) for record in records),
+            max_records=max_records, max_selections=max_records, max_selected_bytes=remaining,
+        )
+        return
+
+    # Admit all pins first, preserving duplicate errors ahead of body errors.
+    def checked_records():
+        for record in records:
+            _checkpoint(cancellation)
+            yield record
+
+    select_records(checked_records(), (), max_records=max_records, max_selected_bytes=remaining)
+    _checkpoint(cancellation)
+    for record in records:
+        _checkpoint(cancellation)
+        if len(record.text) > remaining:
+            # Delegate provenance validation and the selector's early size error.
+            select_records((record,), (selection(record, 0, len(record.text)),),
+                           max_selected_bytes=remaining)
+        size = 0
+        for start in range(0, max(1, len(record.text)), 4096):
+            _checkpoint(cancellation)
+            end = min(start + 4096, len(record.text))
+            chunk = Record(record.source, record.text[start:end])
+            _checkpoint(cancellation)
+            passage, = select_records((chunk,), (selection(chunk, 0, len(chunk.text)),),
+                                      max_selected_bytes=4 * len(chunk.text))
+            _checkpoint(cancellation)
+            size += len(passage.text.encode("utf-8"))
+        # As in select_records, invalid tails take precedence over byte overflow.
+        if size > remaining:
+            raise ValueError("selection exceeds max_selected_bytes; select less text")
+        remaining -= size
+    _checkpoint(cancellation)
 
 
 def acquire_skill(
     provider: SkillProvider, descriptor: SkillDescriptor, *, applicability: str,
     max_records: int = 100, max_bytes: int = 1_000_000,
+    cancellation: CancellationToken | None = None,
 ) -> Skill:
     """Read exactly a caller-chosen descriptor, preserving all original records.
 
@@ -217,20 +291,25 @@ def acquire_skill(
     strict UTF-8, excluding container/framing overhead. Nothing is truncated.
     Provider failures propagate; no retry, latest-version fallback or execution
     follows acquisition. Adapter I/O/allocations are outside these result limits.
+    Cancellation checkpoints do not interrupt synchronous provider code.
     """
+    _validate_cancellation(cancellation)
     _bound("max_records", max_records)
     _bound("max_bytes", max_bytes)
     _name("applicability", applicability)
     if not isinstance(descriptor, SkillDescriptor):
         raise TypeError("descriptor must be a SkillDescriptor")
+    _checkpoint(cancellation)
     if descriptor.provider != provider.identity:
         raise ValueError("selected provider identity mismatch")
     if applicability not in descriptor.applicability:
         raise InapplicableSkillError("skill does not declare the requested applicability")
-    remaining = _charge(_descriptor_strings(descriptor), max_bytes)
+    remaining = _charge(_descriptor_strings(descriptor), max_bytes, cancellation)
     if max_records == 0:
         raise ValueError("skill exceeds max_records")
+    _checkpoint(cancellation)
     skill = provider.read(descriptor.source)
+    _checkpoint(cancellation)
     if not isinstance(skill, Skill):
         raise TypeError("provider must return a Skill")
     if skill.descriptor != descriptor:
@@ -238,16 +317,13 @@ def acquire_skill(
     if len(skill.supporting) >= max_records:
         raise ValueError("skill exceeds max_records")
     for record in skill.supporting:
-        remaining = _charge(_source_strings(record.source), remaining)
+        _checkpoint(cancellation)
+        remaining = _charge(_source_strings(record.source), remaining, cancellation)
     records = (skill.record, *skill.supporting)
     # Use the existing selector for revision ambiguity, exact original ranges,
     # strict text encoding and aggregate body admission, without promoting roles.
-    select_records(
-        records,
-        (RecordSelection(r.source.scope, r.source.key, r.source.revision, 0, len(r.text))
-         for r in records),
-        max_records=max_records, max_selections=max_records, max_selected_bytes=remaining,
-    )
+    _validate_records(records, max_records=max_records, remaining=remaining, cancellation=cancellation)
+    _checkpoint(cancellation)
     return skill
 
 
