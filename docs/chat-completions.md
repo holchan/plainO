@@ -97,6 +97,54 @@ A missing/null usage object supplies
 no normalized usage. `usage=True` declares counter support, not a promise that
 every response contains counters.
 
+The keyword-only `include_usage_details=False` constructor option preserves the
+default normalized shape. Set it to `True` to additionally map only reported
+`usage.total_tokens` to `usage.total_tokens` and
+`usage.completion_tokens_details.reasoning_tokens` to
+`usage.output_tokens_details.reasoning_tokens`. The option requires an exact
+`bool` before any client attribute access. It adds no native request fields.
+Totals are never computed from input and output counts: input 11, output 4 and
+reported total 19 remain 11, 4 and 19. Explicit zero stays zero. Missing/null
+total, completion details or reasoning counts remain unavailable, with no
+corresponding normalized counter. Other native usage fields remain evidence
+only. The complete admitted native receipt stays unchanged in
+`provider_evidence`, detached from the client and normalized values.
+
+When enabled, nonnull detailed counts must be exact nonnegative integers;
+booleans, negative values, strings and fractional values reject. Nonnull
+completion details must be a JSON object. These violations raise the fixed
+`ResponsesProtocolError("Invalid Chat Completions response")` after the single
+client call. Default mode ignores these detailed fields for normalization while
+retaining them as bounded JSON evidence. Both modes apply the same result
+admission limits. Neither mode retries automatically.
+
+To collect detailed metrics, compose the public
+[`TurnTelemetry`](telemetry.md) with an enabled adapter and a caller-owned
+monotonic clock:
+
+```python
+import time
+from plaino.chat_completions import ChatCompletionsProvider
+from plaino.providers import ProviderCapabilities
+from plaino.telemetry import TurnTelemetry
+
+provider = ChatCompletionsProvider(
+    native_client,
+    capabilities=ProviderCapabilities(message_roles={"user", "assistant"}, usage=True),
+    instruction_role="system",
+    include_usage_details=True,
+)
+metrics = TurnTelemetry(clock=time.monotonic, include_usage_details=True)
+response = provider.create({"model": "configured-model", "input": "Explain scoped context."})
+metrics.record({"type": "response." + response["status"], "response": response})
+print(metrics.snapshot()["usage"])  # Unreported counters are None; reported zeros are 0.
+```
+
+This example observes one synchronous response; it does not add streaming or
+publication. `TurnRunner` persists the normalized response and original receipt
+in `TurnStore`; its own telemetry has a separate contract and is not enabled by
+the adapter option.
+
 `length`, `content_filter`, `tool_calls` and legacy `function_call` finishes
 become `incomplete`, with the original reason under `incomplete_details`.
 Text/refusal fragments remain incomplete; tool proposals remain native evidence
@@ -152,6 +200,7 @@ SQLite stores and real governed preparation, compares canonical conversations
 with `ResponsesProvider`, and checks unknown-attempt fencing after native
 acceptance loses its acknowledgement. It builds a wheel, installs into a
 temporary target and repeats two ordinary prompts outside the checkout under
-isolated Python imports. These checks establish deterministic protocol and
+isolated Python imports, then reopens a detailed-usage turn and collects its
+reported total and reasoning counters. These checks establish deterministic protocol and
 persistence behavior. They do not establish live-service compatibility, billing,
 remote quiescence or model instruction following.
