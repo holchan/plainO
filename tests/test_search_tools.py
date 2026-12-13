@@ -16,7 +16,8 @@ import pytest
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.file_tools import ScopedFiles
 from plaino.search_tools import (
-    ProviderUnavailable, ScopedSearch, SearchSources, StandardSearchProvider, register_search_tools,
+    ProviderUnavailable, ScopedSearch, SearchRequest, SearchSources, StandardSearchProvider,
+    register_search_tools,
 )
 from plaino.tools import ToolRegistry
 
@@ -172,6 +173,258 @@ def test_literal_unicode_ranges_order_revisions_and_file_selection(tmp_path, inv
         assert evidence["kind"] == "evidence" and evidence["text"] == match["text"]
     literal = invoke(query="a+b")
     assert [(m["start"], m["end"]) for m in literal["results"]] == [(0, 3), (4, 7)]
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["direct", "registry"])
+def test_context_preserves_qualifying_sentence_and_original_match(tmp_path, registered):
+    raw = b"Use Falcon staging only; never production."
+    (tmp_path / "policy.txt").write_bytes(raw)
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path)
+    sequence = 0
+
+    def call(**options):
+        nonlocal sequence
+        sequence += 1
+        if registered:
+            return dispatch(registry, "search_text", str(sequence), query="Falcon", **LIMITS, **options)
+        return search.search_text("Falcon", **LIMITS, **options)
+
+    original = call()
+    assert call(context_chars=0, max_context_bytes=0) == original
+    assert call(context_chars=0, max_context_bytes=100) == original
+    result = call(context_chars=100, max_context_bytes=42)
+    assert result["status"] == "complete" and result["limits_reached"] == []
+    match, = result["results"]
+    context = match.pop("context")
+    assert match == original["results"][0]
+    assert (match["start"], match["end"], match["text"]) == (4, 10, "Falcon")
+    assert match["source"]["revision"] == revision(raw)
+    assert context == {"start": 0, "end": 42, "text": "Use Falcon staging only; never production."}
+    selected = ScopedFiles(tmp_path).read_file(
+        "policy.txt", match["source"]["revision"], context["start"], context["end"], 42,
+    )
+    assert selected["kind"] == "evidence" and selected["text"] == context["text"]
+    assert result["bytes_read"] == 42
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["direct", "registry"])
+def test_context_unicode_intervals_overlap_budget_and_single_snapshot(tmp_path, monkeypatch, registered):
+    raw = "\ufeffA\U0001f642e\u0301\r\n\U0001f642e\u0301".encode("utf-8")
+    (tmp_path / "notes.txt").write_bytes(raw)
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path)
+    reads = []
+    real_read = os.read
+
+    def counted_read(fd, size):
+        data = real_read(fd, size)
+        reads.append(data)
+        return data
+
+    monkeypatch.setattr(os, "read", counted_read)
+
+    def call(budget):
+        reads.clear()
+        arguments = {**LIMITS, "query": "\U0001f642e\u0301", "context_chars": 2,
+                     "max_context_bytes": budget}
+        result = (dispatch(registry, "search_text", str(budget), **arguments) if registered
+                  else search.search_text(**arguments))
+        assert reads == [raw]
+        assert result["bytes_read"] == len(raw)
+        return result
+
+    exact = call(22)
+    assert exact["status"] == "complete" and exact["limits_reached"] == []
+    first, second = exact["results"]
+    assert (first["start"], first["end"], first["text"]) == (2, 5, "\U0001f642e\u0301")
+    assert (second["start"], second["end"], second["text"]) == (7, 10, "\U0001f642e\u0301")
+    assert first["context"] == {"start": 0, "end": 7, "text": "\ufeffA\U0001f642e\u0301\r\n"}
+    assert second["context"] == {"start": 5, "end": 10, "text": "\r\n\U0001f642e\u0301"}
+    assert first["source"] == second["source"]
+    assert first["source"]["revision"] == revision(raw)
+    assert first["source"]["characters"] == 10
+    assert first["source"]["bytes"] == len(raw)
+    overflow = call(21)
+    assert overflow["status"] == "truncated"
+    assert overflow["limits_reached"] == ["max_context_bytes"]
+    assert overflow["results"][0] == first
+    assert overflow["results"][1] == {key: value for key, value in second.items() if key != "context"}
+
+
+def test_context_budget_is_aggregate_and_omission_does_not_stop_matches(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"hit hit")
+    (tmp_path / "b.txt").write_bytes(b"hit")
+    search = ScopedSearch(tmp_path)
+    original = search.search_text("hit", **LIMITS)
+    result = search.search_text("hit", context_chars=100, max_context_bytes=10, **LIMITS)
+    assert result["status"] == "truncated"
+    assert result["limits_reached"] == ["max_context_bytes"]
+    assert [match.get("context") for match in result["results"]] == [
+        {"start": 0, "end": 7, "text": "hit hit"}, None,
+        {"start": 0, "end": 3, "text": "hit"},
+    ]
+    assert [{key: value for key, value in match.items() if key != "context"}
+            for match in result["results"]] == original["results"]
+    for limit, value in [("max_results", 1), ("max_files", 1), ("max_bytes", 7)]:
+        bounded = search.search_text("hit", context_chars=100, max_context_bytes=1,
+                                     **{**LIMITS, limit: value})
+        assert bounded["status"] == "truncated"
+        assert bounded["limits_reached"] == sorted([limit, "max_context_bytes"])
+
+
+def test_context_omission_preserves_stale_and_unavailable_precedence(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(b"hit")
+    changed = tmp_path / "b.txt"
+    changed.write_bytes(b"old hit")
+    search = ScopedSearch(tmp_path)
+    changed.write_bytes(b"new hit")
+    stale = search.search_text("hit", context_chars=10, max_context_bytes=1,
+                               expected_revisions={"b.txt": revision(b"old hit")}, **LIMITS)
+    assert stale["status"] == "stale"
+    assert stale["limits_reached"] == ["max_context_bytes"]
+    assert stale["issues"] == [{"path": "b.txt", "code": "stale_revision"}]
+    assert [match["source"]["path"] for match in stale["results"]] == ["a.txt"]
+    changed.unlink()
+    missing = search.search_text("hit", context_chars=10, max_context_bytes=1,
+                                 expected_revisions={"b.txt": revision(b"old hit")}, **LIMITS)
+    assert missing["status"] == "stale"
+    assert missing["issues"] == [{"path": "b.txt", "code": "source_changed"}]
+
+    changed.write_bytes(b"hit")
+    real_read = os.read
+
+    def deny_second_read(fd, size):
+        if os.fstat(fd).st_ino == changed.stat().st_ino:
+            raise PermissionError("not available")
+        return real_read(fd, size)
+
+    monkeypatch.setattr(os, "read", deny_second_read)
+    unavailable = search.search_text("hit", context_chars=10, max_context_bytes=1, **LIMITS)
+    assert unavailable["status"] == "unavailable"
+    assert unavailable["limits_reached"] == ["max_context_bytes"]
+    assert unavailable["issues"] == [{"path": "b.txt", "code": "source_unavailable"}]
+
+
+def test_context_is_budgeted_before_slicing_and_cancellation_stops_excerpt_work(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(b"left hit right")
+    token = CancellationToken()
+    slices = []
+    real_read = SearchSources.read
+
+    class ObservedText(str):
+        cancel = False
+
+        def find(self, query, start):
+            offset = super().find(query, start)
+            if self.cancel:
+                token.request("stop before excerpt")
+            return offset
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                slices.append((index.start, index.stop))
+            return super().__getitem__(index)
+
+    def observed_read(sources, path):
+        snapshot = real_read(sources, path)
+        snapshot["text"] = ObservedText(snapshot["text"])
+        return snapshot
+
+    monkeypatch.setattr(SearchSources, "read", observed_read)
+    search = ScopedSearch(tmp_path, cancellation=token)
+    result = search.search_text("hit", context_chars=100, max_context_bytes=1, **LIMITS)
+    assert result["status"] == "truncated"
+    assert slices == [(5, 8)]  # The rejected 0:14 context window was never sliced.
+    slices.clear()
+    ObservedText.cancel = True
+    with pytest.raises(CancellationRequested, match="stop before excerpt"):
+        search.search_text("hit", context_chars=100, max_context_bytes=100, **LIMITS)
+    assert (0, 14) not in slices
+
+
+def test_cancellation_during_context_accounting_prevents_remaining_work(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(b"left hit right")
+    (tmp_path / "b.txt").write_bytes(b"hit")
+    token = CancellationToken()
+    reads, characters, slices = [], [], []
+    real_read = SearchSources.read
+
+    class ObservedText(str):
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                slices.append((index.start, index.stop))
+            else:
+                characters.append(index)
+                token.request("stop accounting")
+            return super().__getitem__(index)
+
+    def observed_read(sources, path):
+        reads.append(path)
+        snapshot = real_read(sources, path)
+        snapshot["text"] = ObservedText(snapshot["text"])
+        return snapshot
+
+    monkeypatch.setattr(SearchSources, "read", observed_read)
+    with pytest.raises(CancellationRequested, match="stop accounting"):
+        ScopedSearch(tmp_path, cancellation=token).search_text(
+            "hit", context_chars=100, max_context_bytes=100, **LIMITS,
+        )
+    assert characters == [0]
+    assert slices == [(5, 8)]
+    assert reads == ["a.txt"]
+
+
+def test_context_settings_reach_injected_provider_once_with_compatible_defaults(tmp_path):
+    calls = []
+    outcome = {"provider": "explicit result"}
+
+    class Provider:
+        def execute(self, sources, request):
+            calls.append(request)
+            assert sources.request is request
+            return outcome
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=Provider())
+    assert search.search_text("hit", **LIMITS) is outcome
+    assert search.search_text("hit", context_chars=8, max_context_bytes=64, **LIMITS) is outcome
+    assert dispatch(registry, "search_text", query="hit", context_chars=9,
+                    max_context_bytes=65, **LIMITS) == outcome
+    assert search.discover_files("hit", **LIMITS) is outcome
+    assert [(call.operation, call.context_chars, call.max_context_bytes) for call in calls] == [
+        ("text_search", 0, 0), ("text_search", 8, 64),
+        ("text_search", 9, 65), ("file_discovery", 0, 0),
+    ]
+    assert calls[0] == SearchRequest("text_search", "hit", "", ("*",), (), 100, 4096, 100)
+    parameters = inspect.signature(search.search_text).parameters
+    for name in ("context_chars", "max_context_bytes"):
+        assert parameters[name].kind == inspect.Parameter.KEYWORD_ONLY
+        assert parameters[name].default == 0
+
+
+def test_invalid_context_arguments_and_schema_failures_never_enter_provider(tmp_path):
+    class ForbiddenProvider:
+        def execute(self, sources, request):
+            pytest.fail("invalid context settings dispatched provider")
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=ForbiddenProvider())
+    specifications = {spec["name"]: spec["parameters"] for spec in registry.specifications()}
+    sequence = 0
+    for name in ("context_chars", "max_context_bytes"):
+        assert specifications["search_text"]["properties"][name]["type"] == "integer"
+        assert name not in specifications["search_text"]["required"]
+        assert name not in specifications["discover_files"]["properties"]
+        for value in (True, False, -1, 1.5, float("inf"), float("nan"), "2", None):
+            sequence += 1
+            arguments = {"context_chars": 1, "max_context_bytes": 10, name: value}
+            assert search.search_text("hit", **LIMITS, **arguments)["error"]["code"] == "invalid_arguments"
+            assert "error" in dispatch(registry, "search_text", str(sequence), query="hit", **LIMITS, **arguments)
+    assert search.search_text("hit", context_chars=1, **LIMITS)["error"]["code"] == "invalid_arguments"
+    assert "error" in dispatch(registry, "search_text", "missing-budget", query="hit", context_chars=1, **LIMITS)
+    assert "error" in dispatch(registry, "discover_files", "discovery", query="hit", context_chars=0, **LIMITS)
+    assert "error" in dispatch(registry, "search_text", "misspelled", query="hit", context_char=2, **LIMITS)
 
 
 def test_lexical_order_and_subdirectory_scope(tmp_path, invoke):

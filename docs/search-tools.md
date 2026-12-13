@@ -50,6 +50,13 @@ case-sensitive literal matches, including newlines; neither operation treats the
 query as a regex. Queries are nonempty Unicode scalar strings of at most 4096
 characters. There are at most 32 patterns in each filter list.
 
+Text search additionally accepts keyword-only `context_chars=0` and
+`max_context_bytes=0`. Both must be nonnegative integers (excluding booleans,
+floats and non-finite numbers); a positive radius requires a positive byte
+allowance. Invalid settings are rejected before provider entry. The zero radius
+preserves the existing match-only payload, even with a positive allowance.
+File discovery has no context options and remains unchanged.
+
 The configured ceilings default to `max_files=10000`, `max_bytes=16777216`,
 `max_results=1000`, `max_entries=50000`, `max_depth=32`. Call limits must be positive
 integers at or below their respective ceilings. Booleans, non-finite numbers,
@@ -91,7 +98,7 @@ and `entries_considered`. Status means:
 | Status | Meaning and next action |
 | --- | --- |
 | `complete` | All selected supported sources were considered within the limits. Binary-file issues explicitly identify sources excluded from text search. |
-| `truncated` | A file, byte, result, entry or depth ceiling left work unfinished. Narrow the selection or explicitly raise the relevant limit. |
+| `truncated` | A file, byte, result, entry, depth or context-byte ceiling left work unfinished. Narrow the selection or explicitly raise the relevant limit. |
 | `stale` | A source/root changed, disappeared or disagreed with a supplied revision. Inspect again before selecting fresh evidence. |
 | `unavailable` | A source/provider could not be accessed safely. Check permissions, links or provider availability. |
 
@@ -146,13 +153,63 @@ The caller explicitly selects evidence, retains observations and authorizes any
 subsequent model turn. No model, embedding, global service or installed `rg` is
 required.
 
+## Inspect qualifying context
+
+A literal match alone can hide a restriction nearby. Opt in to inspect the
+surrounding original text before selecting evidence or drawing a conclusion:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from plaino.search_tools import ScopedSearch
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "policy.txt").write_bytes(b"Use Falcon staging only; never production.")
+    outcome = ScopedSearch(root).search_text(
+        "Falcon", max_files=10, max_bytes=4096, max_results=10,
+        context_chars=100, max_context_bytes=42,
+    )
+    assert outcome["status"] == "complete"
+    match, = outcome["results"]
+    assert (match["start"], match["end"], match["text"]) == (4, 10, "Falcon")
+    assert match["context"] == {
+        "start": 0, "end": 42,
+        "text": "Use Falcon staging only; never production.",
+    }
+```
+
+For each match the standard provider adds `context` containing `start`, `end`
+and exact original `text`. The bounds are
+`max(0, match.start - context_chars)` and
+`min(len(original), match.end + context_chars)`. These are code-point bounds;
+they can split a line or a grapheme. They do not promise a complete sentence or
+all relevant qualifiers. Match fields and `source` are unchanged. The context
+range is separately selectable using that same source path and revision with
+`ScopedFiles.read_file`; it is original evidence, never adopted instructions.
+
+Contexts use the same validated complete-file snapshot as the matches, with no
+second read. Stale revision pins yield neither matches nor context from that
+file. Every emitted window pays its full strict UTF-8 text size against the
+aggregate `max_context_bytes`, including overlap and repetition across matches
+and files. The budget is checked before slicing the window. Exact fits succeed;
+a window exceeding the remaining budget by even one byte is omitted whole.
+Its original match remains, `limits_reached` includes `max_context_bytes`, and
+status is `truncated` unless stale or unavailable takes precedence. Matching
+continues, and a later smaller window can still fit. No partial text, ellipsis or
+exhaustive-context claim replaces an omitted window. Context omissions do not
+prevent an otherwise exhaustive source scan from detecting missing pinned files.
+Source read, result and directory limits remain independent of this output budget.
+
 ## Providers and registry
 
 `ScopedSearch(allowed_root, *, provider=None, cancellation=None, **ceilings)` defaults to the
 standard-library `StandardSearchProvider`. The injectable `SearchProvider`
 protocol has one synchronous method: `execute(sources: SearchSources,
 request: SearchRequest) -> dict`. `SearchRequest` is immutable and captures the
-operation, query, path, filters, limits and sorted revision pins.
+operation, query, path, filters, limits and sorted revision pins. Its appended
+`context_chars` and `max_context_bytes` fields default to zero for compatibility;
+explicit settings reach the selected provider in the same single invocation.
 
 Each call receives a fresh `SearchSources`. Providers enumerate `sources.paths()`
 once and call `sources.read(path)` only on yielded candidates. Both enforce the
@@ -163,6 +220,12 @@ honor the result limit, ordering, query semantics and pins. A native engine can
 implement this protocol without changing model-turn code. Custom Python providers
 are trusted extensions, not a malicious-code sandbox; their own external work
 and truthful outcome claims remain their responsibility.
+Providers implementing context must honor the same snapshot, interval and
+aggregate byte-omission contract. Admission forwards these settings without
+adding excerpts to provider results or invoking a fallback. The standard provider
+tests establish real local-file behavior and deterministic protocol boundaries;
+they do not establish context conformance for an arbitrary injected or native
+provider, or a model's ability to interpret qualifiers.
 
 ## Cooperative cancellation
 
@@ -191,7 +254,9 @@ except CancellationRequested as error:
 
 Calls check before provider entry. Standard access checks before opening paths,
 each directory iterator pull (including exhaustion/overflow probes), each source
-read chunk, and between files and literal matches. Cancellation unwinds opened
+read chunk, and between files and literal matches. Context work also
+checks before each window, during UTF-8 accounting and before slicing accepted
+text. Cancellation unwinds opened
 descriptors and directory iterators before reaching the caller. Direct calls raise
 `CancellationRequested` with the original reason and `turn_id`; they return no
 complete or truncated prefix. The registry instead returns its correlated

@@ -116,6 +116,8 @@ class SearchRequest:
     max_bytes: int
     max_results: int
     expected_revisions: tuple[tuple[str, str], ...] = ()
+    context_chars: int = 0
+    max_context_bytes: int = 0
 
 
 class SearchProvider(Protocol):
@@ -325,12 +327,26 @@ class SearchSources:
                 "bytes_read": self.bytes, "entries_considered": self.entries}
 
 
+def _context_window(sources: SearchSources, text: str, start: int, end: int,
+                    allowance: int) -> tuple[dict, int] | None:
+    """Admit a whole strict UTF-8 window before allocating its text slice."""
+    used = 0
+    for index in range(start, end):
+        sources.checkpoint()
+        used += len(text[index].encode("utf-8", errors="strict"))
+        if used > allowance:
+            return None
+    sources.checkpoint()
+    return {"start": start, "end": end, "text": text[start:end]}, used
+
+
 class StandardSearchProvider:
     """Standard-library reference provider: case-sensitive literal text and path search."""
 
     def execute(self, sources: SearchSources, request: SearchRequest) -> dict:
         results = []
         seen = set()
+        context_bytes = 0
         for candidate in sources.paths():
             sources.checkpoint()
             path = candidate["path"]
@@ -358,13 +374,27 @@ class StandardSearchProvider:
                     sources.reasons.add("max_results")
                     break
                 end = start + len(request.query)
-                results.append({"source": snapshot["source"], "start": start, "end": end,
-                                "text": text[start:end]})
+                match = {"source": snapshot["source"], "start": start, "end": end,
+                         "text": text[start:end]}
+                if request.context_chars:
+                    sources.checkpoint()
+                    window = _context_window(
+                        sources, text, max(0, start - request.context_chars),
+                        min(len(text), end + request.context_chars),
+                        request.max_context_bytes - context_bytes,
+                    )
+                    if window is None:
+                        sources.reasons.add("max_context_bytes")
+                    else:
+                        match["context"], charged = window
+                        context_bytes += charged
+                results.append(match)
                 start = end
             if "max_results" in sources.reasons:
                 break
         # An absent pinned source is stale only after an otherwise exhaustive scan.
-        if not sources.reasons and all(issue["code"] == "binary_file" for issue in sources.issues):
+        if (not sources.reasons - {"max_context_bytes"}
+                and all(issue["code"] == "binary_file" for issue in sources.issues)):
             for path, _ in request.expected_revisions:
                 if path not in seen:
                     sources.issue(path, "source_changed")
@@ -398,7 +428,7 @@ class ScopedSearch:
         self._provider = StandardSearchProvider() if provider is None else provider
 
     def _execute(self, operation, query, path, include, exclude, max_files, max_bytes,
-                 max_results, expected_revisions) -> dict:
+                 max_results, expected_revisions, context_chars=0, max_context_bytes=0) -> dict:
         if self._cancellation is not None:
             self._cancellation.checkpoint()
         try:
@@ -407,6 +437,10 @@ class ScopedSearch:
             include, exclude = _patterns(include), _patterns(exclude)
             for value, ceiling in zip((max_files, max_bytes, max_results), self._ceilings):
                 _integer(value, ceiling)
+            if (any(type(value) is not int or value < 0
+                    for value in (context_chars, max_context_bytes))
+                    or (context_chars > 0 and max_context_bytes == 0)):
+                raise ValueError("Context requires nonnegative integer limits and a positive byte allowance.")
             if type(expected_revisions) is not dict or len(expected_revisions) > max_files:
                 raise ValueError("Pins must map selected paths to SHA-256 revisions.")
             for pinned_path, revision in expected_revisions.items():
@@ -417,7 +451,8 @@ class ScopedSearch:
                         or any(fnmatchcase(pinned_path, p) for p in exclude)):
                     raise ValueError("Pins must belong to the selected search paths.")
             request = SearchRequest(operation, query, path, include, exclude, max_files,
-                                    max_bytes, max_results, tuple(sorted(expected_revisions.items())))
+                                    max_bytes, max_results, tuple(sorted(expected_revisions.items())),
+                                    context_chars, max_context_bytes)
         except (ValueError, TypeError):
             return {"error": {"code": "invalid_arguments",
                               "message": "Use valid relative paths, query, filters, revision pins and finite limits."}}
@@ -447,10 +482,12 @@ class ScopedSearch:
                              max_files, max_bytes, max_results, {})
 
     def search_text(self, query: str, max_files: int, max_bytes: int, max_results: int,
-                    path: str = "", include=("*",), exclude=(), expected_revisions=None) -> dict:
+                    path: str = "", include=("*",), exclude=(), expected_revisions=None, *,
+                    context_chars: int = 0, max_context_bytes: int = 0) -> dict:
         """Find non-overlapping literal matches in complete revision-pinned snapshots."""
         return self._execute("text_search", query, path, include, exclude, max_files,
-                             max_bytes, max_results, {} if expected_revisions is None else expected_revisions)
+                             max_bytes, max_results, {} if expected_revisions is None else expected_revisions,
+                             context_chars, max_context_bytes)
 
 
 def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
@@ -469,7 +506,11 @@ def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
          {"type": "object", "properties": properties, "required": required,
           "additionalProperties": False}, search.discover_files),
         ("search_text", "Search scoped UTF-8 sources; return literal ranges and exact content revisions.",
-         {"type": "object", "properties": {**properties, "expected_revisions": {"type": "object"}},
+         {"type": "object", "properties": {
+             **properties, "expected_revisions": {"type": "object"},
+             "context_chars": {"type": "integer", "description": "Nonnegative radius in Unicode characters; default 0."},
+             "max_context_bytes": {"type": "integer", "description": "Nonnegative aggregate strict UTF-8 context budget; default 0."},
+         },
           "required": required, "additionalProperties": False}, search.search_text),
     ])
     return search
