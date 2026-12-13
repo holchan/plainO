@@ -320,6 +320,70 @@ fails instead of dropping history or instructions. Only admitted passages enter
 the request and its retained provenance. Ordinary chat without evidence options
 keeps its existing behavior.
 
+### Explicit archived originals
+
+Select saved originals from an existing [EvidenceStore](evidence-store.md) with
+`--evidence-archive FILE`, an explicit `--evidence-scope ID` allowlist, and one
+`--archive-evidence JSON` per exact source range. These options require governed
+durable chat. For example, in Windows PowerShell 5.1, after archiving a user
+original under the shown pin:
+
+```powershell
+$pin = '{"scope":"old-chat","key":"python","revision":"rev-1","role":"user","start":7,"end":22}'
+$pinArgument = $pin.Replace('"', '\"')
+python -m plaino.cli --durable-stream --state chat.sqlite3 --governing-state rules.sqlite3 --project-scope catalogue --evidence-archive originals.sqlite3 --evidence-scope old-chat --archive-evidence $pinArgument --model YOUR_MODEL --base-url https://api.openai.com/v1 --api-key-env CHAT_KEY "Compare this original with our current rule."
+```
+
+The replacement preserves JSON quotes through Windows PowerShell 5.1's native
+argument marshalling. With PowerShell 7.3 or later in `Standard` argument-passing
+mode, pass `$pin` directly instead.
+
+The example selects `Use Python 3.13` from `Prior: Use Python 3.13!`.
+If the project has accepted `Use Python 3.14`, that current rule remains the
+literal `instructions` value; the selected original enters a user-role JSON
+evidence envelope. Its original scope, key, revision, role and character offsets
+survive in durable prepared-context provenance. Selecting an original does not
+adopt it as a rule or copy it into canonical conversation history.
+
+Each JSON argument must be an object with exactly `scope`, `key`, `revision`,
+`role`, `start` and `end`. Identity fields are nonblank Unicode strings; offsets
+are nonnegative integers with `start <= end`, using the same half-open character
+indices as file evidence. Duplicate JSON members and unknown fields are rejected.
+Each argument is limited to 4,096 UTF-8 bytes. Repeat `--evidence-scope` at most
+64 times (each ID at most 4,096 UTF-8 bytes). This explicit allowlist controls
+acquisition; it is caller policy, not archive authentication.
+
+At most 64 file and archive ranges combined are allowed. One aggregate
+`--max-evidence-bytes` allowance (default 65,536 UTF-8 bytes) covers all selected
+text, including duplicate occurrences. File ranges are acquired first in their
+argument order, followed by archive ranges in their argument order, regardless
+of option interleaving. Both retain their original source identities.
+`--max-evidence-source-bytes` applies only to files and requires a file selection.
+Archive acquisition uses `EvidenceStore.select` with the remaining allowance;
+it can scan a large selected original incrementally without retaining its whole
+body. It does not rank results, discover originals or select a latest revision.
+
+Every deliberate prompt reacquires the exact supplied pin. Reopening the
+conversation requires supplying the selection again; adding a later archive
+revision never changes the selected revision. Missing pins, denied scopes,
+role conflicts, invalid ranges and byte overflow stop with exit 1 before a new
+turn, proposal, attempt or provider entry. Malformed selection/configuration
+exits 2. Credential-bearing selected text or provenance is rejected before
+submission, including passages omitted by the request budget. Existing history
+and archive originals are preserved. Archive acquisition errors report
+`selected archive evidence rejected` without echoing private values. Check the
+archive, scope allowlist, exact identity, range and aggregate allowance before
+deliberately trying again.
+
+Only selected originals are acquired. Help and EOF acquire no originals and
+send nothing. The CLI uses archive read-only mode when the installed
+`EvidenceStore` exposes it. With earlier archive versions, the CLI validates the
+existing version-1 metadata and required tables/columns through a read-only
+connection before using the legacy constructor. Missing or invalid schema is
+rejected; selection does not initialize or repair archives. Optional context/request-budget
+omission uses the same explicit stderr count as file evidence and preserves
+current governing instructions.
+
 This composition retains bounded sanitized stream events, telemetry, partial
 diagnostics and separate model/publication attempts. Original events are charged
 against limits before credential redaction. Provider-declared failures raised by
@@ -446,6 +510,9 @@ been written.
 | `--project-scope ID` | Explicit persisted project/session binding. |
 | `--evidence PATH:START:END` | Repeat up to 64 explicit root-relative character ranges in governed durable chat. |
 | `--evidence-root DIR` | Allowed root for selected evidence; required with `--evidence`. |
+| `--evidence-archive FILE` | Existing archive containing explicitly selected originals; requires governed durable chat. |
+| `--evidence-scope ID` | Explicit allowed archive scope; repeat up to 64 times. |
+| `--archive-evidence JSON` | Exact scope/key/revision/role/start/end pin, at most 4,096 UTF-8 bytes; combined file/archive limit is 64 selections. |
 | `--max-evidence-bytes BYTES` | Positive aggregate selected UTF-8 byte allowance per prompt; default `65536`. |
 | `--max-evidence-source-bytes BYTES` | Positive whole-source byte limit per selected file; default `1048576`. |
 | `--reconcile-turn ID` | Reconcile an identified streamed turn; requires `--state` and `--reconciliation`. |

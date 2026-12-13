@@ -1865,15 +1865,28 @@ sys.addaudithook(guard)
 
 
 def collect_status(process):
+    output, errors = [], []
+    # Drain both pipes while waiting: Windows' small pipe buffers can fill
+    # with help output. Keep stdin open so an accidental input read still
+    # blocks and fails this inspection contract instead of receiving EOF.
+    readers = [threading.Thread(target=lambda stream=stream, parts=parts: parts.append(stream.read()))
+               for stream, parts in ((process.stdout, output), (process.stderr, errors))]
+    for reader in readers:
+        reader.start()
     try:
-        # Keep stdin's pipe open and empty: attempting to read would block.
         process.wait(timeout=10)
-        output, errors = process.communicate(timeout=5)
     finally:
         if process.poll() is None:
             process.kill()
-            process.communicate()
-    return process.returncode, output.decode("utf-8"), errors.decode("utf-8").replace("\r\n", "\n")
+            process.wait(timeout=5)
+        for reader in readers:
+            reader.join(timeout=5)
+            assert not reader.is_alive(), "inspection output pipe did not close"
+        process.stdout.close()
+        process.stderr.close()
+        if process.stdin is not None:
+            process.stdin.close()
+    return process.returncode, b"".join(output).decode("utf-8"), b"".join(errors).decode("utf-8").replace("\r\n", "\n")
 
 
 @pytest.fixture
@@ -3158,6 +3171,330 @@ def test_file_evidence_help_and_eof_do_not_acquire_files(command, provider, tmp_
         assert result.returncode == 0 and result.stderr == ""
     assert not (tmp_path / "absent.sqlite").exists()
     assert provider[1] == []
+
+
+@pytest.fixture
+def archived_cli_evidence(tmp_path):
+    from plaino.context import Record, Source
+    from plaino.evidence_store import EvidenceStore
+
+    archive = tmp_path / "originals.sqlite"
+    store = EvidenceStore(archive, allowed_scopes=["old-chat", "private"])
+    store.archive([
+        Record(Source("old-chat", "python", "rev-1", "user"), "Prior: Use Python 3.13!"),
+        Record(Source("private", "unrelated", "rev-1", "user"), "PRIVATE-UNSELECTED-BODY"),
+    ])
+    governing = tmp_path / "rules.sqlite"
+    adopt_cli_rule(governing, "Use Python 3.14")
+    state = tmp_path / "chat.sqlite"
+    pin = {"scope": "old-chat", "key": "python", "revision": "rev-1", "role": "user",
+           "start": 7, "end": 22}
+    options = ["--durable-stream", "--state", str(state), "--governing-state", str(governing),
+               "--project-scope", "catalogue", "--evidence-archive", str(archive),
+               "--evidence-scope", "old-chat"]
+    return archive, state, pin, options
+
+
+def test_product_archive_evidence_keeps_historical_pin_and_combines_file_allowance(
+    archived_cli_evidence, command, provider, tmp_path,
+):
+    from plaino.context import Record, Source
+    from plaino.evidence_store import EvidenceStore
+
+    archive, state, pin, options = archived_cli_evidence
+    (tmp_path / "notes.txt").write_bytes(b"File quote")
+    args = [*options, "--archive-evidence", json.dumps(pin), "--evidence-root", tmp_path,
+            "--evidence", "notes.txt:0:10", "--max-evidence-bytes", "25"]
+    provider[2].extend([sse_reply(sse_wire(stream_events("First answer."))),
+                        sse_reply(sse_wire(stream_events("Second answer.")))])
+    first_bytes = archive.read_bytes()
+    first = command(*args, "First?", inject=False)
+    assert (first.returncode, first.stdout, first.stderr) == (0, "First answer.\n", "")
+    assert archive.read_bytes() == first_bytes
+    EvidenceStore(archive, allowed_scopes=["old-chat"]).archive([
+        Record(Source("old-chat", "python", "rev-2", "user"), "Use Python 3.99"),
+    ])
+    later_bytes = archive.read_bytes()
+    reopened = command(*args, "Again?", inject=False)
+    assert (reopened.returncode, reopened.stdout, reopened.stderr) == (0, "Second answer.\n", "")
+    assert archive.read_bytes() == later_bytes
+    with sqlite3.connect(state) as db:
+        proposals = [json.loads(row[0]) for row in db.execute("SELECT request_json FROM turns ORDER BY rowid")]
+        assert len(proposals) == 2
+        for index, (post, proposal) in enumerate(zip(provider[1], proposals, strict=True)):
+            body = post["body"]
+            assert body["instructions"] == "Use Python 3.14"
+            serialized = json.dumps(body)
+            assert serialized.count("Use Python 3.13") == 1
+            assert "PRIVATE-UNSELECTED-BODY" not in serialized and "3.99" not in serialized
+            envelopes = [json.loads(message["content"][0]["text"]) for message in body["input"][:2]]
+            assert envelopes[0] == {
+                "kind": "evidence", "source": {
+                    "scope": tmp_path.as_uri(), "key": "notes.txt", "role": "tool",
+                    "revision": "sha256:" + hashlib.sha256(b"File quote").hexdigest(),
+                }, "start": 0, "end": 10, "text": "File quote",
+            }
+            source = {k: pin[k] for k in ("scope", "key", "revision", "role")}
+            assert envelopes[1] == {"kind": "evidence", "source": source,
+                                    "start": 7, "end": 22, "text": "Use Python 3.13"}
+            context = proposal["context"]
+            assert context["request"] == {k: v for k, v in body.items() if k != "stream"}
+            assert context["binding"] == {"project_scope": "catalogue", "session_scope": "chat",
+                                          "authority_revision": 1}
+            assert context["origins"] == ["governing", "selected", "selected",
+                                          *(["recent"] * (index * 2)), "current_input"]
+            assert context["provenance"][2] == {
+                "item_index": 2, "kind": "evidence", "source": source, "start": 7, "end": 22,
+                "request_path": ["input", 1, "content", 0, "text"], "request_start": 0,
+                "request_end": len(body["input"][1]["content"][0]["text"]),
+            }
+        assert db.execute("SELECT COUNT(*) FROM effects").fetchone() == (4,)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 shell boundary")
+def test_documented_archive_evidence_command_preserves_json_in_windows_powershell(
+    archived_cli_evidence, provider, tmp_path,
+):
+    from contextlib import closing
+
+    archive, _, pin, _ = archived_cli_evidence
+    # Execute the documented shell example, substituting only its interpreter
+    # and provider configuration. Its JSON and native argument marshalling run
+    # unchanged through the supported shell, rather than a Python argv list.
+    example = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8").split(
+        "### Explicit archived originals", 1,
+    )[1].split("```powershell\n", 1)[1].split("```", 1)[0]
+    example = example.replace("python -m plaino.cli", "& '" + sys.executable.replace("'", "''") + "' -m plaino.cli")
+    example = example.replace("YOUR_MODEL", "fixture-model").replace("https://api.openai.com/v1", provider[0])
+    script = tmp_path / "archive-example.ps1"
+    script.write_text(example + "\nexit $LASTEXITCODE\n", encoding="utf-8")
+    (tmp_path / "originals.sqlite3").write_bytes(archive.read_bytes())
+    (tmp_path / "rules.sqlite3").write_bytes((tmp_path / "rules.sqlite").read_bytes())
+    selected_archive = tmp_path / "originals.sqlite3"
+    before = selected_archive.read_bytes()
+    provider[2].append(sse_reply(sse_wire(stream_events("Shell answer."))))
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-File", str(script)],
+        cwd=tmp_path, input=b"", capture_output=True, timeout=30,
+        env={**{k: v for k, v in os.environ.items() if k != "PLAINO_TEST_INJECT_BOUNDARIES"},
+             "PYTHONPATH": str(ROOT / "src"), "CHAT_KEY": KEY},
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stdout.replace(b"\r\n", b"\n") == b"Shell answer.\n" and result.stderr == b""
+    assert len(provider[1]) == 1
+    body = provider[1][0]["body"]
+    source = {k: pin[k] for k in ("scope", "key", "revision", "role")}
+    envelope = {"kind": "evidence", "source": source, "start": 7, "end": 22, "text": "Use Python 3.13"}
+    assert body == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": json.dumps(
+            envelope, ensure_ascii=False, separators=(",", ":"))}]},
+                  {"role": "user", "content": [{"type": "input_text",
+                   "text": "Compare this original with our current rule."}]}],
+    }
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite3")) as db:
+        proposal = json.loads(db.execute("SELECT request_json FROM turns").fetchone()[0])
+    assert proposal["context"]["origins"] == ["governing", "selected", "current_input"]
+    assert proposal["context"]["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 7, "end": 22,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0,
+        "request_end": len(body["input"][0]["content"][0]["text"]),
+    }
+    assert selected_archive.read_bytes() == before
+
+
+@pytest.mark.parametrize("change,extra", [
+    ({"revision": "missing"}, []), ({"key": "missing"}, []),
+    ({"scope": "private", "key": "unrelated"}, []), ({"role": "assistant"}, []),
+    ({"end": 24}, []), ({}, ["--max-evidence-bytes", "14"]),
+    ({}, ["--evidence-root", ".", "--evidence", "notes.txt:0:1", "--max-evidence-bytes", "15"]),
+])
+def test_product_archive_evidence_rejection_preserves_history_and_archive(
+    archived_cli_evidence, command, provider, tmp_path, change, extra,
+):
+    archive, state, pin, options = archived_cli_evidence
+    # Establish real saved history before rejection, without selecting evidence.
+    provider[2].append(sse_reply(sse_wire(stream_events("Saved answer."))))
+    assert command(*options[:7], "Saved?", inject=False).returncode == 0
+    before, archive_bytes = saved_state_snapshot(state), archive.read_bytes()
+    if extra and "--evidence-root" in extra:
+        (tmp_path / "notes.txt").write_bytes(b"X")
+        extra = [str(tmp_path) if x == "." else x for x in extra]
+    result = command(*options, "--archive-evidence", json.dumps({**pin, **change}),
+                     *extra, input="Rejected?\nNever send\n", inject=False)
+    assert result.returncode == 1 and result.stdout == ""
+    assert "selected archive evidence rejected" in result.stderr
+    assert len(provider[1]) == 1
+    assert saved_state_snapshot(state) == before and archive.read_bytes() == archive_bytes
+
+
+@pytest.mark.parametrize("damage", ["non-archive", "missing-meta", "empty-meta", "missing-records"])
+def test_product_archive_evidence_rejects_incomplete_schema_without_repair(
+    archived_cli_evidence, command, provider, damage,
+):
+    from contextlib import closing
+
+    archive, state, pin, options = archived_cli_evidence
+    provider[2].append(sse_reply(sse_wire(stream_events("Saved answer."))))
+    assert command(*options[:7], "Saved?", inject=False).returncode == 0
+    history = saved_state_snapshot(state)
+    with closing(sqlite3.connect(archive)) as db, db:
+        if damage == "non-archive":
+            db.execute("DROP TABLE plaino_evidence_meta")
+            db.execute("DROP TABLE plaino_evidence_records")
+            db.execute("CREATE TABLE unrelated (body TEXT)")
+            db.execute("INSERT INTO unrelated VALUES ('Keep this database unchanged')")
+            pin = {**pin, "key": "missing"}
+        elif damage == "missing-meta":
+            db.execute("DROP TABLE plaino_evidence_meta")
+        elif damage == "empty-meta":
+            db.execute("DELETE FROM plaino_evidence_meta")
+        else:
+            db.execute("DROP TABLE plaino_evidence_records")
+    before = archive.read_bytes()
+
+    result = command(*options, "--archive-evidence", json.dumps(pin), "Rejected?", inject=False)
+
+    assert result.returncode == 1 and result.stdout == ""
+    assert "selected archive evidence rejected" in result.stderr
+    assert len(provider[1]) == 1
+    assert saved_state_snapshot(state) == history
+    assert archive.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", [
+    "not-json", "[]", '{"scope":"old-chat","scope":"other"}',
+    "oversized", "missing-revision", "boolean-offset", "negative-offset", "reversed-range", "surrogate",
+])
+def test_archive_selection_input_rejected_before_state_or_provider(
+    archived_cli_evidence, command, provider, value,
+):
+    archive, state, pin, options = archived_cli_evidence
+    edits = {"oversized": {"key": "x" * 4097}, "missing-revision": {"revision": None},
+             "boolean-offset": {"start": True}, "negative-offset": {"start": -1},
+             "reversed-range": {"start": 23}, "surrogate": {"key": "\ud800"}}
+    selection = json.dumps({**pin, **edits[value]}) if value in edits else value
+    before = archive.read_bytes()
+    result = command(*options, "--archive-evidence", selection, "Question?", inject=False)
+    assert result.returncode == 2 and result.stdout == "" and "invalid value" in result.stderr
+    assert not state.exists() and archive.read_bytes() == before and provider[1] == []
+
+
+@pytest.mark.parametrize("location", ["text", "key", "scope", "revision", "role"])
+def test_product_archive_evidence_credentials_rejected_before_submission(
+    archived_cli_evidence, command, provider, location,
+):
+    from plaino.context import Record, Source
+    from plaino.evidence_store import EvidenceStore
+
+    archive, state, pin, options = archived_cli_evidence
+    credential = 'fake-"quoted"\\secret'
+    source = {k: pin[k] for k in ("scope", "key", "revision", "role")}
+    source["key"] = "credential-test"
+    if location != "text":
+        source[location] = credential
+    text = credential if location == "text" else "Safe quote"
+    EvidenceStore(archive, allowed_scopes=[source["scope"]]).archive([Record(Source(**source), text)])
+    pin = {**source, "start": 0, "end": len(text)}
+    before = archive.read_bytes()
+    result = command(*options, "--evidence-scope", source["scope"],
+                     "--archive-evidence", json.dumps(pin), "Question?", credential=credential, inject=False)
+    assert result.returncode == 1 and result.stdout == "" and credential not in result.stderr
+    assert provider[1] == [] and archive.read_bytes() == before
+    with sqlite3.connect(state) as db:
+        for table in ("turns", "effects", "events", "messages"):
+            assert db.execute(f"SELECT * FROM {table}").fetchall() == []
+    assert credential.encode() not in state.read_bytes()
+
+
+def test_archive_evidence_help_eof_and_configuration_acquire_nothing(
+    archived_cli_evidence, command, provider,
+):
+    archive, state, pin, options = archived_cli_evidence
+    before = archive.read_bytes()
+    # Missing archive still does not matter until a deliberate prompt.
+    missing = [str(archive.with_name("absent.sqlite")) if x == str(archive) else x for x in options]
+    for extra in ([], ["--help"]):
+        result = command(*missing, "--archive-evidence", json.dumps(pin), *extra, credential=None, inject=False)
+        assert result.returncode == 0 and result.stderr == ""
+    for invalid in (["--archive-evidence", json.dumps(pin)],
+                    [*options, *(["--archive-evidence", json.dumps(pin)] * 65)]):
+        result = command(*invalid, "Question?", credential=None, inject=False)
+        assert result.returncode == 2 and result.stdout == ""
+    assert not state.exists() and not archive.with_name("absent.sqlite").exists()
+    assert archive.read_bytes() == before and provider[1] == []
+
+
+def test_archive_evidence_request_budget_omission_preserves_current_rules(
+    archived_cli_evidence, provider, monkeypatch, capsys,
+):
+    from plaino import conversation_context
+
+    archive, state, pin, options = archived_cli_evidence
+    prepare = conversation_context.prepare_conversation_context
+    omitted = []
+
+    def constrained(*args, **kwargs):
+        kwargs["max_request_bytes"] = 180
+        result = prepare(*args, **kwargs)
+        omitted.extend(result.plan.omitted)
+        return result
+
+    monkeypatch.setattr(conversation_context, "prepare_conversation_context", constrained)
+    monkeypatch.setenv("CHAT_KEY", KEY)
+    provider[2].append(sse_reply(sse_wire(stream_events("Answer."))))
+    before = archive.read_bytes()
+    assert main(["--model", "fixture-model", "--base-url", provider[0], "--api-key-env", "CHAT_KEY",
+                 *options, "--archive-evidence", json.dumps(pin), "Question?"]) == 0
+    output = capsys.readouterr()
+    assert output.out == "Answer.\n"
+    assert output.err == "plaino: omitted 1 selected evidence range(s) to fit context limits.\n"
+    assert len(omitted) == 1 and omitted[0].reason == "request_byte_limit"
+    body = provider[1][0]["body"]
+    assert body["instructions"] == "Use Python 3.14" and "3.13" not in json.dumps(body)
+    with sqlite3.connect(state) as db:
+        proposal = json.loads(db.execute("SELECT request_json FROM turns").fetchone()[0])
+    assert_governing_basis(proposal, "chat", 1, "Use Python 3.14", body)
+    assert archive.read_bytes() == before
+
+
+def test_product_installed_cli_selects_archived_original_with_provenance(
+    installed_cli, archived_cli_evidence, provider,
+):
+    destination, target = installed_cli
+    archive, state, pin, options = archived_cli_evidence
+    bootstrap = (
+        "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
+        "runpy.run_module('plaino.cli',run_name='__main__')"
+    )
+    provider[2].append(sse_reply(sse_wire(stream_events("Installed answer."))))
+    before = archive.read_bytes()
+    result = subprocess.run([
+        sys.executable, "-I", "-S", "-c", bootstrap, "--model", "fixture-model",
+        "--base-url", provider[0], "--api-key-env", "CHAT_KEY", *options,
+        "--archive-evidence", json.dumps(pin), "Question?",
+    ], cwd=destination, env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr.decode("utf-8")
+    assert result.stdout.decode().replace("\r\n", "\n") == "Installed answer.\n" and result.stderr == b""
+    body = provider[1][0]["body"]
+    source = {k: pin[k] for k in ("scope", "key", "revision", "role")}
+    envelope = {"kind": "evidence", "source": source, "start": 7, "end": 22, "text": "Use Python 3.13"}
+    assert body == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": json.dumps(
+            envelope, ensure_ascii=False, separators=(",", ":"))}]},
+                  {"role": "user", "content": [{"type": "input_text", "text": "Question?"}]}],
+    }
+    with sqlite3.connect(state) as db:
+        proposal = json.loads(db.execute("SELECT request_json FROM turns").fetchone()[0])
+    assert proposal["context"]["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 7, "end": 22,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0,
+        "request_end": len(body["input"][0]["content"][0]["text"]),
+    }
+    assert proposal["context"]["origins"] == ["governing", "selected", "current_input"]
+    assert archive.read_bytes() == before
 
 
 def test_product_durable_partial_reentry_requires_identified_reconciliation(command, provider, tmp_path):
