@@ -5,7 +5,8 @@ The caller owns adaptation, original evidence, access policy and registration.
 """
 
 from dataclasses import dataclass
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
+import inspect
 import unicodedata
 
 
@@ -169,6 +170,7 @@ def format_events(
     view: str = "messages",
     kinds: frozenset[str] | None = None,
     limits: FormatLimits = FormatLimits(),
+    manage_iterator: bool = False,
 ) -> FormattedOutput:
     """Select and format occurrences in supplied order without merging/deduping.
 
@@ -179,7 +181,13 @@ def format_events(
     At most max_events are pulled; input_exhausted is true only if StopIteration
     was observed. A false value means the remainder is unknown, even at an exact
     batch boundary. Iterator errors propagate; there are no hidden retries.
+
+    By default the iterator is borrowed and remains resumable. manage_iterator
+    transfers ownership of the acquired iterator for this call: its synchronous
+    close, if present, runs before return or propagation of a formatting failure.
     """
+    if type(manage_iterator) is not bool:
+        raise TypeError("manage_iterator must be a bool")
     if view not in ("messages", "raw", "asciidoc"):
         raise ValueError("view must be 'messages', 'raw' or 'asciidoc'")
     if not isinstance(limits, FormatLimits):
@@ -195,6 +203,42 @@ def format_events(
         raise ValueError("kinds must be a frozenset of at most 32 nonempty kind names")
 
     iterator = iter(events)
+    try:
+        result = _format_iterator(iterator, view=view, kinds=kinds, limits=limits)
+    except BaseException as primary:
+        if manage_iterator:
+            try:
+                _close_iterator(iterator)
+            except BaseException as cleanup:
+                raise primary from cleanup
+        raise
+    if manage_iterator:
+        _close_iterator(iterator)
+    return result
+
+
+def _close_iterator(iterator: Iterator[FormatEvent]) -> None:
+    close = getattr(iterator, "close", None)
+    if close is None:
+        return
+    result = close()
+    if inspect.isawaitable(result) or isinstance(result, (Iterator, AsyncIterator)):
+        # Discard fresh native deferred work without running its body. Arbitrary
+        # awaitables/iterators (or already-started work) remain the host's concern.
+        if inspect.iscoroutine(result) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
+            result.close()
+        elif inspect.isgenerator(result) and inspect.getgeneratorstate(result) == inspect.GEN_CREATED:
+            result.close()
+        raise TypeError("iterator close must complete synchronously")
+
+
+def _format_iterator(
+    iterator: Iterator[FormatEvent],
+    *,
+    view: str,
+    kinds: frozenset[str] | None,
+    limits: FormatLimits,
+) -> FormattedOutput:
     parts: list[str] = []
     mappings: list[EventMapping] = []
     size = 0

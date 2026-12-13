@@ -9,8 +9,9 @@ The formatter is available in the installable `plaino` Python package and works
 standalone. Node/composition registration, graph execution, provider adapters and
 rich browser rendering are not implemented. This module defines a small view
 input, not a graph, provider, result or history protocol. It has no runtime
-dependencies outside the Python standard library and performs no I/O, tool
-execution, context insertion or persistence.
+dependencies outside the Python standard library. It performs no provider I/O,
+tool execution, context insertion or persistence; acquiring, pulling and closing
+a caller-supplied reader can perform that reader's own I/O.
 
 ## Install and try
 
@@ -149,11 +150,65 @@ code points, so they may split a grapheme cluster and do not bound UTF-8 bytes.
 At most `max_events` are pulled, including filtered/omitted events. There is no
 hidden lookahead. `input_exhausted=True` means iteration actually ended;
 `False` means the tail is unknown, even if the input length happens to equal the
-event limit. Pass the same iterator again to consume another batch; input indices
-restart per call. Unconsumed tail references cannot be reported. Iterator errors
+event limit. With the default borrowed ownership, pass the same iterator again
+to consume another batch; input indices restart per call. Unconsumed tail
+references cannot be reported. Iterator errors
 propagate without retries or a success-shaped partial result. The caller owns
 blocking iterators, source access and cancellation; these budgets cannot bound
 time spent inside an arbitrary iterator.
+
+## Reader ownership
+
+`format_events(..., manage_iterator=False)` borrows its iterator by default and
+does not call its `close`. Use keyword-only `manage_iterator=True` when a host
+deliberately transfers ownership of a resource-backed preview reader for this
+call. The option requires an actual `bool`; invalid options fail before
+`iter(events)` is called. Constructing inputs alone does not acquire a reader,
+submit work, dispatch tools, adopt instructions or mutate original evidence.
+
+For example, given an existing UTF-8 archive containing one message per line:
+
+```python
+from plaino.formatting import FormatLimits
+
+def archive_events(path):
+    with path.open(encoding="utf-8") as reader:
+        for sequence, line in enumerate(reader):
+            yield FormatEvent(
+                SourceRef("archive", path.name, sequence=sequence),
+                "assistant", line.rstrip("\n"), complete=True,
+            )
+
+stream = archive_events(path)  # path is a caller-selected pathlib.Path.
+preview = format_events(
+    stream, limits=FormatLimits(max_events=1), manage_iterator=True,
+)
+# The generator's opened file is closed before preview is returned.
+# No second event was pulled. Closing does not establish input exhaustion.
+assert preview.input_exhausted is False
+```
+
+Managed mode calls `iter(events)` exactly once, then calls `close()` once on
+that acquired iterator if available, after a bounded result, observed exhaustion,
+malformed event or iteration failure. It never closes a distinct source iterable;
+failed acquisition transfers no ownership. Iterators without `close` remain
+supported. Selection, budgets, provenance and mapping offsets are unchanged.
+Closing never drains the tail or implies `input_exhausted=True`: only observing
+`StopIteration` while pulling events establishes exhaustion.
+
+Cleanup must finish synchronously. A cleanup failure prevents a successful
+preview. If formatting/iteration and cleanup both fail, the exact original
+exception propagates with the cleanup exception as its explicit `__cause__`.
+Awaitable or iterator results from `close` raise `TypeError`; they are never
+advanced, awaited or scheduled. Fresh native coroutine/generator return objects
+are closed without executing their bodies. Disposing those objects does not run
+deferred cleanup or prove the underlying reader released resources. Custom
+awaitables, async generators, already-started deferred work, and external
+resources remain the host's responsibility; adapt them to a synchronous close
+before transferring ownership. Managed mode supplies no asynchronous cleanup,
+external cancellation or remote-quiescence guarantee.
+
+## Traversal and validation
 
 Body traversal reads the original string one code point at a time, stopping at
 `max_event_chars`, the end of the body, or the first escaped token that cannot
@@ -191,6 +246,12 @@ events, partial/unknown input, Unicode, malicious markup, invalid boundaries,
 iterator failure, explicit truncation and bounded stream consumption. These are
 local callable tests; they establish neither actual provider pairing nor rich
 browser rendering.
+
+Reader ownership tests retain real-file-backed generators and check handle
+closure before return, exact preview text/mappings, pull counts, borrowed
+resumability, observed exhaustion, acquisition/cleanup failures and rejection of
+deferred cleanup without running its body. Run these focused checks with
+`python -B -m pytest tests/test_formatting.py -q -o pythonpath=src`.
 
 Unicode checks cover constructor/filter admission, exact retained mappings and
 duplicate spans across all views, and strict UTF-8 serialization of derived
