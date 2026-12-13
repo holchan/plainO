@@ -119,7 +119,7 @@ def test_proposal_catalogue_reads_no_bodies_and_preserves_deliberate_validation(
     path = encoded_database(tmp_path, encoding)
     store = GoverningStore(path)
     archive(store, record("Original \U0001f9ed e\u0301"), proposal_id="candidate")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE plaino_governing_proposals SET original_record = ?",
                            ("{private-unicode-marker" * 30_000,))
     readers = (GoverningStore(path), GoverningStore(path, read_only=True))
@@ -183,7 +183,7 @@ def test_proposal_catalogue_rejects_invalid_metadata_without_leaks_or_writes(tmp
         cases += [(column, b"private-unicode-marker\xed\xa0\x80", True)
                   for column in ("proposal_id", "instruction_key")]
     for column, value, cast in cases:
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("PRAGMA ignore_check_constraints = ON")
             expression = "CAST(? AS TEXT)" if cast else "?"
             connection.execute(f"UPDATE plaino_governing_proposals SET {column} = {expression} WHERE rowid = 2",
@@ -196,7 +196,7 @@ def test_proposal_catalogue_rejects_invalid_metadata_without_leaks_or_writes(tmp
             )
             assert target.load("catalogue") == authority
         assert (encoded_snapshot(path), path.read_bytes()) == before
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE plaino_governing_proposals SET proposal_id = 'pending', "
                                "instruction_key = 'storage', authority_revision = 1 WHERE rowid = 2")
 
@@ -381,7 +381,7 @@ def test_scopes_reads_only_identity_metadata_even_with_large_malformed_bodies(
     original = record("Keep local.|" + "private-body-marker" * 30_000, scope="pending")
     candidate = propose(store.load("pending"), "storage", select(original, start=0, end=11))
     store.record_proposal("candidate", candidate, original_record=original)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE plaino_governing_proposals SET passage = ?", ("{private-body-marker",))
         # A change-only identity must also be found, without interpreting its history.
         connection.execute("INSERT INTO plaino_governing_changes VALUES (?, 1, ?, ?, NULL)",
@@ -501,7 +501,7 @@ def test_scopes_uses_one_snapshot_when_a_writer_commits_during_enumeration(
 def encoded_database(tmp_path, encoding):
     path = tmp_path / "encoded.sqlite"
     # Establish the file encoding independently, before the store owns tables.
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(f"PRAGMA encoding = '{encoding}'")
         connection.execute("PRAGMA user_version = 73")
         connection.execute("CREATE TABLE unrelated (value BLOB)")
@@ -536,7 +536,7 @@ def archive(store, original, *, proposal_id="suggestion-1", key="storage"):
 
 def corrupt_evidence(path, column, mismatch, *, proposal_id="candidate"):
     assert column in ("passage", "original_record")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         encoded, = connection.execute(
             f"SELECT {column} FROM plaino_governing_proposals WHERE proposal_id = ?",
             (proposal_id,),
@@ -560,7 +560,7 @@ def corrupt_evidence(path, column, mismatch, *, proposal_id="candidate"):
 
 def database_snapshot(path):
     # Read every owned row independently, including the revisions in history.
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.text_factory = bytes
         return tuple(connection.execute(query).fetchall() for query in (
             "SELECT * FROM plaino_governing_meta ORDER BY singleton",
@@ -639,7 +639,7 @@ def replace_stored_json(path, column, encoded, *, revision=1):
     else:
         query = f"UPDATE plaino_governing_proposals SET {column} = ? WHERE scope = 'catalogue' AND proposal_id = ?"
         identity = "candidate"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute(query, (encoded, identity)).rowcount == 1
 
 
@@ -835,7 +835,7 @@ def test_valid_stored_json_whitespace_and_escapes_compose_loaded_instructions(tm
     assert GoverningStore(path).load("catalogue") == restored
     assert restored.revision == 3
     assert restored.instructions == (whole(original),)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT schema_version FROM plaino_governing_meta").fetchall() == [(1,)]
 
 
@@ -893,7 +893,7 @@ def test_inconsistent_unaccepted_proposal_cannot_be_adopted_with_matching_curren
     store = GoverningStore(path)
     archive_selection(store, marked_original())
     corrupt_evidence(path, column, mismatch)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         encoded, = connection.execute(
             "SELECT passage FROM plaino_governing_proposals WHERE proposal_id = 'candidate'"
         ).fetchone()
@@ -958,7 +958,7 @@ def test_malformed_stored_offsets_have_the_same_fixed_diagnostic(tmp_path, start
                 decision=decision(), current_record=original)
     next_record = record("Use the next instruction.")
     archive(store, next_record, proposal_id="next")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         encoded, = connection.execute(
             "SELECT passage FROM plaino_governing_proposals WHERE proposal_id = 'candidate'"
         ).fetchone()
@@ -991,7 +991,7 @@ def test_consistent_partial_evidence_supports_the_full_lifecycle_after_reopen(tm
     # Changes outside the selected range do not contradict the passage. This
     # check is structural consistency, not authentication of the whole record.
     retained = replace(original, text=original.text.replace("private", "outside"))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         encoded, = connection.execute(
             "SELECT original_record FROM plaino_governing_proposals WHERE proposal_id = 'candidate'"
         ).fetchone()
@@ -1259,7 +1259,7 @@ def test_sql_failure_after_history_insert_rolls_back_and_store_remains_usable(tm
         store.adopt("catalogue", "suggestion-1", expected_revision=0,
                     decision=decision(), current_record=original)
     before = store.load("catalogue")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         # RAISE(FAIL) preserves this statement's earlier writes until the outer
         # transaction rolls back: a real partial-write boundary, not a fake DB.
         connection.execute("""
@@ -1274,7 +1274,7 @@ def test_sql_failure_after_history_insert_rolls_back_and_store_remains_usable(tm
             store.revoke("catalogue", "storage", expected_revision=before.revision, decision=decision())
     assert GoverningStore(path).load("catalogue") == before
     assert store.proposal("catalogue", "suggestion-1").original_record == original
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT count(*) FROM plaino_governing_changes").fetchone() == (before.revision,)
         connection.execute("DROP TRIGGER fail_history")
     if operation == "adopt":
@@ -1299,7 +1299,7 @@ def test_failure_after_proposal_insert_rolls_back_original_and_candidate_togethe
     path = tmp_path / "state.sqlite"
     store = GoverningStore(path)
     original = record("Keep local.")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("""
             CREATE TRIGGER fail_proposal AFTER INSERT ON plaino_governing_proposals
             BEGIN SELECT RAISE(FAIL, 'injected after proposal insert'); END
@@ -1308,7 +1308,7 @@ def test_failure_after_proposal_insert_rolls_back_original_and_candidate_togethe
         archive(store, original)
     assert GoverningStore(path).proposals("catalogue") == ()
     assert store.load("catalogue") == Authority("catalogue")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("DROP TRIGGER fail_proposal")
     archive(store, original)
     assert store.proposal("catalogue", "suggestion-1").original_record == original
@@ -1352,13 +1352,13 @@ def test_unknown_and_repeated_revocation_do_not_add_history(tmp_path):
 
 def test_schema_is_namespaced_and_does_not_change_other_sqlite_owners(tmp_path):
     path = tmp_path / "shared.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA user_version = 73")
         connection.execute("CREATE TABLE unrelated_state (value TEXT)")
         connection.execute("INSERT INTO unrelated_state VALUES ('unchanged')")
     store = GoverningStore(path)
     archive(store, record("Keep local."))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (73,)
         assert connection.execute("SELECT * FROM unrelated_state").fetchall() == [("unchanged",)]
         names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -1374,7 +1374,7 @@ _UNSUPPORTED_SCHEMA = (
 def metadata_snapshot(path):
     # Independent schema, typed metadata and unrelated-owner observations work
     # even before governing payload tables exist.
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.text_factory = bytes
         return tuple(connection.execute(query).fetchall() for query in (
             "SELECT * FROM sqlite_master ORDER BY type, name",
@@ -1387,7 +1387,7 @@ def metadata_snapshot(path):
 
 def metadata_database(tmp_path, rows):
     path = tmp_path / "metadata.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA user_version = 73")
         connection.execute("CREATE TABLE unrelated_state (value BLOB)")
         connection.execute("INSERT INTO unrelated_state VALUES (?)", (b"other-owner\x00\xff",))
@@ -1440,7 +1440,7 @@ def test_malformed_nonempty_schema_metadata_is_preserved(tmp_path, rows, capsys)
 
 def test_unsupported_schema_fails_without_overwriting_or_creating_other_tables(tmp_path):
     path = tmp_path / "future.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA user_version = 73")
         connection.execute("CREATE TABLE unrelated_state (value TEXT)")
         connection.execute("INSERT INTO unrelated_state VALUES ('unchanged')")
@@ -1459,10 +1459,10 @@ def test_valid_schema_initialization_and_reopen_preserve_current_and_original_ev
 ):
     path = metadata_database(tmp_path, [(1, 1)] if initial_metadata == "valid" else [])
     if initial_metadata == "new":
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("DROP TABLE plaino_governing_meta")
     store = GoverningStore(path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute(
             "SELECT singleton, schema_version, typeof(singleton), typeof(schema_version) "
             "FROM plaino_governing_meta"
@@ -1534,7 +1534,7 @@ def reject_before_write(path, operation):
     before = database_snapshot(path)
     # A real competing writer makes BEGIN IMMEDIATE fail if validation is late.
     # Reads still work. No transaction or persistence behavior is mocked away.
-    with sqlite3.connect(path) as writer:
+    with closing(sqlite3.connect(path)) as writer, writer:
         writer.execute("BEGIN IMMEDIATE")
         assert_payload_free_rejection(
             operation, "governing strings must contain only Unicode scalar values",
@@ -1649,7 +1649,7 @@ def corrupt_unicode(path, table, column, identity, field, invalid):
         ("plaino_governing_changes", "decision"),
     )
     identity_column = "revision" if column == "decision" else "proposal_id"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         encoded, = connection.execute(
             f"SELECT {column} FROM {table} WHERE scope = 'catalogue' AND {identity_column} = ?",
             (identity,),
@@ -1696,7 +1696,7 @@ def test_stored_invalid_proposals_cannot_be_read_or_govern(
     for retained_column in ("passage", "original_record") if column == "both" else (column,):
         corrupt_unicode(path, "plaino_governing_proposals", retained_column, target, field, invalid)
     if column == "both":
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             passage_json, original_json = connection.execute(
                 "SELECT passage, original_record FROM plaino_governing_proposals WHERE proposal_id = ?",
                 (target,),
@@ -1780,7 +1780,7 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
     assert GoverningStore(path).proposal(scope, proposal_id) == saved
     accepted = store.adopt(scope, proposal_id, expected_revision=0,
                            decision=approval, current_record=original)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         encoded, = connection.execute("SELECT original_record FROM plaino_governing_proposals").fetchone()
         # Record extensions remain uninterpreted even when their names or
         # nested shapes would be invalid constructor fields on a Passage/Source.
@@ -1792,7 +1792,7 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
         connection.execute("UPDATE plaino_governing_proposals SET original_record = ?", (extended,))
     if raw_json:
         # Exercise actual stored supplementary UTF-8 as well as JSON escapes.
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             for table, columns in (("proposals", ("passage", "original_record")),
                                    ("changes", ("decision",))):
                 for column in columns:
@@ -1835,7 +1835,7 @@ def test_valid_unicode_round_trips_and_prepares_loaded_instructions_exactly(tmp_
         "Adopt " + suffix, "Adopt " + suffix, "Revoke " + suffix,
     ]
     assert reopened.proposals(scope) == (saved, second_evidence)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT schema_version FROM plaino_governing_meta").fetchone() == (1,)
 
 
@@ -2105,7 +2105,7 @@ _STORED_TEXT_CASES = [
 
 def stored_text_history(tmp_path, status):
     path, original, authority, unrelated = later_decision_history(tmp_path, status)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE unrelated (value BLOB)")
         connection.execute("INSERT INTO unrelated VALUES (?)", (_PRIVATE_STORED_TEXT,))
     return path, original, authority, unrelated
@@ -2114,7 +2114,7 @@ def stored_text_history(tmp_path, status):
 def stored_text_snapshot(path):
     # Independent raw rows, actual storage classes, and schema include other
     # owners. No product decoder or reconstructed Authority supplies the oracle.
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.text_factory = bytes
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         return tuple(connection.execute(query).fetchall() for query in (
@@ -2262,7 +2262,7 @@ def replace_stored_cell(path, table, column, storage, suffix, *, revision=2):
         "proposal_id = 'candidate'" if table == "proposals" else f"revision = {revision}"
     )
     table_name = "plaino_governing_" + table
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         prior, = connection.execute(
             f"SELECT CAST({column} AS BLOB) FROM {table_name} WHERE {where}",
@@ -2367,7 +2367,7 @@ def test_stored_change_text_blocks_full_history_and_mutations_without_repair(
 def replace_stored_proposal_id(path, storage, suffix, *, accepted):
     encoded = b"candidate" if suffix is None else _PRIVATE_STORED_TEXT + suffix
     expression = "CAST(? AS TEXT)" if storage == "text" else "?"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
         # Insert the malformed parent first, then its matching child reference,
@@ -2396,7 +2396,7 @@ def replace_stored_proposal_id(path, storage, suffix, *, accepted):
                 SELECT typeof(proposal_id), CAST(proposal_id AS BLOB)
                 FROM plaino_governing_changes WHERE scope = 'catalogue' AND revision = 2
             """).fetchone() == (storage, encoded)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
@@ -2434,7 +2434,7 @@ def test_stored_proposal_ids_require_text_in_listing_and_referenced_history(
 def test_genuine_sqlite_query_failures_are_not_private_text_failures(tmp_path, statement, diagnostic):
     path, original, authority, _ = stored_text_history(tmp_path, "active")
     store = GoverningStore(path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(statement)
     for operation in history_operations(store, original, authority.revision):
         with pytest.raises(sqlite3.OperationalError, match=diagnostic):
@@ -2445,7 +2445,7 @@ def test_genuine_sqlite_locking_and_file_failures_remain_visible(tmp_path):
     path, original, authority, _ = stored_text_history(tmp_path, "active")
     store = GoverningStore(path)
     before = stored_text_snapshot(path)
-    with sqlite3.connect(path) as writer:
+    with closing(sqlite3.connect(path)) as writer, writer:
         writer.execute("BEGIN EXCLUSIVE")
         with pytest.raises(sqlite3.OperationalError, match="database is locked"):
             store.load("catalogue")
@@ -2462,7 +2462,7 @@ def test_genuine_sqlite_locking_and_file_failures_remain_visible(tmp_path):
 
 
 def encoded_snapshot(path):
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         raw = tuple(connection.execute(query).fetchall() for query in (
             "PRAGMA encoding", "PRAGMA user_version",
             "SELECT CAST(scope AS BLOB), CAST(proposal_id AS BLOB), "
@@ -2511,7 +2511,7 @@ def test_encoded_governing_history_reopens_and_prepares_only_current_rule(tmp_pa
                            decision=approvals[index], current_record=original).history == expected_history[:index + 1]
     assert store.revoke(scope, other_key, expected_revision=3, decision=approvals[3]).history == expected_history
     if raw_json:
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             for table, columns in (("proposals", ("passage", "original_record")), ("changes", ("decision",))):
                 for column in columns:
                     for rowid, encoded in connection.execute(f"SELECT rowid, {column} FROM plaino_governing_{table}"):
@@ -2554,7 +2554,7 @@ def test_encoded_governing_history_reopens_and_prepares_only_current_rule(tmp_pa
     ]
     assert reopened.load(scope) == loaded
     assert encoded_snapshot(path) == before
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
         assert connection.execute("PRAGMA user_version").fetchone() == (73,)
         assert connection.execute("SELECT * FROM plaino_governing_meta").fetchall() == [(1, 1)]
@@ -2580,7 +2580,7 @@ def test_utf16_noncharacter_identities_reject_before_alias_queries_or_writes(tmp
     pending = Proposal(scope, 1, key, whole(original))
     # Independent SQL fixtures, including matching FK identities, establish the
     # alias target without going through the writer whose admission is tested.
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
         for proposal_id, candidate in (("accepted", first), (pending_id, pending)):
@@ -2677,7 +2677,7 @@ def saved_python_history(path):
         store.record_proposal(f"python-{index}", candidate, original_record=original)
         store.adopt("catalogue", f"python-{index}", expected_revision=index,
                     decision=approval, current_record=original)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE unrelated (value BLOB)")
         connection.execute("INSERT INTO unrelated VALUES (?)", (b"other-owner\x00\xff",))
     return originals, decisions
@@ -2737,11 +2737,11 @@ def inspect_python_history(path, originals, decisions):
 @pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
 def test_read_only_reopens_originals_and_current_rules_without_mutation(tmp_path, encoding):
     path = tmp_path / "règles #100%25 & saved.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(f"PRAGMA encoding = '{encoding}'")
         connection.execute("CREATE TABLE encoding_marker (value)")
     originals, decisions = saved_python_history(path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("PRAGMA encoding").fetchone() == (encoding,)
     before = stored_text_snapshot(path), path.read_bytes()
     inspect_python_history(path, originals, decisions)
@@ -2851,12 +2851,12 @@ def test_read_only_incomplete_schema_is_not_initialized_or_repaired(tmp_path, da
     if damage == "empty-file":
         path.touch()
     elif damage == "foreign-only":
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("CREATE TABLE unrelated (value)")
             connection.execute("INSERT INTO unrelated VALUES ('preserve me')")
     else:
         saved_python_history(path)
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             if damage.startswith("missing-") and damage != "missing-column":
                 table = damage.removeprefix("missing-")
                 connection.execute(f"DROP TABLE plaino_governing_{table}")
@@ -3021,7 +3021,7 @@ def test_read_only_rejects_shadowed_proposal_rowid(tmp_path, suffix):
 def test_read_only_requires_complete_typed_version_one_metadata(tmp_path, rows):
     path = tmp_path / "metadata.sqlite"
     saved_python_history(path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("DROP TABLE plaino_governing_meta")
         # No affinity: preserve invalid SQLite storage classes independently.
         connection.execute("CREATE TABLE plaino_governing_meta (singleton, schema_version)")
@@ -3036,7 +3036,7 @@ def test_read_only_requires_complete_typed_version_one_metadata(tmp_path, rows):
 def test_read_only_malformed_text_still_fails_privately_without_empty_authority(tmp_path, capsys, caplog):
     path = tmp_path / "saved.sqlite"
     saved_python_history(path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE plaino_governing_proposals SET passage = CAST(? AS TEXT) "
                            "WHERE proposal_id = 'python-0'", (b"private-stored-body\xff",))
     before = stored_text_snapshot(path)
@@ -3077,6 +3077,7 @@ def test_read_only_installed_package_reopens_and_prepares_without_source_checkou
         record, whole, decision, saved_python_history, inspect_python_history,
     ))
     probe = """
+from contextlib import closing
 import json
 from importlib.metadata import metadata
 from pathlib import Path

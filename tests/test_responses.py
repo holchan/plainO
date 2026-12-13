@@ -16,7 +16,7 @@ import sys
 import threading
 import traceback
 import types
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 
@@ -312,7 +312,7 @@ def test_interrupted_stream_inspection_preserves_durable_unknown_until_caller_re
     def persisted():
         snapshots = []
         for path in (state, governing, grants):
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 snapshots.append(tuple(db.iterdump()))
         return snapshots
 
