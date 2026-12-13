@@ -1,4 +1,4 @@
-"""Deterministic presentation adaptation of one caller-owned Responses stream.
+"""Deterministic presentation adaptation of one Responses event sequence.
 
 No transport, tool dispatch or effect settlement occurs here. Original event
 dictionaries are serialized as evidence; only terminal assistant snapshots can
@@ -6,9 +6,10 @@ become completed readable messages.
 """
 
 from dataclasses import dataclass
+import inspect
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 from plaino.formatting import FormatEvent, SourceRef
 
@@ -418,6 +419,27 @@ def _status(value: object) -> str:
             "failed": "error", "in_progress": "in_progress"}.get(value, "unknown")
 
 
+def _close_event_iterator(iterator: Iterator[dict]) -> None:
+    close = getattr(iterator, "close", None)
+    if close is None:
+        return
+    for candidate in (close, getattr(type(close), "__call__", None)):
+        if (inspect.iscoroutinefunction(candidate) or inspect.isgeneratorfunction(candidate)
+                or inspect.isasyncgenfunction(candidate)):
+            raise TypeError("event iterator cleanup must be synchronous") from None
+    returned = close()
+    if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+            or inspect.isasyncgen(returned)):
+        # Dispose fresh native results without executing deferred bodies. Started
+        # work stays caller-owned; async generators have no synchronous close.
+        if ((inspect.iscoroutine(returned)
+             and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(returned)
+                    and inspect.getgeneratorstate(returned) == inspect.GEN_CREATED)):
+            returned.close()
+        raise TypeError("event iterator cleanup must be synchronous") from None
+
+
 def adapt_response_events(
     events: Iterable[dict], *, response_id: str, origin: str = "responses",
     turn: str | None = None, limits: EventOutputLimits = EventOutputLimits(),
@@ -425,10 +447,29 @@ def adapt_response_events(
     """Adapt a finite stream with the same bounds and semantics as feed.
 
     At most max_events + 1 inputs are pulled: the extra event detects overflow.
+    The acquired iterator's optional synchronous close finishes before return
+    or rejection. Processing failures remain primary if cleanup also fails.
     Use feed for incremental consumption, including partial stream presentation.
     """
     adapter = ResponsesEventAdapter(response_id, origin=origin, turn=turn, limits=limits)
     result: list[OutputEvent] = []
-    for event in events:
-        result.extend(adapter.feed(event))
-    return tuple(result)
+    iterator = iter(events)
+    primary: BaseException | None = None
+    try:
+        while True:
+            try:
+                event = next(iterator)
+            except StopIteration:
+                break
+            result.extend(adapter.feed(event))
+        return tuple(result)
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            _close_event_iterator(iterator)
+        except BaseException as cleanup_error:
+            if primary is not None:
+                raise primary from cleanup_error
+            raise

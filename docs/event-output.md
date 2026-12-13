@@ -43,6 +43,24 @@ assert adapter.response_status == "completed"
 occurrence. For a finite iterable, use
 `adapt_response_events(events, response_id="resp_7", origin="request-7", turn="turn-2")`.
 It returns one tuple with the same semantics. Empty input returns an empty tuple.
+The batch function validates adapter configuration before acquiring `iter(events)`
+once. It owns only that acquired iterator and calls its optional synchronous
+`close()` once after exhaustion or any rejection, before returning or raising.
+A distinct iterable is not closed, including when acquisition fails. Iterators
+without `close` remain supported. `feed` acquires and closes no reader; its caller
+retains reader ownership.
+
+Cleanup failure prevents a successful tuple. If processing and cleanup both fail,
+the exact processing exception remains primary with cleanup as its explicit cause.
+Recognizable coroutine, generator and async-generator close implementations are
+rejected without entering their bodies. Otherwise synchronous close calls that
+return awaitables, generators or async generators raise the payload-free
+`TypeError("event iterator cleanup must be synchronous")`. The batch function
+never awaits, schedules or iterates such results. Fresh native coroutine and
+generator results are disposed without running their bodies; started deferred
+work and async generators remain caller-owned. Cleanup is never retried and
+does not drain additional events.
+
 Keep an adapter per response and feed it in arrival order. Concurrent calls on
 one adapter are unsupported; the caller owns ordering and continuation.
 
@@ -342,8 +360,8 @@ iteration, private diagnostic markers and exception-based stream failures.
 Moderate nesting and small shared acyclic subtrees retain complete source-linked
 results and exact raw-decoded values; source identities and cyclic links remain
 intact. Configured structural exact limits and their first excess remain distinct
-from runtime exhaustion. Allocation, iteration and effects still belong to the
-caller.
+from runtime exhaustion. Input allocation and effects still belong to the caller;
+finite batch adaptation owns the acquired reader's synchronous cleanup.
 A closeable fixture stream through the real `StreamingTurn` verifies that a call
 ownership conflict, semantic-kind conflict or invalid Unicode fails local
 composition, retains only earlier admitted evidence, publishes no completion and
@@ -379,6 +397,14 @@ providers through the real `StreamingTurn` and formatter check visible
 `malformed_event` failure, only admitted original evidence, one close and no
 completed answer or retry; a matching stream yields exactly one completed answer.
 These are deterministic dictionary-protocol checks, not live provider conformance.
+Finite batch regressions retain a generator reading a real UTF-8 file across an
+event-budget rejection and verify closure and its finalizer before the error is
+observed, with exactly two pulls. Distinct iterable/iterator fixtures check single
+acquisition and cleanup, configuration/acquisition failures, bounded rejection,
+caller exception identity and combined processing/cleanup failures. Successful
+batch output keeps literal assistant text and exact formatter provenance. Deferred
+cleanup tests check fixed diagnostics, no deferred body execution and disposal of
+fresh native coroutine/generator results.
 CLI HTTP/subprocess checks use same-kind empty/done prefixes for successful
 terminal text and refusal rendering and durable publication. Separate conflicting
 refusal events and terminal snapshots retain the earlier preview without

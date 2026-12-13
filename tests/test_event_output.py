@@ -3,6 +3,7 @@
 from copy import deepcopy
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -1921,6 +1922,256 @@ def test_stream_limit_consumes_only_one_overflow_event():
     with pytest.raises(ValueError, match="event budget"):
         adapt_response_events(source(), response_id="resp_1", limits=EventOutputLimits(max_events=2))
     assert pulled == [0, 1, 2]
+
+
+def test_batch_budget_rejection_releases_retained_file_reader_before_raising(tmp_path):
+    saved = tmp_path / "events.jsonl"
+    saved.write_text('{"type":"response.future","text":"café"}\n' * 2, encoding="utf-8")
+    readers, pulled, finalized = [], [], []
+
+    def source():
+        try:
+            with saved.open(encoding="utf-8") as reader:
+                readers.append(reader)
+                for line in reader:
+                    pulled.append(line)
+                    yield json.loads(line)
+                pytest.fail("batch must not drain beyond the overflow event")
+        finally:
+            finalized.append("reader released")
+
+    retained = source()
+    try:
+        with pytest.raises(ValueError, match="^stream exceeds event budget$"):
+            adapt_response_events(retained, response_id="resp_1",
+                                  limits=EventOutputLimits(max_events=1))
+        assert len(pulled) == 2
+        assert readers[0].closed
+        assert finalized == ["reader released"]
+        with saved.open(encoding="utf-8") as reused:
+            assert json.loads(reused.readline()) == {"type": "response.future", "text": "café"}
+    finally:
+        retained.close()
+
+
+class _BatchReader:
+    """Count acquisition, pulls and cleanup independently of adapter output."""
+
+    def __init__(self, events, *, iteration_error=None, cleanup_error=None):
+        self.events = iter(events)
+        self.iteration_error = iteration_error
+        self.cleanup_error = cleanup_error
+        self.pulls = self.close_count = 0
+
+    def __iter__(self):
+        pytest.fail("the acquired iterator must not be acquired again")
+
+    def __next__(self):
+        self.pulls += 1
+        try:
+            return next(self.events)
+        except StopIteration:
+            if self.iteration_error is not None:
+                raise self.iteration_error
+            raise
+
+    def close(self):
+        self.close_count += 1
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+
+
+class _BatchEvents:
+    def __init__(self, reader, *, acquisition_error=None):
+        self.reader = reader
+        self.acquisition_error = acquisition_error
+        self.acquisitions = self.close_count = 0
+
+    def __iter__(self):
+        self.acquisitions += 1
+        if self.acquisition_error is not None:
+            raise self.acquisition_error
+        return self.reader
+
+    def close(self):
+        self.close_count += 1
+        pytest.fail("the iterable does not own the acquired reader")
+
+
+def test_batch_success_closes_only_acquired_reader_and_preserves_formatted_provenance():
+    fixture = terminal(text="Use Python 3.14")
+    reader = _BatchReader([fixture])
+    events = _BatchEvents(reader)
+    outputs = adapt_response_events(events, response_id="resp_1", origin="saved", turn="turn-2")
+    assert (events.acquisitions, events.close_count, reader.close_count, reader.pulls) == (1, 0, 1, 2)
+    assert json.loads(outputs[0].event.raw) == fixture
+    assert outputs[-1].event.text == "Use Python 3.14"
+    assert outputs[-1].event.complete
+    view = format_events([o.event for o in outputs])
+    assert view.text == "Assistant:\nUse Python 3.14"
+    assert view.mappings[-1].reference == SourceRef(
+        "saved", "events/0/response/output/0/content/0", "turn-2", 8,
+    )
+
+
+@pytest.mark.parametrize("fixtures,limits,message", [
+    ([{"type": "response.future"}] * 3, EventOutputLimits(max_events=1),
+     "stream exceeds event budget"),
+    ([{"type": "response.future", "extension": [[1]]}, terminal()], EventOutputLimits(max_depth=1),
+     "event exceeds JSON structure budget"),
+    ([{"type": "response.future", "extension": "\ud800"}, terminal()], EventOutputLimits(),
+     "text must contain only Unicode scalar values"),
+    ([None, terminal()], EventOutputLimits(), "event must be a JSON dictionary"),
+])
+def test_batch_rejection_closes_reader_once_without_draining(fixtures, limits, message):
+    reader = _BatchReader(fixtures)
+    events = _BatchEvents(reader)
+    with pytest.raises((ValueError, TypeError)) as failure:
+        adapt_response_events(events, response_id="resp_1", limits=limits)
+    assert failure.value.args == (message,)
+    assert failure.value.__cause__ is None
+    assert (events.acquisitions, events.close_count, reader.close_count) == (1, 0, 1)
+    assert reader.pulls == (2 if limits.max_events == 1 else 1)
+
+
+@pytest.mark.parametrize("configuration", [
+    {"response_id": ""}, {"origin": ""}, {"turn": "\ud800"}, {"limits": None},
+])
+def test_batch_configuration_rejection_does_not_acquire_or_close(configuration):
+    reader = _BatchReader([])
+    events = _BatchEvents(reader)
+    with pytest.raises((ValueError, TypeError)):
+        adapt_response_events(events, **({"response_id": "resp_1"} | configuration))
+    assert (events.acquisitions, events.close_count, reader.close_count, reader.pulls) == (0, 0, 0, 0)
+
+
+def test_batch_acquisition_failure_does_not_close_iterable_or_reader():
+    sentinel = RuntimeError("reader unavailable")
+    reader = _BatchReader([])
+    events = _BatchEvents(reader, acquisition_error=sentinel)
+    with pytest.raises(RuntimeError) as failure:
+        adapt_response_events(events, response_id="resp_1")
+    assert failure.value is sentinel
+    assert (events.acquisitions, events.close_count, reader.close_count, reader.pulls) == (1, 0, 0, 0)
+
+
+def test_batch_caller_failure_keeps_exact_base_exception_and_closes_without_retry():
+    sentinel = KeyboardInterrupt("caller interrupted")
+    reader = _BatchReader([delta()], iteration_error=sentinel)
+    events = _BatchEvents(reader)
+    with pytest.raises(KeyboardInterrupt) as failure:
+        adapt_response_events(events, response_id="resp_1")
+    assert failure.value is sentinel
+    assert failure.value.__cause__ is None
+    assert (events.acquisitions, events.close_count, reader.close_count, reader.pulls) == (1, 0, 1, 2)
+
+
+def test_batch_empty_and_noncloseable_iterators_remain_supported():
+    reader = _BatchReader([])
+    assert adapt_response_events(_BatchEvents(reader), response_id="resp_1") == ()
+    assert (reader.pulls, reader.close_count) == (1, 1)
+    assert adapt_response_events(iter([]), response_id="resp_1") == ()
+    outputs = adapt_response_events(iter([terminal(text="Use Python 3.14")]), response_id="resp_1")
+    assert readable(outputs).text == "Assistant:\nUse Python 3.14"
+
+
+def test_incremental_feed_leaves_reader_cleanup_to_caller():
+    finalized = []
+
+    def source():
+        try:
+            yield {"type": "response.future"}
+            yield {"type": "response.future"}
+        finally:
+            finalized.append("closed")
+
+    retained = source()
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(max_events=1))
+    try:
+        adapter.feed(next(retained))
+        with pytest.raises(ValueError, match="^stream exceeds event budget$"):
+            adapter.feed(next(retained))
+        assert finalized == []
+    finally:
+        retained.close()
+    assert finalized == ["closed"]
+
+
+@pytest.mark.parametrize("processing_fails", [False, True])
+def test_batch_cleanup_failure_prevents_return_and_preserves_primary_exception(processing_fails):
+    primary = RecursionError("caller iteration failure") if processing_fails else None
+    cleanup = OSError("reader cleanup failure")
+    reader = _BatchReader([terminal()], iteration_error=primary, cleanup_error=cleanup)
+    with pytest.raises((RecursionError, OSError)) as failure:
+        adapt_response_events(_BatchEvents(reader), response_id="resp_1")
+    assert failure.value is (primary if processing_fails else cleanup)
+    assert failure.value.__cause__ is (cleanup if processing_fails else None)
+    assert (reader.pulls, reader.close_count) == (2, 1)
+
+
+def _deferred_batch_cleanup(kind, entries):
+    async def coroutine(*args):
+        entries.append("fake-private-coroutine")
+
+    def generator(*args):
+        entries.append("fake-private-generator")
+        yield None
+
+    async def async_generator(*args):
+        entries.append("fake-private-async-generator")
+        yield None
+
+    return {"coroutine": coroutine, "generator": generator, "async-generator": async_generator}[kind]
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator"])
+def test_batch_rejects_direct_deferred_close_without_entering_body(kind):
+    entries = []
+
+    class Reader(_BatchReader):
+        close = _deferred_batch_cleanup(kind, entries)
+
+    reader = Reader([terminal()])
+    with pytest.raises(TypeError) as failure:
+        adapt_response_events(_BatchEvents(reader), response_id="resp_1")
+    assert failure.value.args == ("event iterator cleanup must be synchronous",)
+    assert entries == []
+    assert (reader.pulls, reader.close_count) == (2, 0)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+def test_batch_rejects_wrapped_deferred_cleanup_and_disposes_only_fresh_native_results(kind):
+    entries, returned = [], []
+
+    class Awaitable:
+        def __await__(self):
+            pytest.fail("cleanup must not await, schedule or iterate a deferred result")
+
+        def __bool__(self):
+            pytest.fail("cleanup must not truth-test a deferred result")
+
+        def __repr__(self):
+            return "fake-private-awaitable"
+
+    class Reader(_BatchReader):
+        def close(self):
+            super().close()
+            value = (Awaitable() if kind == "awaitable"
+                     else _deferred_batch_cleanup(kind, entries)())
+            returned.append(value)
+            return value
+
+    reader = Reader([terminal()])
+    with pytest.raises(TypeError) as failure:
+        adapt_response_events(_BatchEvents(reader), response_id="resp_1")
+    assert failure.value.args == ("event iterator cleanup must be synchronous",)
+    assert failure.value.__cause__ is None
+    assert entries == []
+    assert (reader.pulls, reader.close_count) == (2, 1)
+    if kind == "coroutine":
+        assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+    elif kind == "generator":
+        assert inspect.getgeneratorstate(returned[0]) == inspect.GEN_CLOSED
 
 
 def test_total_budget_and_rejected_feed_leave_admitted_occurrences_intact():
