@@ -1,8 +1,8 @@
 # Prepare a scoped Responses request
 
 `plaino.context_request.prepare_context_request(scope, items, *, model,
-max_items, max_bytes)` bridges explicitly assembled `ContextItem` values to a
-Responses request dictionary. Import the module directly. It prepares values
+max_items, max_bytes, cancellation=None)` bridges explicitly assembled
+`ContextItem` values to a Responses request dictionary. Import the module directly. It prepares values
 only: it does not call a provider, read files or archives, select memory, adopt
 authority, dispatch tools, or change a session. A caller still owns current
 instructions, deliberate evidence selection, token budgeting and submission.
@@ -111,6 +111,31 @@ payload at preparation time; callers that edit the payload must prepare again
 before relying on its locations.
 
 ## Bounds and failure behavior
+
+Pass a caller-owned [CancellationToken](cancellation.md) as `cancellation` to
+stop local preparation cooperatively. Only `CancellationToken` or `None` is
+accepted; unsupported values fail before acquiring the items iterator. A token
+already requested raises `CancellationRequested` before acquisition, retaining
+the exact `reason` and `turn_id`. Omitting the token or passing `None` preserves
+the same payload, provenance and byte accounting as an active token.
+
+Preparation checkpoints before and after each item pull, between fixed chunks
+of at most 256 characters during nonblank/scalar validation, strict UTF-8
+counting and both layers of JSON escaping, and before returning the completed
+request. Cancellation during evidence materialization also stops before the
+next chunk. Observing cancellation raises without returning a partial request
+or pulling later items. The acquired iterator is released once before that
+exception reaches the caller; a distinct iterable wrapper remains caller-owned.
+If cleanup also fails, the cancellation exception remains primary and cleanup
+is its explicit cause. Cancellation requested during successful cleanup also
+prevents publication.
+
+These checkpoints do not interrupt a blocked caller iterator or cleanup, start
+threads, retry work, submit requests, or record `stopped` or
+`external_outcome_unknown` on the token. The host owns those observations.
+Original inputs remain unchanged and can be deliberately prepared again with a
+new active token. Construction of the token and request preparation initiate
+no provider work.
 
 The caller must retain `assemble`'s group order: instructions, then evidence,
 then conversation (`message` kind), with any group optionally absent. Unknown
@@ -235,5 +260,5 @@ passages to drop or take ownership of
 From the checkout root, verify with:
 
 ```console
-python -m pytest tests/test_context_request.py tests/test_context.py tests/test_messages.py tests/test_authority.py -q -o pythonpath=src
+python -B -m pytest tests/test_context_request.py -q -o pythonpath=src
 ```

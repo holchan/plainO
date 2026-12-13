@@ -8,7 +8,9 @@ import traceback
 
 import pytest
 
+import plaino.context_request as context_request
 from plaino.authority import Authority, adopt, propose
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
 from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.context_selection import RecordSelection, select_records
@@ -27,9 +29,11 @@ def item(kind, text="", **source):
     return ContextItem(kind, whole(record(text, **source)))
 
 
-def prepare(items=(), *, scope="chat", model="example-model", max_items=20, max_bytes=10_000):
+def prepare(items=(), *, scope="chat", model="example-model", max_items=20,
+            max_bytes=10_000, cancellation=None):
     return prepare_context_request(
         scope, items, model=model, max_items=max_items, max_bytes=max_bytes,
+        cancellation=cancellation,
     )
 
 
@@ -116,6 +120,275 @@ class RequestItems:
     def close(self):
         self.close_calls += 1
         pytest.fail("preparation closed the iterable instead of its iterator")
+
+
+@pytest.mark.parametrize("unsupported", [False, object(), lambda: None])
+def test_unsupported_cancellation_is_rejected_before_reader_acquisition(unsupported):
+    reader = RequestReader(())
+    items = RequestItems(reader)
+    with pytest.raises(TypeError, match="^cancellation must be a CancellationToken or None$"):
+        prepare(items, cancellation=unsupported)
+    assert items.open_calls == items.close_calls == 0
+    assert reader.next_calls == reader.close_calls == 0
+
+
+def test_requested_cancellation_preserves_reason_and_identity_without_opening_items():
+    token = CancellationToken(turn_id="  prepare-\U0001f642  ")
+    token.request("  host stopped selection e\u0301  ")
+    before = token.snapshot()
+    reader = RequestReader(())
+    items = RequestItems(reader)
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(prepare(items, cancellation=token))
+    assert caught.value.reason == "  host stopped selection e\u0301  "
+    assert caught.value.turn_id == "  prepare-\U0001f642  "
+    assert items.open_calls == items.close_calls == 0
+    assert reader.next_calls == reader.close_calls == 0
+    assert published == []
+    assert token.snapshot() == before
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_cancelled_file_pull_closes_retained_reader_before_propagation(tmp_path, cleanup_fails):
+    path = tmp_path / "evidence.txt"
+    path.write_text("first quote\nunread quote\n", encoding="utf-8")
+    token = CancellationToken(turn_id="file-preparation")
+    cleanup = RuntimeError("reader cleanup sentinel")
+    active_at_close, published = [], []
+
+    class FileReader(RequestReader):
+        def __init__(self):
+            super().__init__(())
+            self.file = path.open(encoding="utf-8")
+
+        def __next__(self):
+            self.next_calls += 1
+            text = self.file.readline().rstrip("\n")
+            token.request("host stopped file selection")
+            return item("evidence", text, scope="archive")
+
+        def close(self):
+            active_at_close.append(sys.exception())
+            self.close_calls += 1
+            self.file.close()
+            if cleanup_fails:
+                raise cleanup
+
+    retained = FileReader()
+    items = RequestItems(retained)
+    try:
+        with pytest.raises(CancellationRequested) as caught:
+            published.append(prepare(items, cancellation=token))
+        assert retained.file.closed
+        assert retained.next_calls == retained.close_calls == items.open_calls == 1
+        assert items.close_calls == 0
+        assert caught.value is active_at_close[0]
+        assert caught.value.__cause__ is (cleanup if cleanup_fails else None)
+        assert caught.value.reason == "host stopped file selection"
+        assert caught.value.turn_id == "file-preparation"
+        assert published == []
+        assert token.snapshot().to_mapping() == {
+            "turn_id": "file-preparation", "requested": True,
+            "reason": "host stopped file selection", "stopped": False,
+            "external_outcome_unknown": False, "closed": False,
+        }
+    finally:
+        if not retained.file.closed:
+            retained.file.close()
+
+
+@pytest.mark.parametrize("boundary", ["acquisition", "exhaustion", "cleanup"])
+def test_cancellation_at_reader_boundaries_blocks_publication(boundary):
+    token = CancellationToken()
+
+    class BoundaryReader(RequestReader):
+        def __next__(self):
+            if boundary == "exhaustion":
+                token.request("stop at exhaustion")
+            return super().__next__()
+
+        def close(self):
+            super().close()
+            if boundary == "cleanup":
+                token.request("stop at cleanup")
+
+    class BoundaryItems(RequestItems):
+        def __iter__(self):
+            if boundary == "acquisition":
+                token.request("stop at acquisition")
+            return super().__iter__()
+
+    reader = BoundaryReader(())
+    published = []
+    with pytest.raises(CancellationRequested):
+        published.append(prepare(BoundaryItems(reader), cancellation=token))
+    assert reader.next_calls == int(boundary != "acquisition")
+    assert reader.close_calls == 1
+    assert published == []
+    assert not token.snapshot().stopped
+    assert not token.snapshot().external_outcome_unknown
+
+
+def test_final_checkpoint_rejects_cancellation_during_result_construction(monkeypatch):
+    token = CancellationToken()
+    result_type = context_request.PreparedContextRequest
+    constructed, published = [], []
+
+    def construct(*args):
+        result = result_type(*args)
+        constructed.append(result)
+        token.request("stop before returning context")
+        return result
+
+    monkeypatch.setattr(context_request, "PreparedContextRequest", construct)
+    reader = RequestReader((item("message", "ready"),))
+    with pytest.raises(CancellationRequested, match="^stop before returning context$"):
+        published.append(prepare(RequestItems(reader), cancellation=token))
+    assert len(constructed) == reader.close_calls == 1
+    assert published == []
+
+
+@pytest.mark.parametrize("encoding_pass", [1, 2], ids=["counting", "materialization"])
+def test_large_evidence_encoding_stops_before_later_chunks_or_items(monkeypatch, encoding_pass):
+    body = "evidence-first:" + ('\U0001f642e\u0301\n"\\' * 2000)
+    occurrences = (item("evidence", body, scope="archive"), item("message", "unread"))
+    before = deepcopy(occurrences)
+    reader = RequestReader(occurrences)
+    token = CancellationToken(turn_id="large-evidence")
+    dumps = json.dumps
+    body_passes, after_request, published = [], [], []
+
+    def observed_dumps(value, **kwargs):
+        if token.requested:
+            after_request.append(value)
+        result = dumps(value, **kwargs)
+        if value == body[:256]:
+            body_passes.append(value)
+            if len(body_passes) == encoding_pass:
+                token.request("stop during evidence encoding")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(context_request.json, "dumps", observed_dumps)
+        with pytest.raises(CancellationRequested) as caught:
+            published.append(prepare(RequestItems(reader), max_bytes=200_000, cancellation=token))
+    assert caught.value.reason == "stop during evidence encoding"
+    assert caught.value.turn_id == "large-evidence"
+    assert len(body_passes) == encoding_pass
+    assert after_request == []
+    assert reader.next_calls == reader.close_calls == 1
+    assert published == []
+    assert occurrences == before
+    assert not token.snapshot().stopped
+    assert not token.snapshot().external_outcome_unknown
+    # Cancellation does not poison originals or prohibit deliberate new work.
+    assert prepare(occurrences, max_bytes=200_000, cancellation=CancellationToken()) == prepare(
+        occurrences, max_bytes=200_000,
+    )
+
+
+@pytest.mark.parametrize("field", ["model", "source label", "passage"])
+def test_scalar_validation_checks_cancellation_between_bounded_chunks(field):
+    token = CancellationToken()
+    slices = []
+
+    class ObservedText(str):
+        def __getitem__(self, key):
+            result = super().__getitem__(key)
+            if isinstance(key, slice):
+                slices.append((key.start, key.stop))
+                if key.start == 256:
+                    token.request("stop scalar validation")
+            return result
+
+    value = ObservedText("x" * 4096)
+    source = Source("chat", value if field == "source label" else "key", "1", "user")
+    passage = Passage(source, 0, len(value), value) if field == "passage" else Passage(source, 0, 0, "")
+    reader = RequestReader((ContextItem("evidence", passage), item("message", "unread")))
+    items = RequestItems(reader)
+    with pytest.raises(CancellationRequested, match="^stop scalar validation$"):
+        prepare(items, model=value if field == "model" else "m", cancellation=token)
+    assert slices[-1] == (256, 512)
+    assert all(start < 512 and stop - start == 256 for start, stop in slices)
+    assert items.open_calls == reader.next_calls == reader.close_calls == int(field != "model")
+
+
+def test_message_utf8_counting_checks_cancellation_between_chunks():
+    token = CancellationToken()
+    encoded = []
+
+    class EncodingChunk(str):
+        def encode(self, *args, **kwargs):
+            encoded.append(str(self))
+            result = super().encode(*args, **kwargs)
+            token.request("stop UTF-8 accounting")
+            return result
+
+    class Body(str):
+        def __getitem__(self, key):
+            return EncodingChunk(super().__getitem__(key))
+
+    body = Body("\U0001f642" * 4096)
+    reader = RequestReader((ContextItem("message", Passage(Source("chat", "q", "1", "user"),
+                                                          0, len(body), body)),))
+    with pytest.raises(CancellationRequested, match="^stop UTF-8 accounting$"):
+        prepare(RequestItems(reader), max_bytes=100_000, cancellation=token)
+    assert encoded == ["\U0001f642" * 256]
+    assert reader.next_calls == reader.close_calls == 1
+
+
+def test_active_cancellation_preserves_literal_payload_provenance_and_exact_wire_budget():
+    unicode_text = "\U0001f642e\u0301" * 200
+    current = Source("chat", "python", "2", "user")
+    archive = Source("archive", "quote", "saved-3", "assistant")
+    question = Source("chat", "question", "1", "user")
+    answer = Source("chat", "answer", "1", "assistant")
+    occurrences = (
+        ContextItem("instruction", Passage(current, 4, 19, "Use Python 3.14")),
+        ContextItem("evidence", Passage(archive, 5, 20, "Use Python 3.13")),
+        ContextItem("evidence", Passage(archive, 30, 630, unicode_text)),
+        ContextItem("message", Passage(question, 0, 15, "Which Python?\n?")),
+        ContextItem("message", Passage(answer, 7, 11, "3.14")),
+    )
+    quote = ('{"kind":"evidence","source":{"scope":"archive","key":"quote",'
+             '"revision":"saved-3","role":"assistant"},"start":5,"end":20,'
+             '"text":"Use Python 3.13"}')
+    repeated = ('{"kind":"evidence","source":{"scope":"archive","key":"quote",'
+                '"revision":"saved-3","role":"assistant"},"start":30,"end":630,'
+                '"text":"' + unicode_text + '"}')
+    expected = {"model": "example-model", "instructions": "Use Python 3.14", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": quote}]},
+        {"role": "user", "content": [{"type": "input_text", "text": repeated}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Which Python?\n?"}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": "3.14"}]},
+    ]}
+    provenance = (
+        RequestProvenance(0, "instruction", current, 4, 19, ("instructions",), 0, 15),
+        RequestProvenance(1, "evidence", archive, 5, 20,
+                          ("input", 0, "content", 0, "text"), 0, len(quote)),
+        RequestProvenance(2, "evidence", archive, 30, 630,
+                          ("input", 1, "content", 0, "text"), 0, len(repeated)),
+        RequestProvenance(3, "message", question, 0, 15,
+                          ("input", 2, "content", 0, "text"), 0, 15),
+        RequestProvenance(4, "message", answer, 7, 11,
+                          ("input", 3, "content", 0, "text"), 0, 4),
+    )
+    wire = json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8", errors="strict")
+    token = CancellationToken(turn_id="active-request")
+    before = token.snapshot()
+    for options in ({}, {"cancellation": None}, {"cancellation": token}):
+        prepared = prepare_context_request("chat", occurrences, model="example-model",
+                                           max_items=5, max_bytes=len(wire), **options)
+        assert prepared.payload == expected
+        assert prepared.provenance == provenance
+        assert json.dumps(prepared.payload, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8", errors="strict") == wire
+        with pytest.raises(ValueError, match="^request exceeds max_bytes$"):
+            prepare_context_request("chat", occurrences, model="example-model",
+                                    max_items=5, max_bytes=len(wire) - 1, **options)
+    assert token.snapshot() == before
 
 
 @pytest.mark.parametrize("ending", ["exhaustion", "items", "bytes", "unicode", "role", "iteration"])
