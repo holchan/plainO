@@ -2036,6 +2036,232 @@ def counting_tools(path, *, after_effect=None):
     return tools, observations
 
 
+@pytest.mark.parametrize("invalid", [None, 0, 1, "True", object()])
+def test_detailed_usage_rejects_nonbool_before_injected_boundary_access(invalid):
+    class Untouched:
+        def __getattribute__(self, name):
+            pytest.fail(f"invalid option accessed injected boundary: {name}")
+
+    boundary = Untouched()
+    with pytest.raises(TypeError, match="^include_usage_details must be a bool$"):
+        DurableStreamingTurnRunner(boundary, boundary, tools=boundary,
+                                   tool_observations=boundary, clock=boundary,
+                                   include_usage_details=invalid)
+
+
+@pytest.mark.parametrize("options, details", [
+    ({}, {"total_tokens": True}),
+    ({"include_usage_details": False}, {"output_tokens_details": {"reasoning_tokens": -1}}),
+    ({}, {"output_tokens_details": []}),
+])
+def test_default_durable_usage_ignores_details_and_preserves_request_and_proposal(tmp_path, options, details):
+    path = tmp_path / "default-usage.sqlite"
+    create_database(path)
+    original = events()
+    original[-1]["response"]["usage"].update(details)
+    request = {"model": "gpt-4.1", "stream": True,
+               "input": [{"role": "user", "content": "Compare"}]}
+    with provider(wire(original)) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, **options).run("chat", "Compare")
+        assert requests == [request]
+    with TurnStore(path) as store:
+        turn, = store.recover("chat")
+        assert turn["request"] == {
+            "schema": "plaino.streaming.proposal/1", "request": request,
+            "limits": {"max_events": 1000, "max_raw_evidence_chars": 1000000,
+                       "max_output_events": 1000, "max_output_chars": 100000,
+                       "max_event_chars": 100000, "max_depth": 32, "max_nodes": 10000},
+        }
+        assert turn["response"] == result.publication
+        assert "rounds" not in turn["response"]
+        assert turn["effects"][0]["result"]["raw_evidence"] == original
+        assert turn["response"]["telemetry"]["usage"] == {
+            "input_tokens": 21, "output_tokens": 4, "cached_tokens": 2}
+
+
+@pytest.mark.parametrize("details, expected", [
+    ({"total_tokens": 99, "output_tokens_details": {"reasoning_tokens": 0}}, (99, 0)),
+    ({"total_tokens": None, "output_tokens_details": None}, (None, None)),
+])
+def test_detailed_usage_without_tools_reopens_reported_counters_only(tmp_path, details, expected):
+    path = tmp_path / "single-usage.sqlite"
+    create_database(path)
+    original = events()
+    original[-1]["response"]["usage"].update(details)
+    original[-1]["response"]["usage"]["private_metadata"] = "FAKE-PRIVATE-METADATA"
+    expected_usage = {"input_tokens": 21, "output_tokens": 4, "cached_tokens": 2,
+                      "total_tokens": expected[0], "reasoning_tokens": expected[1]}
+    with provider(wire(original)) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, include_usage_details=True).run("chat", "Compare")
+            assert result.publication["telemetry"]["usage"] == expected_usage
+            assert result.stream_result.usage == expected_usage
+            result.stream_result.telemetry["usage"]["total_tokens"] = 999
+            result.publication["telemetry"]["usage"]["reasoning_tokens"] = 999
+        assert requests == [{"model": "gpt-4.1", "stream": True,
+                             "input": [{"role": "user", "content": "Compare"}]}]
+    with TurnStore(path) as store:
+        turn, = store.recover("chat")
+        assert turn["request"]["include_usage_details"] is True
+        assert turn["response"]["telemetry"]["usage"] == expected_usage
+        assert turn["effects"][0]["result"]["telemetry"]["usage"] == expected_usage
+        assert turn["response"]["stream"]["raw_evidence"] == original
+        assert "rounds" not in turn["response"]
+        telemetry = json.dumps(turn["response"]["telemetry"])
+        assert "FAKE-PRIVATE-METADATA" not in telemetry
+        assert "Compare" not in telemetry
+
+
+def test_detailed_usage_across_prepared_tool_rounds_reopens_exact_evidence(tmp_path):
+    path, consequences = tmp_path / "detailed.sqlite", tmp_path / "effects.txt"
+    create_database(path, "support")
+    tools, observations = counting_tools(consequences)
+    prepared, authority = prepared_drafts()
+    first, final = tool_stream(append_call()), events("final", "Done")
+    first[-1]["response"]["usage"].update(
+        total_tokens=12, output_tokens_details={"reasoning_tokens": 3, "private": "FAKE-METADATA"})
+    final[-1]["response"]["usage"].update(
+        total_tokens=8, output_tokens_details={"reasoning_tokens": 0})
+    expected_usage = {"input_tokens": 42, "output_tokens": 8, "cached_tokens": 4,
+                      "total_tokens": 20, "reasoning_tokens": 3}
+    with round_provider(first, final) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=tools, tool_observations=observations,
+                            include_usage_details=True).run(
+                "support", "Where do drafts go?", model="example-model", prepared_context=prepared,
+                authority=authority, max_tool_rounds=1)
+            assert result.publication["telemetry"]["usage"] == expected_usage
+            result.stream_result.telemetry["usage"]["total_tokens"] = 999
+            result.publication["telemetry"]["usage"]["total_tokens"] = 999
+            result.publication["rounds"][0]["stream"]["telemetry"]["usage"]["reasoning_tokens"] = 999
+            result.publication["telemetry"]["rounds"][1]["telemetry"]["usage"]["reasoning_tokens"] = 999
+        assert requests == [
+            {**expected_drafts(), "stream": True, "tools": tools.specifications()},
+            {"model": "example-model", "stream": True, "previous_response_id": "tool-response",
+             "instructions": expected_drafts()["instructions"], "tools": tools.specifications(),
+             "input": [{"type": "function_call_output", "call_id": "write-1",
+                        "output": '{"appended":"first"}'}]},
+        ]
+    assert consequences.read_text(encoding="utf-8") == "first\n"
+    assert len([event for event in observations.events() if event["phase"] == "attempted"]) == 1
+    with TurnStore(path) as store:
+        turn, = store.recover("support")
+        assert turn["status"] == "published"
+        assert turn["request"]["include_usage_details"] is True
+        assert turn["request"]["context"] == expected_drafts_basis()
+        publication = turn["response"]
+        assert publication["messages"] == [
+            {"role": "user", "content": "Where do drafts go?"}, {"role": "assistant", "content": "Done"}]
+        assert publication["responses"] == [first[-1]["response"], final[-1]["response"]]
+        assert publication["telemetry"]["response_ids"] == ["tool-response", "final"]
+        assert publication["telemetry"]["usage"] == expected_usage
+        assert "FAKE-METADATA" not in json.dumps(publication["telemetry"])
+        assert "Done" not in json.dumps(publication["telemetry"])
+        models = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "model_request"]
+        assert len(models) == 2
+        for index, (original, total, reasoning) in enumerate(((first, 12, 3), (final, 8, 0))):
+            observed = models[index]["result"]
+            usage = {"input_tokens": 21, "output_tokens": 4, "cached_tokens": 2,
+                     "total_tokens": total, "reasoning_tokens": reasoning}
+            assert observed["raw_evidence"] == original
+            assert observed["response_id"] == original[-1]["response"]["id"]
+            assert observed["telemetry"]["usage"] == usage
+            assert publication["rounds"][index] == {
+                "round": index, "effect_id": models[index]["effect_id"],
+                "request": requests[index], "stream": observed}
+            assert publication["telemetry"]["rounds"][index]["telemetry"]["usage"] == usage
+            assert models[index]["tool_call"]["arguments"] == requests[index]
+
+
+@pytest.mark.parametrize("first_details, final_details, expected", [
+    ({"output_tokens_details": {"reasoning_tokens": 3}},
+     {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 0}}, (None, 3)),
+    ({"total_tokens": 12, "output_tokens_details": {"reasoning_tokens": 3}},
+     {"total_tokens": None, "output_tokens_details": {"reasoning_tokens": 0}}, (None, 3)),
+    ({"total_tokens": 12, "output_tokens_details": {"reasoning_tokens": None}},
+     {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 0}}, (20, None)),
+    ({"total_tokens": 12, "output_tokens_details": {"reasoning_tokens": 3}},
+     {"total_tokens": 8, "output_tokens_details": {}}, (20, None)),
+    ({"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}},
+     {"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}}, (0, 0)),
+])
+def test_detailed_usage_aggregates_only_counters_reported_in_every_round(
+        tmp_path, first_details, final_details, expected):
+    path = tmp_path / "optional-counters.sqlite"
+    create_database(path)
+    tools, observations = counting_tools(tmp_path / "effects.txt")
+    first, final = tool_stream(append_call()), events("final", "Done")
+    first[-1]["response"]["usage"].update(first_details)
+    final[-1]["response"]["usage"].update(final_details)
+    usage = {"input_tokens": 42, "output_tokens": 8, "cached_tokens": 4,
+             "total_tokens": expected[0], "reasoning_tokens": expected[1]}
+    with round_provider(first, final) as (base, requests):
+        with TurnStore(path) as store:
+            result = runner(store, base, tools=tools, tool_observations=observations,
+                            include_usage_details=True).run("chat", "Append")
+            assert result.publication["telemetry"]["usage"] == usage
+        assert len(requests) == 2
+    with TurnStore(path) as store:
+        assert store.recover("chat")[0]["response"]["telemetry"]["usage"] == usage
+
+
+@pytest.mark.parametrize("invalid", [
+    {"total_tokens": True},
+    {"output_tokens_details": {"reasoning_tokens": -1}},
+    {"output_tokens_details": []},
+])
+def test_invalid_detailed_usage_closes_stream_and_reopens_unknown_without_retry(tmp_path, invalid):
+    path, consequences = tmp_path / "invalid-details.sqlite", tmp_path / "effects.txt"
+    create_database(path)
+    tools, observations = counting_tools(consequences)
+    first, final = tool_stream(append_call()), events("invalid-final", "Unpublished")
+    final[-1]["response"]["usage"].update(invalid)
+    closed = []
+    with round_provider(first, final) as (base, requests):
+        class TrackedClient:
+            def stream(self, payload):
+                upstream = ResponsesClient(base, timeout=3).stream(payload)
+
+                def owned():
+                    try:
+                        yield from upstream
+                    finally:
+                        upstream.close()
+                        closed.append(True)
+
+                return owned()
+
+        with TurnStore(path) as store:
+            with pytest.raises(DurableStreamingTurnError) as caught:
+                DurableStreamingTurnRunner(TrackedClient(), store, tools=tools,
+                                          tool_observations=observations, include_usage_details=True).run(
+                    "chat", "Append")
+            assert caught.value.code == "stream_unknown"
+            assert caught.value.stream_result.error == "telemetry_failure"
+            assert caught.value.stream_result.raw_evidence == tuple(final[:-1])
+            assert not caught.value.evidence_write_failed
+        assert closed == [True, True]
+        assert consequences.read_text(encoding="utf-8") == "first\n"
+        with TurnStore(path) as store:
+            durable = runner(store, base, tools=tools, tool_observations=observations,
+                             include_usage_details=True)
+            turn, = durable.recover("chat")
+            assert turn["status"] == "needs_reconciliation"
+            assert turn["request"]["include_usage_details"] is True
+            assert turn["response"] is None and store.messages("chat") == []
+            models = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "model_request"]
+            assert models[0]["status"] == "observed"
+            assert models[1]["status"] == "unknown" and models[1]["result"] is None
+            assert stream_diagnostics(turn)["raw_evidence"] == final[:-1]
+            before = store.events("chat")
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                durable.run("chat", "Changed successor")
+            assert store.events("chat") == before
+            assert len(requests) == 2
+            assert consequences.read_text(encoding="utf-8") == "first\n"
+
+
 def append_call(call_id="write-1", value="first"):
     return tool_call(call_id, "append", json.dumps({"value": value}))
 
@@ -2821,7 +3047,8 @@ def observe(output):
 with TurnStore('installed.sqlite') as store:
     store.create_session('chat')
     runner = durable.DurableStreamingTurnRunner(ResponsesClient(sys.argv[2], timeout=3), store,
-                                               tools=tools, tool_observations=observations)
+                                               tools=tools, tool_observations=observations,
+                                               include_usage_details=True)
     result = runner.run('chat', 'Select the word', instructions='Use the pinned passage.', max_tool_rounds=1,
                         on_output=observe)
     assert result.publication['messages'] == [
@@ -2833,17 +3060,35 @@ with TurnStore('installed.sqlite') as store:
 assert len([event for event in observations.events() if event['phase'] == 'attempted']) == 1
 assert json.loads(observations.events()[-1]['result']['output'])['text'] == 'café'
 with TurnStore('installed.sqlite') as store:
-    assert store.recover('chat')[0]['status'] == 'published'
+    turn, = store.recover('chat')
+    assert turn['status'] == 'published'
+    assert turn['request']['include_usage_details'] is True
+    expected_usage = {'input_tokens': 42, 'output_tokens': 8, 'cached_tokens': 4,
+                      'total_tokens': 20, 'reasoning_tokens': 3}
+    assert result.publication['telemetry']['usage'] == expected_usage
+    assert turn['response']['telemetry']['usage'] == expected_usage
+    models = [effect for effect in turn['effects'] if effect['tool_call']['type'] == 'model_request']
+    for index, (total, reasoning) in enumerate(((12, 3), (8, 0))):
+        usage = {'input_tokens': 21, 'output_tokens': 4, 'cached_tokens': 2,
+                 'total_tokens': total, 'reasoning_tokens': reasoning}
+        assert models[index]['result']['telemetry']['usage'] == usage
+        assert turn['response']['rounds'][index]['stream']['telemetry']['usage'] == usage
     assert prepare_conversation_history(store.messages('chat')) == result.publication['messages']
 print(json.dumps(result.publication['telemetry']))
 '''
     first = tool_stream(tool_call(arguments=json.dumps(selection)))
     last = events("wheel-final", "Selected café.")
+    first[-1]["response"]["usage"].update(
+        total_tokens=12, output_tokens_details={"reasoning_tokens": 3})
+    last[-1]["response"]["usage"].update(
+        total_tokens=8, output_tokens_details={"reasoning_tokens": 0})
     last[1]["delta"] = "Checking notes"
     with round_provider(first, last) as (base, requests):
         telemetry = json.loads(run(sys.executable, "-I", "-S", "-c", probe, target, base, root))
         assert telemetry["response_count"] == 2
         assert telemetry["tool_calls"] == 1
+        assert telemetry["usage"] == {"input_tokens": 42, "output_tokens": 8, "cached_tokens": 4,
+                                      "total_tokens": 20, "reasoning_tokens": 3}
         assert len(requests) == 2
         assert requests[1]["previous_response_id"] == "tool-response"
         assert requests[1]["instructions"] == "Use the pinned passage."
