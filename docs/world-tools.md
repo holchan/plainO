@@ -217,6 +217,39 @@ That explicit caller attestation preserves originals and abandons the old
 publication; it never replays the handler or publishes an earlier answer.
 Only deliberate new work can run afterward, with current authority.
 
+## Cancel during local admission
+
+Pass an optional caller-owned `plaino.cancellation.CancellationToken` as
+`WorldTools(..., cancellation=token)`. The default `None` preserves ordinary
+dispatch. Unsupported values raise `TypeError` before definitions are consumed
+or any store, grant or provider boundary is touched. Construction and
+`specifications()` neither request cancellation nor dispatch work.
+
+For a valid owned call, the adapter observes the token before initial preflight,
+after host grant selection, after acknowledged admission persistence, and
+immediately before provider execution after the second preflight and final grant
+lifecycle/revision checks. An observed request returns the existing correlated
+`function_call_output` refusal with code `cancelled`. The existing turn owner
+records that outcome; the token's reason is not copied into the refusal.
+Cancellation before claim leaves authority unused. Cancellation after claim
+retains the consumed receipt and original admission evidence, even though the
+provider was never entered. Reopening does not restore authority or replay work.
+
+For durable streaming, supply the same token to `WorldTools` and
+`runner.run(..., cancellation=token)` inside the existing `bind_stream` context.
+Cancellation during admission can settle the world call as refused while leaving
+the runner's publication obligation unknown. No continuation request or assistant
+answer is sent/published after that observation; inspect and explicitly reconcile
+the unpublished turn through the runner before new work.
+
+These are cooperative local checkpoints. A request racing after the final check
+cannot atomically prevent provider entry. Once execution starts, its outcome
+retains the existing success, native refusal or unknown-effect semantics. A
+handler that changes a file and loses acknowledgement remains unknown even if it
+requests cancellation. The adapter neither marks the token stopped nor infers
+remote quiescence, reconciles effects or retries work. Providers retain their own
+cancellation and consequence-boundary responsibilities.
+
 ## Evidence and recovery
 
 The existing owner retains the model's original call and assigns its effect ID.
@@ -312,3 +345,10 @@ Fixture-provider evidence establishes composition protocol behavior, not live
 model competence or production provider conformance. Production adapters require
 their own root/revision/process qualification, followed by combined installed
 product verification with the selected bindings.
+Cancellation checks deterministically stop dispatch, grant selection, committed
+admission and the final lifecycle clock callback; they count provider entries
+independently and reopen both SQLite stores. Shared-token streaming retains the
+original stream, admission, refusal and publication uncertainty. A provider that
+requests cancellation before a real edit and lost acknowledgement stays fenced
+after reopen. An isolated installed-wheel subprocess verifies admission
+cancellation, literal byte preservation and durable receipts outside the checkout.

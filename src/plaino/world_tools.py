@@ -10,6 +10,7 @@ import inspect
 import json
 import time
 
+from plaino.cancellation import CancellationToken
 from plaino.grant_store import GrantConflict, GrantStore
 from plaino.session import ToolObservations, TurnStore
 from plaino.tool_permissions import PermissionProposal, authorize
@@ -84,7 +85,10 @@ class WorldTools:
 
     def __init__(self, *, session_id: str, store: TurnStore, grants: GrantStore,
                  tools: Iterable[WorldTool], select_grant: Callable[[dict], GrantSelection | None],
-                 observations: ToolObservations, clock: Callable[[], float] = time.time):
+                 observations: ToolObservations, clock: Callable[[], float] = time.time,
+                 cancellation: CancellationToken | None = None):
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
         PermissionProposal(session_id, "world", "read")
         _capture(session_id)
         if not callable(select_grant) or not callable(clock):
@@ -95,6 +99,7 @@ class WorldTools:
         self.observations = observations
         self._select_grant = select_grant
         self._clock = clock
+        self._cancellation = cancellation
         self._tools = {}
         self._context = None
         self._stream_owner = None
@@ -270,11 +275,15 @@ class WorldTools:
     def _execute(self, tool: WorldTool, /, **arguments):
         attempt, evidence_id, call, publication = self._context
         arguments = _capture(arguments)
+        if self._cancellation is not None and self._cancellation.requested:
+            return _refusal("cancelled")
         try:
             self._preflight(tool, arguments)
         except WorldPreconditionError as error:
             return _refusal(error.code)
         selection = self._select_grant(deepcopy(call))
+        if self._cancellation is not None and self._cancellation.requested:
+            return _refusal("cancelled")
         if selection is None:
             return _refusal("no_grant")
         if not isinstance(selection, GrantSelection):
@@ -306,6 +315,8 @@ class WorldTools:
         self.store.record_observation(attempt["turn_id"], evidence_id, {
             "type": "world_admission", "evidence": evidence,
         })
+        if self._cancellation is not None and self._cancellation.requested:
+            return _refusal("cancelled")
         # Persistence/observers can take time. Recheck current provider conditions
         # after that boundary. The provider still owns its final native check.
         try:
@@ -323,6 +334,10 @@ class WorldTools:
             return _refusal(lifecycle.reason)
         if current.revision != claim.revision:
             return _refusal("stale_grant_revision")
+        # The host clock and lifecycle reads can also request cancellation. This
+        # is the last cooperative checkpoint; execute owns any later outcome.
+        if self._cancellation is not None and self._cancellation.requested:
+            return _refusal("cancelled")
         try:
             return tool.execute(**deepcopy(arguments))
         except WorldPreconditionError as error:
