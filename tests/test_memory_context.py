@@ -15,6 +15,7 @@ import venv
 import pytest
 
 from plaino.authority import propose
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import ContextItem, Record, Source, select
 from plaino.context_cache import ContextCache, ContextKey
 from plaino.context_selection import MissingSourceError, StaleSourceError
@@ -341,6 +342,263 @@ def claim(original, start=0, end=None):
                      hashlib.sha256(original.text.encode("utf-8")).hexdigest(), 1)
 
 
+class ObservedGoverning(GoverningStore):
+    def __init__(self, path):
+        super().__init__(path)
+        self.loads = []
+
+    def load(self, scope):
+        self.loads.append(scope)
+        return super().load(scope)
+
+
+@pytest.fixture
+def cancellation_saved(tmp_path):
+    path = tmp_path / "cancellation.sqlite"
+    governing = GoverningStore(path)
+    accept(governing, "3.13", 0)
+    accept(governing, "3.14", 1)
+    originals = (
+        record("chat-1", "discussion", "r1", "Use Python 3.13", "assistant"),
+        record("chat-1", "discussion", "r2", "Use Python 3.14"),
+        record("chat-older", "discussion", "r1", "Earlier Python discussion."),
+    )
+    scopes = ("chat-1", "chat-older")
+    EvidenceStore(path, allowed_scopes=scopes).archive(originals)
+    owner = MemoryContext(ObservedGoverning(path), ObservedArchive(path, allowed_scopes=scopes))
+    assert owner.archive.calls == []
+    assert owner.governing.loads == []
+    return path, originals, owner
+
+
+def assert_memory_stop(error):
+    assert error.value.reason == "Stop history acquisition"
+    assert error.value.turn_id == "memory-stop"
+
+
+def assert_originals_and_rules(path, originals):
+    reopened = EvidenceStore(path, allowed_scopes=("chat-1", "chat-older"))
+    assert tuple(reopened.get(original.source) for original in originals) == originals
+    authority = GoverningStore(path).load("project")
+    assert authority.revision == 2
+    assert prepare(memory(path)).context.request.payload["instructions"] == "Use Python 3.14"
+
+
+@pytest.mark.parametrize("method", ["records", "acquire", "acquire_pinned"])
+def test_pre_cancelled_acquisition_preserves_token_and_all_store_facts(cancellation_saved, method):
+    path, originals, owner = cancellation_saved
+    request = query("pinned", (originals[0].source,))
+    provider = ClaimProvider(claim(originals[0]))
+    args = (request,) if method == "records" else (request, provider)
+    initial = prepare(owner)
+    initial_payload = json.dumps(initial.context.request.payload)
+    owner.governing.loads.clear()
+    results = []
+    for observed_stop in (False, True):
+        token = CancellationToken(turn_id="memory-stop")
+        token.request("Stop history acquisition")
+        if observed_stop:
+            token.mark_stopped()
+            token.mark_unknown()
+            token.close()
+        before = token.snapshot()
+        with pytest.raises(CancellationRequested) as error:
+            results.append(getattr(owner, method)(*args, cancellation=token))
+        assert_memory_stop(error)
+        assert token.snapshot() == before
+    assert results == []
+    assert owner.archive.calls == []
+    assert owner.governing.loads == []
+    assert provider.queries == []
+    fresh = CancellationToken()
+    result = getattr(owner, method)(*args, cancellation=fresh)
+    assert result == getattr(owner, method)(*args)  # Default results/accounting/order.
+    assert not fresh.snapshot().requested
+    acquired = owner.acquire_pinned(request, provider, cancellation=CancellationToken())
+    prepared = prepare(owner, acquisitions=(acquired,))
+    assert prepared.context.request.payload["instructions"] == "Use Python 3.14"
+    assert acquired.result.passages == (whole(originals[0]),)
+    provenance = prepared.context.request.provenance[1]
+    assert provenance.source == Source("chat-1", "discussion", "r1", "assistant")
+    assert (provenance.start, provenance.end) == (0, 15)
+    assert json.dumps(initial.context.request.payload) == initial_payload
+    assert initial.acquisitions == ()
+    assert token.snapshot() == before
+    assert_originals_and_rules(path, originals)
+
+
+def test_cancellation_is_keyword_only_and_validated_before_iterators(cancellation_saved):
+    _, originals, owner = cancellation_saved
+
+    armed = False
+
+    class GuardedQuery(RetrievalQuery):
+        def __getattribute__(self, name):
+            if armed and name in ("allowed_scopes", "pins"):
+                raise AssertionError("No query iteration before cancellation validation")
+            return super().__getattribute__(name)
+
+    request = GuardedQuery("Python", ("chat-1",), "pinned", LIMITS, (originals[0].source,))
+    armed = True
+    provider = ClaimProvider(claim(originals[0]))
+
+    class DuckToken:
+        def checkpoint(self):
+            raise AssertionError("Only real tokens may be observed")
+
+    for method in (owner.records, owner.acquire, owner.acquire_pinned):
+        args = (request,) if method == owner.records else (request, provider)
+        for invalid in (False, object(), DuckToken()):
+            with pytest.raises(TypeError, match="CancellationToken or None"):
+                method(*args, cancellation=invalid)
+        with pytest.raises(TypeError):
+            method(*args, CancellationToken())
+    assert owner.archive.calls == []
+    assert owner.governing.loads == []
+    assert provider.queries == []
+
+
+@pytest.mark.parametrize("method", ["records", "acquire"])
+def test_stop_after_scope_read_prevents_next_scope_and_completed_prefix(cancellation_saved, method):
+    path, originals, owner = cancellation_saved
+    token = CancellationToken(turn_id="memory-stop")
+
+    class StoppingArchive(ObservedArchive):
+        def records(self, scope, **limits):
+            batch = super().records(scope, **limits)
+            token.request("Stop history acquisition")
+            return batch
+
+    owner = MemoryContext(owner.governing, StoppingArchive(
+        path, allowed_scopes=("chat-1", "chat-older")))
+    provider = ClaimProvider(claim(originals[0]))
+    request = query(scopes=("chat-1", "chat-older"))
+    args = (request,) if method == "records" else (request, provider)
+    results = []
+    with pytest.raises(CancellationRequested) as error:
+        results.append(getattr(owner, method)(*args, cancellation=token))
+    assert_memory_stop(error)
+    assert owner.archive.calls == [("records", "chat-1")]
+    assert provider.queries == []
+    assert results == []
+    assert not token.snapshot().stopped
+    snapshot = token.snapshot()
+    result = getattr(owner, method)(*args, cancellation=CancellationToken())
+    if method == "records":
+        assert result == originals
+    else:
+        assert result.result.passages == (whole(originals[0]),)
+    assert owner.archive.calls == [("records", "chat-1"),
+                                   ("records", "chat-1"), ("records", "chat-older")]
+    assert token.snapshot() == snapshot
+    assert_originals_and_rules(path, originals)
+
+
+def test_stop_after_exact_get_prevents_second_pin_and_retrieval(cancellation_saved):
+    path, originals, owner = cancellation_saved
+    token = CancellationToken(turn_id="memory-stop")
+
+    class StoppingArchive(ObservedArchive):
+        def get(self, source):
+            original = super().get(source)
+            token.request("Stop history acquisition")
+            return original
+
+    owner = MemoryContext(owner.governing, StoppingArchive(
+        path, allowed_scopes=("chat-1", "chat-older")))
+    request = query("pinned", (originals[0].source, originals[2].source),
+                    scopes=("chat-1", "chat-older"))
+    provider = ClaimProvider(*(claim(original) for original in originals))
+    receipts = []
+    with pytest.raises(CancellationRequested) as error:
+        receipts.append(owner.acquire_pinned(request, provider, cancellation=token))
+    assert_memory_stop(error)
+    assert receipts == []
+    assert owner.archive.calls == [("get", originals[0].source)]
+    assert provider.queries == []
+    snapshot = token.snapshot()
+    acquired = owner.acquire_pinned(request, provider, cancellation=CancellationToken())
+    assert set(acquired.result.passages) == {whole(originals[0]), whole(originals[2])}
+    assert owner.archive.calls == [("get", originals[0].source),
+                                   ("get", originals[0].source), ("get", originals[2].source)]
+    assert provider.queries == [request]
+    assert token.snapshot() == snapshot
+    assert_originals_and_rules(path, originals)
+
+
+@pytest.mark.parametrize("last_record", [False, True])
+def test_stop_during_local_accounting_prevents_more_accounting_or_return(cancellation_saved, last_record):
+    path, originals, owner = cancellation_saved
+    token = CancellationToken(turn_id="memory-stop")
+    encodings = []
+
+    class ObservedText(str):
+        def encode(self, *args, **kwargs):
+            encodings.append(str(self))
+            token.request("Stop history acquisition")
+            return super().encode(*args, **kwargs)
+
+    class AccountingArchive(ObservedArchive):
+        def records(self, scope, **limits):
+            batch = super().records(scope, **limits)
+            # Instrument only local accounting after the real SQLite read.
+            return tuple(replace(original, text=ObservedText(original.text)) for original in batch)
+
+    scope = "chat-older" if last_record else "chat-1"
+    owner = MemoryContext(owner.governing, AccountingArchive(path, allowed_scopes=(scope,)))
+    provider = ClaimProvider()
+    with pytest.raises(CancellationRequested) as error:
+        owner.acquire(query(scopes=(scope,)), provider, cancellation=token)
+    assert_memory_stop(error)
+    assert encodings == [originals[2 if last_record else 0].text]
+    assert provider.queries == []
+
+
+@pytest.mark.parametrize("method", ["acquire", "acquire_pinned"])
+def test_stop_in_synchronous_provider_rejects_receipt_without_replaying_effect(cancellation_saved, method):
+    path, originals, owner = cancellation_saved
+    token = CancellationToken(turn_id="memory-stop")
+    with TurnStore(path) as store:
+        store.create_session("chat-2")
+        store.begin_turn("chat-2", "unsettled", {"model": "fixture-model", "input": []})
+        store.record_attempt("unsettled", "effect-1", {
+            "name": "publish", "call_id": "publish-1", "arguments": "{}"})
+        before = store.events("chat-2")
+    consequence = path.parent / "provider-observation.txt"
+
+    class StoppingProvider(ClaimProvider):
+        def search(self, request):
+            with consequence.open("a", encoding="utf-8") as target:
+                target.write("searched\n")
+            token.request("Stop history acquisition")
+            token.mark_unknown()
+            return super().search(request)
+
+    provider = StoppingProvider(claim(originals[0]))
+    request = query("pinned", (originals[0].source,))
+    initial = prepare(owner)
+    receipts = []
+    with pytest.raises(CancellationRequested) as error:
+        receipts.append(getattr(owner, method)(request, provider, cancellation=token))
+    assert_memory_stop(error)
+    assert receipts == []
+    assert provider.queries == [request]
+    assert consequence.read_text(encoding="utf-8") == "searched\n"
+    snapshot = token.snapshot()
+    assert snapshot.external_outcome_unknown
+    assert not snapshot.stopped and not snapshot.closed
+    acquired = getattr(owner, method)(request, ClaimProvider(claim(originals[0])),
+                                      cancellation=CancellationToken())
+    assert acquired.result.passages == (whole(originals[0]),)
+    assert prepare(owner) == initial
+    assert token.snapshot() == snapshot
+    with TurnStore(path) as store:
+        assert store.events("chat-2") == before
+        assert store.recover("chat-2")[0]["effects"][0]["status"] == "unknown"
+    assert consequence.read_text(encoding="utf-8") == "searched\n"
+    assert_originals_and_rules(path, originals)
+
+
 @pytest.fixture
 def selected_saved(tmp_path):
     path = tmp_path / "selected.sqlite"
@@ -611,6 +869,7 @@ runpy.run_path(sys.argv[1], run_name="__main__")
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from plaino.authority import propose
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Record, Source, select
 from plaino.conversation_context import ConversationBinding
 from plaino.evidence_store import EvidenceStore
@@ -648,7 +907,16 @@ with TemporaryDirectory() as directory:
     index = LexicalIndex()
     index.rebuild((old,), limits=limits)  # Explicit selected-only derived index.
     query = RetrievalQuery("Python", ("chat-1",), "pinned", limits, (old.source,))
-    acquired = memory.acquire_pinned(query, index)
+    token = CancellationToken(turn_id="memory-stop")
+    token.request("Stop history acquisition")
+    try:
+        memory.acquire_pinned(query, index, cancellation=token)
+    except CancellationRequested as error:
+        assert (error.reason, error.turn_id) == ("Stop history acquisition", "memory-stop")
+    else:
+        raise AssertionError("Pre-cancelled installed acquisition returned a receipt")
+    assert calls == []
+    acquired = memory.acquire_pinned(query, index, cancellation=CancellationToken())
     assert calls == [Source("chat-1", "discussion", "r1", "assistant")]
     question = whole(Record(Source("chat-2", "question", "r1", "user"), "What applies?"))
     prepared = memory.prepare(ConversationBinding("project", "chat-2", 2),
