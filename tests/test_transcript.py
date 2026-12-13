@@ -1,6 +1,7 @@
 """Real file boundaries and independent wire fixtures for evidence archives."""
 
 from dataclasses import replace
+import hashlib
 import inspect
 import json
 import math
@@ -12,7 +13,10 @@ import sys
 import pytest
 
 from plaino.cancellation import CancellationRequested, CancellationToken
-from plaino.transcript import Evidence, Limits, TranscriptError, export_jsonl, import_jsonl
+from plaino.transcript import (
+    Evidence, Limits, TranscriptContinuation, TranscriptError, TranscriptMetadata,
+    browse_jsonl, export_jsonl, import_jsonl,
+)
 
 
 HEADER = b'{"format":"plaino.transcript","version":1}\n'
@@ -89,6 +93,9 @@ def recording_reader(monkeypatch):
             def __init__(self, stream):
                 self.stream = stream
                 self.line_bytes = 0
+
+            def fileno(self):
+                return self.stream.fileno()
 
             def __enter__(self):
                 self.stream.__enter__()
@@ -1046,6 +1053,9 @@ def cancelling_file(monkeypatch):
         handles, lines = [], []
 
         class File:
+            def fileno(self):
+                return self.stream.fileno()
+
             def __enter__(self):
                 return self
 
@@ -1199,7 +1209,19 @@ assert path.read_bytes() == before
 assert not list(path.parent.glob(".transcript-*"))
 restored = transcript.import_jsonl(path, limits=limits, cancellation=CancellationToken())
 assert not token.snapshot().stopped
+exported = path.with_name("installed-export.jsonl")
+assert transcript.export_jsonl(restored, exported, limits=limits) == len(restored)
+first = transcript.browse_jsonl(exported, limits=limits, page_count=2, max_metadata_bytes=1000)
+# A separate call reopens the unchanged named export using only its continuation.
+second = transcript.browse_jsonl(exported, limits=limits, page_count=2,
+                               max_metadata_bytes=1000, continuation=first.continuation)
+assert first.continuation.position == 2 and second.continuation is None
+assert first.revision == second.revision
+metadata = first.records + second.records
 print(json.dumps({"file": str(Path(transcript.__file__).resolve()),
+                  "metadata": [{field: getattr(record, field) for field in
+                                ("identity", "kind", "role", "order", "state", "sha256")}
+                               for record in metadata],
                   "records": [{field: getattr(record, field) for field in
                                ("identity", "kind", "role", "order", "state", "content", "sha256")}
                               for record in restored]}))
@@ -1207,4 +1229,319 @@ print(json.dumps({"file": str(Path(transcript.__file__).resolve()),
     result = json.loads(run("-I", "-S", "-c", probe, installed, source))
     assert Path(result["file"]).is_relative_to(installed)
     assert tuple(Evidence(**record) for record in result["records"]) == TRANSFER_EVIDENCE
+    assert tuple(TranscriptMetadata(**record) for record in result["metadata"]) == tuple(
+        TranscriptMetadata(item.identity, item.kind, item.role, item.order, item.state, item.sha256)
+        for item in TRANSFER_EVIDENCE
+    )
     assert source.read_bytes() == TRANSFER_ARCHIVE
+
+
+def test_browse_literal_interleaved_metadata_pages_match_independent_wire_sizes(tmp_path):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(TRANSFER_ARCHIVE)
+    # Pinned metadata, independently of the importer/exporter and page serializer.
+    expected = (
+        {"identity": "m1", "kind": "message", "role": "system", "order": 7,
+         "state": "recorded", "sha256": DIGEST},
+        {"identity": "t:提案", "kind": "tool", "role": "assistant", "order": 2,
+         "state": "proposal", "sha256": SECOND_DIGEST},
+        {"identity": "old", "kind": "message", "role": "system", "order": 0, "state": "quoted"},
+        {"identity": "lost", "kind": "event", "role": "transport", "order": 3, "state": "unknown"},
+    )
+    sizes = [len((json.dumps(item, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                            separators=(",", ":")) + "\n").encode("utf-8")) for item in expected]
+    # Multibyte metadata must be charged as UTF-8, not as character count.
+    assert sizes[1] > len(json.dumps(expected[1], ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":"))) + 1
+    continuation = None
+    collected = []
+    for offset in (0, 2):
+        page = browse_jsonl(source, limits=LIMITS, page_count=2,
+                           max_metadata_bytes=sum(sizes[offset:offset + 2]),
+                           continuation=continuation)
+        assert len(page.records) == 2
+        assert page.metadata_bytes == sum(sizes[offset:offset + 2])
+        assert page.revision == hashlib.sha256(TRANSFER_ARCHIVE).hexdigest()
+        assert all(not hasattr(item, "content") for item in page.records)
+        collected.extend(page.records)
+        continuation = page.continuation
+        assert continuation == (TranscriptContinuation(page.revision, 2) if offset == 0 else None)
+    assert collected == [TranscriptMetadata(**item) for item in expected]
+    assert source.read_bytes() == TRANSFER_ARCHIVE
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_browse_byte_budget_returns_prefix_or_actionable_single_record_error(tmp_path):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(TRANSFER_ARCHIVE)
+    # Independent first metadata wire, including optional stored digest and LF.
+    wire = (b'{"identity":"m1","kind":"message","order":7,"role":"system",'
+            b'"sha256":"' + DIGEST.encode() + b'","state":"recorded"}\n')
+    first = browse_jsonl(source, limits=LIMITS, page_count=10**100, max_metadata_bytes=len(wire))
+    assert first.records == (TranscriptMetadata("m1", "message", "system", 7, "recorded", DIGEST),)
+    assert first.metadata_bytes == len(wire)
+    assert first.continuation == TranscriptContinuation(first.revision, 1)
+    for continuation in (None, first.continuation):
+        result = None
+        with pytest.raises(TranscriptError) as failure:
+            result = browse_jsonl(source, limits=LIMITS, page_count=2,
+                                  max_metadata_bytes=1, continuation=continuation)
+        assert result is None
+        assert str(failure.value) == (
+            "next metadata record exceeds max_metadata_bytes; increase the allowance")
+    source.write_bytes(HEADER)
+    empty = browse_jsonl(source, limits=Limits(0, len(HEADER), len(HEADER)),
+                         page_count=1, max_metadata_bytes=1)
+    assert empty.records == () and empty.metadata_bytes == 0 and empty.continuation is None
+    assert empty.revision == hashlib.sha256(HEADER).hexdigest()
+
+
+def test_browse_configuration_and_cancellation_are_admitted_before_path_access():
+    class NoPath:
+        def __fspath__(self):
+            pytest.fail("invalid configuration accessed path")
+
+    defaults = dict(limits=LIMITS, page_count=2, max_metadata_bytes=1000)
+    for name in ("page_count", "max_metadata_bytes"):
+        for value in (True, False, 0, -1, 1.0, None, "2"):
+            with pytest.raises(ValueError, match=name):
+                browse_jsonl(NoPath(), **(defaults | {name: value}))
+    for extra, category in (
+        ({"limits": None}, TypeError), ({"cancellation": object()}, TypeError),
+        ({"continuation": {}}, TypeError),
+        ({"continuation": TranscriptContinuation("invalid", 0)}, ValueError),
+        ({"continuation": TranscriptContinuation("0" * 64, True)}, ValueError),
+        ({"continuation": TranscriptContinuation("0" * 64, -1)}, ValueError),
+    ):
+        with pytest.raises(category):
+            browse_jsonl(NoPath(), **(defaults | extra))
+    token = CancellationToken(turn_id="browse")
+    token.request("stop before open")
+    with pytest.raises(CancellationRequested) as failure:
+        browse_jsonl(NoPath(), **defaults, cancellation=token)
+    assert failure.value.turn_id == "browse" and failure.value.reason == "stop before open"
+
+
+@pytest.mark.parametrize("tail", [
+    b'{bad}\n', ORIGINAL, SECOND_HASHED.replace(SECOND_DIGEST.encode(), b"0" * 64),
+    SECOND[:-1], SECOND.replace(b'"proposal"', b'"\\ud800"'),
+    SECOND.replace(b'"proposal"', b'null'), SECOND.replace(b'"order":2', b'"order":true'),
+    SECOND.replace(b'"order":2', b'"order":2,"order":1'),
+    SECOND.replace(b'"values":[null,true,3]', b'"values":NaN'),
+    SECOND.replace(b'"values":[null,true,3]', b'"values":' + b'[' * 65 + b'0' + b']' * 65),
+], ids=["malformed", "duplicate-id", "digest", "truncated", "unicode", "state", "order",
+        "duplicate-key", "nonfinite", "depth"])
+def test_browse_validates_tail_before_releasing_a_full_page(tmp_path, tail):
+    source = tmp_path / "archive.jsonl"
+    raw = HEADER + ORIGINAL + tail
+    source.write_bytes(raw)
+    result = None
+    with pytest.raises(TranscriptError):
+        result = browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000)
+    assert result is None and source.read_bytes() == raw
+
+
+def test_browse_enforces_header_version_and_all_limits_on_whole_file(tmp_path):
+    source = tmp_path / "archive.jsonl"
+    raw = HEADER + ORIGINAL + SECOND
+    for content, limits, match in (
+        (b"", LIMITS, "missing transcript header"),
+        (b'{}\n' + ORIGINAL, LIMITS, "invalid transcript header"),
+        (HEADER.replace(b':1', b':2') + ORIGINAL, LIMITS, "unsupported transcript version"),
+        (raw, replace(LIMITS, max_records=1), "max_records"),
+        (raw, replace(LIMITS, max_bytes=len(raw) - 1), "max_bytes"),
+        (raw, replace(LIMITS, max_record_bytes=len(SECOND) - 1), "max_record_bytes"),
+    ):
+        source.write_bytes(content)
+        with pytest.raises(TranscriptError, match=match):
+            browse_jsonl(source, limits=limits, page_count=1, max_metadata_bytes=1000)
+    source.write_bytes(raw)
+    page = browse_jsonl(source, limits=Limits(2, 10**100, 10**100),
+                       page_count=10**100, max_metadata_bytes=10**100)
+    assert [item.identity for item in page.records] == ["m1", "t:提案"]
+
+
+def test_browse_reads_entire_real_file_with_bounded_requests(tmp_path, recording_reader):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(TRANSFER_ARCHIVE)
+    limits = Limits(4, len(TRANSFER_ARCHIVE), max(map(len, TRANSFER_ARCHIVE.splitlines(True))))
+    requests = recording_reader(limits)
+    page = browse_jsonl(source, limits=limits, page_count=1, max_metadata_bytes=1000)
+    assert [item.identity for item in page.records] == ["m1"]
+    assert len(requests) == 6  # Header, all four records, EOF.
+    assert requests[-1][0] == len(TRANSFER_ARCHIVE)
+    assert page.continuation.position == 1
+
+
+@pytest.mark.parametrize("change", ["append", "replace", "truncate", "whitespace"])
+def test_browse_continuation_rejects_changed_literal_revision(tmp_path, change):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(TRANSFER_ARCHIVE)
+    first = browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000)
+    if change == "append":
+        source.write_bytes(TRANSFER_ARCHIVE + ORIGINAL.replace(b'"m1"', b'"new"'))
+    elif change == "replace":
+        replacement = tmp_path / "replacement.jsonl"
+        replacement.write_bytes(HEADER + SECOND + ORIGINAL)
+        os.replace(replacement, source)
+    elif change == "truncate":
+        source.write_bytes(HEADER + HASHED)
+    else:
+        source.write_bytes(TRANSFER_ARCHIVE.replace(b'"order":7', b'"order": 7'))
+    with pytest.raises(TranscriptError, match="transcript revision changed; restart browsing"):
+        browse_jsonl(source, limits=LIMITS, page_count=1,
+                     max_metadata_bytes=1000, continuation=first.continuation)
+    # A fresh deliberate browse is still valid, including a whitespace-only edit.
+    assert browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000).records
+
+
+def test_browse_rejects_out_of_range_position_without_looping(tmp_path):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(HEADER + ORIGINAL)
+    revision = hashlib.sha256(HEADER + ORIGINAL).hexdigest()
+    with pytest.raises(TranscriptError, match="continuation position exceeds"):
+        browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000,
+                     continuation=TranscriptContinuation(revision, 2))
+    end = browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000,
+                       continuation=TranscriptContinuation(revision, 1))
+    assert end.records == () and end.continuation is None
+
+
+@pytest.mark.parametrize("boundary", ["read", "close"])
+def test_cancelled_browse_closes_real_file_and_later_browse_succeeds(tmp_path, cancelling_file, boundary):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(TRANSFER_ARCHIVE)
+    token = CancellationToken(turn_id="browse")
+    handles, lines = cancelling_file(token, after_line=2 if boundary == "read" else None,
+                                     on_close=boundary == "close")
+    result = None
+    with pytest.raises(CancellationRequested):
+        result = browse_jsonl(source, limits=LIMITS, page_count=1,
+                              max_metadata_bytes=1000, cancellation=token)
+    assert result is None and handles[0].closed
+    assert lines == ([HEADER, HASHED] if boundary == "read" else
+                     [*TRANSFER_ARCHIVE.splitlines(keepends=True), b""])
+    assert browse_jsonl(source, limits=LIMITS, page_count=2,
+                        max_metadata_bytes=1000, cancellation=CancellationToken()).records
+    assert all(handle.closed for handle in handles)
+    assert source.read_bytes() == TRANSFER_ARCHIVE
+
+
+@pytest.mark.parametrize("change", ["append", "same-size-edit", "replace"])
+def test_browse_detects_file_changes_during_real_scan(tmp_path, monkeypatch, change):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(TRANSFER_ARCHIVE)
+    real_open = open
+    handles = []
+
+    class ChangingFile:
+        def __init__(self, stream):
+            self.stream = stream
+            self.changed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+            if change == "replace":
+                replacement = tmp_path / "replacement.jsonl"
+                replacement.write_bytes(HEADER + ORIGINAL)
+                os.replace(replacement, source)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def readline(self, size):
+            data = self.stream.readline(size)
+            # Change after EOF: the retained digest still covers only the
+            # original bytes, so the file stability guard must reject it.
+            if not data and not self.changed:
+                self.changed = True
+                if change == "append":
+                    with real_open(source, "ab") as writer:
+                        writer.write(ORIGINAL.replace(b'"m1"', b'"new"'))
+                elif change == "replace":
+                    # Windows denies replacement while the ordinary reader is
+                    # open; exercise the named-path check just after closure.
+                    pass
+                else:
+                    with real_open(source, "r+b") as writer:
+                        writer.seek(len(HEADER))
+                        writer.write(HASHED.replace(b'"order":7', b'"order":8'))
+                    # Make timestamp detection deterministic on coarse filesystems.
+                    current = source.stat()
+                    os.utime(source, ns=(current.st_atime_ns, current.st_mtime_ns + 1_000_000_000))
+            return data
+
+    def opening(path, mode):
+        handle = real_open(path, mode)
+        handles.append(handle)
+        return ChangingFile(handle)
+
+    monkeypatch.setattr("plaino.transcript.open", opening, raising=False)
+    with pytest.raises(TranscriptError, match="transcript changed during browse; restart browsing"):
+        browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000)
+    assert handles and all(handle.closed for handle in handles)
+
+
+def test_browse_large_real_archive_has_bounded_body_memory_in_isolated_processes(tmp_path):
+    source = tmp_path / "large.jsonl"
+    body_size, count = 256 * 1024, 128
+    with source.open("wb") as writer:
+        writer.write(HEADER)
+        for index in range(count):
+            writer.write(b'{"identity":"m' + str(index).encode() + b'","kind":"message",'
+                         b'"role":"user","order":0,"state":"recorded","content":"')
+            writer.write(b"x" * body_size)
+            writer.write(b'"}\n')
+    probe = '''
+import json, sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+from plaino.transcript import Limits, browse_jsonl, import_jsonl
+limits = Limits(128, 40_000_000, 300_000)
+tracemalloc.start()
+if sys.argv[3] == "browse":
+    result = browse_jsonl(sys.argv[2], limits=limits, page_count=2, max_metadata_bytes=1000)
+    assert [item.identity for item in result.records] == ["m0", "m1"]
+    assert result.continuation.position == 2
+else:
+    result = import_jsonl(sys.argv[2], limits=limits)
+    assert len(result) == 128 and len(result[-1].content) == 256 * 1024
+print(json.dumps({"peak": tracemalloc.get_traced_memory()[1]}))
+'''
+    peaks = {}
+    for operation in ("browse", "import"):
+        completed = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe,
+             str(Path(__file__).resolve().parents[1] / "src"), str(source), operation],
+            cwd=tmp_path, capture_output=True, text=True, timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        peaks[operation] = json.loads(completed.stdout)["peak"]
+    assert peaks["browse"] < 6 * 1024 * 1024, peaks
+    assert peaks["import"] > body_size * count, peaks
+    assert peaks["browse"] * 4 < peaks["import"], peaks
+
+
+def test_discovered_message_identity_can_be_deliberately_acquired(tmp_path):
+    from plaino.evidence_store import EvidenceStore
+    from plaino.transcript_memory import import_messages
+
+    source = tmp_path / "conversation.jsonl"
+    source.write_bytes(HEADER + (
+        '{"identity":"message:9","kind":"message","role":"user","order":9,'
+        '"state":"recorded","content":{"session_id":"old-chat","message_id":9,'
+        '"content":"Historical café"}}\n'
+    ).encode("utf-8") + SECOND)
+    page = browse_jsonl(source, limits=LIMITS, page_count=2, max_metadata_bytes=1000)
+    assert page.records[0].identity == "message:9"
+    assert list(tmp_path.iterdir()) == [source]  # Discovery did not install history.
+    archive = EvidenceStore(tmp_path / "originals.sqlite", allowed_scopes=("old-chat",))
+    acquired = import_messages(
+        archive, source, expected_session_id="old-chat",
+        selected_identities=(page.records[0].identity,), limits=LIMITS,
+        max_selected_count=1, max_selected_body_bytes=100,
+    )
+    assert acquired.inserted_count == 1
+    assert archive.get(acquired.sources[0]).text == "Historical café"

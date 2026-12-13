@@ -67,9 +67,91 @@ current instructions or authority. Such use requires a separate explicit caller
 decision against current conditions. Importing a published outcome does not prove
 the external world still matches it.
 
+## Browse before acquiring originals
+
+`browse_jsonl(path, *, limits, page_count, max_metadata_bytes,
+continuation=None, cancellation=None)` opens only the explicitly named file for
+reading. It returns a frozen `TranscriptPage(records, revision, metadata_bytes,
+continuation)`. Each record is frozen `TranscriptMetadata(identity, kind, role,
+order, state, sha256=None)` with no content. File order is preserved regardless
+of the original `order` values. Optional stored digests are validated and retained;
+browsing does not generate missing per-record digests. Construction and browsing
+do not write an archive, install history, adopt instructions, replay tools or call
+a model.
+
+```python
+from plaino.transcript import browse_jsonl
+
+continuation = None
+while True:
+    page = browse_jsonl("conversation.jsonl", limits=limits, page_count=2,
+                        max_metadata_bytes=4096, continuation=continuation)
+    for record in page.records:
+        print(record.identity, record.kind, record.role, record.state)
+    continuation = page.continuation
+    if continuation is None:
+        break
+```
+
+Both page allowances must be positive integers, excluding bool. Invalid limits,
+allowances, continuation fields and cancellation types are rejected before path
+access. `page_count` bounds the number of returned records. `metadata_bytes` sums
+the byte lengths of the returned metadata objects serialized with
+`json.dumps(ensure_ascii=False, allow_nan=False, sort_keys=True,
+separators=(",", ":"))`, encoded as strict UTF-8, **plus one LF per object**.
+An absent `sha256` is omitted from that representation, rather than serialized as
+null. The count excludes the page wrapper, revision and continuation. UTF-8 bytes,
+including Unicode metadata and optional stored hashes, count against
+`max_metadata_bytes`. A smaller nonempty prefix returns a continuation. If the
+next single record cannot fit an empty page, the fixed error is
+`next metadata record exceeds max_metadata_bytes; increase the allowance`.
+No record is skipped to fill unused space. A header-only archive returns an empty
+page with no continuation.
+
+Every successful page validates the entire archive with the same format,
+duplicate identity, depth, Unicode, digest and `Limits` checks as `import_jsonl`.
+A malformed tail fails even when the requested page is already full. Each page
+rescans the file; browsing trades scan time for bounded retained memory. It retains
+only the page metadata, identity accounting bounded by `Limits`, and scratch for
+one bounded record's decoded content and serialization. It does not retain the
+collection of bodies. Python object overhead remains proportional to those bounds.
+
+`revision` is the lowercase SHA-256 of **all literal file bytes**, including the
+header, wire whitespace, escape spelling and line terminators. A
+`TranscriptContinuation(revision, position)` carries that revision and the
+zero-based next evidence position, excluding the header. Pass it to a later call
+on the unchanged named file; page allowances may change. An append, truncation,
+replacement with different bytes, or even whitespace-only edit rejects the
+continuation with `transcript revision changed; restart browsing`. Positions past
+EOF fail; a position exactly at EOF returns an empty terminal page.
+
+Browsing compares file identity, size and modification/change timestamps on the
+open handle before and after scanning, then checks the named path after closing.
+The path's timestamps are compared with its own initial values because some
+platforms report handle and path change times differently.
+Detected changes fail with `transcript changed during browse; restart browsing`;
+ordinary filesystem errors propagate. These checks and the digest are local file
+evidence, not authentication, a filesystem lock or a remote snapshot guarantee.
+Concurrent writers must coordinate externally. Changes after the final check or
+changes concealed by the filesystem's identity/timestamp semantics remain outside
+this guarantee. Replacing a file between calls with exactly identical bytes still
+matches its literal revision.
+
+For a `TurnStore.export_transcript` archive, discovered identities such as
+`message:9` can be deliberately supplied as
+`selected_identities=("message:9",)` to
+[`plaino.transcript_memory.import_messages`](transcript-memory.md), together with
+the expected source session, an existing `EvidenceStore` and explicit selection
+budgets. That separate operation revalidates the whole named file and selected
+message envelopes before acquiring bodies. Browsing does not establish session
+membership or envelope eligibility from metadata alone, and `import_messages`
+does not consume a browsing continuation or enforce its revision. Keep the
+selected export unchanged across discovery and deliberate acquisition when that
+binding matters; no acquisition API is changed by browsing.
+
 ## Cooperative cancellation
 
-Both `export_jsonl` and `import_jsonl` accept the optional keyword-only
+`export_jsonl`, `import_jsonl` and `browse_jsonl` accept the optional keyword-only
 `cancellation=None`. Supply a `plaino.cancellation.CancellationToken` to let the
 host request a stop. Other values raise `TypeError` before path resolution,
 file opening, iterator acquisition or staging. An already requested token raises
@@ -90,7 +172,8 @@ except CancellationRequested as stopped:
 
 Checks run before each input pull/read, after each returned record/line, around
 bounded record validation, encoding and hashing, and before a completed import
-returns. Cancellation never returns a partial tuple. The import file closes;
+returns. Cancellation never returns a partial tuple or metadata page. Import and
+browse files close;
 export finalizes only its acquired reader and removes staging. If cancellation
 and export input cleanup both fail, the original cancellation exception remains
 primary and the cleanup failure is its `__cause__`.
@@ -142,14 +225,14 @@ are always checked on export and import; export never repairs a mismatched hash.
 The default preserves supplied hashes and leaves unhashed records unhashed.
 Mixed hashed/unhashed records are supported. A present null/malformed digest fails.
 Hashes detect changes relative to the supplied digest, not authenticity: someone
-can recompute or remove a digest. There is no signature, archive-wide digest,
+can recompute or remove a digest. There is no signature, stored archive-wide digest,
 declared record count or end marker. Removing/reordering whole valid lines cannot
 be detected from this format alone. An incomplete last line, including valid JSON
 missing its final LF, is rejected rather than silently discarded or repaired.
 
 ## Limits and failures
 
-Both APIs require a `Limits` instance. Every limit is a nonnegative integer;
+All three APIs require a `Limits` instance. Every limit is a nonnegative integer;
 booleans are rejected. Byte allowances are mathematical integers with no platform
 maximum: values such as `sys.maxsize`, `sys.maxsize + 1` and `10**100` are accepted.
 `max_records` counts evidence records, excluding the header.
@@ -219,3 +302,6 @@ temporary files and independent wire/digest fixtures, including cancellation,
 failed replacement and malformed input. The installed-wheel scenario builds
 offline with the configured build dependency, installs into its own temporary
 target without using the package cache, and runs outside the source import path.
+It also browses an exported fixture after reopening and preserves its exact
+metadata. The large real-file scenario measures browser and full-import peak
+Python allocations in separate processes to distinguish retained body storage.

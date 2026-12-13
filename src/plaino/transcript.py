@@ -60,6 +60,36 @@ class Evidence:
     sha256: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TranscriptMetadata:
+    """Original record metadata only; no payload or instruction authority."""
+
+    identity: str
+    kind: str
+    role: str
+    order: int
+    state: str
+    sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptContinuation:
+    """Literal file SHA-256 and zero-based next evidence position."""
+
+    revision: str
+    position: int
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptPage:
+    """Validated metadata in file order with an explicit optional continuation."""
+
+    records: tuple[TranscriptMetadata, ...]
+    revision: str
+    metadata_bytes: int
+    continuation: TranscriptContinuation | None
+
+
 def _check_json(value: object, budget: int, depth: int = 0) -> int:
     """Reject lossy Python values and oversized scalars before JSON encoding."""
     if depth > _MAX_DEPTH:
@@ -280,6 +310,64 @@ def _decode(line: bytes) -> dict:
     return value
 
 
+def _validated_records(stream, limits: Limits, cancellation: CancellationToken | None,
+                       digest=None) -> Iterator[Evidence]:
+    """Shared wire validation; callers must exhaust before releasing results."""
+    seen: set[str] = set()
+    total = 0
+    line_number = 0
+    while True:
+        _checkpoint(cancellation)
+        # Allowances are mathematical integers; readline requires an index-
+        # sized request, including when the overflow byte exceeds that size.
+        read_size = min(limits.max_record_bytes + 1, limits.max_bytes - total + 1,
+                        sys.maxsize)
+        line = stream.readline(read_size)
+        _checkpoint(cancellation)
+        if not line:
+            break
+        line_number += 1
+        total += len(line)
+        if total > limits.max_bytes:
+            raise TranscriptError("transcript exceeds max_bytes")
+        if len(line) > limits.max_record_bytes:
+            raise TranscriptError("record exceeds max_record_bytes")
+        if not line.endswith(b"\n"):
+            raise TranscriptError("truncated final record: LF terminator required")
+        if digest is not None:
+            digest.update(line)
+        value = _decode(line)
+        del line
+        _checkpoint(cancellation)
+        if line_number == 1:
+            if (set(value) != set(_HEADER)
+                    or value.get("format") != _HEADER["format"]):
+                raise TranscriptError("invalid transcript header")
+            if type(value["version"]) is not int or value["version"] != 1:
+                raise TranscriptError("unsupported transcript version; expected 1")
+            _checkpoint(cancellation)
+            continue
+        if len(seen) >= limits.max_records:
+            raise TranscriptError("transcript exceeds max_records")
+        if set(value) not in (_FIELDS, _FIELDS | {"sha256"}):
+            raise TranscriptError("invalid evidence fields")
+        if "sha256" in value and value["sha256"] is None:
+            raise TranscriptError("sha256 cannot be null; omit it for unhashed evidence")
+        evidence = Evidence(**value)
+        del value
+        _checkpoint(cancellation)
+        _record(evidence, limits.max_record_bytes, False)
+        _checkpoint(cancellation)
+        if evidence.identity in seen:
+            raise TranscriptError("duplicate evidence identity")
+        seen.add(evidence.identity)
+        yield evidence
+        del evidence
+    _checkpoint(cancellation)
+    if line_number == 0:
+        raise TranscriptError("missing transcript header")
+
+
 def import_jsonl(
     path: str | os.PathLike[str], *, limits: Limits,
     cancellation: CancellationToken | None = None,
@@ -293,56 +381,93 @@ def import_jsonl(
     """
     _checkpoint(cancellation)
     _limits(limits)
-    records: list[Evidence] = []
-    seen: set[str] = set()
-    total = 0
     with open(path, "rb") as stream:
-        line_number = 0
-        while True:
-            _checkpoint(cancellation)
-            # Allowances are mathematical integers; readline requires an index-
-            # sized request, including when the overflow byte exceeds that size.
-            read_size = min(limits.max_record_bytes + 1, limits.max_bytes - total + 1,
-                            sys.maxsize)
-            line = stream.readline(read_size)
-            _checkpoint(cancellation)
-            if not line:
-                break
-            line_number += 1
-            total += len(line)
-            if total > limits.max_bytes:
-                raise TranscriptError("transcript exceeds max_bytes")
-            if len(line) > limits.max_record_bytes:
-                raise TranscriptError("record exceeds max_record_bytes")
-            if not line.endswith(b"\n"):
-                raise TranscriptError("truncated final record: LF terminator required")
-            value = _decode(line)
-            _checkpoint(cancellation)
-            if line_number == 1:
-                if (set(value) != set(_HEADER)
-                        or value.get("format") != _HEADER["format"]):
-                    raise TranscriptError("invalid transcript header")
-                if type(value["version"]) is not int or value["version"] != 1:
-                    raise TranscriptError("unsupported transcript version; expected 1")
-                _checkpoint(cancellation)
-                continue
-            if len(records) >= limits.max_records:
-                raise TranscriptError("transcript exceeds max_records")
-            if set(value) not in (_FIELDS, _FIELDS | {"sha256"}):
-                raise TranscriptError("invalid evidence fields")
-            if "sha256" in value and value["sha256"] is None:
-                raise TranscriptError("sha256 cannot be null; omit it for unhashed evidence")
-            evidence = Evidence(**value)
-            _checkpoint(cancellation)
-            _record(evidence, limits.max_record_bytes, False)
-            _checkpoint(cancellation)
-            if evidence.identity in seen:
-                raise TranscriptError("duplicate evidence identity")
-            seen.add(evidence.identity)
-            records.append(evidence)
+        result = tuple(_validated_records(stream, limits, cancellation))
     _checkpoint(cancellation)
-    if line_number == 0:
-        raise TranscriptError("missing transcript header")
-    result = tuple(records)
+    return result
+
+
+def _file_stamp(status: os.stat_result) -> tuple[int, ...]:
+    return (status.st_dev, status.st_ino, status.st_size,
+            status.st_mtime_ns, status.st_ctime_ns)
+
+
+def browse_jsonl(
+    path: str | os.PathLike[str], *, limits: Limits, page_count: int,
+    max_metadata_bytes: int, continuation: TranscriptContinuation | None = None,
+    cancellation: CancellationToken | None = None,
+) -> TranscriptPage:
+    """Validate the entire named file and return bounded metadata, never bodies.
+
+    Metadata bytes sum compact strict UTF-8 JSON objects, each including an LF,
+    with sorted keys and absent sha256 omitted. Continuations pin all literal
+    file bytes, including wire whitespace. File identity/size/time checks detect
+    local changes during scanning; this is not an authenticated snapshot.
+    """
+    _checkpoint(cancellation)
+    _limits(limits)
+    for name, value in (("page_count", page_count),
+                        ("max_metadata_bytes", max_metadata_bytes)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if continuation is not None:
+        if not isinstance(continuation, TranscriptContinuation):
+            raise TypeError("continuation must be a TranscriptContinuation or None")
+        if (type(continuation.revision) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", continuation.revision) is None
+                or type(continuation.position) is not int or continuation.position < 0):
+            raise ValueError("continuation requires a SHA-256 revision and nonnegative position")
+    named_path = Path(path).absolute()
+    start = continuation.position if continuation is not None else 0
+    records: list[TranscriptMetadata] = []
+    metadata_bytes = count = 0
+    full = oversized = False
+    digest = hashlib.sha256()
+    _checkpoint(cancellation)
+    with open(named_path, "rb") as stream:
+        stamp = _file_stamp(os.fstat(stream.fileno()))
+        path_stamp = _file_stamp(named_path.stat())
+        # Windows fstat/stat may expose different ctime semantics. Compare
+        # each timestamp source to itself, and shared identity fields together.
+        if path_stamp[:4] != stamp[:4]:
+            raise TranscriptError("transcript changed during browse; restart browsing")
+        for evidence in _validated_records(stream, limits, cancellation, digest):
+            position = count
+            count += 1
+            if position >= start and not full:
+                value = {name: getattr(evidence, name) for name in _FIELDS - {"content"}}
+                if evidence.sha256 is not None:
+                    value["sha256"] = evidence.sha256
+                # A canonical metadata line is no larger than its validated
+                # full record's canonical encoding plus framing.
+                size = len(_encode(value, limits.max_record_bytes))
+                if len(records) == page_count or size > max_metadata_bytes - metadata_bytes:
+                    full = True
+                    oversized = not records
+                else:
+                    records.append(TranscriptMetadata(**value))
+                    metadata_bytes += size
+                del value
+            del evidence
+            _checkpoint(cancellation)
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            raise TranscriptError("transcript changed during browse; restart browsing")
+    _checkpoint(cancellation)
+    try:
+        current_path_stamp = _file_stamp(named_path.stat())
+    except FileNotFoundError:
+        raise TranscriptError("transcript changed during browse; restart browsing") from None
+    if current_path_stamp != path_stamp:
+        raise TranscriptError("transcript changed during browse; restart browsing")
+    revision = digest.hexdigest()
+    if continuation is not None and continuation.revision != revision:
+        raise TranscriptError("transcript revision changed; restart browsing")
+    if start > count:
+        raise TranscriptError("continuation position exceeds transcript record count")
+    if oversized:
+        raise TranscriptError("next metadata record exceeds max_metadata_bytes; increase the allowance")
+    next_position = start + len(records)
+    following = TranscriptContinuation(revision, next_position) if next_position < count else None
+    result = TranscriptPage(tuple(records), revision, metadata_bytes, following)
     _checkpoint(cancellation)
     return result
