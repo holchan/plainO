@@ -2,7 +2,7 @@
 
 import argparse
 import codecs
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from copy import deepcopy
 import json
 import math
@@ -69,6 +69,44 @@ def _evidence_range(value: str) -> tuple[str, int, int]:
     return parts[0], start, end
 
 
+def _evidence_scope(value: str) -> str:
+    if (not value.strip() or len(value) > 4096
+            or len(value.encode("utf-8", errors="strict")) > 4096):
+        raise argparse.ArgumentTypeError("scope must contain 1 to 4096 UTF-8 bytes")
+    return value
+
+
+def _archive_selection(value: str) -> dict:
+    """Admit a small exact pin without opening the archive or echoing input."""
+    def unique(pairs):
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError
+            result[key] = item
+        return result
+
+    try:
+        if len(value) > 4096 or len(value.encode("utf-8", errors="strict")) > 4096:
+            raise ValueError
+        selection = json.loads(value, object_pairs_hook=unique)
+        if not isinstance(selection, dict) or set(selection) != {
+            "scope", "key", "revision", "role", "start", "end",
+        }:
+            raise ValueError
+        for name in ("scope", "key", "revision", "role"):
+            text = selection[name]
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError
+            text.encode("utf-8", errors="strict")
+        if (type(selection["start"]) is not int or type(selection["end"]) is not int
+                or not 0 <= selection["start"] <= selection["end"]):
+            raise ValueError
+        return selection
+    except (ValueError, RecursionError):
+        raise argparse.ArgumentTypeError("use bounded JSON with scope, key, revision, role, start and end") from None
+
+
 def _base_url(value: str) -> str:
     try:
         url = urlsplit(value)
@@ -107,6 +145,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--evidence", action="append", type=_evidence_range, default=[],
                         metavar="PATH:START:END", help="explicit root-relative UTF-8 character range; repeat up to 64 times")
     parser.add_argument("--evidence-root", metavar="DIR", help="allowed root for selected file evidence; requires governed durable chat")
+    parser.add_argument("--evidence-archive", metavar="FILE",
+                        help="existing EvidenceStore for explicitly pinned originals; requires governed durable chat")
+    parser.add_argument("--evidence-scope", action="append", type=_evidence_scope, default=[], metavar="ID",
+                        help="allow one archive scope; repeat up to 64 times")
+    parser.add_argument("--archive-evidence", action="append", type=_archive_selection, default=[], metavar="JSON",
+                        help="exact scope/key/revision/role/start/end selection (4096 UTF-8 bytes); at most 64 file and archive ranges combined")
     parser.add_argument("--max-evidence-bytes", type=_positive_integer, metavar="BYTES",
                         help="aggregate selected UTF-8 byte allowance per prompt (default: 65536)")
     parser.add_argument("--max-evidence-source-bytes", type=_positive_integer, metavar="BYTES",
@@ -601,6 +645,62 @@ def _selected_file_evidence(args):
         raise _EvidenceRejected from None
 
 
+def _validate_legacy_evidence_archive(path):
+    """Reject incomplete archives before the legacy constructor can repair them."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        tables = db.execute("""
+            SELECT name, type FROM sqlite_schema
+            WHERE name IN ('plaino_evidence_meta', 'plaino_evidence_records')
+        """).fetchall()
+        if dict(tables) != {"plaino_evidence_meta": "table", "plaino_evidence_records": "table"}:
+            raise _EvidenceRejected
+        versions = db.execute("""
+            SELECT singleton, schema_version, typeof(schema_version)
+            FROM plaino_evidence_meta
+        """).fetchmany(2)
+        if versions != [(1, 1, "integer")]:
+            raise _EvidenceRejected
+        # Check required columns without acquiring any archived original text.
+        db.execute("""
+            SELECT rowid, scope, source_key, revision, role, original_text
+            FROM plaino_evidence_records LIMIT 0
+        """)
+
+
+def _selected_evidence(args):
+    selected = list(_selected_file_evidence(args))
+    if not args.archive_evidence:
+        return tuple(selected)
+    from inspect import signature
+    from plaino.context import Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.evidence_store import EvidenceStore
+
+    try:
+        path = Path(args.evidence_archive).resolve(strict=True)
+        if not path.is_file():
+            raise _EvidenceRejected
+        # The archive API predates its optional read-only constructor. Use that
+        # capability when present, without replacing storage or retrying errors.
+        options = {"read_only": True} if "read_only" in signature(EvidenceStore).parameters else {}
+        if not options:
+            _validate_legacy_evidence_archive(path)
+        archive = EvidenceStore(path, allowed_scopes=args.evidence_scope, **options)
+        remaining = (args.max_evidence_bytes or 65536) - sum(
+            len(item.passage.text.encode("utf-8")) for item in selected
+        )
+        for pin in args.archive_evidence:
+            passage = archive.select(
+                Source(*(pin[name] for name in ("scope", "key", "revision", "role"))),
+                start=pin["start"], end=pin["end"], max_selected_bytes=remaining,
+            )
+            selected.append(OptionalEvidence(passage))
+            remaining -= len(passage.text.encode("utf-8"))
+        return tuple(selected)
+    except (OSError, ValueError, LookupError, RuntimeError, sqlite3.Error):
+        raise _EvidenceRejected from None
+
+
 def _submission_options(args, prompt, secret, store):
     if args.governing_state is None:
         return {"instructions": args.instructions}
@@ -644,7 +744,7 @@ def _submission_options(args, prompt, secret, store):
         ),
         recent=tuple(passage(args.session_id, f"message-{i}", "published", m["role"], m["content"])
                      for i, m in enumerate(history)),
-        selected=_selected_file_evidence(args),
+        selected=_selected_evidence(args),
         model=args.model, max_items=256, max_bytes=1_000_000, max_request_bytes=2_000_000,
     )
     # Provenance and binding are retained even though they are not wire input.
@@ -823,6 +923,7 @@ def main(argv=None, *, components=None) -> int:
                 or args.prompt is not None or args.stream or args.durable_stream
                 or args.instructions is not None or args.governing_state is not None
                 or args.project_scope is not None or args.evidence or args.evidence_root is not None
+                or args.evidence_archive is not None or args.evidence_scope or args.archive_evidence
                 or args.max_evidence_bytes is not None or args.max_evidence_source_bytes is not None
                 or args.reconcile_turn is not None or args.reconciliation is not None):
             parser.error("saved conversation actions require --state and cannot send or reconcile")
@@ -839,15 +940,21 @@ def main(argv=None, *, components=None) -> int:
               "and a nonblank project scope.", file=sys.stderr)
         return 2
     evidence_configured = (args.evidence or args.evidence_root is not None
+                           or args.evidence_archive is not None or args.evidence_scope or args.archive_evidence
                            or args.max_evidence_bytes is not None
                            or args.max_evidence_source_bytes is not None)
     if evidence_configured and (
-        not args.evidence or len(args.evidence) > 64 or args.evidence_root is None
+        not 1 <= len(args.evidence) + len(args.archive_evidence) <= 64
+        or bool(args.evidence) != (args.evidence_root is not None)
+        or bool(args.archive_evidence) != (args.evidence_archive is not None)
+        or bool(args.archive_evidence) != bool(args.evidence_scope) or len(args.evidence_scope) > 64
+        or (args.max_evidence_source_bytes is not None and not args.evidence)
         or not args.durable_stream or args.governing_state is None
         or args.state_status or args.reconcile_turn is not None or args.reconciliation is not None
     ):
-        print("plaino: evidence requires governed durable chat, --evidence-root and "
-              "1 to 64 --evidence PATH:START:END selections.", file=sys.stderr)
+        print("plaino: evidence requires governed durable chat and 1 to 64 selections; "
+              "files require --evidence-root; archive pins require --evidence-archive "
+              "and --evidence-scope.", file=sys.stderr)
         return 2
     if args.reconcile_turn is not None or args.reconciliation is not None:
         if (not args.state or not args.session_id.strip() or not args.reconcile_turn
@@ -900,6 +1007,7 @@ def main(argv=None, *, components=None) -> int:
                         args.model, args.base_url, args.session_id, args.state or "", prompt,
                         args.instructions or "", args.governing_state or "", args.project_scope or "",
                         args.evidence_root or "", *(path for path, _, _ in args.evidence),
+                        args.evidence_archive or "",
                     )):
                         print("plaino: credential material is only accepted through the transport environment.",
                               file=sys.stderr)
@@ -983,7 +1091,8 @@ def main(argv=None, *, components=None) -> int:
               file=sys.stderr)
         return 1
     except _EvidenceRejected:
-        print("plaino: selected file evidence rejected; check root-relative paths, UTF-8, "
+        kind = "archive" if args.archive_evidence else "file"
+        print(f"plaino: selected {kind} evidence rejected; check root-relative paths, UTF-8, "
               "character ranges, byte limits and source revisions. No work sent; no automatic retry.",
               file=sys.stderr)
         return 1
