@@ -108,7 +108,7 @@ def test_cancelled_configuration_and_specifications_do_not_checkpoint(tmp_path, 
     assert inspect.signature(register_file_tools).parameters["cancellation"].kind == inspect.Parameter.KEYWORD_ONLY
 
 
-@pytest.mark.parametrize("method", ["inspect_file", "read_file"])
+@pytest.mark.parametrize("method", ["inspect_file", "read_file", "read_lines"])
 def test_requested_cancellation_opens_and_reads_nothing(tmp_path, acquisition_trace, method):
     raw = b"A\xc3\xa9\xf0\x9f\x99\x82\r\nZ"
     file = tmp_path / "notes.txt"
@@ -117,7 +117,9 @@ def test_requested_cancellation_opens_and_reads_nothing(tmp_path, acquisition_tr
     token.request(" stop exactly \u00e9 ")
     before = token.snapshot()
     files = ScopedFiles(tmp_path, cancellation=token)
-    arguments = ("notes.txt",) if method == "inspect_file" else ("notes.txt", revision(raw), 1, 3, 6)
+    arguments = ("notes.txt",) if method == "inspect_file" else (
+        "notes.txt", revision(raw), 1, 1 if method == "read_lines" else 3, 6,
+    )
     with pytest.raises(CancellationRequested) as raised:
         getattr(files, method)(*arguments)
     assert (raised.value.reason, raised.value.turn_id, str(raised.value)) == (
@@ -653,9 +655,11 @@ def test_ranges_and_budgets_are_exact_not_clamped(tmp_path, arguments, code):
     assert files.read_file(**selection)["error"]["code"] == code
 
 
-@pytest.mark.parametrize("character,allowance", [("\U0001f642", 2_000_000), ("a", 32)],
-                         ids=["supplementary", "ascii"])
-def test_rejected_selection_has_bounded_allocation_after_real_snapshot(tmp_path, character, allowance):
+@pytest.mark.parametrize("character,allowance,method", [
+    ("\U0001f642", 2_000_000, "read_file"), ("a", 32, "read_file"),
+    ("\U0001f642", 2_000_000, "read_lines"),
+], ids=["supplementary", "ascii", "long-line"])
+def test_rejected_selection_has_bounded_allocation_after_real_snapshot(tmp_path, character, allowance, method):
     probe = r'''
 import hashlib
 import json
@@ -672,6 +676,8 @@ assert Path(sys.modules[ScopedFiles.__module__].__file__).resolve() == (
 ).resolve()
 root = Path(sys.argv[2])
 raw = ("A" + chr(int(sys.argv[3])) * 2_000_000 + "Z").encode("utf-8")
+if sys.argv[5] == "read_lines":
+    raw = ("A\n" + chr(int(sys.argv[3])) * 2_000_000 + "\nZ").encode("utf-8")
 file = root / "large.txt"
 file.write_bytes(raw)
 revision = "sha256:" + hashlib.sha256(raw).hexdigest()
@@ -686,7 +692,10 @@ def measured_snapshot(parts):
     return buffers
 
 files._snapshot = measured_snapshot
-result = files.read_file("large.txt", revision, 1, 2_000_001, int(sys.argv[4]))
+if sys.argv[5] == "read_lines":
+    result = files.read_lines("large.txt", revision, 2, 2, int(sys.argv[4]))
+else:
+    result = files.read_file("large.txt", revision, 1, 2_000_001, int(sys.argv[4]))
 _, peak = tracemalloc.get_traced_memory()
 tracemalloc.stop()
 files._snapshot = real_snapshot
@@ -696,7 +705,7 @@ assert result == {"error": {"code": "read_too_large",
 assert peak < 512 * 1024, peak
 assert file.read_bytes() == raw
 source = {"path": "large.txt", "revision": revision, "encoding": "utf-8",
-          "bytes": len(raw), "characters": 2_000_002}
+          "bytes": len(raw), "characters": 2_000_004 if sys.argv[5] == "read_lines" else 2_000_002}
 assert files.read_file("large.txt", revision, 0, 1, 1) == {
     "kind": "evidence", "source": source, "start": 0, "end": 1,
     "text": "A", "selected_bytes": 1,
@@ -713,7 +722,7 @@ moved.unlink()
     product_root = Path(inspect.getfile(ScopedFiles)).resolve().parents[1]
     completed = subprocess.run(
         [sys.executable, "-I", "-c", probe, str(product_root),
-         str(tmp_path), str(ord(character)), str(allowance)],
+         str(tmp_path), str(ord(character)), str(allowance), method],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -1022,6 +1031,9 @@ def test_directory_alias_escapes_and_internal_aliases_are_rejected(tmp_path, ext
     assert result["error"]["code"] in {"unsafe_path", "file_unavailable"}
     assert "outside-canary" not in json.dumps(result)
     assert "inside-canary" not in json.dumps(result)
+    lines = files.read_lines("alias/secret.txt", revision(b"inside-canary"), 1, 1, 20)
+    assert lines["error"]["code"] in {"unsafe_path", "file_unavailable"}
+    assert "canary" not in json.dumps(lines)
     if os.name == "nt":
         alias.rmdir()
     else:
@@ -1093,6 +1105,7 @@ def test_replaced_root_is_not_silently_adopted(tmp_path):
     root.mkdir()
     (root / "notes.txt").write_bytes(b"new")
     assert files.inspect_file("notes.txt")["error"]["code"] == "source_changed"
+    assert files.read_lines("notes.txt", revision(b"old"), 1, 1, 3)["error"]["code"] == "source_changed"
 
 
 def test_registry_rejects_extra_or_mistyped_arguments_and_duplicate_calls(tmp_path, registry):
@@ -1177,9 +1190,166 @@ files = ScopedFiles(root)
 source = files.inspect_file('notes.txt')['source']
 result = files.read_file('notes.txt', source['revision'], 0, 9, 9)
 assert result['kind'] == 'evidence' and result['text'] == 'installed'
+lines = files.read_lines('notes.txt', source['revision'], 1, 1, 18)
+assert lines == {**result, 'end': 18, 'text': 'installed evidence', 'selected_bytes': 18,
+                 'start_line': 1, 'end_line': 1, 'total_lines': 1}
 assert 'plaino.tools' not in sys.modules
 assert Path(plaino.file_tools.__file__).is_relative_to(Path(sys.argv[1]))
 print(json.dumps(result))
 """
     result = json.loads(run(sys.executable, "-I", "-c", probe, environment))
     assert result["text"] == "installed"
+
+
+def test_read_lines_preserves_original_offsets_revision_and_exact_byte_budget(tmp_path):
+    raw = b"A\r\n\xc3\xa9\xf0\x9f\x99\x82\ne\xcc\x81\rZ"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 15, "characters": 10}
+    assert files.inspect_file("notes.txt") == {"kind": "file_metadata", "source": source}
+    expected = {"kind": "evidence", "source": source, "start": 3, "end": 9,
+                "text": "\u00e9\U0001f642\ne\u0301\r", "selected_bytes": 11,
+                "start_line": 2, "end_line": 3, "total_lines": 4}
+    assert files.read_lines("notes.txt", source["revision"], 2, 3, 11) == expected
+    assert files.read_file("notes.txt", source["revision"], 3, 9, 11) == {
+        key: value for key, value in expected.items() if key not in ("start_line", "end_line", "total_lines")
+    }
+    assert files.read_lines("notes.txt", source["revision"], 2, 3, 10) == {"error": {
+        "code": "read_too_large", "message": "Selected UTF-8 text exceeds max_bytes; select less text.",
+    }}
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"changed private text\n")
+    replacement.replace(file)
+    assert files.read_lines("notes.txt", source["revision"], 2, 3, 11) == {"error": {
+        "code": "stale_revision", "message": "Source revision differs; inspect again before selecting text.",
+    }}
+
+
+def test_read_lines_delimiters_bom_and_nonterminated_last_line(tmp_path):
+    raw = b"\xef\xbb\xbfA\xe2\x80\xa8B\r\n\nC\rD"
+    (tmp_path / "notes.txt").write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    source = {"path": "notes.txt", "revision": revision(raw), "encoding": "utf-8",
+              "bytes": 14, "characters": 10}
+    for first, last, start, end, text, size in [
+        (1, 1, 0, 6, "\ufeffA\u2028B\r\n", 10),
+        (2, 3, 6, 9, "\nC\r", 3),
+        (4, 4, 9, 10, "D", 1),
+    ]:
+        assert files.read_lines("notes.txt", revision(raw), first, last, size) == {
+            "kind": "evidence", "source": source, "start": start, "end": end,
+            "text": text, "selected_bytes": size, "start_line": first, "end_line": last, "total_lines": 4,
+        }
+    for content, total, selected in [(b"", 0, None), (b"\r\n", 1, "\r\n"), (b"X\n", 1, "X\n")]:
+        (tmp_path / "notes.txt").write_bytes(content)
+        if total:
+            result = files.read_lines("notes.txt", revision(content), 1, 1, 2)
+            assert (result["text"], result["start"], result["end"], result["total_lines"]) == (selected, 0, 2, total)
+        assert files.read_lines("notes.txt", revision(content), 1, total + 1, 10)["error"]["code"] == "invalid_range"
+
+
+def test_read_lines_crlf_crosses_scan_chunk_boundary(tmp_path):
+    raw = b"x" * 4095 + b"\r\nZ\n"
+    (tmp_path / "notes.txt").write_bytes(raw)
+    result = ScopedFiles(tmp_path).read_lines("notes.txt", revision(raw), 2, 2, 2)
+    assert result == {"kind": "evidence", "source": {
+        "path": "notes.txt", "revision": revision(raw), "encoding": "utf-8", "bytes": 4099, "characters": 4099,
+    }, "start": 4097, "end": 4099, "text": "Z\n", "selected_bytes": 2,
+        "start_line": 2, "end_line": 2, "total_lines": 2}
+
+
+def test_read_lines_validates_arguments_before_snapshot(tmp_path, monkeypatch):
+    files = ScopedFiles(tmp_path, max_read_bytes=10)
+
+    def forbidden(*args):
+        pytest.fail("invalid arguments reached snapshot work")
+
+    monkeypatch.setattr(files, "_snapshot", forbidden)
+    defaults = {"path": "notes.txt", "revision": revision(b"abc"), "start_line": 1, "end_line": 1, "max_bytes": 3}
+    for change, code in [
+        ({"start_line": 0}, "invalid_arguments"), ({"start_line": True}, "invalid_arguments"),
+        ({"end_line": False}, "invalid_arguments"), ({"end_line": 1.5}, "invalid_arguments"),
+        ({"end_line": "2"}, "invalid_arguments"), ({"start_line": 2}, "invalid_range"),
+        ({"max_bytes": -1}, "invalid_arguments"), ({"max_bytes": True}, "invalid_arguments"),
+        ({"max_bytes": 11}, "read_too_large"), ({"revision": None}, "invalid_arguments"),
+        ({"revision": "latest"}, "invalid_arguments"), ({"path": "../private"}, "invalid_path"),
+        ({"path": "private\ud800.txt"}, "invalid_path"),
+    ]:
+        assert files.read_lines(**{**defaults, **change})["error"]["code"] == code
+
+
+def test_read_lines_reuses_whole_source_validation(tmp_path):
+    file = tmp_path / "notes.txt"
+    file.write_bytes(b"A\n\xff")
+    files = ScopedFiles(tmp_path, max_source_bytes=3)
+    assert files.read_lines("notes.txt", revision(b"A\n\xff"), 1, 1, 2)["error"]["code"] == "invalid_encoding"
+    file.write_bytes(b"A\nZZ")
+    assert files.read_lines("notes.txt", revision(b"A\nZZ"), 1, 1, 2)["error"]["code"] == "source_too_large"
+    file.write_bytes(b"A")
+    assert files.read_lines("notes.txt", revision(b"A"), 1, 1, 0)["error"]["code"] == "read_too_large"
+
+
+def test_read_lines_cancellation_between_scan_chunks_releases_real_handles(tmp_path, monkeypatch, acquisition_trace):
+    raw = b"a" * 9000 + b"\nZ"
+    file = tmp_path / "notes.txt"
+    file.write_bytes(raw)
+    token = CancellationToken(turn_id="line-turn")
+    files = ScopedFiles(tmp_path, cancellation=token)
+    real_snapshot = files._snapshot
+    visited = []
+
+    class ScanningText(str):
+        def __getitem__(self, key):
+            assert not isinstance(key, slice), "cancelled scan copied selected text"
+            visited.append(key)
+            if key == 4095:
+                token.request(" stop line scan \u00e9 ")
+            return super().__getitem__(key)
+
+    def snapshot(parts):
+        data, text = real_snapshot(parts)
+        return data, ScanningText(text)
+
+    monkeypatch.setattr(files, "_snapshot", snapshot)
+    with pytest.raises(CancellationRequested) as raised:
+        files.read_lines("notes.txt", revision(raw), 1, 1, 10000)
+    assert (raised.value.reason, raised.value.turn_id) == (" stop line scan \u00e9 ", "line-turn")
+    assert visited == list(range(4096))
+    acquired, closed, reads = acquisition_trace
+    assert len(acquired) == 2 and closed == acquired[::-1] and reads == [raw, b""]
+    for fd in acquired:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    file.rename(tmp_path / "released.txt")
+    assert not token.snapshot().stopped
+
+
+def test_read_lines_explicit_registry_opt_in_and_consumed_identity(tmp_path, registry, monkeypatch):
+    tools, events = registry
+    (tmp_path / "notes.txt").write_bytes(b"A\nZ")
+    files = register_file_tools(tools, allowed_root=tmp_path)
+    assert [spec["name"] for spec in tools.specifications()] == ["inspect_file", "read_file"]
+    tools.register("read_lines", "Read exact source lines as evidence", {
+        "type": "object", "properties": {
+            "path": {"type": "string"}, "revision": {"type": "string"},
+            "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "max_bytes": {"type": "integer"},
+        }, "required": ["path", "revision", "start_line", "end_line", "max_bytes"], "additionalProperties": False,
+    }, files.read_lines)
+    arguments = {"path": "notes.txt", "revision": revision(b"A\nZ"), "start_line": 2, "end_line": 2, "max_bytes": 1}
+
+    def forbidden(*args):
+        pytest.fail("schema rejection or duplicate call entered snapshot")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "_snapshot", forbidden)
+        assert dispatch(tools, "read_lines", "bad", **{**arguments, "start_line": True})["error"]["code"] == "invalid_arguments"
+        assert dispatch(tools, "read_lines", "bad", **arguments)["error"]["code"] == "duplicate_call"
+    result = dispatch(tools, "read_lines", "lines", **arguments)
+    assert result == files.read_lines(**arguments)
+    assert result["text"] == "Z" and result["start"] == 2 and result["end"] == 3
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "_snapshot", forbidden)
+        assert dispatch(tools, "read_lines", "lines", **arguments)["error"]["code"] == "duplicate_call"
+    assert [event["phase"] for event in events] == ["attempted", "failed", "attempted", "completed"]
