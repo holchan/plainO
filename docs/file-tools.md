@@ -67,6 +67,7 @@ also works directly, with these methods returning JSON-compatible dictionaries:
 | --- | --- | --- |
 | `inspect_file` | `path` | `{"kind":"file_metadata","source":{...}}` |
 | `read_file` | `path`, `revision`, `start`, `end`, `max_bytes` | `{"kind":"evidence","source":{...},"start":1,"end":3,"text":"é🙂","selected_bytes":6}` |
+| `read_lines` | `path`, `revision`, `start_line`, `end_line`, `max_bytes` | Evidence with character offsets, requested line bounds and `total_lines` |
 
 `source` contains the root-relative `path`, `revision`, `encoding: "utf-8"`,
 original file `bytes` and decoded Unicode `characters`. A revision is
@@ -106,6 +107,71 @@ caller-owned storage, admitted result text, registry observations/output encodin
 and total process memory. It does not avoid whole-source reading, decoding or
 revision hashing, retain a source cache, or change the output limits above.
 
+### Read a line window
+
+`read_lines(path, revision, start_line, end_line, max_bytes)` uses one-based
+inclusive line bounds. Both must be positive integers (booleans are rejected),
+with `start_line <= end_line`. CRLF is one delimiter; lone CR and LF are also
+delimiters. Every literal terminator stays in its line. Unicode U+2028 and other
+characters remain ordinary content. A nonterminated last line is selectable;
+a final terminator adds no phantom line, and an empty source has zero lines.
+An empty source or an end beyond `total_lines` returns `invalid_range`, without
+clamping. Malformed bounds return `invalid_arguments`; reversed bounds return
+`invalid_range`. The revision and byte-limit rules above apply unchanged.
+
+For original bytes decoding to `A\r\né🙂\né\rZ`, lines 2 through 3 return
+`text: "é🙂\né\r"`, `start: 3`, `end: 9`, `selected_bytes: 11`,
+`start_line: 2`, `end_line: 3`, and `total_lines: 4`. `source` is unchanged.
+Pass those `start` and `end` offsets to `read_file` at the same revision to obtain
+identical evidence text and source. A BOM remains an original character.
+
+Line scanning checks cancellation between chunks of at most 4,096 characters,
+with constant scratch space and no list of lines or copy of a rejected window.
+It scans the complete decoded source to report `total_lines`, then uses the
+existing selected-byte admission before slicing the result. The source is still
+fully acquired, validated and hashed under `max_source_bytes`; invalid UTF-8
+outside the requested lines remains `invalid_encoding`. Selection does not cache,
+archive, adopt instructions, dispatch work or submit a provider request.
+
+`register_file_tools` continues to register exactly `inspect_file` and `read_file`.
+Hosts can explicitly opt in to line reads with the real registry:
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.file_tools import register_file_tools
+from plaino.tools import ToolRegistry
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "notes.txt").write_bytes("A\r\né🙂\né\rZ".encode("utf-8"))
+    registry = ToolRegistry()
+    files = register_file_tools(registry, allowed_root=root)
+    registry.register("read_lines", "Read revision-pinned source lines as evidence", {
+        "type": "object", "properties": {
+            "path": {"type": "string"}, "revision": {"type": "string"},
+            "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+            "max_bytes": {"type": "integer"},
+        },
+        "required": ["path", "revision", "start_line", "end_line", "max_bytes"],
+        "additionalProperties": False,
+    }, files.read_lines)
+    source = files.inspect_file("notes.txt")["source"]
+    output = registry.dispatch({
+        "name": "read_lines", "call_id": "lines-1",
+        "arguments": json.dumps({
+            "path": "notes.txt", "revision": source["revision"],
+            "start_line": 2, "end_line": 3, "max_bytes": 11,
+        }),
+    })
+    assert output["type"] == "function_call_output" and output["call_id"] == "lines-1"
+    evidence = json.loads(output["output"])
+    assert evidence["text"] == "é🙂\né\r" and evidence["total_lines"] == 4
+    assert files.read_file("notes.txt", source["revision"], 3, 9, 11)["text"] == evidence["text"]
+```
+
 ## Cooperative cancellation
 
 Both configuration APIs accept an optional caller-owned
@@ -132,8 +198,8 @@ except CancellationRequested as error:
 
 After argument validation, handlers checkpoint before opening the root, before
 acquiring each descendant component, before each source `os.read`, after source
-acquisition before decoding, before hashing, between selection-count chunks of at
-most 4,096 characters, and before returning metadata or evidence. A request
+acquisition before decoding, before hashing, between line-scan and selection-count
+chunks of at most 4,096 characters, and before returning metadata or evidence. A request
 already present on a valid call raises before any acquisition handle opens or
 contents are read. Once a checkpoint observes cancellation, no metadata, partial
 text or completed evidence is returned; all acquired handles close during
@@ -163,7 +229,7 @@ search, subprocess, file mutation or network API. Reject absolute/drive/UNC path
 device names, alternate streams, trailing spaces/dots and Windows punctuation.
 This portable subset deliberately rejects some valid POSIX names.
 
-Caller-supplied relative paths must contain only Unicode scalar values. Both
+Caller-supplied relative paths must contain only Unicode scalar values. All
 direct `ScopedFiles` methods reject any surrogate code point (`U+D800` through
 `U+DFFF`), including adjacent high/low code units, before opening the root,
 statting a descendant or reading contents. They return

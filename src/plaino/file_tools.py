@@ -174,17 +174,52 @@ class ScopedFiles:
             raise _FileError("invalid_encoding", "Source must contain valid UTF-8 text.") from None
         return raw, text
 
-    def _result(self, path: str, *, selection: tuple[str, int, int, int] | None = None) -> dict:
+    def _line_offsets(self, text: str, start_line: int, end_line: int) -> tuple[int, int, int]:
+        """Scan without a line list or a copy of the requested window."""
+        total_lines = line_start = start = end = 0
+        for offset in range(0, len(text), 4096):
+            self._checkpoint()
+            for index in range(offset, min(offset + 4096, len(text))):
+                char = text[index]
+                if char == "\r":
+                    line_end = index + 1
+                    if line_end < len(text) and text[line_end] == "\n":
+                        line_end += 1
+                elif char == "\n" and (index == 0 or text[index - 1] != "\r"):
+                    line_end = index + 1
+                else:
+                    continue
+                total_lines += 1
+                if total_lines == start_line:
+                    start = line_start
+                if total_lines == end_line:
+                    end = line_end
+                line_start = line_end
+        if line_start < len(text):
+            total_lines += 1
+            if total_lines == start_line:
+                start = line_start
+            if total_lines == end_line:
+                end = len(text)
+        self._checkpoint()
+        if end_line > total_lines:
+            raise _FileError("invalid_range", "Selection must satisfy 1 <= start_line <= end_line <= total_lines.")
+        return start, end, total_lines
+
+    def _result(self, path: str, *, selection: tuple[str, int, int, int] | None = None,
+                line_numbers: bool = False) -> dict:
         try:
             parts = _parts(path)
             if selection is not None:
                 revision, start, end, max_bytes = selection
                 if type(revision) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is None:
                     raise _FileError("invalid_arguments", "revision must be an inspection SHA-256 revision.")
-                _integer(start, "start")
-                _integer(end, "end")
+                _integer(start, "start_line" if line_numbers else "start", 1 if line_numbers else 0)
+                _integer(end, "end_line" if line_numbers else "end", 1 if line_numbers else 0)
                 _integer(max_bytes, "max_bytes")
                 if start > end:
+                    if line_numbers:
+                        raise _FileError("invalid_range", "Selection must satisfy 1 <= start_line <= end_line <= total_lines.")
                     raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
                 if max_bytes > self._max_read_bytes:
                     raise _FileError("read_too_large", "max_bytes exceeds the configured max_read_bytes.")
@@ -197,6 +232,11 @@ class ScopedFiles:
                 return {"kind": "file_metadata", "source": source}
             if revision != source["revision"]:
                 raise _FileError("stale_revision", "Source revision differs; inspect again before selecting text.")
+            line_bounds = {}
+            if line_numbers:
+                start_line, end_line = start, end
+                start, end, total_lines = self._line_offsets(text, start_line, end_line)
+                line_bounds = {"start_line": start_line, "end_line": end_line, "total_lines": total_lines}
             if end > len(text):
                 raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
             # Strict whole-source decoding has already validated every scalar.
@@ -221,7 +261,7 @@ class ScopedFiles:
                     if selected_bytes > max_bytes:
                         raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
             result = {"kind": "evidence", "source": source, "start": start, "end": end,
-                      "text": text[start:end], "selected_bytes": selected_bytes}
+                      "text": text[start:end], "selected_bytes": selected_bytes, **line_bounds}
             self._checkpoint()
             return result
         except _FileError as error:
@@ -239,6 +279,10 @@ class ScopedFiles:
     def read_file(self, path: str, revision: str, start: int, end: int, max_bytes: int) -> dict:
         """Return exactly the selected evidence or a visible error, never truncation."""
         return self._result(path, selection=(revision, start, end, max_bytes))
+
+    def read_lines(self, path: str, revision: str, start_line: int, end_line: int, max_bytes: int) -> dict:
+        """Read inclusive one-based lines, retaining literal CRLF, CR and LF endings."""
+        return self._result(path, selection=(revision, start_line, end_line, max_bytes), line_numbers=True)
 
 
 def register_file_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
