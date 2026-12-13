@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Iterable, Iterator
 
+from plaino.cancellation import CancellationToken
 from plaino.formatting import FormatEvent, SourceRef
 
 
@@ -440,29 +441,48 @@ def _close_event_iterator(iterator: Iterator[dict]) -> None:
         raise TypeError("event iterator cleanup must be synchronous") from None
 
 
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
 def adapt_response_events(
     events: Iterable[dict], *, response_id: str, origin: str = "responses",
     turn: str | None = None, limits: EventOutputLimits = EventOutputLimits(),
+    cancellation: CancellationToken | None = None,
 ) -> tuple[OutputEvent, ...]:
     """Adapt a finite stream with the same bounds and semantics as feed.
 
     At most max_events + 1 inputs are pulled: the extra event detects overflow.
     The acquired iterator's optional synchronous close finishes before return
     or rejection. Processing failures remain primary if cleanup also fails.
+    Optional cancellation checkpoints reject the whole batch and release the
+    reader; they cannot interrupt a blocking pull or an individual feed call.
+    The caller retains ownership of token observations and remote cancellation.
     Use feed for incremental consumption, including partial stream presentation.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
     adapter = ResponsesEventAdapter(response_id, origin=origin, turn=turn, limits=limits)
     result: list[OutputEvent] = []
+    _checkpoint(cancellation)
     iterator = iter(events)
     primary: BaseException | None = None
     try:
+        _checkpoint(cancellation)
         while True:
+            _checkpoint(cancellation)
             try:
                 event = next(iterator)
             except StopIteration:
+                _checkpoint(cancellation)
                 break
+            _checkpoint(cancellation)
             result.extend(adapter.feed(event))
-        return tuple(result)
+            _checkpoint(cancellation)
+        batch = tuple(result)
+        _checkpoint(cancellation)
     except BaseException as error:
         primary = error
         raise
@@ -473,3 +493,5 @@ def adapt_response_events(
             if primary is not None:
                 raise primary from cleanup_error
             raise
+    _checkpoint(cancellation)
+    return batch

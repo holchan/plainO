@@ -61,6 +61,33 @@ generator results are disposed without running their bodies; started deferred
 work and async generators remain caller-owned. Cleanup is never retried and
 does not drain additional events.
 
+For finite adaptation of explicitly selected saved evidence, pass keyword-only
+`cancellation=token`, where `token` is a
+[`CancellationToken`](cancellation.md); omitted or `None` preserves ordinary
+batch behavior. Unsupported token types are rejected before reader acquisition.
+A token already requested with `token.request("Stop saved preview")` and
+`turn_id="saved-preview"` raises `CancellationRequested` with that exact reason
+and turn ID without acquiring or pulling input.
+
+Cooperative checkpoints run before acquisition, immediately after acquisition
+inside reader cleanup ownership, before and after each pull (including
+exhaustion), around each `feed` call, after tuple finalization and after
+successful reader cleanup before return. A request observed after acquisition
+releases that reader once without pulling; one observed after a yield prevents
+feeding that event or pulling another. A request during exhaustion or successful
+`close()` prevents a completed batch from returning. No partial tuple is returned.
+If cancellation is observed before cleanup fails, the exact
+`CancellationRequested` remains primary with cleanup as its explicit cause.
+Existing caller exceptions remain primary; input is never retried or drained.
+
+Checkpoints cannot interrupt a blocking pull or an individual `feed`/JSON
+operation. They stop only local presentation work: they perform no provider
+cancellation or effect reconciliation and do not change the token's `stopped`,
+`closed` or `external_outcome_unknown` observations. Original saved evidence and
+source paths remain unchanged and can be deliberately adapted with a fresh
+token. `feed` gains no cancellation ownership; incremental consumers retain
+their existing continuation and reader responsibilities.
+
 Keep an adapter per response and feed it in arrival order. Concurrent calls on
 one adapter are unsupported; the caller owns ordering and continuation.
 
@@ -325,7 +352,8 @@ It pulls at most `max_events + 1` inputs, using one overflow event to detect an
 oversized iterable. Caller iterator exceptions, including caller-raised
 `RecursionError`, propagate unchanged. Arbitrary time spent
 inside a caller iterator and caller-owned input allocation are outside these
-bounds. The adapter implements no timeout, cancellation or reconnection policy.
+bounds. The adapter implements no timeout, provider cancellation or reconnection
+policy; finite local cancellation is cooperative as described above.
 
 ## Verification
 
@@ -405,6 +433,14 @@ caller exception identity and combined processing/cleanup failures. Successful
 batch output keeps literal assistant text and exact formatter provenance. Deferred
 cleanup tests check fixed diagnostics, no deferred body execution and disposal of
 fresh native coroutine/generator results.
+Cancellation regressions retain a generator over real UTF-8 JSONL evidence,
+request a stop on its first pull and independently verify one pull, no feed or
+terminal consumption and file release before exception delivery. Reopening the
+unchanged evidence with a fresh token retains the literal saved answer,
+supplementary/combining Unicode, complete state and original formatter source
+paths. Counted readers cover acquisition, feed, exhaustion and successful-close
+requests, caller failure precedence, exact cancellation exception identity and
+synchronous/deferred cleanup failures without retries or draining.
 CLI HTTP/subprocess checks use same-kind empty/done prefixes for successful
 terminal text and refusal rendering and durable publication. Separate conflicting
 refusal events and terminal snapshots retain the earlier preview without

@@ -13,6 +13,7 @@ import traceback
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.event_output import (
     EventOutputLimits, ResponsesEventAdapter, adapt_response_events,
 )
@@ -1998,11 +1999,13 @@ class _BatchEvents:
         pytest.fail("the iterable does not own the acquired reader")
 
 
-def test_batch_success_closes_only_acquired_reader_and_preserves_formatted_provenance():
+@pytest.mark.parametrize("options", [{}, {"cancellation": None}, {"cancellation": CancellationToken()}])
+def test_batch_success_closes_only_acquired_reader_and_preserves_formatted_provenance(options):
     fixture = terminal(text="Use Python 3.14")
     reader = _BatchReader([fixture])
     events = _BatchEvents(reader)
-    outputs = adapt_response_events(events, response_id="resp_1", origin="saved", turn="turn-2")
+    outputs = adapt_response_events(events, response_id="resp_1", origin="saved", turn="turn-2",
+                                    **options)
     assert (events.acquisitions, events.close_count, reader.close_count, reader.pulls) == (1, 0, 1, 2)
     assert json.loads(outputs[0].event.raw) == fixture
     assert outputs[-1].event.text == "Use Python 3.14"
@@ -2012,6 +2015,242 @@ def test_batch_success_closes_only_acquired_reader_and_preserves_formatted_prove
     assert view.mappings[-1].reference == SourceRef(
         "saved", "events/0/response/output/0/content/0", "turn-2", 8,
     )
+
+
+def test_batch_invalid_or_requested_token_prevents_acquisition():
+    class UnsupportedToken:
+        def checkpoint(self):
+            pytest.fail("unsupported tokens must not be called")
+
+    reader = _BatchReader([terminal()])
+    events = _BatchEvents(reader)
+    for invalid in (False, "stop", UnsupportedToken()):
+        with pytest.raises(TypeError, match="^cancellation must be a CancellationToken or None$"):
+            adapt_response_events(events, response_id="resp_1", cancellation=invalid)
+    token = CancellationToken(turn_id="saved-preview")
+    token.request("Stop saved preview")
+    before = token.snapshot()
+    with pytest.raises(CancellationRequested) as caught:
+        adapt_response_events(events, response_id="resp_1", cancellation=token)
+    assert caught.value.reason == str(caught.value) == "Stop saved preview"
+    assert caught.value.turn_id == "saved-preview"
+    assert token.snapshot() == before
+    assert (events.acquisitions, events.close_count, reader.pulls, reader.close_count) == (0, 0, 0, 0)
+
+
+def test_batch_cancel_first_file_yield_releases_reader_and_preserves_saved_evidence(tmp_path, monkeypatch):
+    saved = tmp_path / "events.jsonl"
+    fixtures = [delta(text="Preview \U0001f680 e\u0301"), terminal(text="Saved answer \U0001f680 e\u0301")]
+    original = ("\n".join(json.dumps(event, ensure_ascii=False) for event in fixtures) + "\n").encode("utf-8")
+    saved.write_bytes(original)
+    readers, pulls, finalized, feeds = [], [], [], []
+    real_feed = ResponsesEventAdapter.feed
+
+    def feed(adapter, event):
+        feeds.append(event)
+        return real_feed(adapter, event)
+
+    monkeypatch.setattr(ResponsesEventAdapter, "feed", feed)
+
+    def source(token, stop):
+        try:
+            with saved.open(encoding="utf-8") as reader:
+                readers.append(reader)
+                for index, line in enumerate(reader):
+                    pulls.append(index)
+                    event = json.loads(line)
+                    if stop:
+                        token.request("Stop saved preview")
+                    yield event
+        finally:
+            finalized.append("released")
+
+    token = CancellationToken(turn_id="saved-preview")
+    retained = source(token, True)
+    not_returned = object()
+    output = not_returned
+    try:
+        with pytest.raises(CancellationRequested) as caught:
+            output = adapt_response_events(retained, response_id="resp_1", cancellation=token)
+        assert caught.value.reason == "Stop saved preview"
+        assert caught.value.turn_id == "saved-preview"
+        assert output is not_returned
+        assert pulls == [0]  # The saved terminal was never consumed.
+        assert feeds == []
+        assert readers[0].closed
+        assert finalized == ["released"]
+        assert inspect.getgeneratorstate(retained) == inspect.GEN_CLOSED
+        assert saved.read_bytes() == original
+        assert not token.snapshot().stopped
+        assert not token.snapshot().closed
+        assert not token.snapshot().external_outcome_unknown
+    finally:
+        retained.close()
+
+    fresh = CancellationToken(turn_id="saved-preview")
+    before = fresh.snapshot()
+    reopened = source(fresh, False)
+    try:
+        output = adapt_response_events(reopened, response_id="resp_1", origin="saved-jsonl",
+                                       turn="saved-preview", cancellation=fresh)
+    finally:
+        reopened.close()
+    assert pulls == [0, 0, 1]
+    assert all(reader.closed for reader in readers)
+    assert finalized == ["released", "released"]
+    assert feeds == fixtures
+    assert fresh.snapshot() == before
+    assert [json.loads(item.event.raw) for item in output if item.event.raw is not None] == fixtures
+    assert [item.event.reference for item in output] == [
+        SourceRef("saved-jsonl", "events/0", "saved-preview", 3),
+        SourceRef("saved-jsonl", "events/1", "saved-preview", 8),
+        SourceRef("saved-jsonl", "events/1/response/output/0", "saved-preview", 8),
+        SourceRef("saved-jsonl", "events/1/response/output/0/content/0", "saved-preview", 8),
+    ]
+    assert output[-1].event.text == "Saved answer \U0001f680 e\u0301"
+    assert output[-1].event.complete
+    assert output[-1].response_status == "completed"
+    view = readable(output)
+    assert view.text == "Assistant:\nSaved answer \U0001f680 e\u0301"
+    assert view.mappings[-1].reference == output[-1].event.reference
+    assert saved.read_bytes() == original
+
+
+def test_batch_cancel_during_acquisition_closes_without_pulling():
+    token = CancellationToken()
+
+    class Events(_BatchEvents):
+        def __iter__(self):
+            reader = super().__iter__()
+            token.request("stop during acquisition")
+            return reader
+
+    reader = _BatchReader([terminal()])
+    events = Events(reader)
+    with pytest.raises(CancellationRequested, match="^stop during acquisition$"):
+        adapt_response_events(events, response_id="resp_1", cancellation=token)
+    assert (events.acquisitions, events.close_count, reader.pulls, reader.close_count) == (1, 0, 0, 1)
+
+
+@pytest.mark.parametrize("boundary", ["feed", "exhaustion", "close"])
+def test_batch_cancel_after_successful_work_prevents_completed_return(boundary, monkeypatch):
+    token = CancellationToken()
+    real_feed = ResponsesEventAdapter.feed
+
+    def feed(adapter, event):
+        output = real_feed(adapter, event)
+        if boundary == "feed":
+            token.request("stop during feed")
+        return output
+
+    monkeypatch.setattr(ResponsesEventAdapter, "feed", feed)
+
+    class Reader(_BatchReader):
+        def __next__(self):
+            try:
+                return super().__next__()
+            except StopIteration:
+                if boundary == "exhaustion":
+                    token.request("stop during exhaustion")
+                raise
+
+        def close(self):
+            super().close()
+            if boundary == "close":
+                token.request("stop during close")
+
+    reader = Reader([terminal(text="Saved answer")])
+    events = _BatchEvents(reader)
+    with pytest.raises(CancellationRequested, match="^stop during " + boundary + "$"):
+        adapt_response_events(events, response_id="resp_1", cancellation=token)
+    assert (events.acquisitions, events.close_count, reader.close_count) == (1, 0, 1)
+    assert reader.pulls == (1 if boundary == "feed" else 2)
+
+
+@pytest.mark.parametrize("failure_at", ["acquisition", "pull", "feed"])
+def test_batch_caller_failure_stays_primary_over_unobserved_request_and_cleanup(failure_at, monkeypatch):
+    token = CancellationToken()
+    primary = KeyboardInterrupt("caller failed")
+    cleanup = OSError("cleanup failed")
+
+    def fail():
+        token.request("stop saved preview")
+        raise primary
+
+    class Reader(_BatchReader):
+        def __next__(self):
+            if failure_at == "pull":
+                self.pulls += 1
+                fail()
+            return super().__next__()
+
+    class Events(_BatchEvents):
+        def __iter__(self):
+            if failure_at == "acquisition":
+                self.acquisitions += 1
+                fail()
+            return super().__iter__()
+
+    def feed(*args):
+        fail()
+
+    if failure_at == "feed":
+        monkeypatch.setattr(ResponsesEventAdapter, "feed", feed)
+    reader = Reader([terminal()], cleanup_error=cleanup)
+    events = Events(reader)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        adapt_response_events(events, response_id="resp_1", cancellation=token)
+    assert caught.value is primary
+    assert caught.value.__cause__ is (None if failure_at == "acquisition" else cleanup)
+    assert (events.acquisitions, events.close_count) == (1, 0)
+    assert (reader.pulls, reader.close_count) == ((0, 0) if failure_at == "acquisition" else (1, 1))
+
+
+@pytest.mark.parametrize("deferred_cleanup", [False, True])
+def test_batch_observed_cancellation_retains_identity_when_cleanup_fails(deferred_cleanup):
+    observed = []
+
+    class Token(CancellationToken):
+        def checkpoint(self):
+            try:
+                super().checkpoint()
+            except CancellationRequested as error:
+                observed.append(error)
+                raise
+
+    token = Token(turn_id="saved-preview")
+    cleanup = OSError("cleanup failed")
+    entries, returned = [], []
+
+    class Reader(_BatchReader):
+        def __next__(self):
+            event = super().__next__()
+            token.request("Stop saved preview")
+            return event
+
+        def close(self):
+            self.close_count += 1
+            if deferred_cleanup:
+                result = _deferred_batch_cleanup("generator", entries)()
+                returned.append(result)
+                return result
+            raise cleanup
+
+    reader = Reader([delta(), terminal()])
+    with pytest.raises(CancellationRequested) as caught:
+        adapt_response_events(_BatchEvents(reader), response_id="resp_1", cancellation=token)
+    assert len(observed) == 1
+    assert caught.value is observed[0]
+    assert caught.value.reason == "Stop saved preview"
+    assert caught.value.turn_id == "saved-preview"
+    assert (reader.pulls, reader.close_count) == (1, 1)
+    if deferred_cleanup:
+        assert type(caught.value.__cause__) is TypeError
+        assert str(caught.value.__cause__) == "event iterator cleanup must be synchronous"
+        assert inspect.getgeneratorstate(returned[0]) == inspect.GEN_CLOSED
+    else:
+        assert caught.value.__cause__ is cleanup
+    assert entries == []
 
 
 @pytest.mark.parametrize("fixtures,limits,message", [
@@ -2603,10 +2842,11 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import plaino.event_output as adapter
+from plaino.cancellation import CancellationToken
 from plaino.formatting import format_events
 assert Path(adapter.__file__).resolve().is_relative_to(Path(sys.argv[1]))
 fixture = json.loads(sys.argv[2])
-output = adapter.adapt_response_events([fixture], response_id='resp_1')
+output = adapter.adapt_response_events([fixture], response_id='resp_1', cancellation=CancellationToken())
 assert format_events([o.event for o in output]).text == 'Assistant:\\nInstalled output'
 assert output[-1].event.reference.source == 'events/0/response/output/0/content/0'
 print('installed adapter and formatter passed')
