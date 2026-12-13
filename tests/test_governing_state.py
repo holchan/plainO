@@ -2683,6 +2683,199 @@ def saved_python_history(path):
     return originals, decisions
 
 
+def test_load_revision_reopens_exact_prefixes_without_restoring_authority(tmp_path):
+    path = tmp_path / "history.sqlite"
+    originals, decisions = saved_python_history(path)
+    removal = decision("Remove the Python rule.")
+    writer = GoverningStore(path)
+    writer.revoke("catalogue", "python", expected_revision=2, decision=removal)
+    del writer
+    before = stored_text_snapshot(path), path.read_bytes()
+    reader = GoverningStore(path, read_only=True)
+    snapshots = tuple(reader.load_revision("catalogue", revision) for revision in range(4))
+    assert [snapshot.revision for snapshot in snapshots] == [0, 1, 2, 3]
+    assert [len(snapshot.history) for snapshot in snapshots] == [0, 1, 2, 3]
+    assert [tuple(p.text for p in snapshot.instructions) for snapshot in snapshots] == [
+        (), ("Use Python 3.13",), ("Use Python 3.14",), (),
+    ]
+    expected_history = (
+        Change(1, "python", decisions[0], Proposal("catalogue", 0, "python",
+               select(originals[0], start=6, end=21))),
+        Change(2, "python", decisions[1], Proposal("catalogue", 1, "python",
+               select(originals[1], start=6, end=21))),
+        Change(3, "python", removal),
+    )
+    for revision, snapshot in enumerate(snapshots):
+        assert snapshot.scope == "catalogue"
+        assert snapshot.history == expected_history[:revision]
+    for snapshot, source_revision, text in (
+        (snapshots[1], "r313", "Use Python 3.13"),
+        (snapshots[2], "r314", "Use Python 3.14"),
+    ):
+        assert asdict(snapshot.instructions[0]) == {
+            "source": {"scope": "catalogue", "key": "python-doc",
+                       "revision": source_revision, "role": "assistant"},
+            "start": 6, "end": 21, "text": text,
+        }
+    assert reader.load("catalogue") == snapshots[3]
+    assert reader.load_revision("unseen", 0) == Authority("unseen")
+    for scope, revision in (("catalogue", 4), ("catalogue", 2**80), ("unseen", 1)):
+        with pytest.raises(KeyError) as error:
+            reader.load_revision(scope, revision)
+        assert error.value.args == ((scope, revision),)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+    # A fresh proposal at the current head cannot be admitted using an old read.
+    writer = GoverningStore(path)
+    fresh = record("Use Python 3.15", revision="r315")
+    archive(writer, fresh, proposal_id="fresh", key="python")
+    assert writer.proposal("catalogue", "fresh").proposal.revision == 3
+    before = stored_text_snapshot(path), path.read_bytes()
+    with pytest.raises(RevisionConflict) as error:
+        writer.adopt("catalogue", "fresh", expected_revision=snapshots[1].revision,
+                     decision=decision(), current_record=fresh)
+    assert (error.value.expected, error.value.actual) == (1, 3)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+    current = reader.load("catalogue")
+    assert current == snapshots[3]
+    prepared = prepare_conversation_context(
+        ConversationBinding("catalogue", "chat", current.revision), authority=current,
+        current_input=whole(record("Which Python?", scope="chat", role="user")),
+        model="example-model", max_items=1, max_bytes=100, max_request_bytes=1000,
+    )
+    assert prepared.request.payload == {
+        "model": "example-model", "instructions": "", "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "Which Python?"},
+        ]}],
+    }
+    assert prepared.origins == ("current_input",)
+
+
+def test_load_revision_rejects_invalid_arguments_before_database_access(tmp_path, monkeypatch):
+    path = tmp_path / "history.sqlite"
+    writer = GoverningStore(path)
+    reader = GoverningStore(path, read_only=True)
+
+    def forbidden_connection(*args, **kwargs):
+        pytest.fail("invalid historical read accessed SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden_connection)
+    for target in (writer, reader):
+        for invalid in (True, False, -1, 1.0, "1", None):
+            with pytest.raises(ValueError, match="^revision must be a nonnegative integer$"):
+                target.load_revision("catalogue", invalid)
+        for scope in (None, " \t", "private-unicode-marker\ud800"):
+            with pytest.raises(ValueError):
+                target.load_revision(scope, 0)
+
+
+@pytest.mark.parametrize("column, malformed, diagnostic", [
+    ("decision", '{"private-identity-marker":"private-body-marker"}',
+     "stored governing decision must be a valid passage"),
+    ("original_record", '{"private-identity-marker":"private-body-marker"}',
+     "proposal passage must match the original record"),
+])
+def test_load_revision_validates_only_selected_prefix_and_referenced_evidence(
+    tmp_path, column, malformed, diagnostic,
+):
+    path = tmp_path / "corrupt-history.sqlite"
+    originals, decisions = saved_python_history(path)
+    writer = GoverningStore(path)
+    writer.revoke("catalogue", "python", expected_revision=2, decision=decision())
+    archive(writer, record("Unaccepted."), proposal_id="pending")
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE plaino_governing_proposals SET passage = ? "
+                           "WHERE proposal_id = 'pending'", (malformed,))
+        if column == "decision":
+            connection.execute("UPDATE plaino_governing_changes SET decision = ? WHERE revision = 2",
+                               (malformed,))
+        else:
+            connection.execute("UPDATE plaino_governing_proposals SET original_record = ? "
+                               "WHERE proposal_id = 'python-1'", (malformed,))
+    before = stored_text_snapshot(path), path.read_bytes()
+    del writer
+    reader = GoverningStore(path, read_only=True)
+    assert reader.load_revision("catalogue", 0) == Authority("catalogue")
+    earlier = reader.load_revision("catalogue", 1)
+    assert earlier.history == (Change(1, "python", decisions[0], Proposal(
+        "catalogue", 0, "python", select(originals[0], start=6, end=21),
+    )),)
+    for operation in (
+        lambda: reader.load_revision("catalogue", 2),
+        lambda: reader.load_revision("catalogue", 3),
+        lambda: reader.load("catalogue"),
+    ):
+        assert_private_stored_failure(operation, diagnostic)
+    assert (stored_text_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("requested_revision", [2, 3])
+def test_load_revision_keeps_one_snapshot_during_concurrent_append(
+    tmp_path, monkeypatch, requested_revision,
+):
+    path = tmp_path / "snapshot.sqlite"
+    originals, decisions = saved_python_history(path)
+    writer = GoverningStore(path)
+    reader = GoverningStore(path, read_only=True)
+    connect = sqlite3.connect
+    with closing(connect(path)) as connection:
+        assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    boundary = Barrier(2)
+    committed = Barrier(2)
+    observed = []
+
+    def append():
+        boundary.wait(timeout=10)
+        result = writer.revoke("catalogue", "python", expected_revision=2,
+                               decision=decision("Remove the Python rule."))
+        committed.wait(timeout=10)
+        return result
+
+    class InterleavingCursor(sqlite3.Cursor):
+        def fetchall(self):
+            rows = super().fetchall()
+            assert self.connection.in_transaction
+            boundary.wait(timeout=10)
+            committed.wait(timeout=10)
+            return rows
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if "FROM plaino_governing_changes AS c" in sql:
+                return self.cursor(factory=InterleavingCursor).execute(sql, parameters)
+            return super().execute(sql, parameters)
+
+    def read_connection(*args, **kwargs):
+        if kwargs.get("uri"):
+            connection = connect(*args, **kwargs, factory=ObservedConnection)
+            connection.set_trace_callback(observed.append)
+            return connection
+        return connect(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(append)
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", read_connection)
+            if requested_revision == 2:
+                result = reader.load_revision("catalogue", 2)
+                assert result.revision == 2
+                assert result.instructions == (select(originals[1], start=6, end=21),)
+                assert tuple(change.decision for change in result.history) == decisions
+            else:
+                # The newly committed revision was unavailable in this read's snapshot.
+                with pytest.raises(KeyError) as error:
+                    reader.load_revision("catalogue", 3)
+                assert error.value.args == (("catalogue", 3),)
+        latest = future.result(timeout=10)
+    assert observed.count("BEGIN") == 1
+    assert observed.count("COMMIT" if requested_revision == 2 else "ROLLBACK") == 1
+    assert not any(sql.startswith(("INSERT", "UPDATE", "DELETE", "BEGIN IMMEDIATE"))
+                   for sql in observed)
+    assert latest.revision == 3
+    assert reader.load("catalogue") == reader.load_revision("catalogue", 3) == latest
+    assert reader.load_revision("catalogue", 2).instructions[0].text == "Use Python 3.14"
+
+
 def inspect_python_history(path, originals, decisions):
     reader = GoverningStore(path, read_only=True)
     authority = reader.load("catalogue")

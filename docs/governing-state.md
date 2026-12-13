@@ -67,6 +67,14 @@ with TemporaryDirectory() as directory:
     assert removed.instructions == ()
     assert len(removed.history) == 2
     assert reopened.proposal("catalogue", "suggestion-1").original_record == suggestion
+
+    # Inspect the revision recorded by an earlier conversation; do not restore it.
+    historical = reopened.load_revision("catalogue", 1)
+    assert historical == accepted
+    assert reopened.load("catalogue") == removed
+    # Before preparing a later request, reload its current governing authority.
+    current = reopened.load("catalogue")
+    assert current.instructions == ()
 ```
 
 ## API
@@ -119,6 +127,28 @@ with TemporaryDirectory() as directory:
 - `load(scope) -> Authority` returns a consistent immutable snapshot. An unseen
   scope has revision zero and empty history. Instructions are derived from
   accepted history, never from all stored proposals.
+- `load_revision(scope, revision) -> Authority` deliberately inspects the exact
+  accepted history prefix at a revision recorded by an earlier conversation.
+  The required revision must be a nonnegative integer excluding `bool`, checked
+  before database access. Revision zero returns empty history and instructions;
+  an unseen scope admits only zero. An unavailable revision raises
+  `KeyError((scope, revision))`, without substituting the latest revision.
+  Read-only stores support the same operation. History and its referenced
+  proposal evidence are read and validated in one snapshot, preserving original
+  source roles/revisions, decision passages and selection offsets. A concurrent
+  append cannot change that snapshot, including whether the requested revision
+  exists. Only the selected prefix is reconstructed: malformed later changes
+  and unrelated unaccepted proposals do not block earlier inspection. Malformed
+  evidence within the prefix fails through the same private readback boundaries
+  described below. Current `load`, `adopt` and `revoke` still validate the full
+  current history and retain their existing revision checks.
+  Historical output is inspection evidence, not restoration, adoption or
+  permission to send using old rules. This read performs no writes, repairs,
+  model calls or dispatch. Before preparing later work, reload `load(scope)` and
+  bind preparation to that current revision; recheck material current conditions
+  at consequences. A historical snapshot cannot bypass mutation admission:
+  passing its stale revision as `expected_revision` still raises
+  `RevisionConflict`, even with a fresh proposal captured at the current head.
 - `scopes(*, max_scopes, max_metadata_bytes) -> tuple[str, ...]` discovers the
   exact project identities retained in proposals or change history, including
   proposal-only and fully revoked projects. Merely loading an unseen scope
@@ -391,8 +421,9 @@ snapshot, so consequential consumers must recheck material current conditions.
 
 Full history and proposal evidence are retained with no pruning, encryption or
 redaction. Supply only evidence appropriate for this local database and protect
-the file. Loading and updating an authority validate its full history, with cost
-proportional to accepted changes; `proposals` returns the full scope's archive.
+the file. Current loading and updating validate full history; historical loading
+validates only the requested prefix and its referenced evidence. Their costs are
+proportional to selected accepted changes; `proposals` returns the full scope's archive.
 Use bounded `proposal_summaries` and deliberate `proposal` acquisition to browse
 without materializing every original. Metadata limits bound admitted results,
 not the size of an individual stored cell or SQLite's internal query work.
@@ -462,3 +493,10 @@ payload-free malformed-text diagnostics are covered without repair. An isolated
 wheel installation repeats reopened inspection and conversation preparation with
 no source-checkout imports or runtime dependencies. Run this slice with
 `python -B -m pytest tests/test_governing_state.py -q -o pythonpath=src`.
+Historical-read checks reopen adoption, replacement and revocation at revisions
+0 through 3, compare exact provenance and unchanged raw storage, reject stale
+admission using a fresh proposal, and prepare later input from reloaded current
+authority. Malformed selected-prefix evidence fails privately while earlier
+reads remain usable. Synchronized WAL appends occur after history acquisition
+and before reconstruction finishes, proving both a stable requested prefix and
+rejection of a revision unavailable in the original snapshot.
