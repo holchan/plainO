@@ -1,6 +1,7 @@
 """Public skill contracts, real archive boundaries, and fixture-only comparisons."""
 
 from copy import deepcopy
+from dataclasses import FrozenInstanceError, replace
 import inspect
 import json
 from pathlib import Path
@@ -18,7 +19,8 @@ from plaino.context_selection import MissingSourceError, RecordSelection, StaleS
 from plaino.session import TurnRunner
 from plaino.skills import (
     InapplicableSkillError, MemorySkillProvider, Skill, SkillDescriptor,
-    TranscriptSkillProvider, acquire_skill, discover_skills, list_skills, skill_evidence,
+    SkillContinuation, SkillContinuationError, SkillPage, TranscriptSkillProvider,
+    acquire_skill, discover_skill_page, discover_skills, list_skills, skill_evidence,
 )
 from plaino.tools import ToolRegistry
 from plaino.transcript import Evidence, Limits, TranscriptError, export_jsonl, import_jsonl
@@ -1478,3 +1480,400 @@ def test_guide_python_examples_execute():
     namespace = {}
     for block in blocks:
         exec(compile(block, str(guide), "exec"), namespace)
+
+
+@pytest.fixture
+def page_catalogue():
+    # Independent, ordered metadata, including a nonmatch and opaque revisions.
+    return (
+        SkillDescriptor("handbook", Source("reports", "images", "z", "document"), ("draw",)),
+        SkillDescriptor("handbook", Source("reports", "python", "corrected", "document"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "e\u0301\U0001f642", "10", "user"), ("code", "e\u0301\U0001f642")),
+        SkillDescriptor("handbook", Source("reports", "python", "old", "system"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "review", "2", "assistant"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "ship", "alpha", "document"), ("code",)),
+    )
+
+
+def browse_page(provider, **kwargs):
+    options = dict(scope="reports", applicability="code", limit=2, max_page_metadata_bytes=120)
+    return discover_skill_page(provider, **(options | kwargs))
+
+
+def test_pages_traverse_literal_order_and_reuse_state_with_fresh_provider(page_catalogue):
+    provider = FixtureProvider(page_catalogue)
+    first = browse_page(provider)
+    assert isinstance(first, SkillPage)
+    assert not first.exhausted and isinstance(first.continuation, SkillContinuation)
+    assert first.descriptors == (
+        SkillDescriptor("handbook", Source("reports", "python", "corrected", "document"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "e\u0301\U0001f642", "10", "user"), ("code", "e\u0301\U0001f642")),
+    )
+    with pytest.raises(FrozenInstanceError):
+        first.exhausted = True
+    with pytest.raises(FrozenInstanceError):
+        first.descriptors[0].provider = "other"
+    with pytest.raises(FrozenInstanceError):
+        first.continuation.next_position = 4
+    # Both capacities are smaller than the complete catalogue's metadata.
+    same_start = browse_page(FixtureProvider(page_catalogue), max_page_metadata_bytes=100)
+    assert same_start.continuation == first.continuation
+    second = browse_page(FixtureProvider(page_catalogue), continuation=first.continuation)
+    assert browse_page(FixtureProvider(page_catalogue), continuation=first.continuation) == second
+    third = browse_page(FixtureProvider(page_catalogue), continuation=second.continuation)
+    assert not second.exhausted and third.exhausted and third.continuation is None
+    assert first.descriptors + second.descriptors + third.descriptors == (
+        SkillDescriptor("handbook", Source("reports", "python", "corrected", "document"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "e\u0301\U0001f642", "10", "user"), ("code", "e\u0301\U0001f642")),
+        SkillDescriptor("handbook", Source("reports", "python", "old", "system"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "review", "2", "assistant"), ("code",)),
+        SkillDescriptor("handbook", Source("reports", "ship", "alpha", "document"), ("code",)),
+    )
+    assert provider.reads == []
+
+
+def test_page_utf8_budgets_charge_each_field_and_all_tags_exactly():
+    # Each descriptor costs p+s+key+revision+role+tags: 12 and 14 UTF-8 bytes.
+    one = SkillDescriptor("p", Source("s", "\U0001f642", "1", "u"), ("e\u0301", "x"))
+    two = SkillDescriptor("p", Source("s", "\U0001f642", "two", "u"), ("e\u0301", "x"))
+    provider = FixtureProvider((one, two))
+    provider.identity = "p"
+    options = dict(scope="s", applicability="x", limit=2, max_scan_metadata_bytes=26)
+    first = discover_skill_page(provider, **options, max_page_metadata_bytes=12)
+    assert first.descriptors == (one,) and not first.exhausted
+    second = discover_skill_page(provider, **options, continuation=first.continuation,
+                                 max_page_metadata_bytes=14)
+    assert second.descriptors == (two,) and second.exhausted
+    exact = discover_skill_page(provider, **options, max_page_metadata_bytes=26)
+    assert exact.descriptors == (one, two) and exact.exhausted
+    with pytest.raises(ValueError, match="^next skill descriptor exceeds max_page_metadata_bytes; increase the page allowance$"):
+        discover_skill_page(provider, **options, max_page_metadata_bytes=11)
+    with pytest.raises(ValueError, match="max_scan_metadata_bytes"):
+        discover_skill_page(provider, **(options | {"max_scan_metadata_bytes": 25}), max_page_metadata_bytes=26)
+
+
+def test_page_empty_catalogue_and_nonmatches_have_explicit_exhaustion(page_catalogue):
+    assert browse_page(FixtureProvider(()), max_scanned=0, max_scan_metadata_bytes=0,
+                       max_page_metadata_bytes=0) == SkillPage((), True, None)
+    assert browse_page(FixtureProvider(page_catalogue[:1]), max_page_metadata_bytes=0) == SkillPage((), True, None)
+
+
+def test_page_invalid_configuration_and_cross_query_never_enter_provider(page_catalogue):
+    token = browse_page(FixtureProvider(page_catalogue)).continuation
+
+    class ForbiddenProvider:
+        @property
+        def identity(self):
+            pytest.fail("invalid configuration accessed the provider")
+
+    cases = [
+        {"limit": value} for value in (0, -1, True, 1.0, None)
+    ]
+    for name in ("max_page_metadata_bytes", "max_scanned", "max_scan_metadata_bytes"):
+        cases.extend({name: value} for value in (-1, True, 1.0, None))
+    for name in ("scope", "applicability"):
+        cases.extend({name: value} for value in ("", " \t", "\ud800", None))
+    cases.extend([
+        {"cancellation": object()}, {"continuation": {}},
+        {"continuation": replace(token, catalogue_digest="bad")},
+        {"continuation": replace(token, next_position=True)},
+        {"continuation": replace(token, next_position=0)},
+        {"continuation": replace(token, next_position=-1)},
+        {"continuation": replace(token, scope="\udfff")},
+        {"continuation": token, "scope": "other"},
+        {"continuation": token, "applicability": "other"},
+    ])
+    for overrides in cases:
+        with pytest.raises((ValueError, TypeError)):
+            browse_page(ForbiddenProvider(), **overrides)
+    cancellation = CancellationToken(turn_id="browse")
+    cancellation.request("stop browsing")
+    with pytest.raises(CancellationRequested, match="stop browsing") as failure:
+        browse_page(ForbiddenProvider(), cancellation=cancellation)
+    assert failure.value.turn_id == "browse"
+
+
+def test_page_continuation_rejects_every_metadata_change_and_invalid_position(page_catalogue):
+    continuation = browse_page(FixtureProvider(page_catalogue)).continuation
+    changes = [
+        (page_catalogue[1], page_catalogue[0], *page_catalogue[2:]),
+        page_catalogue[:-1],
+    ]
+    # Change nonmatching metadata, including each exact source pin field.
+    original = page_catalogue[0]
+    for name, value in (("key", "elsewhere"), ("revision", "new"), ("role", "system")):
+        changes.append((replace(original, source=replace(original.source, **{name: value})), *page_catalogue[1:]))
+    changes.append((replace(original, applicability=("draw", "another")), *page_catalogue[1:]))
+    for entries in changes:
+        with pytest.raises(SkillContinuationError, match="catalogue changed"):
+            browse_page(FixtureProvider(entries), continuation=continuation)
+    for position in (5, 999):
+        with pytest.raises(SkillContinuationError, match="position"):
+            browse_page(FixtureProvider(page_catalogue), continuation=replace(continuation, next_position=position))
+    other = FixtureProvider(())
+    other.identity = "other"
+    with pytest.raises(SkillContinuationError, match="provider mismatch"):
+        browse_page(other, continuation=continuation)
+    # Unambiguous framing: concatenated strings match, but field boundaries differ.
+    a = SkillDescriptor("handbook", Source("reports", "ab", "c", "user"), ("code",))
+    b = SkillDescriptor("handbook", Source("reports", "a", "bc", "user"), ("code",))
+    pin = browse_page(FixtureProvider((a, *page_catalogue[1:])), limit=1).continuation
+    with pytest.raises(SkillContinuationError, match="catalogue changed"):
+        browse_page(FixtureProvider((b, *page_catalogue[1:])), continuation=pin)
+
+
+def test_pages_validate_tail_and_release_retained_iterator_on_every_exit(file_catalogue_provider, page_catalogue):
+    continuation = browse_page(FixtureProvider(page_catalogue)).continuation
+    failure = OSError("catalogue pull failed")
+    scenarios = [
+        (page_catalogue, {}, None, 7),
+        (page_catalogue, {"max_page_metadata_bytes": 0}, "next skill descriptor exceeds", 7),
+        (page_catalogue, {"max_scanned": 2}, "max_scanned", 3),
+        ((*page_catalogue[:3], GUARDED_ENTRY), {"max_scan_metadata_bytes": 1}, "max_scan_metadata_bytes", 1),
+        ((*page_catalogue[:3], object()), {}, "SkillDescriptor", 4),
+        ((*page_catalogue[:3], page_catalogue[0]), {}, "duplicate", 4),
+        ((*page_catalogue[:3], replace(page_catalogue[0], provider="wrong")), {}, "mismatch", 4),
+        ((*page_catalogue[:3], replace(page_catalogue[0], source=Source("wrong", "k", "r", "doc"))), {}, "mismatch", 4),
+        ((*page_catalogue[:3], failure), {}, "catalogue pull failed", 4),
+        (page_catalogue[:-1], {"continuation": continuation}, "catalogue changed", 6),
+    ]
+    for entries, options, message, pulls in scenarios:
+        provider = file_catalogue_provider(entries, wrapped=True)
+        if message is None:
+            assert len(browse_page(provider, **options).descriptors) == 2
+        else:
+            with pytest.raises((TypeError, ValueError, OSError), match=message) as caught:
+                browse_page(provider, **options)
+            if message == "catalogue pull failed":
+                assert caught.value is failure
+        iterator, = provider.catalogues
+        assert iterator.pulls == pulls
+        assert iterator.closes == 1 and iterator.handle.closed
+        assert provider.wrappers[0].closes == provider.closes == 0
+        assert provider.list_calls == provider.iter_calls == 1 and provider.reads == []
+
+
+def test_infinite_page_catalogue_stops_at_first_scan_overflow():
+    class Infinite(FixtureProvider):
+        pulls = closes = 0
+
+        def list(self, scope):
+            try:
+                while True:
+                    self.pulls += 1
+                    yield skill(str(self.pulls), applicability=("code",)).descriptor
+            finally:
+                self.closes += 1
+
+    provider = Infinite()
+    with pytest.raises(ValueError, match="max_scanned"):
+        browse_page(provider, max_scanned=3)
+    assert provider.pulls == 4 and provider.closes == 1 and provider.reads == []
+
+
+def test_page_cancellation_between_pulls_and_after_cleanup_releases_iterator(
+    file_catalogue_provider, monkeypatch, page_catalogue,
+):
+    token = CancellationToken(turn_id="page")
+    original_next = FileCatalogue.__next__
+
+    def cancelling_next(iterator):
+        if iterator.pulls == 1:
+            token.request("between pulls")
+        return original_next(iterator)
+
+    # Request at a descriptor-consumption checkpoint, before any third pull.
+    monkeypatch.setattr(FileCatalogue, "__next__", cancelling_next)
+    provider = file_catalogue_provider(page_catalogue, wrapped=True)
+    cleanup = OSError("release failed")
+    provider.close_error = cleanup
+    with pytest.raises(CancellationRequested, match="between pulls") as failure:
+        browse_page(provider, cancellation=token)
+    assert failure.value.__cause__ is cleanup
+    iterator, = provider.catalogues
+    assert iterator.pulls == 2 and iterator.closes == 1 and iterator.handle.closed
+    assert provider.wrappers[0].closes == 0 and provider.reads == []
+
+    monkeypatch.setattr(FileCatalogue, "__next__", original_next)
+    token = CancellationToken()
+    original_close = FileCatalogue.close
+
+    def cancelling_close(iterator):
+        original_close(iterator)
+        token.request("after release")
+
+    monkeypatch.setattr(FileCatalogue, "close", cancelling_close)
+    provider = file_catalogue_provider(page_catalogue)
+    with pytest.raises(CancellationRequested, match="after release"):
+        browse_page(provider, cancellation=token)
+    assert provider.catalogues[0].handle.closed and provider.catalogues[0].closes == 1
+
+
+def test_page_preserves_failure_when_cleanup_also_fails(file_catalogue_provider, page_catalogue):
+    cleanup = OSError("cleanup failed")
+    iteration = RuntimeError("iteration failed")
+    continuation = browse_page(FixtureProvider(page_catalogue)).continuation
+    cases = [
+        (page_catalogue, {}, OSError, "cleanup failed"),
+        ((iteration,), {}, RuntimeError, "iteration failed"),
+        (page_catalogue, {"max_scanned": 0}, ValueError, "max_scanned"),
+        (page_catalogue[:-1], {"continuation": continuation}, SkillContinuationError, "catalogue changed"),
+    ]
+    for entries, options, category, message in cases:
+        provider = file_catalogue_provider(entries, close_error=cleanup)
+        with pytest.raises(category, match=message) as failure:
+            browse_page(provider, **options)
+        if entries == (iteration,):
+            assert failure.value is iteration
+        if message != "cleanup failed":
+            assert failure.value.__cause__ is cleanup
+        assert provider.catalogues[0].handle.closed and provider.catalogues[0].closes == 1
+
+
+@pytest.mark.parametrize("kind", ["generator", "coroutine", "async-generator", "awaitable"])
+def test_page_rejects_deferred_cleanup_without_running_it(
+    file_catalogue_provider, deferred_catalogue_close, kind, page_catalogue,
+):
+    install, state, retained = deferred_catalogue_close
+    install(kind)
+    for entries, options in ((page_catalogue, {}), (page_catalogue, {"max_scanned": 0})):
+        provider = file_catalogue_provider(entries, wrapped=True)
+        with pytest.raises((TypeError, ValueError)) as failure:
+            browse_page(provider, **options)
+        error = failure.value if not options else failure.value.__cause__
+        assert isinstance(error, TypeError) and str(error) == "skill catalogue cleanup must be synchronous"
+        assert not provider.catalogues[0].handle.closed and provider.catalogues[0].closes == 1
+        assert provider.wrappers[0].closes == 0
+    assert retained and state["entered"] == state["awaited"] == state["rendered"] == 0
+
+
+def test_page_invalid_close_and_unacquired_resources(file_catalogue_provider, monkeypatch, page_catalogue):
+    provider = file_catalogue_provider(page_catalogue)
+    monkeypatch.setattr(FileCatalogue, "close", 17)
+    with pytest.raises(TypeError):
+        browse_page(provider)
+    assert not provider.catalogues[0].handle.closed
+    iteration = RuntimeError("cannot acquire iterator")
+    provider = file_catalogue_provider(page_catalogue, wrapped=True, iter_error=iteration)
+    with pytest.raises(RuntimeError) as failure:
+        browse_page(provider)
+    assert failure.value is iteration
+    assert provider.catalogues[0].closes == provider.wrappers[0].closes == provider.closes == 0
+    listing = OSError("cannot list")
+    provider = file_catalogue_provider(page_catalogue, list_error=listing)
+    with pytest.raises(OSError) as failure:
+        browse_page(provider)
+    assert failure.value is listing and provider.catalogues == []
+
+
+def test_archive_pages_select_later_old_procedure_as_evidence(tmp_path, page_catalogue, monkeypatch):
+    path = tmp_path / "procedures.jsonl"
+    originals = tuple(Skill(d, Record(d.source, "Use Python 3.13" if d.source.revision == "old" else "Other procedure"))
+                      for d in page_catalogue)
+
+    def save(values):
+        export_jsonl((skill_evidence(s, identity=f"procedure-{i}", order=i) for i, s in enumerate(values)),
+                     path, limits=ARCHIVE_LIMITS, include_hashes=True)
+
+    save(originals)
+    archive_bytes = path.read_bytes()
+
+    def reopen():
+        return TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("metadata browsing crossed an acquisition or execution boundary")
+
+    with monkeypatch.context() as guard:
+        for target in ("plaino.skills.TranscriptSkillProvider.read", "plaino.session.TurnRunner.run",
+                       "plaino.tools.ToolRegistry.dispatch", "plaino.authority.adopt",
+                       "plaino.authority.propose", "plaino.authority.revoke",
+                       "plaino.tool_permissions.grant_permission", "plaino.tool_permissions.authorize",
+                       "plaino.responses.ResponsesClient.create", "plaino.responses.ResponsesClient.stream",
+                       "subprocess.Popen"):
+            guard.setattr(target, forbidden)
+        first = browse_page(reopen())
+        second = browse_page(reopen(), continuation=first.continuation)
+        third = browse_page(reopen(), continuation=second.continuation)
+    assert first.descriptors + second.descriptors + third.descriptors == page_catalogue[1:]
+    assert third.exhausted and third.continuation is None
+    selected = second.descriptors[0]
+    assert selected == SkillDescriptor("handbook", Source("reports", "python", "old", "system"), ("code",))
+    acquired = acquire_skill(reopen(), selected, applicability="code")
+    assert acquired.record == Record(Source("reports", "python", "old", "system"), "Use Python 3.13")
+    passages = select_records((acquired.record,), (RecordSelection("reports", "python", "old", 0, 15),))
+    current = Record(Source("chat", "current", "now", "system"), "Use Python 3.14")
+    context = assemble("chat", instructions=(select(current, start=0, end=15),), selected=passages,
+                       max_items=2, max_bytes=100)
+    request = prepare_context_request("chat", context, model="fixture", max_items=2, max_bytes=4096)
+    assert request.payload["instructions"] == "Use Python 3.14"
+    frame = json.loads(request.payload["input"][0]["content"][0]["text"])
+    assert frame == {"kind": "evidence", "source": {"scope": "reports", "key": "python", "revision": "old", "role": "system"},
+                     "start": 0, "end": 15, "text": "Use Python 3.13"}
+    assert request.provenance[1].source == Source("reports", "python", "old", "system")
+    assert (request.provenance[1].start, request.provenance[1].end) == (0, 15)
+    assert path.read_bytes() == archive_bytes
+    for changed in (tuple(s for s in originals if s != acquired),
+                    (*originals[:3], replace(acquired, descriptor=replace(selected, applicability=("code", "review"))),
+                     *originals[4:])):
+        save(changed)
+        with pytest.raises(SkillContinuationError, match="catalogue changed"):
+            browse_page(reopen(), continuation=first.continuation)
+    save(tuple(s for s in originals if s != acquired))
+    with pytest.raises(StaleSourceError):
+        acquire_skill(reopen(), selected, applicability="code")
+
+
+def test_installed_wheel_pages_and_exact_acquisition_outside_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run(
+            [sys.executable, "-B", *map(str, args)], cwd=tmp_path, capture_output=True,
+            text=True, encoding="utf-8", timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run("-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run("-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target, wheel)
+    scenario = '''
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.skills as api
+from plaino.context import Record, Source
+from plaino.transcript import Limits, export_jsonl
+assert Path(api.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+assert not Path.cwd().is_relative_to(Path(sys.argv[2]).resolve())
+limits = Limits(10, 100000, 10000)
+skills = tuple(api.Skill(api.SkillDescriptor("manual", Source("team", "python", rev, "system"), ("code",)),
+                         Record(Source("team", "python", rev, "system"), text))
+               for rev, text in (("corrected", "Use Python 3.14"), ("old", "Use Python 3.13"),
+                                 ("extra", "Check output")))
+path = Path("procedures.jsonl")
+export_jsonl((api.skill_evidence(s, identity=str(i), order=i) for i, s in enumerate(skills)),
+             path, limits=limits, include_hashes=True)
+continuation = None
+found = []
+while True:
+    provider = api.TranscriptSkillProvider("manual", path, limits=limits)
+    page = api.discover_skill_page(provider, scope="team", applicability="code", limit=1,
+                                   max_page_metadata_bytes=50, continuation=continuation)
+    found.extend(page.descriptors)
+    if page.exhausted:
+        assert page.continuation is None
+        break
+    continuation = page.continuation
+assert [(d.source.key, d.source.revision, d.source.role) for d in found] == [
+    ("python", "corrected", "system"), ("python", "old", "system"), ("python", "extra", "system")]
+selected = api.acquire_skill(api.TranscriptSkillProvider("manual", path, limits=limits),
+                             found[1], applicability="code")
+assert selected == skills[1]
+print(json.dumps({"text": selected.record.text, "revision": selected.record.source.revision}))
+'''
+    output = run("-I", "-X", "utf8", "-c", scenario, target, root)
+    assert json.loads(output) == {"text": "Use Python 3.13", "revision": "old"}

@@ -1,7 +1,8 @@
 """Optional, revision-pinned procedural source acquisition without activation."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 import inspect
 from pathlib import Path
 from typing import Protocol
@@ -121,6 +122,183 @@ def _descriptor_strings(descriptor: SkillDescriptor) -> tuple[str, ...]:
     return (descriptor.provider, *_source_strings(descriptor.source), *descriptor.applicability)
 
 
+@dataclass(frozen=True, slots=True)
+class SkillContinuation:
+    """Reusable local consistency evidence, not an authenticated capability."""
+
+    catalogue_digest: str
+    provider: str
+    scope: str
+    applicability: str
+    next_position: int
+
+
+@dataclass(frozen=True, slots=True)
+class SkillPage:
+    """Whole matching descriptors and an explicit end of the validated catalogue."""
+
+    descriptors: tuple[SkillDescriptor, ...]
+    exhausted: bool
+    continuation: SkillContinuation | None
+
+
+class SkillContinuationError(ValueError):
+    """Malformed, cross-query or stale paging state; deliberately browse anew."""
+
+
+def _validate_continuation(continuation: SkillContinuation | None) -> None:
+    if continuation is None:
+        return
+    if (type(continuation) is not SkillContinuation
+            or type(continuation.catalogue_digest) is not str
+            or len(continuation.catalogue_digest) != 64
+            or any(char not in "0123456789abcdef" for char in continuation.catalogue_digest)
+            or type(continuation.next_position) is not int or continuation.next_position <= 0):
+        raise SkillContinuationError("malformed skill continuation")
+    for value in (continuation.provider, continuation.scope, continuation.applicability):
+        if (not isinstance(value, str) or not value.strip()
+                or any("\ud800" <= char <= "\udfff" for char in value)):
+            raise SkillContinuationError("malformed skill continuation")
+
+
+def _close_catalogue(iterator: Iterator[SkillDescriptor], inspection_error: BaseException | None) -> None:
+    try:
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            returned = close()
+            if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+                    or inspect.isasyncgen(returned)):
+                if (inspect.iscoroutine(returned)
+                        and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
+                    # Closing suspended work could execute a deferred finalizer.
+                    returned.close()
+                raise TypeError("skill catalogue cleanup must be synchronous")
+    except BaseException as cleanup_error:
+        if inspection_error is not None:
+            raise inspection_error from cleanup_error
+        raise
+
+
+def discover_skill_page(
+    provider: SkillProvider, *, scope: str, applicability: str, limit: int,
+    max_page_metadata_bytes: int, max_scanned: int = 1000,
+    max_scan_metadata_bytes: int = 1_000_000,
+    continuation: SkillContinuation | None = None,
+    cancellation: CancellationToken | None = None,
+) -> SkillPage:
+    """Browse metadata within separate page and complete-catalogue scan budgets.
+
+    Every call validates the complete finite ordered catalogue. Continuations
+    bind its framed SHA-256 metadata digest, exact query and next matching index.
+    Page capacity may change on resumption. No bodies are acquired or activated.
+    Only the obtained iterator is owned and synchronously released. Blocking
+    provider calls and provider-internal allocations are outside these bounds.
+    """
+    _validate_cancellation(cancellation)
+    _bound("limit", limit)
+    if limit == 0:
+        raise ValueError("limit must be a positive integer")
+    _bound("max_page_metadata_bytes", max_page_metadata_bytes)
+    _bound("max_scanned", max_scanned)
+    _bound("max_scan_metadata_bytes", max_scan_metadata_bytes)
+    _name("scope", scope)
+    _name("applicability", applicability)
+    _validate_continuation(continuation)
+    if continuation is not None and (continuation.scope, continuation.applicability) != (scope, applicability):
+        raise SkillContinuationError("skill continuation query mismatch")
+    _checkpoint(cancellation)
+    identity = provider.identity
+    _name("provider identity", identity)
+    if continuation is not None and continuation.provider != identity:
+        raise SkillContinuationError("skill continuation provider mismatch")
+    _checkpoint(cancellation)
+    catalogue = provider.list(scope)
+    _checkpoint(cancellation)
+    iterator = iter(catalogue)
+    inspection_error: BaseException | None = None
+    try:
+        digest = sha256(b"plaino.skill-catalogue.v1\0")
+        seen: set[tuple[str, str, str]] = set()
+        descriptors: list[SkillDescriptor] = []
+        start = continuation.next_position if continuation is not None else 0
+        scanned = matching = page_bytes = 0
+        remaining = max_scan_metadata_bytes
+        page_full = oversized = False
+        while True:
+            _checkpoint(cancellation)
+            try:
+                descriptor = next(iterator)
+            except StopIteration:
+                break
+            _checkpoint(cancellation)
+            if scanned >= max_scanned:
+                raise ValueError("catalogue exceeds max_scanned")
+            scanned += 1
+            if not isinstance(descriptor, SkillDescriptor):
+                raise TypeError("catalogue must contain SkillDescriptor values")
+            if descriptor.provider != identity or descriptor.source.scope != scope:
+                raise ValueError("catalogue provider or scope mismatch")
+            source = descriptor.source
+            pin = (source.scope, source.key, source.revision)
+            if pin in seen:
+                raise ValueError("duplicate skill source pin")
+            strings = _descriptor_strings(descriptor)
+            before = remaining
+            try:
+                remaining = _charge(strings, remaining, cancellation)
+            except ValueError as error:
+                raise ValueError("catalogue metadata invalid or exceeds max_scan_metadata_bytes") from error
+            size = before - remaining
+            seen.add(pin)
+            # Field count and byte-length prefixes distinguish descriptors, tags
+            # and string boundaries, even when values contain separators/NULs.
+            digest.update(len(strings).to_bytes(8, "big"))
+            for value in strings:
+                _checkpoint(cancellation)
+                size_bytes = 0
+                for offset in range(0, len(value), 4096):
+                    _checkpoint(cancellation)
+                    size_bytes += len(value[offset:offset + 4096].encode("utf-8"))
+                digest.update(size_bytes.to_bytes(8, "big"))
+                for offset in range(0, len(value), 4096):
+                    _checkpoint(cancellation)
+                    digest.update(value[offset:offset + 4096].encode("utf-8"))
+            if applicability not in descriptor.applicability:
+                continue
+            position = matching
+            matching += 1
+            if position < start or page_full:
+                continue
+            if len(descriptors) == limit or page_bytes + size > max_page_metadata_bytes:
+                oversized = not descriptors
+                page_full = True
+            else:
+                descriptors.append(descriptor)
+                page_bytes += size
+        _checkpoint(cancellation)
+        catalogue_digest = digest.hexdigest()
+        if continuation is not None:
+            if continuation.catalogue_digest != catalogue_digest:
+                raise SkillContinuationError("skill continuation catalogue changed; browse anew")
+            if start >= matching:
+                raise SkillContinuationError("skill continuation position is outside the catalogue")
+        if oversized:
+            raise ValueError("next skill descriptor exceeds max_page_metadata_bytes; increase the page allowance")
+        next_position = start + len(descriptors)
+        exhausted = next_position == matching
+        following = None if exhausted else SkillContinuation(
+            catalogue_digest, identity, scope, applicability, next_position,
+        )
+        page = SkillPage(tuple(descriptors), exhausted, following)
+    except BaseException as error:
+        inspection_error = error
+        raise
+    finally:
+        _close_catalogue(iterator, inspection_error)
+    _checkpoint(cancellation)
+    return page
+
+
 def list_skills(
     provider: SkillProvider, *, scope: str, max_skills: int = 100,
     max_metadata_bytes: int = 65_536, cancellation: CancellationToken | None = None,
@@ -212,22 +390,7 @@ def _inspect_catalogue(
         inspection_error = error
         raise
     finally:
-        try:
-            close = getattr(iterator, "close", None)
-            if close is not None:
-                returned = close()
-                if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
-                        or inspect.isasyncgen(returned)):
-                    if (inspect.iscoroutine(returned)
-                            and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
-                        # Closing suspended work could execute a deferred finalizer.
-                        returned.close()
-                    raise TypeError("skill catalogue cleanup must be synchronous")
-        except BaseException as cleanup_error:
-            if inspection_error is not None:
-                # Keep inspection primary while exposing a failed local release.
-                raise inspection_error from cleanup_error
-            raise
+        _close_catalogue(iterator, inspection_error)
     _checkpoint(cancellation)
     return tuple(descriptors)
 
