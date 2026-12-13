@@ -13,6 +13,8 @@ import re
 import sys
 import tempfile
 
+from .cancellation import CancellationToken
+
 
 _HEADER = {"format": "plaino.transcript", "version": 1}
 _FIELDS = {"identity", "kind", "role", "order", "state", "content"}
@@ -146,6 +148,13 @@ def _limits(limits: Limits) -> None:
         raise TypeError("limits must be a Limits value")
 
 
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        if not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
+        cancellation.checkpoint()
+
+
 def _close_input(iterator: Iterator[Evidence]) -> None:
     close = getattr(iterator, "close", None)
     if close is None:
@@ -170,6 +179,7 @@ def _close_input(iterator: Iterator[Evidence]) -> None:
 def export_jsonl(
     records: Iterable[Evidence], path: str | os.PathLike[str], *, limits: Limits,
     include_hashes: bool = False,
+    cancellation: CancellationToken | None = None,
 ) -> int:
     """Validate and atomically replace one file; return its evidence record count.
 
@@ -178,18 +188,25 @@ def export_jsonl(
     The acquired iterator's optional synchronous close runs before replacement.
     The temporary file is flushed and fsynced before replacement. The parent
     directory must exist. Filesystem errors propagate to the caller.
+    Cancellation cooperates between record operations, never during a blocking
+    input pull. A request observed before replacement prevents publication;
+    once replacement succeeds, the completed count is returned.
     """
+    _checkpoint(cancellation)
     _limits(limits)
     if type(include_hashes) is not bool:
         raise TypeError("include_hashes must be a bool")
     header = _encode(_HEADER, limits.max_record_bytes)
+    _checkpoint(cancellation)
     if len(header) > limits.max_bytes:
         raise TranscriptError("transcript exceeds max_bytes")
     destination = Path(path).absolute()
+    _checkpoint(cancellation)
     temporary = None
     iterator = iter(records)
     try:
         try:
+            _checkpoint(cancellation)
             with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent,
                                              prefix=".transcript-", delete=False) as stream:
                 temporary = Path(stream.name)
@@ -197,23 +214,30 @@ def export_jsonl(
                 total = len(header)
                 seen: set[str] = set()
                 while True:
+                    _checkpoint(cancellation)
                     try:
                         evidence = next(iterator)
                     except StopIteration:
+                        _checkpoint(cancellation)
                         break
+                    _checkpoint(cancellation)
                     if len(seen) >= limits.max_records:
                         raise TranscriptError("transcript exceeds max_records")
                     record = _record(evidence, limits.max_record_bytes, include_hashes)
+                    _checkpoint(cancellation)
                     if evidence.identity in seen:
                         raise TranscriptError("duplicate evidence identity")
                     seen.add(evidence.identity)
+                    _checkpoint(cancellation)
                     line = _encode(record, limits.max_record_bytes)
+                    _checkpoint(cancellation)
                     total += len(line)
                     if total > limits.max_bytes:
                         raise TranscriptError("transcript exceeds max_bytes")
                     stream.write(line)
                 stream.flush()
                 os.fsync(stream.fileno())
+                _checkpoint(cancellation)
         except BaseException as error:
             try:
                 _close_input(iterator)
@@ -222,6 +246,7 @@ def export_jsonl(
             raise
         else:
             _close_input(iterator)
+        _checkpoint(cancellation)
         os.replace(temporary, destination)
         return len(seen)
     finally:
@@ -255,12 +280,18 @@ def _decode(line: bytes) -> dict:
     return value
 
 
-def import_jsonl(path: str | os.PathLike[str], *, limits: Limits) -> tuple[Evidence, ...]:
+def import_jsonl(
+    path: str | os.PathLike[str], *, limits: Limits,
+    cancellation: CancellationToken | None = None,
+) -> tuple[Evidence, ...]:
     """Read only the named file, returning evidence after full validation.
 
     No partial result, instructions, permissions, tool execution or context
     assembly is produced. The caller owns any subsequent explicit adaptation.
+    Cancellation is checked between bounded reads and record operations; no
+    prefix is returned, and a blocking read is not interrupted.
     """
+    _checkpoint(cancellation)
     _limits(limits)
     records: list[Evidence] = []
     seen: set[str] = set()
@@ -268,11 +299,13 @@ def import_jsonl(path: str | os.PathLike[str], *, limits: Limits) -> tuple[Evide
     with open(path, "rb") as stream:
         line_number = 0
         while True:
+            _checkpoint(cancellation)
             # Allowances are mathematical integers; readline requires an index-
             # sized request, including when the overflow byte exceeds that size.
             read_size = min(limits.max_record_bytes + 1, limits.max_bytes - total + 1,
                             sys.maxsize)
             line = stream.readline(read_size)
+            _checkpoint(cancellation)
             if not line:
                 break
             line_number += 1
@@ -284,12 +317,14 @@ def import_jsonl(path: str | os.PathLike[str], *, limits: Limits) -> tuple[Evide
             if not line.endswith(b"\n"):
                 raise TranscriptError("truncated final record: LF terminator required")
             value = _decode(line)
+            _checkpoint(cancellation)
             if line_number == 1:
                 if (set(value) != set(_HEADER)
                         or value.get("format") != _HEADER["format"]):
                     raise TranscriptError("invalid transcript header")
                 if type(value["version"]) is not int or value["version"] != 1:
                     raise TranscriptError("unsupported transcript version; expected 1")
+                _checkpoint(cancellation)
                 continue
             if len(records) >= limits.max_records:
                 raise TranscriptError("transcript exceeds max_records")
@@ -298,11 +333,16 @@ def import_jsonl(path: str | os.PathLike[str], *, limits: Limits) -> tuple[Evide
             if "sha256" in value and value["sha256"] is None:
                 raise TranscriptError("sha256 cannot be null; omit it for unhashed evidence")
             evidence = Evidence(**value)
+            _checkpoint(cancellation)
             _record(evidence, limits.max_record_bytes, False)
+            _checkpoint(cancellation)
             if evidence.identity in seen:
                 raise TranscriptError("duplicate evidence identity")
             seen.add(evidence.identity)
             records.append(evidence)
+    _checkpoint(cancellation)
     if line_number == 0:
         raise TranscriptError("missing transcript header")
-    return tuple(records)
+    result = tuple(records)
+    _checkpoint(cancellation)
+    return result
