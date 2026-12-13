@@ -1,6 +1,7 @@
 from copy import deepcopy
 from dataclasses import asdict
 from functools import partial
+import gc
 import inspect
 import json
 import os
@@ -2266,6 +2267,178 @@ def test_request_counter_configuration_and_deferred_definitions_fail_before_iter
                 max_items=3, max_bytes=100, **options,
             )
     assert entered == []
+
+
+@pytest.fixture(params=("coroutine", "generator", "async_generator"))
+def deferred_request_counter(request):
+    entered = []
+
+    async def coroutine(*args, **kwargs):
+        entered.append("coroutine")
+        return 1
+
+    def generator(*args, **kwargs):
+        entered.append("generator")
+        yield 1
+
+    async def async_generator(*args, **kwargs):
+        entered.append("async_generator")
+        yield 1
+
+    return {"coroutine": coroutine, "generator": generator,
+            "async_generator": async_generator}[request.param], entered
+
+
+def test_synchronous_partial_override_fits_framed_context_with_original_provenance(
+    deferred_request_counter, recwarn,
+):
+    deferred, entered = deferred_request_counter
+    seen = []
+
+    class Counter(partial):
+        def __call__(self, payload):
+            seen.append(deepcopy(payload))
+            return framed_character_counter(payload)
+
+    class InheritedCounter(Counter):
+        pass
+
+    rule = passage("Use Python 3.14", key="policy", revision="r2", role="user", start=4)
+    quote = passage("Use Python 3.13", scope="archive", key="policy", role="user", start=9)
+    question = passage("Which Python version?", key="question", role="user", start=2)
+    historical = OptionalEvidence(quote, 9)
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"policy",'
+                '"revision":"r1","role":"user"},"start":9,"end":24,'
+                '"text":"Use Python 3.13"}')
+    required_payload = {"model": "m", "instructions": "Use Python 3.14", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "Which Python version?"}]},
+    ]}
+    expected = {"model": "m", "instructions": "Use Python 3.14", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        *required_payload["input"],
+    ]}
+    assert len(envelope) == 137
+    assert framed_character_counter(expected) == 190  # 7 + 15 + (5 + 137) + (5 + 21).
+    expected_provenance = (
+        RequestProvenance(0, "instruction", Source("chat", "policy", "r2", "user"),
+                          4, 19, ("instructions",), 0, 15),
+        RequestProvenance(1, "evidence", Source("archive", "policy", "r1", "user"),
+                          9, 24, ("input", 0, "content", 0, "text"), 0, 137),
+        RequestProvenance(2, "message", Source("chat", "question", "r1", "user"),
+                          2, 23, ("input", 1, "content", 0, "text"), 0, 21),
+    )
+    for counter_type in (Counter, InheritedCounter):
+        effective = counter_type(deferred)
+        # Keep ordinary partial construction from flattening away the instance.
+        effective.measurements = seen
+        for counter in (effective, partial(effective)):
+            seen.clear()
+            options = dict(
+                instructions=[rule], selected=[historical], messages=[question],
+                max_items=3, max_bytes=51, model="m", max_request_bytes=4096,
+                request_token_counter=counter,
+            )
+            plan = plan_context("chat", **options, max_request_tokens=190)
+            assert plan.items == (ContextItem("instruction", rule), ContextItem("evidence", quote),
+                                  ContextItem("message", question))
+            assert plan.omitted == ()
+            assert plan.request_token_count == 190
+            prepared = prepare_context_request(
+                "chat", plan.items, model="m", max_items=3, max_bytes=4096,
+            )
+            assert prepared.payload == expected
+            assert prepared.provenance == expected_provenance
+            assert seen == [
+                {"model": "m", "instructions": "", "input": []}, required_payload, expected,
+            ]
+            smaller = plan_context("chat", **options, max_request_tokens=189)
+            assert smaller.items == (ContextItem("instruction", rule), ContextItem("message", question))
+            assert smaller.omitted == (OmittedEvidence(historical, "request_token_limit"),)
+            assert smaller.request_token_count == 48  # 7 + 15 + 5 + 21.
+            required = prepare_context_request(
+                "chat", smaller.items, model="m", max_items=3, max_bytes=4096,
+            )
+            assert required.payload == required_payload
+            assert required.provenance == (
+                expected_provenance[0],
+                RequestProvenance(1, "message", question.source, 2, 23,
+                                  ("input", 0, "content", 0, "text"), 0, 21),
+            )
+            assert smaller.omitted[0].passage is quote
+            assert rule.text == "Use Python 3.14"
+    assert entered == []
+    gc.collect()
+    assert not recwarn.list
+
+
+def test_deferred_partial_override_is_rejected_before_readers_or_results(
+    deferred_request_counter, recwarn,
+):
+    deferred, entered = deferred_request_counter
+    delegated = []
+
+    def synchronous(payload):
+        delegated.append(payload)
+        return 7
+
+    class Counter(partial):
+        __call__ = deferred
+
+    class InheritedCounter(Counter):
+        pass
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("deferred override acquired a caller reader")
+
+    for counter_type in (Counter, InheritedCounter):
+        effective = counter_type(synchronous)
+        # Exercise a retained override, rather than a flattened stored func.
+        effective.label = "deferred counter"
+        for counter in (effective, partial(effective)):
+            with pytest.raises(TypeError, match="^request_token_counter must be a synchronous callable$"):
+                plan_context(
+                    "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+                    max_items=3, max_bytes=100, model="m", max_request_bytes=4096,
+                    request_token_counter=counter,
+                )
+    assert entered == delegated == []
+    gc.collect()
+    assert not recwarn.list
+
+
+def test_synchronous_counter_forms_preserve_measurement_and_native_partial_delegation():
+    seen = []
+
+    def function(payload):
+        seen.append(deepcopy(payload))
+        return framed_character_counter(payload)
+
+    class CallableCounter:
+        def count(self, payload):
+            return function(payload)
+
+        __call__ = count
+
+    class NativePartial(partial):
+        pass
+
+    instance = CallableCounter()
+    question = passage("Q", key="question", role="user")
+    for counter in (function, instance.count, instance, partial(function),
+                    partial(instance.count), NativePartial(function)):
+        seen.clear()
+        plan = plan_context(
+            "chat", messages=[question], max_items=1, max_bytes=1, model="m",
+            max_request_bytes=512, request_token_counter=counter, max_request_tokens=13,
+        )
+        assert plan == ContextPlan((ContextItem("message", question),), (), 1, None, 13)
+        assert seen == [
+            {"model": "m", "instructions": "", "input": []},
+            {"model": "m", "instructions": "", "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Q"}]},
+            ]},
+        ]
 
 
 def test_request_counter_failure_propagates_once_without_publishing_partial_plan():

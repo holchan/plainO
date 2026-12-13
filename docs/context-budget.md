@@ -287,9 +287,18 @@ counter is absent. Supply `max_request_tokens` to enforce an allowance, or omit
 it for measurement only. Both limits accept nonnegative integers excluding
 booleans; a request-token allowance requires a counter, and a counter requires
 both request-preparation options. Invalid combinations, noncallables, and
-recognizable coroutine/generator/async-generator functions (including partials
-and callable instances) fail before any caller iterator opens. The existing
-`tokenizer`, `max_tokens` and `token_count` retain their passage-text semantics
+recognizable coroutine/generator/async-generator effective callables fail with
+`TypeError` before any instructions, messages or selected readers are acquired
+and without constructing callback results. Admission follows the implementation
+Python calls: plain functions, bound methods and callable instances are
+supported. An ordinary `functools.partial` (or subclass inheriting its native
+`__call__`) delegates classification to its stored `func`. A partial subclass
+with its own or inherited override is classified by that effective `__call__`,
+even through ordinary partial wrappers that retain the instance. If Python
+flattens a partial during construction, admission follows the resulting callable.
+Thus a synchronous override can measure a request even if its unused `func` is
+deferred; a deferred override is rejected even if its unused `func` is synchronous.
+The existing `tokenizer`, `max_tokens` and `token_count` retain their passage-text semantics
 and defaults; request bytes and both token measurements remain independent.
 
 The counter first measures empty framing before opening any caller input, then
@@ -308,7 +317,9 @@ count when no evidence is accepted); rejected measurements never replace it.
 
 Callback exceptions propagate immediately without a partial plan, retry or
 fallback estimate. Results must be actual integers, excluding booleans, and
-nonnegative. A synchronous wrapper returning deferred work fails visibly. An
+nonnegative. Every actual result is validated at this synchronous boundary:
+opaque synchronous wrappers, including partial overrides, that return deferred
+work or an invalid count raise `ValueError` without publishing a partial plan. An
 unstarted native coroutine is closed without entering its body; other deferred
 work remains caller-owned and is never awaited or advanced. The planner cannot
 undo callback side effects, so counters should only measure their supplied value.
@@ -416,6 +427,10 @@ quote, one-token overflow, Unicode/escaped and empty evidence, instruction
 separators, original source/range/role/order provenance, order-sensitive
 prospective counting, required reservation, detached mutation and synchronous
 callback failure/deferred-result handling.
+Partial-override checks fit the current `Use Python 3.14` instruction together
+with an archived `Use Python 3.13` quote, then omit only the quote with one fewer
+request token. They cover synchronous and deferred effective overrides, inherited
+implementations, ordinary partial wrappers and unchanged literal provenance.
 Optional-reader checks retain a real file-backed generator and scan-bound
 exception, assert immediate closure after only the admitted and first excess
 values, and cover acquired-iterator ownership, zero capacity, exact exhaustion,

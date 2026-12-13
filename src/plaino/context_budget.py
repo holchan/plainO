@@ -88,11 +88,13 @@ def _text_bytes(text: str) -> int:
 
 
 def _deferred_counter(counter: object) -> bool:
-    """Recognize deferred functions, bound methods, partials and callable objects."""
+    """Recognize deferred work in the effective callable without invoking it."""
     seen: list[object] = []
     while not any(counter is value for value in seen):
         seen.append(counter)
-        if isinstance(counter, partial):
+        # Only partial's native call delegates to func. A subclass may instead
+        # define or inherit its own synchronous or deferred implementation.
+        if isinstance(counter, partial) and type(counter).__call__ is partial.__call__:
             counter = counter.func
         elif inspect.ismethod(counter):
             counter = counter.__func__
