@@ -8,8 +8,9 @@ order are preserved, including output text, function-call arguments, usage,
 unknown event types, and provider `error` events. The caller owns transport,
 turn lifecycle, and interpretation of those events.
 
-The API is `iter_sse(chunks: Iterable[bytes], *, close_chunks: bool = False)
--> Iterator[dict]`. The keyword-only ownership option requires an actual bool;
+The API is `iter_sse(chunks: Iterable[bytes], *, close_chunks: bool = False,
+cancellation: CancellationToken | None = None) -> Iterator[dict]`.
+The keyword-only ownership option requires an actual bool;
 other values raise `TypeError("close_chunks must be a bool")` immediately,
 before acquiring or advancing the input. Valid construction is lazy:
 the caller advances the iterator to request events, and completed events are
@@ -53,6 +54,51 @@ or input failure, or an already-started parser's `close()` returns. A separate
 iterable's own `close()` is never called. An iterator without `close` is supported.
 An unstarted parser acquires and closes nothing, even if its `close()` is called.
 Construction never performs transport work or a provider request.
+
+Pass a `plaino.cancellation.CancellationToken` as `cancellation` to stop local
+consumption cooperatively. Other values except `None` raise
+`TypeError("cancellation must be a CancellationToken or None")` immediately,
+before input acquisition. Valid construction performs no checkpoint, input
+acquisition, cleanup or I/O. Closing an unstarted parser still acquires nothing.
+An already-requested token raises `CancellationRequested` on first advancement,
+with its exact `reason` and `turn_id`, before `iter(chunks)`; no reader has been
+acquired to clean up.
+
+Checkpoints run before and immediately after each reader pull, between decoding
+segments of at most 4096 bytes, and before delivering an event or accepting EOF
+or `[DONE]`. They also run while consuming complete comment-only and empty
+frames, so waiting for the next data event does not hide a cancellation request.
+A request observed after a pull prevents delivery of that chunk's terminal
+event. Earlier events remain delivered once and unchanged; the parser pulls no
+later chunks and produces no synthetic terminal event. Checkpoints cannot
+preempt a blocking `next(chunks)` or `json.loads` call; the transport owner must
+provide any stronger interruption mechanism.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+
+cancel = CancellationToken(turn_id="local-stream")
+with open("response.sse", "rb") as reader:
+    events = iter_sse(reader, cancellation=cancel)
+    try:
+        first = next(events)
+        cancel.request("enough local output")
+        next(events)
+    except CancellationRequested as error:
+        assert error.reason == "enough local output"
+        assert error.turn_id == "local-stream"
+    finally:
+        events.close()
+```
+
+After acquisition, cancellation follows the same reader ownership rules as
+parsing failure: `close_chunks=True` closes exactly the acquired reader once
+before the exception escapes. With `False`, the caller can continue reading
+unrequested chunks. A cleanup failure is the cause of the primary
+`CancellationRequested`; deferred cleanup is rejected and never executed or
+retried. The parser never calls `mark_stopped`, closes the token, records remote
+quiescence, dispatches tools or changes turn/effect records. Local parsing stop
+does not establish remote cancellation or turn completion.
 
 ```python
 from contextlib import closing

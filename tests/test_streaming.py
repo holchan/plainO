@@ -10,7 +10,9 @@ import traceback
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.responses import ResponsesClient
+import plaino.streaming as streaming
 from plaino.streaming import (
     MAX_FRAME_BYTES,
     IncompleteSSEFrameError,
@@ -20,11 +22,12 @@ from plaino.streaming import (
 
 
 class _FileChunks:
-    def __init__(self, path, chunks, failure=None):
+    def __init__(self, path, chunks, failure=None, on_pull=None):
         path.write_bytes(b"".join(chunks))
         self.file = path.open("rb")
         self.sizes = iter(map(len, chunks))
         self.failure = failure
+        self.on_pull = on_pull
         self.iter_calls = 0
         self.next_calls = 0
         self.close_calls = 0
@@ -41,7 +44,10 @@ class _FileChunks:
             if self.failure is not None:
                 raise self.failure
             raise
-        return self.file.read(size)
+        chunk = self.file.read(size)
+        if self.on_pull is not None:
+            self.on_pull(self.next_calls)
+        return chunk
 
     def close(self):
         self.close_calls += 1
@@ -67,8 +73,8 @@ class _ChunkSource:
 def file_chunks(tmp_path):
     sources = []
 
-    def create(chunks, failure=None):
-        reader = _FileChunks(tmp_path / f"stream-{len(sources)}.sse", chunks, failure)
+    def create(chunks, failure=None, on_pull=None):
+        reader = _FileChunks(tmp_path / f"stream-{len(sources)}.sse", chunks, failure, on_pull)
         source = _ChunkSource(reader)
         sources.append(source)
         return source
@@ -76,6 +82,314 @@ def file_chunks(tmp_path):
     yield create
     for source in sources:
         source.reader.file.close()
+
+
+def test_cancellation_configuration_is_strict_immediate_and_keyword_only(file_chunks):
+    source = file_chunks([b"data: {}\n\n"])
+
+    class Lookalike:
+        def checkpoint(self):
+            pytest.fail("invalid cancellation must not be invoked")
+
+    for invalid in (False, 0, 1, "cancel", [], object(), Lookalike()):
+        with pytest.raises(TypeError) as caught:
+            iter_sse(source, cancellation=invalid)
+        assert str(caught.value) == "cancellation must be a CancellationToken or None"
+    with pytest.raises(TypeError):
+        iter_sse(source, False, CancellationToken())
+    assert source.iter_calls == source.reader.next_calls == source.reader.close_calls == 0
+    assert not source.reader.file.closed
+
+
+def test_cancellation_is_lazy_and_pre_requested_token_prevents_acquisition(file_chunks):
+    class ObservedToken(CancellationToken):
+        checkpoints = 0
+
+        def checkpoint(self):
+            self.checkpoints += 1
+            super().checkpoint()
+
+    token = ObservedToken(turn_id="local-sse")
+    token.request("  stop caf\u00e9 \U0001f30d  ")
+    for owned in (False, True):
+        source = file_chunks([b"data: {}\n\n"])
+        unstarted = iter_sse(source, close_chunks=owned, cancellation=token)
+        unstarted.close()
+        assert token.checkpoints == 0
+        events = iter_sse(source, close_chunks=owned, cancellation=token)
+        assert token.checkpoints == 0
+        with pytest.raises(CancellationRequested) as caught:
+            next(events)
+        assert caught.value.reason == "  stop caf\u00e9 \U0001f30d  "
+        assert caught.value.turn_id == "local-sse"
+        assert source.iter_calls == source.reader.next_calls == source.reader.close_calls == 0
+        assert not source.reader.file.closed
+        token.checkpoints = 0
+    assert not token.snapshot().stopped
+    assert not token.snapshot().external_outcome_unknown
+    assert not token.snapshot().closed
+
+
+@pytest.mark.parametrize("terminal", [
+    b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+    b"data: [DONE]\r\n\r\n",
+])
+def test_cancel_during_pull_preserves_earlier_unicode_and_suppresses_terminal(file_chunks, terminal):
+    token = CancellationToken(turn_id="partial-turn")
+
+    def cancel_terminal(pull):
+        if pull == 2:
+            token.request("stop before terminal")
+
+    source = file_chunks([
+        b'data: {"delta":"caf\xc3\xa9 e\xcc\x81"}\n\n'
+        b'data: {"delta":"\xf0\x9f\x8c\x8d"}\n\n',
+        terminal,
+        b"unrequested tail",
+    ], on_pull=cancel_terminal)
+    reader = source.reader
+    events = iter_sse(source, close_chunks=True, cancellation=token)
+    delivered = [next(events), next(events)]
+    with pytest.raises(CancellationRequested) as caught:
+        next(events)
+    # Retain both the exception traceback and reader: GC must not be the closer.
+    assert caught.value.__traceback__ is not None
+    assert caught.value.reason == "stop before terminal"
+    assert caught.value.turn_id == "partial-turn"
+    assert delivered == [{"delta": "caf\u00e9 e\u0301"}, {"delta": "\U0001f30d"}]
+    assert reader.file.closed
+    assert reader.next_calls == 2
+    assert reader.close_calls == source.iter_calls == 1
+    assert reader.iter_calls == source.close_calls == 0
+    assert list(events) == []
+    events.close()
+    assert reader.close_calls == 1
+    assert not token.snapshot().stopped
+    assert not token.snapshot().external_outcome_unknown
+    assert not token.snapshot().closed
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_heartbeat_cancellation_stops_without_data_eof_or_another_pull(file_chunks, owned):
+    token = CancellationToken()
+
+    def cancel_heartbeat(pull):
+        if pull == 3:
+            token.request("heartbeat stop")
+
+    source = file_chunks([
+        b": first heartbeat\r\n\r\n", b"\n\r\n", b": stop here\n\n", b": caller tail\n\n",
+    ], on_pull=cancel_heartbeat)
+    reader = source.reader
+    events = iter_sse(source, close_chunks=owned, cancellation=token)
+    with pytest.raises(CancellationRequested, match="heartbeat stop") as caught:
+        next(events)
+    assert caught.value.__traceback__ is not None
+    assert reader.next_calls == 3
+    assert source.iter_calls == 1
+    assert reader.iter_calls == source.close_calls == 0
+    assert reader.close_calls == int(owned)
+    assert reader.file.closed is owned
+    if not owned:
+        assert next(reader) == b": caller tail\n\n"
+    events.close()
+    assert reader.close_calls == int(owned)
+
+
+def test_cancel_between_events_in_one_chunk_prevents_another_reader_pull(file_chunks):
+    token = CancellationToken()
+    source = file_chunks([b'data: {"delta":"first"}\n\ndata: {}\n\n', b"unrequested"])
+    events = iter_sse(source, cancellation=token)
+    assert next(events) == {"delta": "first"}
+    token.request("stop between events")
+    with pytest.raises(CancellationRequested, match="stop between events"):
+        next(events)
+    assert source.reader.next_calls == 1
+    assert not source.reader.file.closed
+    assert next(source.reader) == b"unrequested"
+
+
+def test_cancel_between_bounded_segments_stops_decoding_large_valid_chunk(monkeypatch):
+    decoded_sizes = []
+    real_decoder = streaming.codecs.getincrementaldecoder("utf-8")
+
+    class ObservedDecoder(real_decoder):
+        def decode(self, value, final=False):
+            decoded_sizes.append(len(value))
+            return super().decode(value, final=final)
+
+    class SegmentToken(CancellationToken):
+        def checkpoint(self):
+            # Request deterministically at the first checkpoint after decoding
+            # starts, rather than relying on a thread or a particular call count.
+            if decoded_sizes and not self.requested:
+                self.request("stop between segments")
+            super().checkpoint()
+
+    wire = b'data: {"delta":"' + b"x" * (128 * 1024) + b'"}\n\n'
+    assert list(iter_sse([wire])) == [{"delta": "x" * (128 * 1024)}]
+    monkeypatch.setattr(streaming.codecs, "getincrementaldecoder", lambda _: ObservedDecoder)
+    token = SegmentToken()
+    with pytest.raises(CancellationRequested, match="stop between segments"):
+        next(iter_sse([wire], cancellation=token))
+    assert len(decoded_sizes) == 1
+    assert 0 < decoded_sizes[0] <= 4096
+    assert not token.snapshot().stopped
+
+
+def test_cancel_during_json_decode_prevents_event_delivery(monkeypatch):
+    token = CancellationToken()
+    real_loads = streaming.json.loads
+
+    def loads(*args, **kwargs):
+        result = real_loads(*args, **kwargs)
+        token.request("stop during JSON")
+        return result
+
+    monkeypatch.setattr(streaming.json, "loads", loads)
+    events = iter_sse([b'data: {"delta":"not delivered"}\n\n'], cancellation=token)
+    with pytest.raises(CancellationRequested, match="stop during JSON"):
+        next(events)
+
+
+def test_cancel_during_reader_acquisition_prevents_first_pull_and_closes_reader(file_chunks):
+    token = CancellationToken()
+    source = file_chunks([b"data: {}\n\n"])
+
+    class CancellingSource(_ChunkSource):
+        def __iter__(self):
+            reader = super().__iter__()
+            token.request("stop after acquisition")
+            return reader
+
+    source = CancellingSource(source.reader)
+    with pytest.raises(CancellationRequested, match="stop after acquisition"):
+        next(iter_sse(source, close_chunks=True, cancellation=token))
+    assert source.iter_calls == source.reader.close_calls == 1
+    assert source.reader.next_calls == source.close_calls == 0
+    assert source.reader.file.closed
+
+
+def test_cancel_during_done_decoding_prevents_successful_exhaustion(monkeypatch):
+    token = CancellationToken()
+    real_decoder = streaming.codecs.getincrementaldecoder("utf-8")
+
+    class CancellingDecoder(real_decoder):
+        def decode(self, value, final=False):
+            result = super().decode(value, final=final)
+            # The data line segment includes its prefix; this standalone LF
+            # is the blank delimiter that accepts DONE in the same segment.
+            if value == b"\n":
+                token.request("stop at DONE")
+            return result
+
+    monkeypatch.setattr(streaming.codecs, "getincrementaldecoder", lambda _: CancellingDecoder)
+    with pytest.raises(CancellationRequested, match="stop at DONE"):
+        next(iter_sse([b"data: [DONE]\n\n"], cancellation=token))
+
+
+def test_cancel_during_eof_pull_prevents_successful_exhaustion(file_chunks):
+    token = CancellationToken()
+    source = file_chunks([b'data: {"delta":"delivered"}\n\n'])
+
+    def chunks():
+        yield next(source.reader)
+        token.request("stop at EOF")
+
+    events = iter_sse(chunks(), cancellation=token)
+    assert next(events) == {"delta": "delivered"}
+    with pytest.raises(CancellationRequested, match="stop at EOF"):
+        next(events)
+
+
+def test_cancellation_remains_primary_when_synchronous_cleanup_fails(file_chunks):
+    token = CancellationToken()
+    source = file_chunks([b"\n\n"], on_pull=lambda _: token.request("stop"))
+    cleanup_failure = OSError("cleanup failed")
+
+    def close():
+        source.reader.close_calls += 1
+        raise cleanup_failure
+
+    source.reader.close = close
+    events = iter_sse(source, close_chunks=True, cancellation=token)
+    with pytest.raises(CancellationRequested, match="stop") as caught:
+        next(events)
+    assert caught.value.__cause__ is cleanup_failure
+    assert not source.reader.file.closed
+    events.close()
+    assert list(events) == []
+    assert source.reader.close_calls == 1
+
+
+def test_cancel_during_cleanup_prevents_success_without_repeating_close(file_chunks):
+    token = CancellationToken()
+    source = file_chunks([b"data: [DONE]\n\n"])
+    reader_close = source.reader.close
+
+    def close():
+        reader_close()
+        token.request("stop during cleanup")
+
+    source.reader.close = close
+    events = iter_sse(source, close_chunks=True, cancellation=token)
+    with pytest.raises(CancellationRequested, match="stop during cleanup"):
+        next(events)
+    assert source.reader.file.closed
+    assert source.reader.close_calls == 1
+    events.close()
+    assert source.reader.close_calls == 1
+
+
+def test_cancellation_rejects_deferred_cleanup_without_executing_or_retrying(file_chunks):
+    invoked = []
+
+    def deferred():
+        invoked.append("deferred body")
+        yield
+
+    for recognizably_deferred in (False, True):
+        token = CancellationToken()
+        source = file_chunks([b"\n\n"], on_pull=lambda _: token.request("stop"))
+        result = deferred()
+
+        def close():
+            source.reader.close_calls += 1
+            return result
+
+        source.reader.close = deferred if recognizably_deferred else close
+        events = iter_sse(source, close_chunks=True, cancellation=token)
+        with pytest.raises(CancellationRequested, match="stop") as caught:
+            next(events)
+        assert isinstance(caught.value.__cause__, TypeError)
+        assert str(caught.value.__cause__) == "SSE chunk reader close must complete synchronously"
+        assert inspect.getgeneratorstate(result) == inspect.GEN_CREATED
+        assert not source.reader.file.closed
+        events.close()
+        assert source.reader.close_calls == (0 if recognizably_deferred else 1)
+        result.close()
+    assert invoked == []
+
+
+@pytest.mark.parametrize("cancellation", [None, CancellationToken()])
+def test_active_cancellation_preserves_protocol_values_and_done(cancellation):
+    wire = (
+        b'\xef\xbb\xbf: heartbeat\r\n\r\n'
+        b'data: {"delta":"caf\xc3\xa9 e\xcc\x81 \xf0\x9f\x8c\x8d"}\r\r'
+        b'data: {\ndata: "type":"custom","value":[1,true,null]}\n\n'
+        b'data: [DONE]\r\n\r\n\xff'
+    )
+    expected = [
+        {"delta": "caf\u00e9 e\u0301 \U0001f30d"},
+        {"type": "custom", "value": [1, True, None]},
+    ]
+    for split in range(len(wire) + 1):
+        assert list(iter_sse((wire[:split], wire[split:]), cancellation=cancellation)) == expected
+    events = iter_sse([b'data: {"delta":"kept"}\n\ndata: {bad}\n\n'], cancellation=cancellation)
+    assert next(events) == {"delta": "kept"}
+    with pytest.raises(ValueError, match="valid JSON"):
+        next(events)
+    assert list(iter_sse([b": heartbeat\n\n", b""], cancellation=cancellation)) == []
 
 
 def test_owned_reader_releases_real_file_at_eof(file_chunks):
