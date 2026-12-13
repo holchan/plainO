@@ -6,7 +6,7 @@ stream validation, telemetry and recovery; ResponsesClient owns HTTP and SSE.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 import inspect
 import json
@@ -92,7 +92,7 @@ class FixtureProtocol(Protocol):
     """In-process fixture protocol v1; no HTTP or real-model support implied."""
 
     def submit(self, request: dict) -> dict: ...
-    def events(self, request: dict) -> Iterator[dict]: ...
+    def events(self, request: dict) -> Iterable[dict]: ...
     def cancel(self, turn: str) -> dict: ...
     def inspect(self, turn: str) -> dict: ...
 
@@ -467,10 +467,14 @@ class FixtureProvider(_CapabilityBoundary):
         request = self._encode(self.validate_request(payload, streaming=True))
 
         def converted():
-            stream = self._protocol.events(request)
+            stream = iter(self._protocol.events(request))
             primary = None
             try:
-                for raw in stream:
+                while True:
+                    try:
+                        raw = next(stream)
+                    except StopIteration:
+                        return
                     try:
                         raw = _snapshot(raw, self.snapshot_limits)
                     except ValueError:
