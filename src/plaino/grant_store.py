@@ -53,6 +53,25 @@ class ConsumptionReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class ReceiptCursor:
+    """Conversation-bound insertion boundary and optional binary-ID position."""
+
+    conversation_id: str
+    upper_rowid: int
+    after_attempt_id: str | None = None
+    after_call_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptPage:
+    """Bounded historical evidence, a restart boundary and any continuation."""
+
+    receipts: tuple[ConsumptionReceipt, ...]
+    boundary: ReceiptCursor
+    continuation: ReceiptCursor | None
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimResult:
     allowed: bool
     reason: str
@@ -69,6 +88,21 @@ def _name(name: str, value: str) -> None:
 def _revision(value: int) -> None:
     if type(value) is not int or value < 1:
         raise ValueError("expected_revision must be a positive integer")
+
+
+def _receipt_cursor(cursor: ReceiptCursor, conversation_id: str) -> None:
+    """Validate caller-held paging state before opening or enumerating storage."""
+    if (type(cursor) is not ReceiptCursor or cursor.conversation_id != conversation_id
+            or type(cursor.upper_rowid) is not int or not 0 <= cursor.upper_rowid < (1 << 63)
+            or (cursor.after_attempt_id is None) != (cursor.after_call_id is None)
+            or cursor.upper_rowid == 0 and cursor.after_attempt_id is not None):
+        raise ValueError("invalid receipt cursor") from None
+    if cursor.after_attempt_id is not None:
+        try:
+            _name("after_attempt_id", cursor.after_attempt_id)
+            _name("after_call_id", cursor.after_call_id)
+        except ValueError:
+            raise ValueError("invalid receipt cursor") from None
 
 
 def _exact_identities(db: sqlite3.Connection, *values: str) -> None:
@@ -438,6 +472,106 @@ class GrantStore:
                         raise ValueError("receipt inventory exceeds max_bytes")
                     receipts.append(receipt)
             return tuple(receipts)
+
+    def page_receipts(
+        self, conversation_id: str, *, max_receipts: int, max_bytes: int,
+        cursor: ReceiptCursor | None = None,
+    ) -> ReceiptPage:
+        """Read a bounded prefix of historical admissions in binary attempt/call order.
+
+        Limits are positive exact integers (not bool). Bytes count the compact
+        ensure_ascii=False UTF-8 JSON array of receipt dataclass fields, including
+        brackets and commas. A receipt too large for an empty page raises a fixed
+        actionable ValueError. Count or exhausted-byte lookahead reads existence,
+        not receipt data. Paging requires an unshadowed physical SQLite rowid.
+
+        With no cursor, capture the receipt table's insertion upper rowid. The
+        returned boundary can restart that traversal; continuation resumes after
+        its last returned pair under the same boundary and exact conversation.
+        Each call owns one read snapshot, not a transaction across page calls.
+        Cursors are caller-held observations, never dispatch authority.
+        """
+        _name("conversation_id", conversation_id)
+        for name, value in (("max_receipts", max_receipts), ("max_bytes", max_bytes)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if cursor is not None:
+            _receipt_cursor(cursor, conversation_id)
+        if max_bytes < 2:
+            raise ValueError("receipt page exceeds max_bytes; allow at least 2 bytes")
+        with self._transaction() as db:
+            _exact_identities(db, conversation_id)
+            self._validate_receipt_rowid(db)
+            if cursor is None:
+                with closing(db.execute(
+                    "SELECT coalesce(max(rowid), 0) FROM plaino_grant_receipts",
+                )) as rows:
+                    upper_rowid = rows.fetchone()[0]
+                cursor = ReceiptCursor(conversation_id, upper_rowid)
+            elif cursor.after_attempt_id is not None:
+                _exact_identities(db, cursor.after_attempt_id, cursor.after_call_id)
+            boundary = ReceiptCursor(conversation_id, cursor.upper_rowid)
+            selection = """FROM plaino_grant_receipts AS r
+                WHERE r.rowid <= ? AND EXISTS (SELECT 1 FROM plaino_grants AS g
+                    WHERE g.grant_id = r.grant_id COLLATE BINARY
+                    AND g.conversation_id = ? COLLATE BINARY)"""
+            parameters = (cursor.upper_rowid, conversation_id)
+            if cursor.after_attempt_id is not None:
+                selection += " AND (r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY) > (?, ?)"
+                parameters += (cursor.after_attempt_id, cursor.after_call_id)
+            receipts = []
+            size = 2
+            # Fetch one at a time; stop before reconstruction if even a comma
+            # leaves no receipt bytes. Retained tracebacks must not hold cursors.
+            with closing(db.execute(
+                f"SELECT {_RECEIPT_COLUMNS} {selection} "
+                "ORDER BY r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY LIMIT ?",
+                (*parameters, min(max_receipts, (1 << 63) - 1)),
+            )) as rows:
+                while len(receipts) < max_receipts and (not receipts or size + 1 < max_bytes):
+                    row = rows.fetchone()
+                    if row is None:
+                        return ReceiptPage(tuple(receipts), boundary, None)
+                    receipt = self._stored_receipt(row)
+                    if receipt.grant.proposal.conversation_id != conversation_id:
+                        raise ValueError("inconsistent grant store record") from None
+                    encoded = json.dumps(asdict(receipt), ensure_ascii=False, allow_nan=False,
+                                         separators=(",", ":")).encode("utf-8")
+                    next_size = size + len(encoded) + bool(receipts)
+                    if next_size > max_bytes:
+                        if not receipts:
+                            raise ValueError("next receipt exceeds max_bytes; increase max_bytes")
+                        break
+                    receipts.append(receipt)
+                    size = next_size
+                else:
+                    # Probe only presence beyond a count or exhausted-byte limit;
+                    # malformed later receipt bytes belong to a later page.
+                    last = receipts[-1]
+                    with closing(db.execute(
+                        f"SELECT 1 {selection} AND "
+                        "(r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY) > (?, ?) LIMIT 1",
+                        (*parameters, last.attempt_id, last.call_id),
+                    )) as remaining:
+                        if remaining.fetchone() is None:
+                            return ReceiptPage(tuple(receipts), boundary, None)
+            last = receipts[-1]
+            continuation = ReceiptCursor(conversation_id, cursor.upper_rowid,
+                                         last.attempt_id, last.call_id)
+            return ReceiptPage(tuple(receipts), boundary, continuation)
+
+    @staticmethod
+    def _validate_receipt_rowid(db: sqlite3.Connection) -> None:
+        """Reject layouts that cannot supply the promised insertion boundary."""
+        message = "receipt paging requires an unshadowed SQLite insertion rowid"
+        # table_info omits generated columns, which can also shadow rowid.
+        with closing(db.execute("PRAGMA table_xinfo(plaino_grant_receipts)")) as columns:
+            if any(column[1].lower() == b"rowid" for column in columns):
+                raise sqlite3.DatabaseError(message)
+        with closing(db.execute("""SELECT wr FROM pragma_table_list
+            WHERE schema = 'main' AND name = 'plaino_grant_receipts'""")) as tables:
+            if tables.fetchone() != (0,):
+                raise sqlite3.DatabaseError(message)
 
     def revoke(
         self, grant_id: str, *, expected_revision: int, source: str,
