@@ -148,7 +148,7 @@ required.
 
 ## Providers and registry
 
-`ScopedSearch(allowed_root, *, provider=None, **ceilings)` defaults to the
+`ScopedSearch(allowed_root, *, provider=None, cancellation=None, **ceilings)` defaults to the
 standard-library `StandardSearchProvider`. The injectable `SearchProvider`
 protocol has one synchronous method: `execute(sources: SearchSources,
 request: SearchRequest) -> dict`. `SearchRequest` is immutable and captures the
@@ -163,6 +163,57 @@ honor the result limit, ordering, query semantics and pins. A native engine can
 implement this protocol without changing model-turn code. Custom Python providers
 are trusted extensions, not a malicious-code sandbox; their own external work
 and truthful outcome claims remain their responsibility.
+
+## Cooperative cancellation
+
+Pass a host-owned `plaino.cancellation.CancellationToken` with the keyword-only
+`cancellation` option to `ScopedSearch` or `register_search_tools`. Only a token
+or `None` is accepted; unsupported values raise `TypeError` before root access or
+registration. The default `None` preserves ordinary calls, request schemas,
+revision pins, budgets and result shapes. The token is host configuration and is
+never a tool argument. Construction, registration and specifications stay idle,
+even when cancellation was already requested.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+from plaino.search_tools import ScopedSearch
+
+# root is the caller-selected existing source directory.
+token = CancellationToken(turn_id="source-search")
+search = ScopedSearch(root, cancellation=token)
+token.request("host cancelled source selection")
+try:
+    search.search_text("notes", max_files=100, max_bytes=4096, max_results=10)
+except CancellationRequested as error:
+    assert error.reason == "host cancelled source selection"
+    assert error.turn_id == "source-search"
+```
+
+Calls check before provider entry. Standard access checks before opening paths,
+each directory iterator pull (including exhaustion/overflow probes), each source
+read chunk, and between files and literal matches. Cancellation unwinds opened
+descriptors and directory iterators before reaching the caller. Direct calls raise
+`CancellationRequested` with the original reason and `turn_id`; they return no
+complete or truncated prefix. The registry instead returns its correlated
+`handler_error` with `exception_type: "CancellationRequested"` and a `failed`
+observation. It publishes no successful search outcome or cancellation-reason
+payload, and performs no retry.
+
+Trusted injected providers can call `sources.checkpoint()` between their own
+units of work. It is a no-op without a token. After a provider returns a valid
+synchronous dictionary, another checkpoint runs before accepting it, even if the
+provider ignored the token. Existing synchronous-result validation and unexpected
+provider exceptions remain unchanged. Providers own their external work and any
+resources they open themselves.
+
+These are cooperative local checkpoints. They cannot interrupt a blocking OS call,
+one in-progress literal search, or noncooperative provider CPU/network work, and
+add no remote-quiescence guarantee. Search never changes the token's `stopped` or
+`external_outcome_unknown` observations; the caller owns those facts. Deterministic
+filesystem tests establish local cooperation, not live-provider cancellation
+conformance.
+
+## Provider results and registration
 
 Provider dictionaries pass through unchanged, including statuses, revision pins
 and provider-specific details; registry serialization preserves their JSON values.
@@ -190,7 +241,7 @@ An explicit `ProviderUnavailable` exception becomes sanitized
 are never silently converted to empty successful results. Invalid public arguments
 return `error.code: "invalid_arguments"` before invoking the provider.
 
-`register_search_tools(registry, *, allowed_root, provider=None, **ceilings)`
+`register_search_tools(registry, *, allowed_root, provider=None, cancellation=None, **ceilings)`
 returns its `ScopedSearch`. It uses public `registry.register_many` to install
 both names atomically. A collision installs neither tool and preserves the
 existing registry. The tools use ordinary function specifications and explicit

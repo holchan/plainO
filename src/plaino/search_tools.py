@@ -12,6 +12,8 @@ import re
 import stat
 from typing import TYPE_CHECKING, Protocol
 
+from plaino.cancellation import CancellationToken
+
 if TYPE_CHECKING:
     from plaino.tools import ToolRegistry
 
@@ -130,7 +132,10 @@ class SearchSources:
     """
 
     def __init__(self, root: Path, root_identity: str, request: SearchRequest,
-                 max_entries: int, max_depth: int):
+                 max_entries: int, max_depth: int, *, cancellation: CancellationToken | None = None):
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
+        self._cancellation = cancellation
         self._root = root
         self._root_identity = root_identity
         self.request = request
@@ -145,8 +150,14 @@ class SearchSources:
         self._candidates: set[str] = set()
         self._pins = dict(request.expected_revisions)
 
+    def checkpoint(self) -> None:
+        """Observe host cancellation without recording stop or external outcome facts."""
+        if self._cancellation is not None:
+            self._cancellation.checkpoint()
+
     @contextmanager
     def _open(self, parts: tuple[str, ...], *, directory: bool):
+        self.checkpoint()
         with ExitStack() as stack:
             current = self._root
             fd = (_windows_open(current, True) if os.name == "nt" else
@@ -158,6 +169,7 @@ class SearchSources:
                 raise _SearchError("source_changed")
             parent = fd
             for index, part in enumerate(parts):
+                self.checkpoint()
                 child_directory = index < len(parts) - 1 or directory
                 current = current / part
                 if os.name == "nt":
@@ -190,6 +202,7 @@ class SearchSources:
                 children = []
                 with os.scandir(current if os.name == "nt" else fd) as entries:
                     while True:
+                        self.checkpoint()
                         try:
                             entry = next(entries)
                         except StopIteration:
@@ -221,6 +234,7 @@ class SearchSources:
             # Reopen each later access safely rather than retaining one full
             # ancestor-handle chain per recursion level or suspended iterator.
             for _, name, info, is_directory in sorted(children):
+                self.checkpoint()
                 child_parts = (*parts, name)
                 child_path = "/".join(child_parts)
                 if is_directory:
@@ -250,6 +264,7 @@ class SearchSources:
 
     def read(self, path: str) -> dict | None:
         """Read one complete UTF-8 snapshot within the remaining aggregate byte budget."""
+        self.checkpoint()
         parts = _path(path)
         if not parts or path not in self._candidates:
             raise ValueError("Select a file yielded by this request's discovery.")
@@ -261,11 +276,13 @@ class SearchSources:
                     return None
                 raw = bytearray()
                 while len(raw) < before.st_size:
+                    self.checkpoint()
                     chunk = os.read(fd, min(65536, before.st_size - len(raw)))
                     self.bytes += len(chunk)
                     if not chunk:
                         break
                     raw.extend(chunk)
+                self.checkpoint()
                 after = os.fstat(fd)
                 if _version(before) != _version(after) or len(raw) != before.st_size:
                     raise _SearchError("source_changed")
@@ -315,6 +332,7 @@ class StandardSearchProvider:
         results = []
         seen = set()
         for candidate in sources.paths():
+            sources.checkpoint()
             path = candidate["path"]
             seen.add(path)
             if request.operation == "file_discovery":
@@ -331,7 +349,11 @@ class StandardSearchProvider:
                 continue
             start = 0
             text = snapshot["text"]
-            while (start := text.find(request.query, start)) != -1:
+            while True:
+                sources.checkpoint()
+                start = text.find(request.query, start)
+                if start == -1:
+                    break
                 if len(results) == request.max_results:
                     sources.reasons.add("max_results")
                     break
@@ -353,8 +375,12 @@ class ScopedSearch:
     """Caller-selected scope and hard ceilings; construction performs no search."""
 
     def __init__(self, allowed_root: str | Path, *, provider: SearchProvider | None = None,
+                 cancellation: CancellationToken | None = None,
                  max_files: int = 10000, max_bytes: int = 16777216,
                  max_results: int = 1000, max_entries: int = 50000, max_depth: int = 32):
+        if cancellation is not None and not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
+        self._cancellation = cancellation
         try:
             for value in (max_files, max_bytes, max_results, max_entries):
                 _integer(value, 2**31 - 1)
@@ -373,6 +399,8 @@ class ScopedSearch:
 
     def _execute(self, operation, query, path, include, exclude, max_files, max_bytes,
                  max_results, expected_revisions) -> dict:
+        if self._cancellation is not None:
+            self._cancellation.checkpoint()
         try:
             _text(query)
             _path(path)
@@ -393,7 +421,9 @@ class ScopedSearch:
         except (ValueError, TypeError):
             return {"error": {"code": "invalid_arguments",
                               "message": "Use valid relative paths, query, filters, revision pins and finite limits."}}
-        sources = SearchSources(self._root, self._identity, request, self._max_entries, self._max_depth)
+        sources = SearchSources(self._root, self._identity, request, self._max_entries, self._max_depth,
+                                cancellation=self._cancellation)
+        sources.checkpoint()
         try:
             result = self._provider.execute(sources, request)
         except ProviderUnavailable:
@@ -407,6 +437,7 @@ class ScopedSearch:
                     and inspect.getcoroutinestate(result) == inspect.CORO_CREATED):
                 result.close()
             raise TypeError("Search provider must return a synchronous dictionary.")
+        sources.checkpoint()
         return result
 
     def discover_files(self, query: str, max_files: int, max_bytes: int, max_results: int,
@@ -423,9 +454,10 @@ class ScopedSearch:
 
 
 def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
-                          provider: SearchProvider | None = None, **ceilings) -> ScopedSearch:
+                          provider: SearchProvider | None = None,
+                          cancellation: CancellationToken | None = None, **ceilings) -> ScopedSearch:
     """Atomically register both tools without calling the provider or enumerating files."""
-    search = ScopedSearch(allowed_root, provider=provider, **ceilings)
+    search = ScopedSearch(allowed_root, provider=provider, cancellation=cancellation, **ceilings)
     properties = {"query": {"type": "string"}, "path": {"type": "string"},
                   "include": {"type": "array", "items": {"type": "string"}},
                   "exclude": {"type": "array", "items": {"type": "string"}},
