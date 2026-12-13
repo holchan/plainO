@@ -1,5 +1,7 @@
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+import inspect
 import json
 import subprocess
 import sys
@@ -15,6 +17,322 @@ from plaino.streaming import (
     SSEFrameTooLargeError,
     iter_sse,
 )
+
+
+class _FileChunks:
+    def __init__(self, path, chunks, failure=None):
+        path.write_bytes(b"".join(chunks))
+        self.file = path.open("rb")
+        self.sizes = iter(map(len, chunks))
+        self.failure = failure
+        self.iter_calls = 0
+        self.next_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        return self
+
+    def __next__(self):
+        self.next_calls += 1
+        try:
+            size = next(self.sizes)
+        except StopIteration:
+            if self.failure is not None:
+                raise self.failure
+            raise
+        return self.file.read(size)
+
+    def close(self):
+        self.close_calls += 1
+        self.file.close()
+
+
+class _ChunkSource:
+    def __init__(self, reader):
+        self.reader = reader
+        self.iter_calls = 0
+        self.close_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        return self.reader
+
+    def close(self):
+        self.close_calls += 1
+        raise AssertionError("the iterable is not the acquired reader")
+
+
+@pytest.fixture
+def file_chunks(tmp_path):
+    sources = []
+
+    def create(chunks, failure=None):
+        reader = _FileChunks(tmp_path / f"stream-{len(sources)}.sse", chunks, failure)
+        source = _ChunkSource(reader)
+        sources.append(source)
+        return source
+
+    yield create
+    for source in sources:
+        source.reader.file.close()
+
+
+def test_owned_reader_releases_real_file_at_eof(file_chunks):
+    source = file_chunks([b'data: {"delta":"caf\xc3\xa9 \xf0\x9f\x8c\x8d"}\n\n'])
+    reader = source.reader  # Keep the reader and handle alive independently of the parser.
+
+    assert list(iter_sse(source, close_chunks=True)) == [{"delta": "caf\u00e9 \U0001f30d"}]
+
+    assert reader.file.closed
+    assert reader.close_calls == 1
+    assert source.iter_calls == 1
+    assert reader.iter_calls == source.close_calls == 0
+
+
+def test_ownership_configuration_is_strict_immediate_and_keyword_only(file_chunks):
+    source = file_chunks([b"data: {}\n\n"])
+    for invalid in (None, 0, 1, "true", [], object()):
+        with pytest.raises(TypeError) as caught:
+            iter_sse(source, close_chunks=invalid)
+        assert str(caught.value) == "close_chunks must be a bool"
+    with pytest.raises(TypeError):
+        iter_sse(source, True)
+    assert source.iter_calls == source.reader.next_calls == source.reader.close_calls == 0
+    assert not source.reader.file.closed
+
+
+def test_unstarted_parsers_never_acquire_or_release_a_reader(file_chunks):
+    for owned in (False, True):
+        source = file_chunks([b"data: {}\n\n"])
+        events = iter_sse(source, close_chunks=owned)
+        assert source.iter_calls == source.reader.next_calls == source.reader.close_calls == 0
+        events.close()
+        assert source.iter_calls == source.reader.next_calls == source.reader.close_calls == 0
+        assert not source.reader.file.closed
+
+
+def test_owned_done_closes_acquired_reader_without_pulling_throwing_tail(file_chunks):
+    source = file_chunks([
+        b'data: {"delta":"e\xcc\x81"}\n\n',
+        b'data: {"delta":"\xf0\x9f\x8c\x8d"}\n\ndata: [DONE]\n\n\xff',
+    ], AssertionError("must not read after DONE"))
+    reader = source.reader
+
+    assert list(iter_sse(source, close_chunks=True)) == [{"delta": "e\u0301"}, {"delta": "\U0001f30d"}]
+    assert reader.file.closed
+    assert reader.next_calls == 2
+    assert reader.close_calls == source.iter_calls == 1
+    assert reader.iter_calls == source.close_calls == 0
+
+
+@pytest.mark.parametrize("tail, error_type, diagnostic", [
+    (b"data: \xff\n\n", ValueError, "UTF-8"),
+    (b"data: {broken}\n\n", ValueError, "valid JSON"),
+    (b":" + b"x" * MAX_FRAME_BYTES, SSEFrameTooLargeError, "exceeds"),
+    (b'data: {"delta":"unfinished"}', IncompleteSSEFrameError, "unterminated"),
+], ids=["invalid-utf8", "invalid-json", "over-limit", "incomplete"])
+def test_owned_failure_closes_file_after_delivering_earlier_event_once(
+    file_chunks, tail, error_type, diagnostic,
+):
+    chunks = [b'data: {"delta":"caf\xc3\xa9"}\n\n' + tail]
+    if error_type is not IncompleteSSEFrameError:
+        chunks.append(b"never read")
+    source = file_chunks(chunks)
+    reader = source.reader
+    events = iter_sse(source, close_chunks=True)
+
+    assert next(events) == {"delta": "caf\u00e9"}
+    assert not reader.file.closed
+    with pytest.raises(error_type, match=diagnostic):
+        next(events)
+    assert reader.file.closed
+    assert reader.close_calls == source.iter_calls == 1
+    assert reader.iter_calls == source.close_calls == 0
+    assert reader.next_calls == (2 if error_type is IncompleteSSEFrameError else 1)
+    assert list(events) == []
+    events.close()
+    assert reader.close_calls == 1
+
+
+def test_owned_input_failure_closes_file_and_preserves_original_exception(file_chunks):
+    failure = OSError("reader disconnected")
+    source = file_chunks([b'data: {"sequence":1}\n\n'], failure)
+    events = iter_sse(source, close_chunks=True)
+    assert next(events) == {"sequence": 1}
+    with pytest.raises(OSError) as caught:
+        next(events)
+    assert caught.value is failure
+    assert source.reader.file.closed
+    assert source.reader.close_calls == source.iter_calls == 1
+    assert source.close_calls == 0
+
+
+def test_owned_consumer_close_releases_file_without_advancing_reader(file_chunks):
+    source = file_chunks([b'data: {"sequence":1}\n\n', b"unread"])
+    reader = source.reader
+    events = iter_sse(source, close_chunks=True)
+    assert next(events) == {"sequence": 1}
+    assert not reader.file.closed
+
+    events.close()
+    events.close()
+    assert reader.file.closed
+    assert reader.close_calls == reader.next_calls == source.iter_calls == 1
+    assert source.close_calls == 0
+
+
+def test_owned_reader_that_is_its_own_iterable_is_acquired_once(file_chunks):
+    reader = file_chunks([b"data: {}\n\n"]).reader
+    assert list(iter_sse(reader, close_chunks=True)) == [{}]
+    assert reader.iter_calls == reader.close_calls == 1
+    assert reader.file.closed
+
+
+def test_borrowed_readers_remain_open_and_caller_can_consume_remaining_chunks(file_chunks):
+    for options in ({}, {"close_chunks": False}):
+        for ending in ("done", "close", "failure", "eof"):
+            first = {
+                "done": b"data: [DONE]\n\n",
+                "close": b"data: {}\n\n",
+                "failure": b"data: {bad}\n\n",
+                "eof": b"data: {}\n\n",
+            }[ending]
+            source = file_chunks([first] + ([] if ending == "eof" else [b"caller tail"]))
+            reader = source.reader
+            events = iter_sse(source, **options)
+            if ending == "close":
+                assert next(events) == {}
+            elif ending == "failure":
+                with pytest.raises(ValueError, match="valid JSON"):
+                    next(events)
+            else:
+                assert list(events) == ([{}] if ending == "eof" else [])
+            events.close()
+            assert not reader.file.closed
+            assert reader.close_calls == source.close_calls == 0
+            if ending != "eof":
+                assert next(reader) == b"caller tail"
+
+
+def test_owned_iterator_without_close_is_supported():
+    assert list(iter_sse([b"data: {}\n\n"], close_chunks=True)) == [{}]
+
+
+def test_cleanup_error_is_visible_on_eof_done_and_consumer_close(file_chunks):
+    for ending in ("eof", "done", "close"):
+        source = file_chunks([b"data: {}\n\n"] + ([b"data: [DONE]\n\n"] if ending == "done" else []))
+        failure = OSError("release failed")
+
+        def close():
+            source.reader.close_calls += 1
+            raise failure
+
+        source.reader.close = close
+        events = iter_sse(source, close_chunks=True)
+        assert next(events) == {}
+        with pytest.raises(OSError) as caught:
+            if ending == "close":
+                events.close()
+            else:
+                next(events)
+        assert caught.value is failure
+        events.close()
+        assert source.reader.close_calls == 1
+
+
+def test_cleanup_failure_is_chained_under_primary_parser_or_input_error(file_chunks):
+    for input_failure in (None, OSError("input failed")):
+        source = file_chunks([b"data: {bad}\n\n"] if input_failure is None else [], input_failure)
+        cleanup_failure = OSError("cleanup failed")
+
+        def close():
+            source.reader.close_calls += 1
+            raise cleanup_failure
+
+        source.reader.close = close
+        events = iter_sse(source, close_chunks=True)
+        with pytest.raises(ValueError if input_failure is None else OSError) as caught:
+            next(events)
+        if input_failure is None:
+            assert str(caught.value) == "SSE data event is not valid JSON"
+        else:
+            assert caught.value is input_failure
+        assert caught.value.__cause__ is cleanup_failure
+        events.close()
+        assert source.reader.close_calls == 1
+
+
+def test_recognizably_deferred_close_is_rejected_without_running_its_body(file_chunks):
+    invoked = []
+
+    async def coroutine_close():
+        invoked.append("coroutine")
+
+    def generator_close():
+        invoked.append("generator")
+        yield
+
+    async def async_generator_close():
+        invoked.append("async generator")
+        yield
+
+    class DeferredClose:
+        async def __call__(self):
+            invoked.append("callable")
+
+    class BoundClose:
+        async def close(self):
+            invoked.append("bound")
+
+    for close in (coroutine_close, generator_close, async_generator_close,
+                  DeferredClose(), partial(coroutine_close), BoundClose().close):
+        source = file_chunks([])
+        source.reader.close = close
+        with pytest.raises(TypeError, match="close must complete synchronously"):
+            list(iter_sse(source, close_chunks=True))
+        assert not source.reader.file.closed
+    assert invoked == []
+
+
+def test_returned_deferred_cleanup_is_rejected_and_fresh_coroutine_disposed(file_chunks, recwarn):
+    invoked = []
+
+    async def coroutine():
+        invoked.append("coroutine")
+
+    def generator():
+        invoked.append("generator")
+        yield
+
+    async def async_generator():
+        invoked.append("async generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            invoked.append("awaitable")
+            yield
+
+    results = [coroutine(), generator(), async_generator(), Awaitable()]
+    for result in results:
+        source = file_chunks([])
+
+        def close():
+            source.reader.close_calls += 1
+            return result
+
+        source.reader.close = close
+        events = iter_sse(source, close_chunks=True)
+        with pytest.raises(TypeError, match="close must complete synchronously"):
+            next(events)
+        events.close()
+        assert source.reader.close_calls == 1
+        assert not source.reader.file.closed
+    assert invoked == []
+    assert inspect.getcoroutinestate(results[0]) == inspect.CORO_CLOSED
+    assert inspect.getgeneratorstate(results[1]) == inspect.GEN_CREATED
+    assert not [warning for warning in recwarn if issubclass(warning.category, RuntimeWarning)]
 
 
 def test_incremental_utf8_survives_splits_inside_multibyte_characters():
@@ -733,6 +1051,17 @@ sys.addaudithook(deny_network)
 sys.path.insert(0, sys.argv[1])
 from plaino.streaming import iter_sse
 assert list(iter_sse([b'data: {}\\n\\n'])) == [{}]
+
+class UnstartedSource:
+    def __iter__(self):
+        raise AssertionError("unexpected reader acquisition")
+
+    def close(self):
+        raise AssertionError("unexpected reader cleanup")
+
+for owned in (False, True):
+    events = iter_sse(UnstartedSource(), close_chunks=owned)
+    events.close()
 """
     result = subprocess.run(
         [sys.executable, "-I", "-c", probe, str(Path(__file__).resolve().parents[1] / "src")],

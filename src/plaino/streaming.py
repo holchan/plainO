@@ -1,7 +1,9 @@
 """Incremental decoding for Responses API server-sent events."""
 
 from collections.abc import Iterable, Iterator
+from functools import partial
 import codecs
+import inspect
 import json
 import math
 import re
@@ -72,7 +74,60 @@ def _decode_segments(chunk: bytes) -> Iterator[bytes]:
             yield block[start:]
 
 
-def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+def _close_chunks(reader: Iterator[bytes]) -> None:
+    close = getattr(reader, "close", None)
+    if close is None:
+        return
+    # Inspect the callable itself and callable-instance implementations without
+    # invoking deferred bodies or following a synchronous wrapper's __wrapped__.
+    probe = close
+    seen: list[object] = []
+    while not any(probe is previous for previous in seen):
+        seen.append(probe)
+        if (inspect.iscoroutinefunction(probe) or inspect.isgeneratorfunction(probe)
+                or inspect.isasyncgenfunction(probe)):
+            raise TypeError("SSE chunk reader close must complete synchronously")
+        if isinstance(probe, partial):
+            probe = probe.func
+        elif inspect.isroutine(probe):
+            break
+        else:
+            probe = getattr(type(probe), "__call__", None)
+            if probe is None:
+                break
+    result = close()
+    if (inspect.isawaitable(result) or inspect.isgenerator(result)
+            or inspect.isasyncgen(result)):
+        # Dispose a fresh native coroutine without running its deferred body or
+        # leaving an unawaited-coroutine warning. Other deferred resources remain
+        # caller-owned; advancing them could execute unrelated work.
+        if (inspect.iscoroutine(result)
+                and inspect.getcoroutinestate(result) == inspect.CORO_CREATED):
+            result.close()
+        raise TypeError("SSE chunk reader close must complete synchronously")
+
+
+def _iter_sse(chunks: Iterable[bytes], close_chunks: bool) -> Iterator[dict[str, Any]]:
+    reader = iter(chunks)
+    try:
+        yield from _parse_sse(reader)
+    except BaseException as primary:
+        if close_chunks:
+            try:
+                _close_chunks(reader)
+            except BaseException as cleanup:
+                if isinstance(primary, GeneratorExit):
+                    raise
+                raise primary from cleanup
+        raise
+    else:
+        if close_chunks:
+            _close_chunks(reader)
+
+
+def iter_sse(
+    chunks: Iterable[bytes], *, close_chunks: bool = False,
+) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from Responses API SSE ``data`` events.
 
     UTF-8 sequences and protocol lines may cross input chunk boundaries. LF,
@@ -92,8 +147,21 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     frame larger than :data:`MAX_FRAME_BYTES` raises ``ValueError`` (or its
     specific subclass).
     A complete final event must therefore include its SSE blank-line delimiter.
-    This parser performs no network access and owns no response lifecycle.
+    ``close_chunks`` must be a bool. By default the acquired chunk iterator is
+    borrowed and never closed. With ownership enabled, its optional synchronous
+    ``close()`` is called once on exhaustion, failure or started-parser closure.
+    The iterable itself is not closed unless it is that acquired iterator.
+    Cleanup failures propagate; a concurrent parsing/input failure remains the
+    primary exception with the cleanup failure as its explicit cause.
+    Construction stays lazy, including acquisition and cleanup. This parser
+    performs no network access and owns no response or turn lifecycle.
     """
+    if type(close_chunks) is not bool:
+        raise TypeError("close_chunks must be a bool")
+    return _iter_sse(chunks, close_chunks)
+
+
+def _parse_sse(chunks: Iterator[bytes]) -> Iterator[dict[str, Any]]:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     line: list[str] = []
     data_lines: list[str] = []
@@ -185,7 +253,11 @@ def iter_sse(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
                 add_bytes(width)
                 line.append(character)
 
-    for chunk in chunks:
+    while True:
+        try:
+            chunk = next(chunks)
+        except StopIteration:
+            break
         if not isinstance(chunk, bytes):
             raise TypeError("SSE chunks must be bytes")
         for segment in _decode_segments(chunk):
