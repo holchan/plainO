@@ -119,6 +119,49 @@ globally synchronized archive revision. Archive access policy is caller supplied
 not database authentication. Acquisition receipts are local data values, not
 signed permission grants; callers must not fabricate their contents.
 
+## Stop historical acquisition
+
+`records`, `acquire` and `acquire_pinned` accept an optional keyword-only
+`cancellation=None`. Supply a caller-owned `CancellationToken` to cooperatively
+stop acquisition; other values raise `TypeError` before archive access, query
+iteration or provider work. Construction and `prepare` do not observe or request
+cancellation, and the token never becomes governing authority or stored context.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+
+stop = CancellationToken(turn_id="memory-stop")
+stop.request("Stop history acquisition")  # For example, a host's Stop action.
+try:
+    memory.acquire_pinned(pinned_query, index, cancellation=stop)
+except CancellationRequested as error:
+    assert (error.reason, error.turn_id) == ("Stop history acquisition", "memory-stop")
+
+# A later deliberate acquisition has its own scope; no implicit retry occurs.
+acquired = memory.acquire_pinned(pinned_query, index, cancellation=CancellationToken())
+```
+
+All three operations check at entry. `records` also checks before and after
+each scope's public archive read, between records during local aggregate byte
+accounting, and before returning the tuple. `acquire_pinned` checks before and
+after each exact `get`, and when its lazy original iterator is exhausted before
+provider search. Both acquisition methods check immediately before entering
+`retrieve` and after it returns. An observed request raises `CancellationRequested`
+with the token's original reason and turn identity; no completed prefix or
+acquisition receipt is returned. Exact pins, original bodies, current rules and
+previous preparations are preserved. Omitting the token preserves existing
+results, accounting and ordering.
+
+These are local checkpoints, not interruption inside SQLite or retrieval.
+One synchronous scope read, pin read or complete retrieval/provider call can
+delay observation until it returns; local accounting checks occur between
+records, not within one field's encoding. A concurrent request just after a
+checkpoint can race the next operation. A provider that requests cancellation
+while returning valid candidates has already run; the post-retrieval check
+rejects the receipt but does not undo provider effects, retry, replay or establish
+remote stop. These methods do not mark the token stopped, unknown or closed,
+clear existing observations, or reconcile unresolved durable effects.
+
 ## Limits and currentness
 
 Preparation rereads the governing store and compares its revision with the
@@ -215,6 +258,12 @@ scopes, pre-read count admission, metadata-inclusive UTF-8 byte overflow,
 missing/role-conflicting pins, stale provider claims and subsequent valid calls.
 A commit between two exact reads demonstrates the absence of a multi-pin
 snapshot while preserving the first immutable original.
+Cancellation regressions use reopened SQLite stores and delegated public reads
+to stop after one scope or exact pin, reject pre-cancelled calls before reads,
+and reject a synchronous provider's otherwise valid result after cancellation.
+They retain originals, current authority, earlier preparation and unknown-effect
+evidence. The isolated installed-wheel probe also rejects one pre-cancelled
+acquisition and then succeeds with a fresh explicit token in its own environment.
 These fixtures establish protocol, persistence and composition behavior. They
 do not establish real-model competence, semantic recall, model obedience to
 quoted instructions or remote effect outcomes, and do not replace configured

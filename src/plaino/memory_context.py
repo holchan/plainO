@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from .cancellation import CancellationToken
 from .context import Passage, Record
 from .context_budget import OptionalEvidence
 from .conversation_context import (
@@ -11,6 +12,13 @@ from .conversation_context import (
 from .evidence_store import EvidenceStore, ScopeDeniedError
 from .governing_state import GoverningStore, RevisionConflict
 from .retrieval import RetrievalProvider, RetrievalQuery, RetrievalResult, retrieve
+
+
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        if not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be a CancellationToken or None")
+        cancellation.checkpoint()
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +57,19 @@ class MemoryContext:
         self.governing = governing
         self.archive = archive
 
-    def records(self, query: RetrievalQuery) -> tuple[Record, ...]:
+    def records(
+        self, query: RetrievalQuery, *, cancellation: CancellationToken | None = None,
+    ) -> tuple[Record, ...]:
         """Read explicitly allowed scopes within one aggregate archive budget.
 
         Each scope is one SQLite snapshot; multiple scopes are not a single
         transaction. Originals are immutable through the archive API. A later
         append is visible on a later read, never substituted for a revision pin.
         The same bounded snapshot can be used for an explicit index rebuild.
+        Cancellation checks bracket reads and local record accounting; they do
+        not interrupt a synchronous SQLite read or return a completed prefix.
         """
+        _checkpoint(cancellation)
         if not isinstance(query, RetrievalQuery):
             raise TypeError("query must be a RetrievalQuery")
         if not set(query.allowed_scopes) <= self.archive.allowed_scopes:
@@ -64,30 +77,42 @@ class MemoryContext:
         records = []
         remaining_bytes = query.limits.max_archive_bytes
         for scope in query.allowed_scopes:
+            _checkpoint(cancellation)
             batch = self.archive.records(
                 scope, max_records=query.limits.max_records - len(records),
                 max_archive_bytes=remaining_bytes,
             )
+            _checkpoint(cancellation)
             for record in batch:
+                _checkpoint(cancellation)
                 source = record.source
                 remaining_bytes -= sum(len(field.encode("utf-8")) for field in (
                     source.scope, source.key, source.revision, source.role, record.text,
                 ))
             records.extend(batch)
+        _checkpoint(cancellation)
         return tuple(records)
 
     def acquire(
         self, query: RetrievalQuery, provider: RetrievalProvider,
+        *, cancellation: CancellationToken | None = None,
     ) -> EvidenceAcquisition:
         """Acquire original evidence, without changing an earlier preparation.
 
         Search/index failures propagate. No retry, wider scope, index rebuild or
         instruction adoption follows a failure or cache/index miss.
+        Cancellation is checked around retrieval, not inside a provider call.
         """
-        return EvidenceAcquisition(query, retrieve(self.records(query), query, provider))
+        _checkpoint(cancellation)
+        originals = self.records(query, cancellation=cancellation)
+        _checkpoint(cancellation)
+        result = retrieve(originals, query, provider)
+        _checkpoint(cancellation)
+        return EvidenceAcquisition(query, result)
 
     def acquire_pinned(
         self, query: RetrievalQuery, provider: RetrievalProvider,
+        *, cancellation: CancellationToken | None = None,
     ) -> EvidenceAcquisition:
         """Acquire only exact pins from a ``pinned`` or ``current`` query.
 
@@ -96,7 +121,10 @@ class MemoryContext:
         budget before provider search. A get may materialize one whole selected
         original before byte rejection; this is not a bounded-scratch read API.
         Immutable originals are read in pin order, without a multi-pin snapshot.
+        Cancellation checks bracket each get and retrieval; they do not undo
+        provider effects or record local/remote stop observations.
         """
+        _checkpoint(cancellation)
         if not isinstance(query, RetrievalQuery):
             raise TypeError("query must be a RetrievalQuery")
         if query.revision_policy not in ("pinned", "current"):
@@ -105,8 +133,20 @@ class MemoryContext:
             raise ScopeDeniedError("query scope is not allowed")
         if len(query.pins) > query.limits.max_records:
             raise ValueError("archive exceeds max_records")
-        originals = (self.archive.get(pin) for pin in query.pins)
-        return EvidenceAcquisition(query, retrieve(originals, query, provider))
+
+        def originals():
+            for pin in query.pins:
+                _checkpoint(cancellation)
+                original = self.archive.get(pin)
+                _checkpoint(cancellation)
+                yield original
+            # Exhaustion precedes provider search in retrieve, including no pins.
+            _checkpoint(cancellation)
+
+        _checkpoint(cancellation)
+        result = retrieve(originals(), query, provider)
+        _checkpoint(cancellation)
+        return EvidenceAcquisition(query, result)
 
     def prepare(
         self,
