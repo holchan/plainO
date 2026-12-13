@@ -9,6 +9,8 @@ import math
 import re
 from typing import Any
 
+from .cancellation import CancellationToken
+
 
 MAX_FRAME_BYTES = 1_048_576
 """Maximum UTF-8 size of one SSE frame, including its line endings."""
@@ -107,10 +109,22 @@ def _close_chunks(reader: Iterator[bytes]) -> None:
         raise TypeError("SSE chunk reader close must complete synchronously")
 
 
-def _iter_sse(chunks: Iterable[bytes], close_chunks: bool) -> Iterator[dict[str, Any]]:
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
+def _iter_sse(
+    chunks: Iterable[bytes], close_chunks: bool, cancellation: CancellationToken | None,
+) -> Iterator[dict[str, Any]]:
+    _checkpoint(cancellation)
     reader = iter(chunks)
     try:
-        yield from _parse_sse(reader)
+        for event in _parse_sse(reader, cancellation):
+            _checkpoint(cancellation)
+            yield event
+            _checkpoint(cancellation)
+        _checkpoint(cancellation)
     except BaseException as primary:
         if close_chunks:
             try:
@@ -123,10 +137,12 @@ def _iter_sse(chunks: Iterable[bytes], close_chunks: bool) -> Iterator[dict[str,
     else:
         if close_chunks:
             _close_chunks(reader)
+        _checkpoint(cancellation)
 
 
 def iter_sse(
     chunks: Iterable[bytes], *, close_chunks: bool = False,
+    cancellation: CancellationToken | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from Responses API SSE ``data`` events.
 
@@ -153,15 +169,25 @@ def iter_sse(
     The iterable itself is not closed unless it is that acquired iterator.
     Cleanup failures propagate; a concurrent parsing/input failure remains the
     primary exception with the cleanup failure as its explicit cause.
+    ``cancellation`` accepts only ``CancellationToken`` or ``None``. Cooperative
+    checkpoints run before acquisition, around reader pulls, between bounded
+    decoding segments and before event delivery or successful EOF/``[DONE]``.
+    A request raises ``CancellationRequested`` with the token's reason/turn ID;
+    owned-reader cleanup precedes propagation. Checkpoints cannot preempt a
+    blocking input pull or ``json.loads``. No stop or remote outcome is recorded.
     Construction stays lazy, including acquisition and cleanup. This parser
     performs no network access and owns no response or turn lifecycle.
     """
     if type(close_chunks) is not bool:
         raise TypeError("close_chunks must be a bool")
-    return _iter_sse(chunks, close_chunks)
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    return _iter_sse(chunks, close_chunks, cancellation)
 
 
-def _parse_sse(chunks: Iterator[bytes]) -> Iterator[dict[str, Any]]:
+def _parse_sse(
+    chunks: Iterator[bytes], cancellation: CancellationToken | None,
+) -> Iterator[dict[str, Any]]:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     line: list[str] = []
     data_lines: list[str] = []
@@ -254,13 +280,17 @@ def _parse_sse(chunks: Iterator[bytes]) -> Iterator[dict[str, Any]]:
                 line.append(character)
 
     while True:
+        _checkpoint(cancellation)
         try:
             chunk = next(chunks)
         except StopIteration:
+            _checkpoint(cancellation)
             break
+        _checkpoint(cancellation)
         if not isinstance(chunk, bytes):
             raise TypeError("SSE chunks must be bytes")
         for segment in _decode_segments(chunk):
+            _checkpoint(cancellation)
             # Resolve a lone CR before decoding the next line. That line may
             # contain invalid UTF-8, while this one may complete an event/DONE.
             if pending_cr and not segment.startswith(b"\n"):
