@@ -7,6 +7,7 @@ import inspect
 import json
 from typing import Literal
 
+from .cancellation import CancellationToken
 from .context import ContextItem, Passage, Source
 from .messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
 
@@ -62,75 +63,104 @@ def _bound(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a nonnegative integer")
 
 
-def _name(name: str, value: str) -> None:
-    if not isinstance(value, str) or not any(not char.isspace() for char in value):
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
+def _text_chunks(value: str, cancellation: CancellationToken | None) -> Iterator[str]:
+    for start in range(0, len(value), 256):
+        _checkpoint(cancellation)
+        yield value[start:start + 256]
+        _checkpoint(cancellation)
+
+
+def _name(name: str, value: str, cancellation: CancellationToken | None = None) -> None:
+    if not isinstance(value, str) or not any(
+        any(not char.isspace() for char in chunk)
+        for chunk in _text_chunks(value, cancellation)
+    ):
         raise ValueError(f"{name} must be a nonempty string")
-    _scalar_text(name, value)
+    _scalar_text(name, value, cancellation)
 
 
-def _scalar_text(name: str, value: str) -> None:
+def _scalar_text(name: str, value: str, cancellation: CancellationToken | None = None) -> None:
     # Reject code units directly: an encoding exception would retain caller text.
-    if any("\ud800" <= char <= "\udfff" for char in value):
-        raise ValueError(f"{name} must contain only Unicode scalar values") from None
+    for chunk in _text_chunks(value, cancellation):
+        if any("\ud800" <= char <= "\udfff" for char in chunk):
+            raise ValueError(f"{name} must contain only Unicode scalar values") from None
 
 
-def _json_string_chunks(value: str) -> Iterator[str]:
+def _json_string_chunks(
+    value: str, cancellation: CancellationToken | None = None,
+) -> Iterator[str]:
     """Yield exactly one ensure_ascii=False JSON string in bounded chunks."""
+    _checkpoint(cancellation)
     yield '"'
     # Escaping is character-local, including for supplementary scalar values.
     # Even six-character control escapes and four-byte Python string storage
     # leave ample room below 64 KiB for simultaneously live inner/outer chunks,
     # slices, UTF-8 encodings and the stdlib encoder's temporary storage.
-    for start in range(0, len(value), 256):
+    for chunk in _text_chunks(value, cancellation):
         yield json.dumps(
-            value[start:start + 256], ensure_ascii=False, allow_nan=False,
+            chunk, ensure_ascii=False, allow_nan=False,
         )[1:-1]
+    _checkpoint(cancellation)
     yield '"'
 
 
-def _json_string_size(value: str) -> int:
-    return sum(len(chunk.encode("utf-8")) for chunk in _json_string_chunks(value))
+def _json_string_size(value: str, cancellation: CancellationToken | None = None) -> int:
+    return sum(len(chunk.encode("utf-8"))
+               for chunk in _json_string_chunks(value, cancellation))
 
 
-def _utf8_size(value: str) -> int:
-    return sum(len(value[start:start + 256].encode("utf-8"))
-               for start in range(0, len(value), 256))
+def _utf8_size(value: str, cancellation: CancellationToken | None = None) -> int:
+    return sum(len(chunk.encode("utf-8")) for chunk in _text_chunks(value, cancellation))
 
 
-def _evidence_chunks(source: Source, passage: Passage) -> Iterator[str]:
+def _evidence_chunks(
+    source: Source, passage: Passage, cancellation: CancellationToken | None = None,
+) -> Iterator[str]:
     """Yield the compact envelope without constructing its complete text."""
     yield '{"kind":"evidence","source":{"scope":'
-    yield from _json_string_chunks(source.scope)
+    yield from _json_string_chunks(source.scope, cancellation)
     for name in ("key", "revision", "role"):
         yield f',"{name}":'
-        yield from _json_string_chunks(getattr(source, name))
+        yield from _json_string_chunks(getattr(source, name), cancellation)
     yield '},"start":'
     yield str(passage.start)
     yield ',"end":'
     yield str(passage.end)
     yield ',"text":'
-    yield from _json_string_chunks(passage.text)
+    yield from _json_string_chunks(passage.text, cancellation)
     yield '}'
 
 
-def _evidence_sizes(source: Source, passage: Passage) -> tuple[int, int]:
+def _evidence_sizes(
+    source: Source, passage: Passage, cancellation: CancellationToken | None = None,
+) -> tuple[int, int]:
     """Count both text-part UTF-8 and the outer JSON string, without an envelope."""
     text_bytes, json_bytes = 0, 2  # Outer string quotes.
-    for chunk in _evidence_chunks(source, passage):
+    for chunk in _evidence_chunks(source, passage, cancellation):
+        _checkpoint(cancellation)
         text_bytes += len(chunk.encode("utf-8"))
-        json_bytes += _json_string_size(chunk) - 2
+        json_bytes += _json_string_size(chunk, cancellation) - 2
     return text_bytes, json_bytes
 
 
-def _evidence_envelope(source: Source, passage: Passage) -> str:
+def _evidence_envelope(
+    source: Source, passage: Passage, cancellation: CancellationToken | None = None,
+) -> str:
     """Materialize only an admitted payload string; escaping scratch stays bounded."""
     with StringIO() as output:
-        output.writelines(_evidence_chunks(source, passage))
+        output.writelines(_evidence_chunks(source, passage, cancellation))
         return output.getvalue()
 
 
-def _text_message_size(role: str, text_json_size: int) -> int:
-    return (len('{"role":') + _json_string_size(role)
+def _text_message_size(
+    role: str, text_json_size: int, cancellation: CancellationToken | None = None,
+) -> int:
+    return (len('{"role":') + _json_string_size(role, cancellation)
             + len(',"content":[{"type":"input_text","text":')
             + text_json_size + len('}]}'))
 
@@ -142,6 +172,7 @@ def prepare_context_request(
     model: str,
     max_items: int,
     max_bytes: int,
+    cancellation: CancellationToken | None = None,
 ) -> PreparedContextRequest:
     """Prepare all supplied context or raise without publishing a partial result.
 
@@ -153,16 +184,21 @@ def prepare_context_request(
     also apply. Each acquired iterator's optional synchronous close finishes
     before returning or raising; cleanup failure blocks success or becomes the
     original failure's cause. Callers own selection, reader I/O, currentness,
-    authority decisions and submission.
+    authority decisions and submission. Optional cancellation is cooperative at
+    item and bounded text-processing checkpoints; it never records a local stop
+    or an external outcome observation on the caller's token.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
     _bound("max_items", max_items)
     _bound("max_bytes", max_bytes)
-    _name("scope", scope)
-    _name("model", model)
+    _name("scope", scope, cancellation)
+    _name("model", model, cancellation)
     if isinstance(items, (str, bytes, bytearray, Mapping, set, frozenset)):
         raise TypeError("items must be an ordered iterable of ContextItem values")
 
-    used_bytes = (len('{"model":') + _json_string_size(model)
+    used_bytes = (len('{"model":') + _json_string_size(model, cancellation)
                   + len(',"instructions":"","input":[]}'))
     if used_bytes > max_bytes:
         raise ValueError("request exceeds max_bytes")
@@ -176,15 +212,19 @@ def prepare_context_request(
 
     # Keep acquisition and cleanup outside a generator boundary so caller
     # StopIteration failures retain their identity instead of PEP 479 wrapping.
+    _checkpoint(cancellation)
     iterator = iter(items)
     primary: BaseException | None = None
     try:
         index = 0
         while True:
+            _checkpoint(cancellation)
             try:
                 item = next(iterator)
             except StopIteration:
+                _checkpoint(cancellation)
                 break
+            _checkpoint(cancellation)
             # Inspect at most one excess occurrence, even for infinite iterators.
             if index >= max_items:
                 raise ValueError("request exceeds max_items")
@@ -201,12 +241,12 @@ def prepare_context_request(
                 raise TypeError("context item must contain a Passage")
             source = passage.source
             for name in ("scope", "key", "revision", "role"):
-                _name(f"source {name}", getattr(source, name))
+                _name(f"source {name}", getattr(source, name), cancellation)
             if item.kind != "evidence" and source.scope != scope:
                 raise ValueError(f"{item.kind} scope must match the request scope")
             if len(passage.text) > max_bytes:
                 raise ValueError("request exceeds max_bytes")
-            _scalar_text("passage text", passage.text)
+            _scalar_text("passage text", passage.text, cancellation)
 
             if item.kind == "instruction":
                 separator = 2 if instructions else 0
@@ -214,7 +254,7 @@ def prepare_context_request(
                 instruction_chars = start + len(passage.text)
                 # Quotes already belong to the empty instructions string. Each LF
                 # in the joining separator becomes two bytes in JSON (backslash+n).
-                used_bytes += _json_string_size(passage.text) - 2 + 2 * separator
+                used_bytes += _json_string_size(passage.text, cancellation) - 2 + 2 * separator
                 if used_bytes > max_bytes:
                     raise ValueError("request exceeds max_bytes")
                 instructions.append(passage.text)
@@ -234,20 +274,21 @@ def prepare_context_request(
                 # an envelope. Calling its converter here would re-encode whole
                 # text strings and allocate scratch proportional to their length.
                 if item.kind == "evidence":
-                    text_bytes, text_json_size = _evidence_sizes(source, passage)
+                    text_bytes, text_json_size = _evidence_sizes(source, passage, cancellation)
                 else:
-                    text_bytes = _utf8_size(passage.text)
-                    text_json_size = _json_string_size(passage.text)
+                    text_bytes = _utf8_size(passage.text, cancellation)
+                    text_json_size = _json_string_size(passage.text, cancellation)
                 if text_bytes > MAX_TEXT_BYTES:
                     raise ValueError(f"text exceeds {MAX_TEXT_BYTES} UTF-8 bytes")
-                contribution = _text_message_size(role, text_json_size) + int(bool(messages))
+                contribution = (_text_message_size(role, text_json_size, cancellation)
+                                + int(bool(messages)))
                 input_bytes += contribution
                 if input_bytes > MAX_INPUT_BYTES:
                     raise ValueError("input exceeds max_bytes")
                 used_bytes += contribution
                 if used_bytes > max_bytes:
                     raise ValueError("request exceeds max_bytes")
-                text = (_evidence_envelope(source, passage) if item.kind == "evidence"
+                text = (_evidence_envelope(source, passage, cancellation) if item.kind == "evidence"
                         else passage.text)
                 message = {"role": role, "content": [{"type": "input_text", "text": text}]}
                 path = ("input", len(messages), "content", 0, "text")
@@ -269,9 +310,12 @@ def prepare_context_request(
                 raise primary from cleanup_error
             raise
 
+    _checkpoint(cancellation)
     payload: dict[str, object] = {
         "model": model,
         "instructions": "\n\n".join(instructions),
         "input": messages,
     }
-    return PreparedContextRequest(payload, tuple(provenance))
+    prepared = PreparedContextRequest(payload, tuple(provenance))
+    _checkpoint(cancellation)
+    return prepared
