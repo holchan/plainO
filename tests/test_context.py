@@ -9,6 +9,8 @@ import traceback
 import pytest
 
 from plaino import Passage, Record, Source, assemble, select
+from plaino import context
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context_request import prepare_context_request
 
 
@@ -90,6 +92,242 @@ class PassageReader:
         self.handle.close()
         if self.group.cleanup is not None:
             return self.group.cleanup()
+
+
+def test_cancellation_argument_is_validated_before_input_acquisition():
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("cancellation admission acquired a group")
+
+    groups = dict(instructions=Unopened(), selected=Unopened(), messages=Unopened())
+    for invalid in (False, "cancel", object()):
+        with pytest.raises(TypeError, match="^cancellation must be a CancellationToken or None$"):
+            assemble("chat", **groups, max_items=0, max_bytes=0, cancellation=invalid)
+    token = CancellationToken(turn_id="  assembly-\U0001f642  ")
+    token.request("  host stopped e\u0301  ")
+    before = token.snapshot()
+    with pytest.raises(CancellationRequested) as caught:
+        assemble("chat", **groups, max_items=0, max_bytes=0, cancellation=token)
+    assert caught.value.reason == "  host stopped e\u0301  "
+    assert str(caught.value) == "  host stopped e\u0301  "
+    assert caught.value.turn_id == "  assembly-\U0001f642  "
+    assert token.snapshot() == before
+    # Original values and pure selection need no token, even after a request.
+    original = record("[unmodified]", key="original\ud800")
+    assert select(original, start=1, end=11) == Passage(original.source, 1, 11, "unmodified")
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_cancelled_real_file_pull_releases_exact_reader_without_tail_or_later_group(
+    tmp_path, cleanup_fails,
+):
+    token = CancellationToken(turn_id="file-assembly")
+    original = record("first quote", scope="archive", role="assistant")
+    passage = whole(original)
+    earlier = assemble("chat", selected=[passage], max_items=1, max_bytes=11)
+    before = [asdict(original), [asdict(item) for item in earlier]]
+    cleanup_error = OSError("cleanup sentinel")
+    active_at_close = []
+
+    def cleanup():
+        active_at_close.append(sys.exception())
+        if cleanup_fails:
+            raise cleanup_error
+
+    events = []
+    group = PassageGroup(tmp_path / "selected", (), events, cleanup=cleanup)
+    group.path.write_bytes(b"first quote\nunread quote\n")
+
+    def from_file():
+        assert group.reader.handle.readline() == b"first quote\n"
+        token.request("stop after first quote")
+        yield passage
+        pytest.fail("pulled file evidence again after cancellation")
+
+    group.values = from_file()
+    later = PassageGroup(tmp_path / "messages", [], events)
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(assemble("chat", selected=group, messages=later, max_items=2,
+                                  max_bytes=100, cancellation=token))
+    assert caught.value is active_at_close[0]
+    assert caught.value.reason == "stop after first quote"
+    assert caught.value.turn_id == "file-assembly"
+    assert caught.value.__cause__ is (cleanup_error if cleanup_fails else None)
+    assert group.reader.handle.closed and group.reader.close_count == 1
+    assert events == [("selected", "acquire"), ("selected", "next"), ("selected", "close")]
+    assert later.reader is None and published == []
+    assert [asdict(original), [asdict(item) for item in earlier]] == before
+    assert token.snapshot().to_mapping() == {
+        "turn_id": "file-assembly", "requested": True, "reason": "stop after first quote",
+        "stopped": False, "external_outcome_unknown": False, "closed": False,
+    }
+
+
+@pytest.mark.parametrize("boundary", ["acquisition", "exhaustion", "cleanup", "failing cleanup"])
+def test_empty_group_cancellation_at_reader_boundaries_blocks_later_acquisition(tmp_path, boundary):
+    token = CancellationToken()
+    cleanup_error = OSError("cleanup sentinel")
+    events = []
+
+    class BoundaryGroup(PassageGroup):
+        def __iter__(self):
+            reader = super().__iter__()
+            if boundary == "acquisition":
+                token.request("stop at acquisition")
+            return reader
+
+    def empty_values():
+        if boundary == "exhaustion":
+            token.request("stop at exhaustion")
+        return
+        yield  # An empty iterator that requests cancellation in next().
+
+    def cleanup():
+        if boundary in ("cleanup", "failing cleanup"):
+            token.request("stop at " + boundary)
+        if boundary == "failing cleanup":
+            raise cleanup_error
+
+    first = BoundaryGroup(tmp_path / "instructions", empty_values(), events, cleanup=cleanup)
+    later = PassageGroup(tmp_path / "selected", [], events)
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(assemble("chat", instructions=first, selected=later, max_items=0,
+                                  max_bytes=0, cancellation=token))
+    assert caught.value.reason == "stop at " + boundary
+    assert caught.value.__cause__ is (cleanup_error if boundary == "failing cleanup" else None)
+    expected = [("instructions", "acquire")]
+    if boundary != "acquisition":
+        expected.append(("instructions", "next"))
+    assert events == expected + [("instructions", "close")]
+    assert first.reader.handle.closed and first.reader.close_count == 1
+    assert later.reader is None and published == []
+    assert not token.snapshot().stopped and not token.snapshot().closed
+
+
+@pytest.mark.parametrize("field", ["source label", "body"])
+def test_large_unicode_validation_stops_between_chunks_without_processing_next_chunk(
+    tmp_path, monkeypatch, field,
+):
+    token = CancellationToken(turn_id="chunk-assembly")
+    slices, encodings = [], []
+
+    class ObservedChunk(str):
+        def encode(self, *args, **kwargs):
+            encodings.append(str(self))
+            return super().encode(*args, **kwargs)
+
+    class ObservedText(str):
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(key, slice):
+                slices.append((key.start, key.stop))
+                return ObservedChunk(value)
+            return value
+
+    text = ObservedText("\U0001f642e\u0301" * 10_000)
+    source = Source("archive", text if field == "source label" else "key", "1", "assistant")
+    passage = Passage(source, 0, len(text) if field == "body" else 0,
+                      text if field == "body" else "")
+    before = asdict(passage)
+    events = []
+    group = PassageGroup(tmp_path / "selected", [passage, AssertionError("pulled tail")], events)
+    later = PassageGroup(tmp_path / "messages", [], events)
+    checkpoint = context._checkpoint
+    observations = []
+
+    def stop_between_chunks(cancellation):
+        if slices and cancellation is token:
+            observations.append((slices[:], encodings[:]))
+            token.request("stop bounded " + field)
+        checkpoint(cancellation)
+
+    monkeypatch.setattr(context, "_checkpoint", stop_between_chunks)
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(assemble("chat", selected=group, messages=later, max_items=2,
+                                  max_bytes=100_000, cancellation=token))
+    assert caught.value.reason == "stop bounded " + field
+    assert caught.value.turn_id == "chunk-assembly"
+    assert slices == [(0, 4096)]
+    assert encodings == ([str(text)[:4096]] if field == "body" else [])
+    assert len(observations) == 1
+    assert group.reader.handle.closed and group.reader.close_count == 1
+    assert events == [("selected", "acquire"), ("selected", "next"), ("selected", "close")]
+    assert later.reader is None and published == []
+    assert asdict(passage) == before
+    assert not token.snapshot().stopped and not token.snapshot().closed
+
+
+def test_final_checkpoint_blocks_publication_after_all_readers_close(tmp_path, monkeypatch):
+    token = CancellationToken()
+    events = []
+    groups = {name: PassageGroup(tmp_path / name, [], events)
+              for name in ("instructions", "selected", "messages")}
+    checkpoint = context._checkpoint
+    after_cleanup = 0
+
+    def stop_before_return(cancellation):
+        nonlocal after_cleanup
+        if all(group.reader is not None and group.reader.handle.closed for group in groups.values()):
+            after_cleanup += 1
+            if after_cleanup == 2:  # First is after cleanup; second precedes return.
+                token.request("stop before returning tuple")
+        checkpoint(cancellation)
+
+    monkeypatch.setattr(context, "_checkpoint", stop_before_return)
+    published = []
+    with pytest.raises(CancellationRequested, match="^stop before returning tuple$"):
+        published.append(assemble("chat", **groups, max_items=0, max_bytes=0, cancellation=token))
+    assert after_cleanup == 2 and published == []
+    assert all(group.reader.close_count == 1 for group in groups.values())
+
+
+def test_active_optional_cancellation_preserves_exact_scoped_context_and_request():
+    current = record("[Use Python 3.14]", key="rule", revision="2", role="author")
+    archived = record("[Use Python 3.13]", scope="archive", key="rule", revision="1", role="assistant")
+    question = record("[Why \U0001f642e\u0301?]", key="question")
+    originals = [asdict(value) for value in (current, archived, question)]
+    passages = [select(value, start=1, end=end)
+                for value, end in ((current, 16), (archived, 16), (question, 9))]
+    groups = dict(instructions=[passages[0]], selected=[passages[1]], messages=[passages[2]])
+    token = CancellationToken(turn_id="active")
+    before = token.snapshot()
+    variants = []
+    for optional in ({}, {"cancellation": None}, {"cancellation": token}):
+        items = assemble("chat", **groups, max_items=3, max_bytes=42, **optional)
+        variants.append(items)
+        assert [(item.kind, item.passage.text) for item in items] == [
+            ("instruction", "Use Python 3.14"), ("evidence", "Use Python 3.13"),
+            ("message", "Why \U0001f642e\u0301?"),
+        ]
+        assert all(item.passage is passage for item, passage in zip(items, passages, strict=True))
+        assert [(item.passage.start, item.passage.end, item.passage.source.role) for item in items] == [
+            (1, 16, "author"), (1, 16, "assistant"), (1, 9, "user"),
+        ]
+        for limits, diagnostic in ((dict(max_items=2, max_bytes=42), "max_items"),
+                                   (dict(max_items=3, max_bytes=41), "max_bytes")):
+            with pytest.raises(ValueError, match=diagnostic):
+                assemble("chat", **groups, **limits, **optional)
+        prepared = prepare_context_request("chat", items, model="example-model",
+                                           max_items=3, max_bytes=10_000)
+        assert prepared.payload["instructions"] == "Use Python 3.14"
+        evidence, message = prepared.payload["input"]
+        assert evidence["role"] == "user"
+        assert json.loads(evidence["content"][0]["text"]) == {
+            "kind": "evidence", "source": {"scope": "archive", "key": "rule",
+                                          "revision": "1", "role": "assistant"},
+            "start": 1, "end": 16, "text": "Use Python 3.13",
+        }
+        assert message == {"role": "user", "content": [{"type": "input_text", "text": "Why \U0001f642e\u0301?"}]}
+        assert [(entry.kind, entry.source, entry.start, entry.end) for entry in prepared.provenance] == [
+            (kind, passage.source, passage.start, passage.end)
+            for kind, passage in zip(("instruction", "evidence", "message"), passages, strict=True)
+        ]
+    assert variants[0] == variants[1] == variants[2]
+    assert [asdict(value) for value in (current, archived, question)] == originals
+    assert token.snapshot() == before
 
 
 def test_each_group_releases_before_next_acquisition_and_preserves_scoped_evidence(tmp_path):
