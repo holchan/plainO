@@ -17,7 +17,8 @@ the selected text. It does not retain the rest of the record. Selecting an old
 revision uses that old text even when a newer record is also available.
 
 `assemble(scope, instructions=(), selected=(), messages=(), max_items=...,
-max_bytes=...)` returns an immutable tuple of `ContextItem(kind, passage)` values:
+max_bytes=..., cancellation=None)` returns an immutable tuple of
+`ContextItem(kind, passage)` values. All arguments after `scope` are keyword-only:
 
 1. Current instructions, in supplied order, marked `instruction`.
 2. Deliberately selected passages, in supplied order, marked `evidence`.
@@ -35,6 +36,27 @@ rejection, before opening the next group or returning context. It does not close
 the iterable wrapper separately or acquire later groups after a failure. Retain
 original records separately; a fresh explicit call needs fresh readers when the
 previous ones have been consumed or closed.
+
+To stop local assembly cooperatively, pass a caller-owned
+`plaino.cancellation.CancellationToken` as `cancellation`. Only that type or `None`
+is accepted; invalid values fail before any group is acquired. An already requested
+token raises `CancellationRequested` before iteration, retaining its literal
+`reason` and `turn_id`. Omitting the argument, passing `None`, and passing an active
+token produce identical context and enforce identical item and UTF-8 byte limits.
+`Source`, `Record`, `Passage` and `select` do not require a token.
+
+Assembly checkpoints before and immediately after each group acquisition, before
+and after each pull (including exhaustion), between source-label validation and
+body accounting chunks of at most 4096 characters, after cleanup, and before
+returning. A request observed at a checkpoint stops further consumption and local
+validation, closes only the exact acquired reader once, and raises without returning
+a partial or completed tuple. A request from `iter`, `next` or `close` is observed
+at the next checkpoint; execution inside caller code cannot be interrupted.
+Cancellation remains primary if cleanup also fails, with cleanup retained as its
+`__cause__`, including when cleanup itself requests cancellation and then fails.
+Assembly never marks the token stopped, closes it, settles an effect, or mutates
+originals or earlier contexts. The host owns stop and outcome observations; these
+checkpoints provide no external cancellation or atomic admission guarantee.
 
 Iteration and admission errors remain the primary exception, with their identity
 preserved. If cleanup also fails, its exception is retained as the explicit
