@@ -32,7 +32,7 @@ input records with the same scope, key and revision fail as ambiguous rather
 than selecting whichever appeared first.
 
 `select_records(records, selections, *, max_records=1000, max_selections=1000,
-max_selected_bytes=1000000)` returns an immutable tuple of existing
+max_selected_bytes=1000000, cancellation=None)` returns an immutable tuple of existing
 `Passage` values. Each passage retains the matched record's original `Source`
 (including its role) and exact offsets; the record and its text are not changed.
 Out-of-bounds ranges raise `ValueError` and are never clamped. Invalid collection
@@ -143,6 +143,29 @@ retain their distinct errors, and recovery never silently selects another revisi
 Stale, invalid-metadata and invalid-text failures request no later selections.
 Caller iterator exceptions still propagate as the original exception objects;
 their diagnostics are caller-owned and are not sanitized by this API.
+
+Pass an optional `plaino.cancellation.CancellationToken` to stop local selection
+cooperatively. Other values raise `TypeError` before either input is acquired.
+After argument validation, an already requested token raises
+`CancellationRequested` before `iter(records)`. The exception preserves the
+token's literal reason and `turn_id`. Omitting the keyword or passing `None`
+retains the same selection behavior and admission limits.
+
+Checkpoints run before and immediately after source and selection iterator pulls
+(including normal exhaustion), between bounded selected-text encoding chunks,
+before acquiring selections and before returning the complete tuple after cleanup.
+A request during iterator acquisition is observed before its first pull. Blocking
+iterator code, cleanup and an individual encoding chunk must return control before
+the next checkpoint can observe cancellation; the API does not interrupt them.
+An observed request returns no prefix, consumes no later entry, and releases each
+acquired iterator exactly once. Unacquired inputs remain untouched. Cancellation
+stays primary if that cleanup fails, with the cleanup exception as its cause.
+A cleanup-only failure also prevents publication.
+
+The selector never retries reads or calls `mark_stopped`, `mark_unknown`, or
+`close` on the token. The host owns those observations and token lifetime. Original
+records, pins and earlier completed selections remain unchanged. Cancellation
+does not adopt source text as instructions or interpret source labels as paths.
 
 For example, this generator-backed selection preserves an archive quote and
 an explicit empty occurrence within an exact six-byte allowance. Run the Python
