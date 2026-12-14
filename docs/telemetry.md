@@ -89,6 +89,46 @@ No additional provider fields are retained. With the default option, these
 two counters and `output_tokens_details` are neither read nor validated, and
 the existing snapshot schema is preserved.
 
+## Usage across model and tool rounds
+
+Use `plaino.telemetry.summarize_usage(rounds, *, max_rounds)` to see how
+many provider rounds reported each counter. Pass a tuple of `(round_id,
+snapshot)` pairs, one per model request, including continuations after tool
+calls. A tool invocation itself adds no model round. For a published durable
+turn run with tools, use the model effect IDs from the recovered publication.
+
+```python
+from plaino.telemetry import summarize_usage
+
+def published_usage(publication):
+    rounds = tuple((item["effect_id"], item["telemetry"])
+                   for item in publication["telemetry"]["rounds"])
+    return summarize_usage(rounds, max_rounds=2)
+```
+
+The result has one entry each for `input_tokens`, `output_tokens`,
+`cached_tokens`, `total_tokens` and `reasoning_tokens`. Each entry gives
+`reported_subtotal` (sum of known values), `reporting_rounds` (including
+reported zeros) and `total` (the sum only if every round reported the field).
+For example, a cached count of zero followed by a missing count gives
+`{"reported_subtotal": 0, "reporting_rounds": 1, "total": null}` in JSON.
+With no reports, including an empty tuple, the subtotal and count are zero
+and the total is `None`.
+
+Missing or null usage and individual fields stay unknown. Include locally
+interrupted rounds even when they have no usage. Completeness covers only
+the rounds supplied. Default snapshots lack the two detailed counters.
+Enable `include_usage_details=True` during collection to retain them when
+reported. The summary never infers provider totals from components, changes
+retained evidence or includes IDs, message text or arbitrary metadata.
+
+Choose a positive integer `max_rounds` that includes the initial request.
+The function rejects an oversized tuple before reading snapshots. Round IDs
+must be unique nonblank strings compared exactly. Snapshots and any non-null
+usage must be mappings. Reported counters must be nonnegative integers,
+excluding booleans. A non-tuple collection raises `TypeError`. Invalid bounds,
+pairs, identities, mappings or counters raise `ValueError`.
+
 ## Finalization and invalid inputs
 
 `response.completed`, `response.failed`, `response.cancelled`, and

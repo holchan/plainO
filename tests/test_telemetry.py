@@ -4,6 +4,7 @@ import json
 from collections import UserDict
 from collections.abc import Mapping
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from types import MappingProxyType
 import traceback
@@ -11,10 +12,14 @@ import warnings
 
 import pytest
 
-from plaino.telemetry import TurnTelemetry
 from plaino.event_output import OutputEvent
 from plaino.formatting import FormatEvent, SourceRef
+from plaino.session import ToolObservations
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
 from plaino.streaming_turn import StreamingTurn, StreamingTurnResult
+from plaino.telemetry import TurnTelemetry, summarize_usage
+from plaino.tools import ToolRegistry
 
 
 def collector(*times):
@@ -1347,3 +1352,131 @@ def test_documented_usage_details_example_reports_exact_counters():
         "input_tokens": 5, "output_tokens": 3, "cached_tokens": None,
         "total_tokens": 8, "reasoning_tokens": 2,
     }
+
+
+def test_summarize_reported_tool_round_usage(tmp_path):
+    requests = []
+    invocations = []
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+
+    def lookup(order):
+        invocations.append(order)
+        return {"status": "shipped"}
+
+    tools.register("lookup", "Look up an order", {
+        "type": "object", "properties": {"order": {"type": "string"}},
+        "required": ["order"], "additionalProperties": False,
+    }, lookup)
+
+    class OrderProvider:
+        def stream(self, payload):
+            requests.append(payload)
+            if len(requests) == 1:
+                identity = "lookup-request"
+                output = {"type": "function_call", "id": "item-1", "status": "completed",
+                          "name": "lookup", "call_id": "call-1", "arguments": '{"order":"A42"}'}
+                usage = {"input_tokens": 7, "output_tokens": 2, "total_tokens": 9,
+                         "input_tokens_details": {"cached_tokens": 0}}
+            else:
+                identity = "lookup-answer"
+                output = {"type": "message", "id": "item-2", "status": "completed",
+                          "role": "assistant", "content": [
+                              {"type": "output_text", "text": "Order A42 shipped."}]}
+                usage = {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+                         "output_tokens_details": {"reasoning_tokens": 1}}
+            yield {"type": "response.created", "response": {"id": identity, "status": "in_progress"}}
+            yield {"type": "response.completed", "response": {
+                "id": identity, "status": "completed", "output": [output], "usage": usage,
+            }}
+
+    path = tmp_path / "orders.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("orders")
+        runner = DurableStreamingTurnRunner(
+            OrderProvider(), store, tools=tools, tool_observations=observations,
+            include_usage_details=True,
+        )
+        runner.run("orders", "Where is A42?", max_tool_rounds=1)
+
+    with TurnStore(path) as reopened:
+        turn, = reopened.recover("orders")
+    assert turn["status"] == "published"
+    assert turn["response"]["messages"][-1]["content"] == "Order A42 shipped."
+    retained = turn["response"]["telemetry"]["rounds"]
+    assert [item["response_id"] for item in retained] == ["lookup-request", "lookup-answer"]
+    assert [item["telemetry"]["usage"]["cached_tokens"] for item in retained] == [0, None]
+    rounds = tuple((item["effect_id"], item["telemetry"]) for item in retained)
+    before = deepcopy(retained)
+    summary = summarize_usage(rounds, max_rounds=2)
+    assert retained == before
+    assert invocations == ["A42"]
+    assert len(requests) == 2
+    assert requests[1]["previous_response_id"] == "lookup-request"
+    assert requests[1]["input"] == [{
+        "type": "function_call_output", "call_id": "call-1", "output": '{"status":"shipped"}',
+    }]
+    assert summary == {
+        "input_tokens": {"reported_subtotal": 12, "reporting_rounds": 2, "total": 12},
+        "output_tokens": {"reported_subtotal": 5, "reporting_rounds": 2, "total": 5},
+        "cached_tokens": {"reported_subtotal": 0, "reporting_rounds": 1, "total": None},
+        "total_tokens": {"reported_subtotal": 17, "reporting_rounds": 2, "total": 17},
+        "reasoning_tokens": {"reported_subtotal": 1, "reporting_rounds": 1, "total": None},
+    }
+    assert_content_free_json(summary, "A42", "shipped", "lookup-request", retained[0]["effect_id"])
+    cached = summary["cached_tokens"]
+    print(f"input={summary['input_tokens']['total']} cached_reports={cached['reporting_rounds']} "
+          f"cached_total={json.dumps(cached['total'])} total={summary['total_tokens']['total']}")
+
+
+def test_summary_keeps_unreported_totals_unknown_across_default_and_interrupted_rounds():
+    first = detailed_collector(0, 1)
+    first.record({"type": "response.completed", "response": {"usage": {
+        "input_tokens": 4, "output_tokens": 2, "total_tokens": 6,
+    }}})
+    second = collector(0, 1)
+    second.record({"type": "response.completed", "response": {"usage": {
+        "input_tokens": 3, "output_tokens": 1, "total_tokens": 4,
+    }}})
+    rounds = (("first", first.snapshot()), ("second", second.snapshot()))
+    summary = summarize_usage(rounds, max_rounds=2)
+    assert summary["input_tokens"]["total"] == 7
+    assert summary["output_tokens"]["total"] == 3
+    assert summary["total_tokens"] == {"reported_subtotal": 6, "reporting_rounds": 1, "total": None}
+    assert summary["cached_tokens"] == {"reported_subtotal": 0, "reporting_rounds": 0, "total": None}
+
+    interrupted = detailed_collector(0, 1)
+    interrupted.finish("cancelled")
+    partial = summarize_usage(rounds + (("interrupted", interrupted.snapshot()),), max_rounds=3)
+    assert partial["input_tokens"] == {"reported_subtotal": 7, "reporting_rounds": 2, "total": None}
+    assert all(counter["total"] is None for counter in partial.values())
+
+
+def test_summary_excludes_unrelated_content_and_distinguishes_empty_from_zero():
+    empty = summarize_usage((), max_rounds=1)
+    assert empty["input_tokens"] == {"reported_subtotal": 0, "reporting_rounds": 0, "total": None}
+    snapshot = {"message": "private text", "usage": {"input_tokens": 0, "private key": 99}}
+    summary = summarize_usage((("private ID", snapshot),), max_rounds=1)
+    assert summary["input_tokens"] == {"reported_subtotal": 0, "reporting_rounds": 1, "total": 0}
+    assert_content_free_json(summary, "private")
+
+
+def test_summary_validates_identity_and_bound_before_counting_twice():
+    snapshot = {"usage": {"input_tokens": 2}}
+    with pytest.raises(ValueError, match="duplicate round ID"):
+        summarize_usage((("same", snapshot), ("same", {})), max_rounds=2)
+    with pytest.raises(ValueError, match="nonblank"):
+        summarize_usage(((" ", snapshot),), max_rounds=1)
+    with pytest.raises(ValueError, match="exceeds max_rounds"):
+        summarize_usage((("first", None), ("second", snapshot)), max_rounds=1)
+    with pytest.raises(ValueError, match="positive integer"):
+        summarize_usage((), max_rounds=True)
+    with pytest.raises(TypeError, match="tuple"):
+        summarize_usage(iter(()), max_rounds=1)
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 1.0, "private text"])
+def test_summary_rejects_invalid_reports_without_echoing_content(invalid):
+    snapshot = {"usage": {"reasoning_tokens": invalid}}
+    with pytest.raises(ValueError, match="^token counts must be nonnegative integers or None$"):
+        summarize_usage((("private ID", snapshot),), max_rounds=1)
