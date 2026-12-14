@@ -138,13 +138,16 @@ invalidates the requested page instead of publishing a successful prefix.
 Continuation binds the exact provider, scope, applicability, next matching
 position and SHA-256 digest of the complete ordered descriptor metadata. The
 versioned digest uses descriptor field counts and UTF-8 byte-length prefixes, so
-field/tag/descriptor boundaries are unambiguous. Page capacities are excluded.
+field/tag/descriptor boundaries are unambiguous. A separate SHA-256 checksum
+binds that digest to the provider, scope, tag and next matching position. Pass
+the continuation back unchanged. The checksum catches a spliced query or position
+even when that position is in range. Both hashes exclude page capacities.
 A fresh provider instance with identical identity and ordered metadata can reuse
 the continuation; capacities may change. Reuse returns the same page for the same
 capacities. Metadata changes, removals and reordering invalidate it, even for
 nonmatches. Bodies are excluded from this metadata digest; providers still must
-not reuse altered body pins. The digest is consistency evidence, not
-authentication or permission.
+not reuse altered body pins. The hashes detect inconsistent state. Anyone can
+recompute them, so they provide no authentication or permission.
 
 Malformed state, cross-query/provider reuse, out-of-range positions and catalogue
 changes raise `SkillContinuationError` (`ValueError`). No state is clamped,

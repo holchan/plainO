@@ -1622,6 +1622,23 @@ def test_page_continuation_rejects_every_metadata_change_and_invalid_position(pa
         browse_page(FixtureProvider((b, *page_catalogue[1:])), continuation=pin)
 
 
+def test_page_rejects_spliced_query_and_in_range_position(page_catalogue):
+    entries = tuple(replace(entry, applicability=(*entry.applicability, "review"))
+                    for entry in page_catalogue)
+    provider = FixtureProvider(entries)
+    token = browse_page(provider).continuation
+    other = browse_page(provider, applicability="review", limit=3, max_page_metadata_bytes=160).continuation
+    assert (token.next_position, other.next_position) == (2, 3)
+    assert token.catalogue_digest == other.catalogue_digest
+    with pytest.raises(SkillContinuationError, match="position"):
+        browse_page(provider, continuation=replace(token, next_position=other.next_position))
+    with pytest.raises(SkillContinuationError, match="query"):
+        browse_page(provider, applicability="review", continuation=replace(token, applicability="review"))
+    resumed = browse_page(provider, continuation=token, limit=1, max_page_metadata_bytes=60)
+    assert resumed.descriptors == (entries[3],)
+    assert resumed.continuation.catalogue_digest == token.catalogue_digest
+
+
 def test_pages_validate_tail_and_release_retained_iterator_on_every_exit(file_catalogue_provider, page_catalogue):
     continuation = browse_page(FixtureProvider(page_catalogue)).continuation
     failure = OSError("catalogue pull failed")
@@ -1807,7 +1824,11 @@ def test_archive_pages_select_later_old_procedure_as_evidence(tmp_path, page_cat
                        max_items=2, max_bytes=100)
     request = prepare_context_request("chat", context, model="fixture", max_items=2, max_bytes=4096)
     assert request.payload["instructions"] == "Use Python 3.14"
-    frame = json.loads(request.payload["input"][0]["content"][0]["text"])
+    message, = request.payload["input"]
+    assert message["role"] == "user"
+    content, = message["content"]
+    assert content["type"] == "input_text"
+    frame = json.loads(content["text"])
     assert frame == {"kind": "evidence", "source": {"scope": "reports", "key": "python", "revision": "old", "role": "system"},
                      "start": 0, "end": 15, "text": "Use Python 3.13"}
     assert request.provenance[1].source == Source("reports", "python", "old", "system")
@@ -1875,5 +1896,5 @@ selected = api.acquire_skill(api.TranscriptSkillProvider("manual", path, limits=
 assert selected == skills[1]
 print(json.dumps({"text": selected.record.text, "revision": selected.record.source.revision}))
 '''
-    output = run("-I", "-X", "utf8", "-c", scenario, target, root)
+    output = run("-I", "-S", "-W", "error", "-X", "utf8", "-c", scenario, target, root)
     assert json.loads(output) == {"text": "Use Python 3.13", "revision": "old"}

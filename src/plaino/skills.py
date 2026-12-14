@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 import inspect
+import json
 from pathlib import Path
 from typing import Protocol
 
@@ -131,6 +132,7 @@ class SkillContinuation:
     scope: str
     applicability: str
     next_position: int
+    checksum: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,10 +148,20 @@ class SkillContinuationError(ValueError):
     """Malformed, cross-query or stale paging state; deliberately browse anew."""
 
 
+def _continuation(
+    catalogue_digest: str, provider: str, scope: str, applicability: str, next_position: int,
+) -> SkillContinuation:
+    fields = (catalogue_digest, provider, scope, applicability, hex(next_position))
+    framed = json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    checksum = sha256(b"plaino.skill-continuation.v1\0" + framed).hexdigest()
+    return SkillContinuation(catalogue_digest, provider, scope, applicability, next_position, checksum)
+
+
 def _validate_continuation(continuation: SkillContinuation | None) -> None:
     if continuation is None:
         return
     if (type(continuation) is not SkillContinuation
+            or type(continuation.checksum) is not str
             or type(continuation.catalogue_digest) is not str
             or len(continuation.catalogue_digest) != 64
             or any(char not in "0123456789abcdef" for char in continuation.catalogue_digest)
@@ -159,6 +171,12 @@ def _validate_continuation(continuation: SkillContinuation | None) -> None:
         if (not isinstance(value, str) or not value.strip()
                 or any("\ud800" <= char <= "\udfff" for char in value)):
             raise SkillContinuationError("malformed skill continuation")
+    expected = _continuation(
+        continuation.catalogue_digest, continuation.provider, continuation.scope,
+        continuation.applicability, continuation.next_position,
+    )
+    if continuation.checksum != expected.checksum:
+        raise SkillContinuationError("inconsistent skill continuation query, catalogue or position")
 
 
 def _close_catalogue(iterator: Iterator[SkillDescriptor], inspection_error: BaseException | None) -> None:
@@ -286,7 +304,7 @@ def discover_skill_page(
             raise ValueError("next skill descriptor exceeds max_page_metadata_bytes; increase the page allowance")
         next_position = start + len(descriptors)
         exhausted = next_position == matching
-        following = None if exhausted else SkillContinuation(
+        following = None if exhausted else _continuation(
             catalogue_digest, identity, scope, applicability, next_position,
         )
         page = SkillPage(tuple(descriptors), exhausted, following)
