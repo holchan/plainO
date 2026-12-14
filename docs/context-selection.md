@@ -23,7 +23,7 @@ passages = select_records(
 context = assemble("chat", instructions=passages[:1], selected=passages[1:], max_items=2, max_bytes=64)
 ```
 
-`RecordSelection(scope, key, revision, start, end)` pins one source revision
+`RecordSelection(scope, key, revision, start, end, expected_sha256=None)` pins one source revision
 and a zero-based, half-open range of Python Unicode character indices. Add a
 cross-scope record only by including a selection that explicitly names its
 scope, key and revision. Output follows the selection entries' order regardless
@@ -45,6 +45,28 @@ requested revisions, scopes, keys, roles or text. Callers can inspect their own
 original records to choose an available pin. Neither error silently switches to a
 newer record. Repeated revision labels in the same scope and key are ambiguous
 even if their origin roles differ.
+
+To reuse a quote after reopening an archive, retain `RetrievalHit.sha256` from
+the earlier retrieval. For example, `RecordSelection("archive", "runtime",
+"r1", 0, 11, expected_sha256=hit.sha256)` verifies the entire original body
+before returning the first 11 characters. A changed qualifier after the quote
+raises `StaleSourceError` even when the revision and quote still match. Check
+the original against the retained evidence before choosing a new pin.
+
+The pin must be exactly 64 lowercase hexadecimal characters representing SHA-256
+of the original text encoded as strict UTF-8, with no normalization. Malformed
+pins raise `ValueError` at construction. The digest excludes source metadata,
+including the role. It checks equality with a caller-retained digest and cannot
+authenticate a source or establish instruction authority.
+
+After the character precheck and range validation, each pinned occurrence scans
+the whole body in chunks of at most 4096 characters, even for an empty quote.
+Invalid Unicode anywhere in that body raises `ValueError` with `original text
+must be valid UTF-8`. A digest mismatch reports `requested original digest does
+not match`. Neither diagnostic includes text or digest values. Either failure
+stops selection immediately and discards any earlier passages. The byte limit
+applies only to selected ranges and does not bound total verification work.
+Omitting the digest or passing `None` keeps body validation local to the range.
 
 Pin labels (`scope`, `key`, `revision`) must be nonempty strings containing
 only Unicode scalar values. `RecordSelection` rejects surrogate code points,
@@ -73,7 +95,7 @@ input is opened. Callers may explicitly choose other finite limits. Counters are
 - `max_selections`: all selection entries, including repeated and empty ranges.
 - `max_selected_bytes`: the aggregate strict UTF-8 bytes of the selected ranges,
   counting repeated occurrences separately. Offsets remain character indices.
-  Empty ranges cost zero bytes; unselected text is neither copied nor charged.
+  Empty ranges cost zero bytes. Digest verification adds no byte charge.
   Source metadata and later provider framing are excluded.
 
 After validating limits, `select_records` acquires `iter(records)` exactly once
@@ -118,13 +140,14 @@ encoded copy. This bound excludes caller-owned strings and input containers,
 admitted substring and output storage, source indexes, result bookkeeping,
 iterator execution and total process memory. It does not bound the admitted
 substrings or returned passages.
-An otherwise admitted selected range containing surrogate code points raises
-`ValueError` with the fixed diagnostic `selected text must be valid UTF-8`.
+Without a digest pin, a selected range containing surrogate code points raises
+`ValueError` with `selected text must be valid UTF-8` during byte counting.
+With a digest pin, the earlier whole-body check reports invalid original text.
 The underlying `UnicodeEncodeError` is not exposed as the selection error, and
 its displayed exception context is suppressed so ordinary exception strings,
 representations and formatted tracebacks contain no selected payload. Text is
-never normalized, combined or repaired, and invalid unselected text is not
-scanned. Item limits, range validation and the obvious byte-overflow precheck
+never normalized, combined or repaired. Only a digest pin extends body validation
+outside the quote. Item limits, range validation and the obvious byte-overflow precheck
 keep their relative order; `assemble` retains its separately owned admission
 behavior.
 Once a candidate reaches strict UTF-8 admission, its entire selected text is
@@ -152,7 +175,7 @@ token's literal reason and `turn_id`. Omitting the keyword or passing `None`
 retains the same selection behavior and admission limits.
 
 Checkpoints run before and immediately after source and selection iterator pulls
-(including normal exhaustion), between bounded selected-text encoding chunks,
+(including normal exhaustion), between bounded hashing and range encoding chunks,
 before acquiring selections and before returning the complete tuple after cleanup.
 A request during iterator acquisition is observed before its first pull. Blocking
 iterator code, cleanup and an individual encoding chunk must return control before
@@ -200,7 +223,7 @@ else:
 ```
 
 Selection criteria are the caller's allowlist, not a search query. The selector
-does not rank records or inspect their contents. An assistant-origin passage
+does not rank records or infer relevance from their contents. An assistant-origin passage
 remains assistant-origin evidence; pass it through `assemble(..., selected=...)`
 to keep its context kind as `evidence`. A quoted request inside that passage
 does not acquire instruction authority through selection.

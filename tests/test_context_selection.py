@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError, asdict
+import hashlib
 import inspect
 import json
 import os
@@ -19,6 +20,8 @@ from plaino.context_selection import (
     StaleSourceError,
     select_records,
 )
+from plaino.evidence_store import EvidenceStore
+from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
 
 
 def record(scope, key, revision, text, role="document"):
@@ -27,6 +30,50 @@ def record(scope, key, revision, text, role="document"):
 
 def pin(source, start, end):
     return RecordSelection(source.scope, source.key, source.revision, start, end)
+
+
+def test_verify_original_digest_on_quote_selection(tmp_path):
+    path = tmp_path / "archive.sqlite"
+    store = EvidenceStore(path, allowed_scopes=("archive",))
+    text = "Python 3.13\n\nOnly for the legacy caf\u00e9 project."
+    original = record("archive", "runtime", "r1", text, "assistant")
+    assert store.archive((original,)) == 1
+    records = (store.get(original.source),)
+    limits = RetrievalLimits(max_records=1, max_archive_bytes=1024, max_candidates=4,
+                             max_results=2, max_context_bytes=128)
+    index = LexicalIndex()
+    index.rebuild(records, limits=limits)
+    query = RetrievalQuery("Python", ("archive",), "all", limits)
+    hit, = retrieve(records, query, index).hits
+    assert hit.passage == Passage(original.source, 0, 11, "Python 3.13")
+    assert hit.sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
+    criterion = RecordSelection("archive", "runtime", "r1", 0, 11, expected_sha256=hit.sha256)
+
+    reopened = EvidenceStore(path, allowed_scopes=("archive",))
+    retained = reopened.get(original.source)
+    assert retained == original
+    passages = select_records((retained,), (criterion,), max_selected_bytes=11)
+    assert passages == (Passage(original.source, 0, 11, "Python 3.13"),)
+    current = record("chat", "runtime", "r2", "Use Python 3.14", "user")
+    items = assemble("chat", instructions=(select(current, start=0, end=15),),
+                     selected=passages, max_items=2, max_bytes=26)
+    prepared = prepare_context_request("chat", items, model="m", max_items=2, max_bytes=1024)
+    assert prepared.payload["instructions"] == "Use Python 3.14"
+    message, = prepared.payload["input"]
+    evidence = json.loads(message["content"][0]["text"])
+    assert evidence == {
+        "kind": "evidence", "text": "Python 3.13", "start": 0, "end": 11,
+        "source": {"scope": "archive", "key": "runtime", "revision": "r1", "role": "assistant"},
+    }
+
+    changed = Record(retained.source, retained.text.replace("legacy", "active"))
+    assert changed.text != retained.text and changed.text[:11] == evidence["text"]
+    with pytest.raises(StaleSourceError) as stale:
+        select_records((changed,), (criterion,))
+    assert str(stale.value) == "requested original digest does not match"
+    assert reopened.get(original.source) == original
+    outcome = "rejected" if stale.type is StaleSourceError else "unexpected error"
+    print(f"quote={evidence['text']} changed_qualifier={outcome}")
 
 
 def test_retained_original_reader_is_released_on_zero_record_limit(tmp_path):
@@ -173,6 +220,36 @@ def test_cancellation_on_first_yield_releases_only_acquired_readers(tmp_path, ph
     assert not token.snapshot().stopped
     assert not token.snapshot().external_outcome_unknown
     assert not token.snapshot().closed
+
+
+def test_cancellation_during_original_hash_releases_both_iterators():
+    token = CancellationToken(turn_id="archive-read")
+    slices = []
+
+    class InterruptibleText(str):
+        def __getitem__(self, key):
+            chunk = super().__getitem__(key)
+            slices.append(len(chunk))
+            if len(slices) == 2:
+                token.request("stop verification")
+            return chunk
+
+    text = "\U0001f642" * 20_000 + "e\u0301"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    criterion = RecordSelection("archive", "note", "r1", 0, 0, expected_sha256=digest)
+    original = record("archive", "note", "r1", text)
+    assert select_records((original,), (criterion,), max_selected_bytes=0) == (
+        Passage(original.source, 0, 0, ""),
+    )
+    records = ObservedIterator(iter((Record(original.source, InterruptibleText(text)),)))
+    selections = ObservedIterator(iter((criterion, criterion)))
+    with pytest.raises(CancellationRequested) as caught:
+        select_records(records, selections, max_selected_bytes=0, cancellation=token)
+    assert (caught.value.reason, caught.value.turn_id) == ("stop verification", "archive-read")
+    assert len(slices) == 2 and all(0 < size <= 4096 for size in slices)
+    assert records.close_calls == selections.close_calls == 1
+    assert selections.next_calls == 1
+    assert not token.snapshot().stopped
 
 
 def test_cancellation_between_unicode_encoding_chunks_preserves_inputs_and_previous_result():
@@ -703,6 +780,50 @@ def assert_payload_free_diagnostics(error, diagnostic, markers, capsys, caplog):
     assert repr(error) == f"{type(error).__name__}({diagnostic!r})"
     assert displayed.endswith(f"{type(error).__name__}: {diagnostic}\n")
     assert captured.out == captured.err == caplog.text == ""
+
+
+@pytest.mark.parametrize("digest", ["A" * 64, "a" * 63, "a" * 64 + "\n", "g" * 64, b"a" * 64])
+def test_digest_pin_requires_canonical_lowercase_hex(digest, capsys, caplog):
+    with pytest.raises(ValueError) as caught:
+        RecordSelection("archive", "note", "r1", 0, 1, expected_sha256=digest)
+    assert_payload_free_diagnostics(
+        caught.value, "expected_sha256 must be a lowercase SHA-256 digest",
+        (str(digest)[:32],), capsys, caplog,
+    )
+
+
+def test_only_digest_pins_validate_unicode_outside_the_charged_range(capsys, caplog):
+    original = record("archive", "note", "r1", "\u00e9" + "x" * 5000 + "PRIVATE_TAIL\ud800")
+    unpinned = pin(original.source, 0, 1)
+    assert select_records((original,), (unpinned,), max_selected_bytes=2) == (
+        Passage(original.source, 0, 1, "\u00e9"),
+    )
+    with pytest.raises(ValueError, match="max_selected_bytes"):
+        select_records((original,), (unpinned,), max_selected_bytes=1)
+    pinned = RecordSelection("archive", "note", "r1", 0, 1, expected_sha256="f" * 64)
+    with pytest.raises(ValueError) as caught:
+        select_records((original,), (pinned,), max_selected_bytes=2)
+    assert_payload_free_diagnostics(
+        caught.value, "original text must be valid UTF-8", ("PRIVATE_TAIL", "f" * 64), capsys, caplog,
+    )
+
+
+def test_later_digest_mismatch_rejects_entire_selection_without_reading_more(capsys, caplog):
+    original = record("archive", "note", "r1", "quote\n\nPRIVATE_QUALIFIER")
+    valid = hashlib.sha256(original.text.encode("utf-8")).hexdigest()
+    quote_only = hashlib.sha256(b"quote").hexdigest()
+    first = RecordSelection("archive", "note", "r1", 0, 5, expected_sha256=valid)
+    stale = RecordSelection("archive", "note", "r1", 0, 5, expected_sha256=quote_only)
+    selections = ObservedIterator(iter((first, stale, first)))
+    published = []
+    with pytest.raises(StaleSourceError) as caught:
+        published.append(select_records((original,), selections, max_selected_bytes=10))
+    assert published == []
+    assert selections.next_calls == 2 and selections.close_calls == 1
+    assert_payload_free_diagnostics(
+        caught.value, "requested original digest does not match",
+        ("PRIVATE_QUALIFIER", valid, quote_only), capsys, caplog,
+    )
 
 
 @pytest.mark.parametrize("revisions", [
