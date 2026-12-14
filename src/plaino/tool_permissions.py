@@ -5,6 +5,7 @@ from math import isfinite
 from typing import Literal
 
 
+MAX_PREVIEW_ITEMS = 100
 _EFFECTS = frozenset({"read", "write", "external"})
 Reason = Literal[
     "granted", "no_grant", "proposal_only", "unknown_effect", "scope_mismatch",
@@ -178,3 +179,56 @@ def authorize(
             grant = replace(grant, consumed_at=now)
         return AuthorizationDecision(True, "granted", grant)
     return AuthorizationDecision(False, reason, grant)
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionPreview:
+    """Ordered predictions without authority to dispatch."""
+
+    reasons: tuple[Reason, ...]
+
+    @property
+    def all_allowed(self) -> bool:
+        return all(reason == "granted" for reason in self.reasons)
+
+
+_PreviewCall = tuple[PermissionProposal, str]
+
+
+def preview_permissions(
+    calls: list[_PreviewCall] | tuple[_PreviewCall, ...],
+    grants: list[PermissionGrant] | tuple[PermissionGrant, ...],
+    *,
+    now: float,
+) -> PermissionPreview:
+    """Simulate ordered calls at one time using only local grant transitions.
+
+    Each input accepts up to MAX_PREVIEW_ITEMS entries. The host must still
+    admit each call atomically against current authority before dispatch.
+    """
+    _time("now", now)
+    for name, items in (("calls", calls), ("grants", grants)):
+        if type(items) not in (list, tuple):
+            raise TypeError(f"{name} must be a list or tuple")
+        if len(items) > MAX_PREVIEW_ITEMS:
+            raise ValueError(f"{name} exceed the preview limit of {MAX_PREVIEW_ITEMS}")
+
+    current: dict[str, PermissionGrant] = {}
+    for grant in grants:
+        if not isinstance(grant, PermissionGrant):
+            raise TypeError("grants must contain PermissionGrant snapshots")
+        if grant.grant_id in current:
+            raise ValueError("duplicate grant_id in preview")
+        current[grant.grant_id] = grant
+
+    reasons: list[Reason] = []
+    for pair in calls:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise TypeError("each call must be a (PermissionProposal, grant_id) tuple")
+        call, grant_id = pair
+        _name("grant_id", grant_id)
+        decision = authorize(call, permission=current.get(grant_id), now=now)
+        reasons.append(decision.reason)
+        if decision.next_grant is not None:
+            current[grant_id] = decision.next_grant
+    return PermissionPreview(tuple(reasons))
