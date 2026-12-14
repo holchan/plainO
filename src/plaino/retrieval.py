@@ -144,10 +144,11 @@ class RetrievalLimits:
 
 @dataclass(frozen=True, slots=True)
 class RetrievalQuery:
-    """Explicit scope and revision selection; current pins come from the caller.
+    """Explicit scope, revision and optional original role selection.
 
     ``all`` admits historical revisions. ``pinned`` admits only the exact pins.
     ``current`` admits only caller-declared heads, one per (scope, key).
+    ``allowed_roles`` matches exact source labels. None allows every role.
     Neither revision ordering nor current instruction authority is inferred.
     """
 
@@ -156,18 +157,21 @@ class RetrievalQuery:
     revision_policy: Literal["all", "pinned", "current"]
     limits: RetrievalLimits
     pins: tuple[Source, ...] = ()
+    allowed_roles: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.limits, RetrievalLimits):
             raise TypeError("limits must be RetrievalLimits")
         if type(self.allowed_scopes) is not tuple or type(self.pins) is not tuple:
             raise TypeError("allowed_scopes and pins must be tuples")
+        if self.allowed_roles is not None and type(self.allowed_roles) is not tuple:
+            raise TypeError("allowed_roles must be a tuple or None")
         if self.revision_policy not in ("all", "pinned", "current"):
             raise ValueError("unknown revision policy")
         if self.revision_policy == "all" and self.pins:
             raise ValueError("all policy cannot contain pins")
-        # Bound the entire query, including scope/pin metadata, before tokenizing.
-        values = [self.text, *self.allowed_scopes]
+        roles = self.allowed_roles or ()
+        values = [self.text, *self.allowed_scopes, *roles]
         for pin in self.pins:
             _source(pin)
             if pin.scope not in self.allowed_scopes:
@@ -187,6 +191,10 @@ class RetrievalQuery:
             raise ValueError("allowed scopes must be nonempty strings")
         if len(set(self.allowed_scopes)) != len(self.allowed_scopes):
             raise ValueError("duplicate allowed scope")
+        if any(not role.strip() for role in roles):
+            raise ValueError("allowed roles must be nonempty strings")
+        if len(set(roles)) != len(roles):
+            raise ValueError("duplicate allowed role")
         identities = [_identity(pin) for pin in self.pins]
         if len(set(identities)) != len(identities):
             raise ValueError("duplicate revision pin")
@@ -301,6 +309,7 @@ def _snapshot(
 
 def _allowed(source: Source, query: RetrievalQuery) -> bool:
     return (source.scope in query.allowed_scopes
+            and (query.allowed_roles is None or source.role in query.allowed_roles)
             and (query.revision_policy == "all" or source in query.pins))
 
 
