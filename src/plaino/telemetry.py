@@ -1,4 +1,4 @@
-"""Caller-owned, content-free measurements for one Responses turn."""
+"""Caller-owned, content-free measurements and usage across Responses rounds."""
 
 from collections.abc import Callable, Mapping
 from fractions import Fraction
@@ -9,6 +9,7 @@ from typing import Literal
 
 FinalStatus = Literal["completed", "failed", "cancelled", "incomplete"]
 _FINAL_STATUSES = ("completed", "failed", "cancelled", "incomplete")
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_tokens", "total_tokens", "reasoning_tokens")
 _EVENT_TYPES = frozenset({
     "response.created", "response.queued", "response.in_progress",
     "response.completed", "response.failed", "response.cancelled",
@@ -22,6 +23,11 @@ _EVENT_TYPES = frozenset({
     "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
     "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
 })
+
+
+def _validate_count(value: object) -> None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("token counts must be nonnegative integers or None")
 
 
 def _usage(response: object, *, include_usage_details: bool) -> dict[str, int | None]:
@@ -54,9 +60,59 @@ def _usage(response: object, *, include_usage_details: bool) -> dict[str, int | 
         result["total_tokens"] = usage.get("total_tokens")
         result["reasoning_tokens"] = output_details.get("reasoning_tokens")
     for value in result.values():
-        if value is not None and (type(value) is not int or value < 0):
-            raise ValueError("token counts must be nonnegative integers or None")
+        _validate_count(value)
     return result
+
+
+def summarize_usage(
+    rounds: tuple[tuple[str, Mapping[str, object]], ...], *, max_rounds: int,
+) -> dict[str, dict[str, int | None]]:
+    """Summarize reported counters from distinct (round ID, snapshot) pairs.
+
+    A complete total requires a report from every round and at least one
+    report. Only the five known snapshot counters contribute to the result.
+    """
+    if type(max_rounds) is not int or max_rounds < 1:
+        raise ValueError("max_rounds must be a positive integer")
+    if type(rounds) is not tuple:
+        raise TypeError("rounds must be a tuple")
+    if len(rounds) > max_rounds:
+        raise ValueError("round count exceeds max_rounds")
+
+    seen = set()
+    subtotals = dict.fromkeys(_TOKEN_FIELDS, 0)
+    reports = dict.fromkeys(_TOKEN_FIELDS, 0)
+    for pair in rounds:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise ValueError("each round must be a (round ID, snapshot) pair")
+        identity, snapshot = pair
+        if type(identity) is not str or not identity.strip():
+            raise ValueError("round ID must be a nonblank string")
+        if identity in seen:
+            raise ValueError("duplicate round ID")
+        seen.add(identity)
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("round snapshot must be a mapping")
+        usage = snapshot.get("usage")
+        if usage is None:
+            continue
+        if not isinstance(usage, Mapping):
+            raise ValueError("usage must be a mapping or None")
+        for field in _TOKEN_FIELDS:
+            value = usage.get(field)
+            _validate_count(value)
+            if value is not None:
+                subtotals[field] += value
+                reports[field] += 1
+
+    return {
+        field: {
+            "reported_subtotal": subtotals[field],
+            "reporting_rounds": reports[field],
+            "total": subtotals[field] if rounds and reports[field] == len(rounds) else None,
+        }
+        for field in _TOKEN_FIELDS
+    }
 
 
 class TurnTelemetry:
