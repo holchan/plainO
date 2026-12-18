@@ -2783,7 +2783,7 @@ def test_load_revision_validates_only_selected_prefix_and_referenced_evidence(
     writer = GoverningStore(path)
     writer.revoke("catalogue", "python", expected_revision=2, decision=decision())
     archive(writer, record("Unaccepted."), proposal_id="pending")
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE plaino_governing_proposals SET passage = ? "
                            "WHERE proposal_id = 'pending'", (malformed,))
         if column == "decision":

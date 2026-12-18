@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import builtins
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -47,7 +48,7 @@ def acquire(archive, path, **options):
 
 
 def snapshot(path):
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         return tuple(db.iterdump())
 
 
