@@ -21,6 +21,7 @@ JSONMapping: TypeAlias = dict[str, JSONValue]
 
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 200_000
+_MAX_TURN_EFFECTS = 256
 
 
 class EffectClassification(str, Enum):
@@ -703,6 +704,71 @@ def plan_recovery(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class TurnRecoveryPlan:
+    """Ordered proposals for one snapshot, without authority to resume the turn."""
+
+    turn: TurnRecord
+    effect_plans: tuple[RecoveryPlan, ...]
+
+    @property
+    def unknown_effect_ids(self) -> tuple[str, ...]:
+        """Include attempts whose readback is only proposed for recording."""
+        return tuple(
+            plan.effect.effect_id for plan in self.effect_plans
+            if plan.decision in (RecoveryDecision.AWAIT_READBACK, RecoveryDecision.RECONCILE_READBACK)
+        )
+
+    @property
+    def awaiting_readback_ids(self) -> tuple[str, ...]:
+        return tuple(
+            plan.effect.effect_id for plan in self.effect_plans
+            if plan.decision is RecoveryDecision.AWAIT_READBACK
+        )
+
+
+def plan_turn_recovery(
+    turn: TurnRecord,
+    effects: tuple[EffectRecord, ...],
+    *,
+    readbacks: tuple[ReadbackEvidence, ...] = (),
+) -> TurnRecoveryPlan:
+    """Match readbacks by effect ID and plan the entire supplied turn or raise."""
+    if not isinstance(turn, TurnRecord):
+        raise TypeError("turn must be a TurnRecord")
+    if type(effects) is not tuple or type(readbacks) is not tuple:
+        raise TypeError("effects and readbacks must be tuples")
+    if len(effects) > _MAX_TURN_EFFECTS or len(readbacks) > _MAX_TURN_EFFECTS:
+        raise ValueError("turn recovery count limit exceeded")
+
+    turn = replace(turn)
+    by_effect: dict[str, ReadbackEvidence] = {}
+    receipt_ids: set[str] = set()
+    for readback in readbacks:
+        if not isinstance(readback, ReadbackEvidence):
+            raise TypeError("readbacks must contain ReadbackEvidence values")
+        if readback.effect_id in by_effect:
+            raise ValueError("duplicate readback for effect")
+        if readback.readback_id:
+            if readback.readback_id in receipt_ids:
+                raise ValueError("duplicate readback_id")
+            receipt_ids.add(readback.readback_id)
+        by_effect[readback.effect_id] = readback
+
+    plans: list[RecoveryPlan] = []
+    seen: set[str] = set()
+    for effect in effects:
+        if not isinstance(effect, EffectRecord):
+            raise TypeError("effects must contain EffectRecord values")
+        if effect.effect_id in seen:
+            raise ValueError("duplicate effect_id")
+        seen.add(effect.effect_id)
+        plans.append(plan_recovery(turn, effect, readback=by_effect.pop(effect.effect_id, None)))
+    if by_effect:
+        raise ValueError("unclaimed readback for missing effect")
+    return TurnRecoveryPlan(turn, tuple(plans))
+
+
 # Concise names for callers that already use "classify"/"plan" terminology.
 classify = classify_effect
 plan = plan_recovery
@@ -712,5 +778,5 @@ __all__ = [
     "EffectAttempt", "EffectClassification", "EffectObservation", "EffectRecord",
     "JSONMapping", "JSONValue", "Outcome", "PublishedOutcome", "ReadbackEvidence",
     "RecoveryAction", "RecoveryDecision", "RecoveryPlan", "RecoveryState", "TurnRecord",
-    "classify", "classify_effect", "plan", "plan_recovery",
+    "TurnRecoveryPlan", "classify", "classify_effect", "plan", "plan_recovery", "plan_turn_recovery",
 ]

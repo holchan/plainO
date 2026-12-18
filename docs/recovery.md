@@ -1,7 +1,7 @@
 # Effect recovery plans
 
-`plaino.recovery` classifies a caller-owned snapshot of one turn and one proposed
-effect. It is pure: it does not open a store, contact an external service, perform
+`plaino.recovery` plans recovery for one effect or a caller-owned turn snapshot.
+It does not open a store, contact an external service, perform
 a readback, dispatch an effect, or publish an outcome. A store can serialize
 `RecoveryPlan.to_mapping()` into its own recovery record and perform the returned
 actions at its durability boundary.
@@ -192,6 +192,45 @@ planner rejects duplicate attempt IDs, repeated/out-of-order sequences,
 observations for unknown attempts, an attempt after an unobserved attempt,
 publication without a matching latest observation, wrong-turn data, stale turn
 revisions, and mismatched or stale readback.
+
+## Check all effects before resuming a turn
+
+Load the complete turn and its effects from one consistent snapshot. Pass a
+`TurnRecord`, an ordered tuple of `EffectRecord` values and, optionally, a tuple
+of `ReadbackEvidence` values. For example, after reopening caller-owned JSON
+with unknown `edit` and `verify` attempts and an already published `backup`:
+
+```python
+from plaino.recovery import EffectRecord, ReadbackEvidence, TurnRecord, plan_turn_recovery
+
+current = TurnRecord.from_mapping(snapshot["turn"])
+effects = tuple(EffectRecord.from_mapping(item) for item in snapshot["effects"])
+receipt = ReadbackEvidence.from_mapping(edit_readback)
+result = plan_turn_recovery(current, effects, readbacks=(receipt,))
+assert result.unknown_effect_ids == ("edit", "verify")
+assert result.awaiting_readback_ids == ("verify",)
+```
+
+`TurnRecoveryPlan.turn` identifies the snapshot. `effect_plans` contains one
+detached `RecoveryPlan` per effect in input order. Both ID tuples follow that
+order too. Readbacks match by effect ID in any order. A successful readback for
+`edit` proposes `record_readback` then `publish_success`. The original attempt
+remains unknown in storage. Reopening the unchanged snapshot without readbacks
+returns both IDs in `awaiting_readback_ids`.
+
+Each input tuple accepts **0 to 256** entries. Oversized tuples, duplicate
+effect IDs, multiple readbacks for one effect, repeated nonempty readback IDs,
+and readbacks without a matching unknown attempt reject the whole call with
+`ValueError`. The same turn, revision, attempt and evidence checks as
+`plan_recovery` apply, including any supplied attempt sequence. Use typed
+records and plain tuples or the call raises `TypeError`. No partial plan is
+returned. The per-traversal JSON limits still apply.
+
+An empty awaiting list means no further external readback is identified for
+the supplied effects. The planner cannot detect omitted effects or authorize
+resumption. It makes no provider request, dispatch, retry or publication.
+Record and publish proposed outcomes at the store boundary, then recheck the
+current durable state before continuing.
 
 ## Construct plans directly
 

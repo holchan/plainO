@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import pickle
 import traceback
+from unittest.mock import Mock
 
 import pytest
 
@@ -21,6 +22,7 @@ from plaino.recovery import (
     TurnRecord,
     classify_effect,
     plan_recovery,
+    plan_turn_recovery,
 )
 
 
@@ -56,6 +58,131 @@ def observation(outcome="success"):
         "outcome": outcome,
         "evidence": {"target_value": "ready"} if outcome == "success" else {"target_value": "old"},
     }
+
+
+def test_plan_turn_readbacks_as_one_snapshot(tmp_path, monkeypatch):
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    dispatch = Mock(side_effect=AssertionError("unexpected tool dispatch"))
+    other_io = Mock(side_effect=AssertionError("unexpected provider or store call"))
+    monkeypatch.setattr(ToolRegistry, "dispatch", dispatch)
+    for method in ("create", "stream", "retrieve"):
+        monkeypatch.setattr(ResponsesClient, method, other_io)
+    for method in ("record_attempt", "record_observation", "publish_turn"):
+        monkeypatch.setattr(TurnStore, method, other_io)
+
+    snapshot = {
+        "turn": turn(),
+        "effects": [
+            dict(proposal(attempt=ATTEMPT), effect_id="edit"),
+            {
+                **proposal(attempt=ATTEMPT, observation=observation(), published={
+                    "attempt_id": "attempt-1", "observation_id": "obs-1", "outcome": "success",
+                }),
+                "effect_id": "backup",
+                "proposal": {"operation": "backup", "target": "report.txt"},
+            },
+            dict(proposal(attempt=ATTEMPT), effect_id="verify", proposal={"operation": "verify", "target": "report.txt"}),
+        ],
+    }
+    path = tmp_path / "recovery.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    def reopen():
+        retained = json.loads(path.read_text(encoding="utf-8"))
+        assert retained == snapshot
+        return TurnRecord.from_mapping(retained["turn"]), tuple(
+            EffectRecord.from_mapping(item) for item in retained["effects"]
+        )
+
+    current, effects = reopen()
+    readback = ReadbackEvidence(
+        "edit", "turn-17", "attempt-1", "success", {"contents": ["ready"]},
+        turn_revision="turn-r4", attempt_sequence=1, readback_id="check-edit",
+    )
+    result = plan_turn_recovery(current, effects, readbacks=(readback,))
+    assert result.turn == current
+    assert result.unknown_effect_ids == ("edit", "verify")
+    assert result.awaiting_readback_ids == ("verify",)
+    assert [plan.effect.effect_id for plan in result.effect_plans] == ["edit", "backup", "verify"]
+    edit, backup, verify = result.effect_plans
+    assert edit.actions == ("record_readback", "publish_success")
+    assert edit.effect.observations == () and edit.effect.published is None
+    assert edit.reconciled_observation.to_mapping() == {
+        "attempt_id": "attempt-1", "observation_id": "check-edit",
+        "outcome": "success", "evidence": {"contents": ["ready"]},
+    }
+    assert backup.actions == ("already_published",)
+    assert verify.actions == ("await_readback",)
+    assert [effect.to_mapping() for effect in effects] == snapshot["effects"]
+    effects[0].attempts[0].request["value"] = "changed"
+    readback.evidence["contents"].clear()
+    assert edit.effect.attempts[0].request["value"] == "ready"
+    assert edit.readback.evidence == {"contents": ["ready"]}
+    assert edit.reconciled_observation.evidence == {"contents": ["ready"]}
+
+    reopened = plan_turn_recovery(*reopen())
+    assert reopened.unknown_effect_ids == reopened.awaiting_readback_ids == ("edit", "verify")
+    assert [plan.actions for plan in reopened.effect_plans] == [
+        ("await_readback",), ("already_published",), ("await_readback",),
+    ]
+    other_io.assert_not_called()
+    dispatch.assert_not_called()
+    print(
+        f"unknown={','.join(result.unknown_effect_ids)} "
+        f"awaiting={','.join(result.awaiting_readback_ids)} replay={dispatch.call_count}"
+    )
+
+
+def test_turn_recovery_rejects_the_whole_snapshot_after_a_valid_readback():
+    current = TurnRecord.from_mapping(turn())
+    edit = EffectRecord.from_mapping(dict(proposal(attempt=ATTEMPT), effect_id="edit"))
+    verify = replace(edit, effect_id="verify")
+    receipt = ReadbackEvidence("edit", "turn-17", "attempt-1", "success", {"saved": True}, readback_id="one")
+    second = replace(receipt, effect_id="verify", readback_id="two")
+    effects = (edit, verify)
+    with pytest.raises(ValueError, match="duplicate effect_id"):
+        plan_turn_recovery(current, (edit, verify, edit), readbacks=(receipt,))
+    with pytest.raises(ValueError, match="different turn"):
+        plan_turn_recovery(current, (edit, replace(verify, turn_id="other")), readbacks=(receipt,))
+    with pytest.raises(ValueError, match="unclaimed"):
+        plan_turn_recovery(current, (edit,), readbacks=(receipt, second))
+    with pytest.raises(ValueError, match="duplicate readback for effect"):
+        plan_turn_recovery(current, effects, readbacks=(receipt, replace(receipt, readback_id="two")))
+    with pytest.raises(ValueError, match="duplicate readback_id"):
+        plan_turn_recovery(current, effects, readbacks=(receipt, replace(second, readback_id="one")))
+    with pytest.raises(ValueError, match="different turn"):
+        plan_turn_recovery(current, effects, readbacks=(receipt, replace(second, turn_id="other")))
+    with pytest.raises(ValueError, match="sequence is stale"):
+        plan_turn_recovery(current, effects, readbacks=(receipt, replace(second, attempt_sequence=2)))
+    with pytest.raises(ValueError, match="not ambiguous"):
+        plan_turn_recovery(current, (edit, replace(verify, attempts=())), readbacks=(receipt, second))
+    assert plan_turn_recovery(current, effects).awaiting_readback_ids == ("edit", "verify")
+
+
+def test_turn_recovery_matches_reversed_readbacks_at_the_count_limit():
+    current = TurnRecord.from_mapping(turn())
+    assert plan_turn_recovery(current, ()).effect_plans == ()
+    attempted = EffectRecord.from_mapping(proposal(attempt=ATTEMPT))
+    effects = tuple(replace(attempted, effect_id=str(index)) for index in range(256))
+    readbacks = tuple(
+        ReadbackEvidence(effect.effect_id, "turn-17", "attempt-1", "failure", {"missing": effect.effect_id})
+        for effect in reversed(effects)
+    )
+    result = plan_turn_recovery(current, effects, readbacks=readbacks)
+    assert result.unknown_effect_ids == tuple(str(index) for index in range(256))
+    assert result.awaiting_readback_ids == ()
+    assert len(result.effect_plans) == 256
+    for index, plan in enumerate(result.effect_plans):
+        assert plan.actions == ("record_readback", "publish_failure")
+        assert plan.reconciled_observation.evidence == {"missing": str(index)}
+        assert plan.effect.observations == ()
+    with pytest.raises(ValueError, match="count limit"):
+        plan_turn_recovery(current, effects + (attempted,))
+    with pytest.raises(ValueError, match="count limit"):
+        plan_turn_recovery(current, effects, readbacks=readbacks + (replace(readbacks[0], effect_id="extra"),))
 
 
 def test_crash_after_proposal_allows_initial_dispatch():
