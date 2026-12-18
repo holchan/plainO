@@ -1,7 +1,7 @@
 # Scoped tool permissions
 
 `plaino.tool_permissions` provides optional, pure authorization decisions for
-individual tool calls. Ordinary chat does not invoke this API or require an
+individual tool calls and ordered previews. Ordinary chat does not invoke this API or require an
 approval workflow. Import the module directly; it uses only the standard library.
 It neither stores authority nor dispatches tools.
 
@@ -44,6 +44,45 @@ Names are exact, case-sensitive opaque strings; `*` has no wildcard meaning.
 A grant matches only the same conversation, tool and effect. It does not restrict
 arguments, paths, recipients or resource versions. The dispatcher must validate
 arguments and enforce any narrower target constraints separately.
+
+## Preview repeated calls
+
+Use `preview_permissions(calls, grants, *, now)` to see which calls would be
+allowed in order if authority stayed unchanged apart from those calls.
+
+```python
+from plaino.tool_permissions import PermissionProposal, grant_permission, preview_permissions
+
+request = PermissionProposal("chat-7", "save_note", "write")
+grant = grant_permission(
+    request, source="user", user_event_id="user-12", grant_id="once",
+    now=100, expires_at=160,
+)
+calls = [(request, "once"), (request, "once")]
+preview = preview_permissions(calls, [grant], now=110)
+assert preview.reasons == ("granted", "already_used")
+assert not preview.all_allowed
+assert grant.consumed_at is None
+```
+
+Pass a list or tuple of `(PermissionProposal, grant_id)` tuples and a list or
+tuple of current `PermissionGrant` snapshots. Each collection can contain up to
+100 entries (`MAX_PREVIEW_ITEMS`). This limits counts only. Duplicate grant IDs
+in the snapshots or an oversized collection raise `ValueError` before evaluation.
+Calls may repeat an ID. Each reference must be a valid nonempty identifier.
+
+The immutable `PermissionPreview` contains one reason per call in input order.
+`all_allowed` is true when every reason is `granted`, including for zero calls.
+Each call uses `authorize` at the same explicit time. A missing ID gives
+`no_grant` for a known effect. Scope mismatches and expired grants deny only
+the referenced call. Evaluation continues after denials. Only successful one-use
+calls spend authority in the local simulation, and only for their exact ID.
+
+Preview leaves the original grants unchanged and produces no admission or
+execution receipt. Even after two `granted` predictions for a reusable grant,
+a revocation can block both writes. Before **each** dispatch, atomically check
+and commit admission against current authority at the time of the attempt
+(for example, with `GrantStore.claim`). Dispatch only on successful admission.
 
 ## Retained text admission
 

@@ -5,13 +5,16 @@ import traceback
 
 import pytest
 
+from plaino.grant_store import GrantStore
 from plaino.tool_permissions import (
     PermissionGrant,
     PermissionProposal,
     authorize,
     grant_permission,
+    preview_permissions,
     revoke_permission,
 )
+from plaino.tools import ToolRegistry
 
 
 def proposal(**changes):
@@ -63,6 +66,114 @@ def test_wildcards_are_literal_names_not_authority_patterns():
 def test_grant_lifetime_has_inclusive_start_and_exclusive_expiry(now, allowed, reason):
     result = authorize(proposal(), permission=user_grant(), now=now)
     assert (result.allowed, result.reason) == (allowed, reason)
+
+
+def test_preview_ordered_grant_consumption(tmp_path):
+    note = tmp_path / "note.txt"
+    note.write_text("draft", encoding="utf-8")
+    writes = []
+
+    def save_note(text):
+        note.write_text(text, encoding="utf-8")
+        writes.append(text)
+        return text
+
+    registry = ToolRegistry()
+    registry.register("save_note", "Save the note", {
+        "type": "object", "properties": {"text": {"type": "string"}},
+        "required": ["text"], "additionalProperties": False,
+    }, save_note)
+    store = GrantStore(tmp_path / "grants.db")
+    request = PermissionProposal("chat-7", "save_note", "write")
+
+    def attempt(grant_id, call_id, now):
+        current = store.get(grant_id)
+        claim = store.claim(
+            grant_id, request, expected_revision=current.revision,
+            attempt_id="attempt-1", call_id=call_id, now=now,
+        )
+        if claim.allowed:
+            result = registry.dispatch({
+                "call_id": call_id, "name": request.tool_name, "arguments": '{"text":"approved"}',
+            })
+            assert json.loads(result["output"]) == "approved"
+        return claim.reason
+
+    single = store.create(user_grant(request, grant_id="single"))
+    preview = preview_permissions([(request, "single")] * 2, [single.grant], now=110)
+    assert preview.reasons == ("granted", "already_used")
+    assert preview.all_allowed is False
+    assert single.grant.consumed_at is None
+    assert store.get("single") == single
+    assert note.read_text(encoding="utf-8") == "draft"
+
+    reusable = store.create(user_grant(
+        request, grant_id="repeat", user_event_id="user-18", one_use=False,
+    ))
+    allowed = preview_permissions([(request, "repeat")] * 2, [reusable.grant], now=111)
+    assert allowed.reasons == ("granted", "granted")
+    assert allowed.all_allowed is True
+    assert store.get("repeat") == reusable
+    assert writes == []
+    store.revoke("repeat", expected_revision=reusable.revision, source="user",
+                 user_event_id="user-19", now=112)
+    for call_id in ("first", "second"):
+        assert attempt("repeat", call_id, 113) == "revoked"
+        assert store.get_receipt("attempt-1", call_id) is None
+    revoked_writes = len(writes)
+    assert revoked_writes == 0
+    assert note.read_text(encoding="utf-8") == "draft"
+
+    store.create(user_grant(request, grant_id="fresh", user_event_id="user-20", now=114))
+    assert attempt("fresh", "third", 115) == "granted"
+    assert store.get("fresh").grant.consumed_at == 115
+    assert note.read_text(encoding="utf-8") == "approved"
+    assert writes == ["approved"]
+    fresh_writes = len(writes) - revoked_writes
+    assert fresh_writes == 1
+    print(f"preview={','.join(preview.reasons)} revoked_writes={revoked_writes} fresh_writes={fresh_writes}")
+
+
+def test_preview_keeps_exact_grant_ids_independent_across_denials():
+    request = proposal()
+    grants = [user_grant(grant_id="a"), user_grant(grant_id="A"),
+              user_grant(grant_id="old", expires_at=110)]
+    before = [asdict(grant) for grant in grants]
+    preview = preview_permissions((
+        (request, "missing"), (proposal(conversation_id="other"), "a"),
+        (request, "old"), (request, "a"), (request, "A"), (request, "a"),
+    ), grants, now=110)
+    assert preview.reasons == (
+        "no_grant", "scope_mismatch", "expired", "granted", "granted", "already_used",
+    )
+    assert preview.all_allowed is False
+    assert [asdict(grant) for grant in grants] == before
+
+
+def test_preview_rejects_ambiguous_or_oversized_inputs_without_truncation():
+    request = proposal()
+    grants = [user_grant(grant_id=str(index)) for index in range(100)]
+    calls = [(request, grant.grant_id) for grant in grants]
+    assert preview_permissions(calls, grants, now=110).reasons == ("granted",) * 100
+    with pytest.raises(ValueError, match="calls exceed"):
+        preview_permissions(calls + calls[:1], grants, now=110)
+    with pytest.raises(ValueError, match="grants exceed"):
+        preview_permissions([], grants + [user_grant(grant_id="extra")], now=110)
+    with pytest.raises(ValueError, match="duplicate grant_id"):
+        preview_permissions([], [grants[0], replace(grants[0], revoked_at=105)], now=110)
+
+
+def test_preview_validates_time_and_references_even_without_authority():
+    empty = preview_permissions((), (), now=110)
+    assert empty.reasons == () and empty.all_allowed is True
+    with pytest.raises(ValueError, match="now"):
+        preview_permissions([], [], now=float("nan"))
+    with pytest.raises(ValueError, match="grant_id"):
+        preview_permissions([(proposal(), " ")], [], now=110)
+    with pytest.raises(TypeError, match="PermissionGrant"):
+        preview_permissions([], [asdict(user_grant())], now=110)
+    with pytest.raises(TypeError, match="PermissionProposal"):
+        preview_permissions([(asdict(proposal()), "id")], [], now=110)
 
 
 def test_reuse_of_current_consumed_state_is_denied_even_after_failed_attempt():
