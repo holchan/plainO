@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import re
 
+from .cancellation import CancellationToken
 from .context import Record, Source
 from .evidence_store import EvidenceStore, ScopeDeniedError
 from .file_tools import ScopedFiles, _FileError, _parts
@@ -41,6 +42,11 @@ class FileAcquisitionError(RuntimeError):
         super().__init__(f"File acquisition failed ({code}); inspect and select explicitly again.")
 
 
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
 def _metadata(result: dict, selection: FileSelection, kind: str) -> tuple[int, int]:
     if not isinstance(result, dict):
         raise FileAcquisitionError(selection.path, "invalid_result")
@@ -69,6 +75,7 @@ def acquire_files(
     selections: tuple[FileSelection, ...],
     max_files: int,
     max_archive_bytes: int,
+    cancellation: CancellationToken | None = None,
 ) -> tuple[Source, ...]:
     """Archive one admitted batch and return its exact pins in selection order.
 
@@ -81,7 +88,15 @@ def acquire_files(
     Rehash the captured text before one atomic EvidenceStore.archive call. Empty
     selections perform neither acquisition nor publication. Errors propagate
     without retries, partial receipts, index rebuilding or rule adoption.
+
+    Cancellation checkpoints surround source calls and bounded accounting/hash
+    chunks, ending immediately before archive admission. For interruption inside
+    source calls, construct ScopedFiles with the same token. Once archive.archive
+    begins, its actual acceptance result governs; no late checkpoint hides it.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
     if not isinstance(files, ScopedFiles):
         raise TypeError("files must be ScopedFiles")
     if not isinstance(archive, EvidenceStore):
@@ -101,6 +116,7 @@ def acquire_files(
     pins = []
     paths = set()
     for selection in selections:
+        _checkpoint(cancellation)
         if not isinstance(selection, FileSelection):
             raise TypeError("selections must contain FileSelection values")
         FileSelection.__post_init__(selection)
@@ -108,21 +124,30 @@ def acquire_files(
             raise ValueError("duplicate selected path")
         paths.add(selection.path)
         pins.append(Source(scope, selection.path, selection.revision, "tool"))
+        _checkpoint(cancellation)
 
     # Account for every repeated label before retaining any original body.
     remaining = max_archive_bytes
     for pin in pins:
         for label in (pin.scope, pin.key, pin.revision, pin.role):
-            remaining -= len(label.encode("utf-8", errors="strict"))
-            if remaining < 0:
-                raise ValueError("batch exceeds max_archive_bytes")
+            for start in range(0, len(label), 4096):
+                _checkpoint(cancellation)
+                remaining -= len(label[start:start + 4096].encode("utf-8", errors="strict"))
+                if remaining < 0:
+                    raise ValueError("batch exceeds max_archive_bytes")
+                _checkpoint(cancellation)
 
     records = []
     for selection, pin in zip(selections, pins):
-        size, characters = _metadata(files.inspect_file(selection.path), selection, "file_metadata")
+        _checkpoint(cancellation)
+        inspected = files.inspect_file(selection.path)
+        _checkpoint(cancellation)
+        size, characters = _metadata(inspected, selection, "file_metadata")
         if size > remaining:
             raise ValueError("batch exceeds max_archive_bytes")
+        _checkpoint(cancellation)
         captured = files.read_file(selection.path, selection.revision, 0, characters, size)
+        _checkpoint(cancellation)
         read_size, read_characters = _metadata(captured, selection, "evidence")
         text = captured.get("text")
         if (type(text) is not str or len(text) != characters
@@ -136,9 +161,11 @@ def acquire_files(
         captured_size = 0
         try:
             for start in range(0, len(text), 4096):
+                _checkpoint(cancellation)
                 encoded = text[start:start + 4096].encode("utf-8", errors="strict")
                 captured_size += len(encoded)
                 digest.update(encoded)
+                _checkpoint(cancellation)
         except UnicodeEncodeError:
             raise FileAcquisitionError(selection.path, "invalid_result") from None
         if "sha256:" + digest.hexdigest() != selection.revision:
@@ -149,6 +176,7 @@ def acquire_files(
         records.append(Record(pin, text))
 
     if records:
+        _checkpoint(cancellation)
         archive.archive(tuple(records))
     return tuple(pins)
 

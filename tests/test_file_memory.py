@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from plaino.authority import propose
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import Passage, Record, Source, select
 from plaino.conversation_context import ConversationBinding
 from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
@@ -299,6 +300,214 @@ def test_empty_batch_performs_no_acquisition_or_publication(tmp_path):
     assert acquire_files(files, archive, scope=SCOPE, selections=(), max_files=0, max_archive_bytes=0) == ()
     assert files.calls == [] and archive.batches == []
     assert sqlite_rows(tmp_path / "memory.sqlite") == []
+
+
+def test_cancellation_is_admitted_before_archive_access_or_selection_processing(tmp_path, monkeypatch):
+    files = ObservedFiles(tmp_path)
+    archive = ObservedArchive(tmp_path / "memory.sqlite", allowed_scopes=(SCOPE,))
+
+    def forbidden(*args):
+        raise AssertionError("cancellation must precede archive/selection access")
+
+    monkeypatch.setattr(EvidenceStore, "allowed_scopes", property(forbidden))
+    monkeypatch.setattr(FileSelection, "__post_init__", forbidden)
+    for invalid in (False, "cancel", object()):
+        with pytest.raises(TypeError, match="cancellation must be a CancellationToken or None"):
+            acquire_files(files, archive, scope=SCOPE, selections=object(),
+                          max_files=1, max_archive_bytes=1000, cancellation=invalid)
+    token = CancellationToken(turn_id="capture-7")
+    token.request("Stop capture")
+    for selections in ((), object()):
+        with pytest.raises(CancellationRequested) as caught:
+            acquire_files(files, archive, scope=SCOPE, selections=selections,
+                          max_files=1, max_archive_bytes=1000, cancellation=token)
+        assert (caught.value.reason, caught.value.turn_id) == ("Stop capture", "capture-7")
+    assert files.calls == [] and archive.batches == []
+    assert sqlite_rows(tmp_path / "memory.sqlite") == []
+
+
+@pytest.mark.parametrize("timing", ["inspect", "read", "later_digest", "before_archive"])
+def test_cancelled_capture_preserves_reopened_originals_and_authority_then_allows_explicit_retry(
+    tmp_path, monkeypatch, timing,
+):
+    database = tmp_path / "memory.sqlite"
+    governing_before = accept_current_rule(database)
+    assert governing_before.revision == 2
+    assert tuple(passage.text for passage in governing_before.instructions) == ("Use Python 3.14",)
+    archive = ObservedArchive(database, allowed_scopes=(SCOPE,))
+    existing = Record(Source(SCOPE, "previous", "r1", "assistant"), "Previous original.")
+    archive.archive((existing,))
+    archive.batches.clear()
+    before = sqlite_rows(database)
+    root = tmp_path / "live"
+    root.mkdir()
+    # Deliberately unsorted, with a later original spanning multiple digest chunks.
+    pairs = (("z-first.txt", TEXT), ("a-second.txt", TEXT * 220), ("m-third.txt", "Last\r\n"))
+    for path, text in pairs:
+        (root / path).write_bytes(text.encode("utf-8"))
+    selections = tuple(FileSelection(path, revision(text.encode("utf-8"))) for path, text in pairs)
+    files = ObservedFiles(root)
+    token = CancellationToken(turn_id="capture-7")
+    digest_chunks = []
+    with monkeypatch.context() as hooks:
+        if timing in ("inspect", "read"):
+            name = "inspect_file" if timing == "inspect" else "read_file"
+            original = getattr(files, name)
+
+            def stop_after_source(*args):
+                result = original(*args)
+                token.request("Stop capture")
+                return result
+
+            hooks.setattr(files, name, stop_after_source)
+        else:
+            original_sha256 = hashlib.sha256
+            digests = []
+
+            class ObservedDigest:
+                def __init__(self):
+                    self.inner = original_sha256()
+                    digests.append(self)
+
+                def update(self, chunk):
+                    self.inner.update(chunk)
+                    if len(digests) == 2:
+                        digest_chunks.append(chunk)
+                        if timing == "later_digest":
+                            token.request("Stop capture")
+
+                def hexdigest(self):
+                    result = self.inner.hexdigest()
+                    if timing == "before_archive" and len(digests) == 3:
+                        token.request("Stop capture")
+                    return result
+
+            # Keep ScopedFiles' whole-byte digests real. Only instrument the
+            # composition's incremental digest, after actual source readback.
+            hooks.setattr(hashlib, "sha256", lambda *args, **kwargs: (
+                original_sha256(*args, **kwargs) if args or kwargs else ObservedDigest()
+            ))
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("capture must not adopt rules or request a model")
+
+        hooks.setattr(GoverningStore, "adopt", forbidden)
+        hooks.setattr(GoverningStore, "record_proposal", forbidden)
+        hooks.setattr(ResponsesClient, "stream", forbidden)
+        returned = None
+        with pytest.raises(CancellationRequested) as caught:
+            returned = acquire_files(files, archive, scope=SCOPE, selections=selections,
+                                     max_files=3, max_archive_bytes=20000, cancellation=token)
+        assert returned is None
+        assert (caught.value.reason, caught.value.turn_id) == ("Stop capture", "capture-7")
+
+    expected_calls = []
+    for path, text in pairs:
+        expected_calls.append(("inspect", path))
+        if timing == "inspect":
+            break
+        expected_calls.append(("read", path, revision(text.encode("utf-8")), 0,
+                               len(text), len(text.encode("utf-8"))))
+        if timing == "read" or (timing == "later_digest" and path == "a-second.txt"):
+            break
+    assert files.calls == expected_calls
+    if timing == "later_digest":
+        assert digest_chunks == [pairs[1][1][:4096].encode("utf-8")]
+    assert archive.batches == []
+    # Stores retain no connections: reopen and inspect actual committed rows.
+    del archive
+    reopened = EvidenceStore(database, allowed_scopes=(SCOPE,))
+    assert sqlite_rows(database) == before
+    assert reopened.records(SCOPE, max_records=10, max_archive_bytes=20000) == (existing,)
+    assert GoverningStore(database).load("project") == governing_before
+
+    # Only a fresh token and deliberate call may publish the selected batch.
+    retry = ObservedArchive(database, allowed_scopes=(SCOPE,))
+    pins = acquire_files(files, retry, scope=SCOPE, selections=selections,
+                         max_files=3, max_archive_bytes=20000, cancellation=CancellationToken())
+    assert pins == tuple(Source(SCOPE, s.path, s.revision, "tool") for s in selections)
+    assert len(retry.batches) == 1 and len(retry.batches[0]) == 3
+    for path, _ in pairs:
+        (root / path).unlink()
+    reopened = EvidenceStore(database, allowed_scopes=(SCOPE,))
+    assert tuple(reopened.get(pin) for pin in pins) == tuple(
+        Record(pin, text) for pin, (_, text) in zip(pins, pairs)
+    )
+    assert len(sqlite_rows(database)) == 4
+    assert GoverningStore(database).load("project") == governing_before
+
+
+@pytest.mark.parametrize("operation", ["inspect_file", "read_file"])
+def test_source_cancellation_propagates_the_original_exception(tmp_path, monkeypatch, operation):
+    (tmp_path / "notes.txt").write_bytes(RAW)
+    files = ObservedFiles(tmp_path)
+    archive = ObservedArchive(tmp_path / "memory.sqlite", allowed_scopes=(SCOPE,))
+    original = CancellationRequested("Source stopped", turn_id="source-7")
+
+    def stop(*args):
+        raise original
+
+    monkeypatch.setattr(files, operation, stop)
+    with pytest.raises(CancellationRequested) as caught:
+        acquire_files(files, archive, scope=SCOPE, selections=(FileSelection("notes.txt", revision(RAW)),),
+                      max_files=1, max_archive_bytes=1000)
+    assert caught.value is original
+    assert archive.batches == [] and sqlite_rows(tmp_path / "memory.sqlite") == []
+
+
+def test_shared_caller_token_interrupts_inside_real_source_read_and_releases_handles(tmp_path, monkeypatch):
+    raw = RAW * 4000
+    (tmp_path / "notes.txt").write_bytes(raw)
+    selection = FileSelection("notes.txt", revision(raw))
+    token = CancellationToken(turn_id="capture-7")
+    files = ObservedFiles(tmp_path, max_read_bytes=len(raw), cancellation=token)
+    archive = ObservedArchive(tmp_path / "memory.sqlite", allowed_scopes=(SCOPE,))
+    source_reads = []
+    original_read_file, original_os_read = files.read_file, os.read
+
+    def stop_in_read(fd, size):
+        chunk = original_os_read(fd, size)
+        source_reads.append(len(chunk))
+        token.request("Stop capture")
+        return chunk
+
+    def read(*args):
+        with patch.object(os, "read", stop_in_read):
+            return original_read_file(*args)
+
+    monkeypatch.setattr(files, "read_file", read)
+    with pytest.raises(CancellationRequested) as caught:
+        acquire_files(files, archive, scope=SCOPE, selections=(selection,),
+                      max_files=1, max_archive_bytes=len(raw) + 1000, cancellation=token)
+    assert (caught.value.reason, caught.value.turn_id) == ("Stop capture", "capture-7")
+    assert source_reads == [65536]
+    assert files.calls == [("inspect", "notes.txt"),
+                           ("read", "notes.txt", selection.revision, 0, len(TEXT) * 4000, len(raw))]
+    assert archive.batches == [] and sqlite_rows(tmp_path / "memory.sqlite") == []
+    (tmp_path / "notes.txt").unlink()  # Windows also verifies no denying source handle remains.
+
+
+def test_cancellation_after_real_archive_commit_preserves_successful_receipt(tmp_path):
+    (tmp_path / "notes.txt").write_bytes(RAW)
+    database = tmp_path / "memory.sqlite"
+    governing_before = accept_current_rule(database)
+    token = CancellationToken(turn_id="capture-7")
+
+    class CancellingArchive(ObservedArchive):
+        def archive(self, records):
+            result = super().archive(records)
+            token.request("Stop capture")
+            return result
+
+    archive = CancellingArchive(database, allowed_scopes=(SCOPE,))
+    pin = Source(SCOPE, "notes.txt", revision(RAW), "tool")
+    assert acquire_files(ObservedFiles(tmp_path), archive, scope=SCOPE,
+                         selections=(FileSelection("notes.txt", pin.revision),),
+                         max_files=1, max_archive_bytes=1000, cancellation=token) == (pin,)
+    assert token.requested and archive.batches == [(Record(pin, TEXT),)]
+    assert sqlite_rows(database) == [(SCOPE, "notes.txt", pin.revision, "tool", TEXT)]
+    assert EvidenceStore(database, allowed_scopes=(SCOPE,)).get(pin) == Record(pin, TEXT)
+    assert GoverningStore(database).load("project") == governing_before
 
 
 def test_aggregate_bytes_include_repeated_unicode_metadata_and_exact_fit(tmp_path):
