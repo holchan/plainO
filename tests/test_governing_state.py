@@ -30,6 +30,257 @@ def whole(original):
     return select(original, start=0, end=len(original.text))
 
 
+def saved_proposal_pages(path):
+    store = GoverningStore(path)
+    final_original = record("avant \U0001f9ed|Use Python 3.13|fin", revision="archive-313")
+    for proposal_id, key, text, accepted in (
+        ("Z", "storage", "Consider sharing drafts.", False),
+        ("python-313", "python", "Use Python 3.13", True),
+        ("z", "Storage", "Another unaccepted suggestion.", False),
+        ("python-314", "python", "Use Python 3.14", True),
+        ("e\u0301\U0001f9ed", "\u00e9\U00010000", final_original.text, False),
+    ):
+        original = final_original if proposal_id == "e\u0301\U0001f9ed" else record(text)
+        passage = select(original, start=8, end=23) if original == final_original else whole(original)
+        candidate = propose(store.load("catalogue"), key, passage)
+        store.record_proposal(proposal_id, candidate, original_record=original)
+        if accepted:
+            store.adopt("catalogue", proposal_id, expected_revision=candidate.revision,
+                        decision=decision(), current_record=original)
+        if proposal_id in ("Z", "z"):
+            foreign = record("Foreign proposal.", scope="Catalogue")
+            store.record_proposal(proposal_id, propose(Authority("Catalogue"), key, whole(foreign)),
+                                  original_record=foreign)
+    foreign = record("Foreign tail.", scope="Catalogue")
+    store.record_proposal("tail", propose(Authority("Catalogue"), "storage", whole(foreign)),
+                          original_record=foreign)
+    return final_original
+
+
+def inspect_proposal_pages(path, final_original, writer=None):
+    # Literal byte oracle: Z/storage = 1+7, python-313/python = 10+6;
+    # z/Storage = 1+7, python-314/python = 10+6; e+combining+compass/key = 7+6.
+    reader = GoverningStore(path, read_only=True)
+    first = reader.proposal_page("catalogue", limit=2, max_metadata_bytes=24)
+    assert [(e.proposal_id, e.instruction_key, e.authority_revision) for e in first.entries] == [
+        ("Z", "storage", 0), ("python-313", "python", 0),
+    ]
+    assert (first.upper_id, first.next_after_id, first.exhausted) == (7, 3, False)
+    # A separate owner appends after the first page. Persisted positions survive
+    # reopening and fence this append out of the original traversal.
+    if writer is None:
+        writer = GoverningStore(path)
+    appended = record("Appended suggestion.")
+    writer.record_proposal("late", propose(writer.load("catalogue"), "storage", whole(appended)),
+                           original_record=appended)
+    del writer, reader
+    reader = GoverningStore(path, read_only=True)
+    second = reader.proposal_page("catalogue", limit=2, max_metadata_bytes=24,
+                                  after_id=first.next_after_id, upper_id=first.upper_id)
+    final = reader.proposal_page("catalogue", limit=2, max_metadata_bytes=24,
+                                 after_id=second.next_after_id, upper_id=second.upper_id)
+    assert [(e.proposal_id, e.instruction_key, e.authority_revision) for e in second.entries] == [
+        ("z", "Storage", 1), ("python-314", "python", 1),
+    ]
+    assert (second.upper_id, second.next_after_id, second.exhausted) == (7, 6, False)
+    assert [(e.proposal_id, e.instruction_key, e.authority_revision) for e in final.entries] == [
+        ("e\u0301\U0001f9ed", "\u00e9\U00010000", 2),
+    ]
+    assert (final.upper_id, final.next_after_id, final.exhausted) == (7, 7, True)
+    assert [e.proposal_id for page in (first, second, final) for e in page.entries] == [
+        "Z", "python-313", "z", "python-314", "e\u0301\U0001f9ed",
+    ]
+    acquired = reader.proposal("catalogue", final.entries[0].proposal_id)
+    assert acquired.original_record == final_original
+    assert acquired.proposal.passage == select(final_original, start=8, end=23)
+    current = reader.load("catalogue")
+    assert current.revision == 2
+    assert [p.text for p in current.instructions] == ["Use Python 3.14"]
+    prepared = prepare_conversation_context(
+        ConversationBinding("catalogue", "chat", 2), authority=current,
+        selected=[OptionalEvidence(acquired.proposal.passage)],
+        current_input=whole(record("Which Python?", scope="chat", role="user")),
+        model="example-model", max_items=3, max_bytes=200, max_request_bytes=4000,
+    )
+    assert prepared.request.payload["instructions"] == "Use Python 3.14"
+    assert prepared.origins == ("governing", "selected", "current_input")
+    provenance = prepared.request.provenance[1]
+    assert (provenance.kind, provenance.source, provenance.start, provenance.end) == (
+        "evidence", Source("catalogue", "suggestion", "archive-313", "assistant"), 8, 23,
+    )
+    new_ids, after, upper = [], 0, None
+    while True:
+        page = reader.proposal_page("catalogue", limit=2, max_metadata_bytes=24,
+                                    after_id=after, upper_id=upper)
+        new_ids.extend(e.proposal_id for e in page.entries)
+        after, upper = page.next_after_id, page.upper_id
+        if page.exhausted:
+            break
+    assert new_ids == ["Z", "python-313", "z", "python-314", "e\u0301\U0001f9ed", "late"]
+    assert upper == 9
+    return first, second, final
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_proposal_pages_resume_after_restart_and_acquire_original_with_current_rules(tmp_path, monkeypatch, encoding):
+    path = encoded_database(tmp_path, encoding)
+    original = saved_proposal_pages(path)
+    writer = GoverningStore(path)
+    before = encoded_snapshot(path)
+    connect = sqlite3.connect
+    writes = []
+
+    def observed_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+
+        def authorize(action, table, column, database, trigger):
+            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+                writes.append((action, table))
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", observed_connection)
+        pages = inspect_proposal_pages(path, original, writer)
+    # Only the deliberate append writes, never browsing, acquisition or context
+    # preparation. All original rows, authority and schema remain unchanged.
+    assert writes == [(sqlite3.SQLITE_INSERT, "plaino_governing_proposals")]
+    after = encoded_snapshot(path)
+    assert after[0][:2] == before[0][:2]
+    assert after[0][2][:-1] == before[0][2]
+    assert after[0][3] == before[0][3]
+    assert after[1][:2] == before[1][:2]
+    assert after[1][2][:-1] == before[1][2]
+    assert after[1][3:] == before[1][3:]
+    assert isinstance(pages[0].entries, tuple)
+    with pytest.raises(FrozenInstanceError):
+        pages[0].next_after_id = 99
+    with pytest.raises(FrozenInstanceError):
+        pages[0].entries[0].proposal_id = "changed"
+
+
+def test_proposal_page_validates_arguments_before_database_access(tmp_path, monkeypatch):
+    path = tmp_path / "limits.sqlite"
+    targets = GoverningStore(path), GoverningStore(path, read_only=True)
+
+    def forbidden_connection(*args, **kwargs):
+        pytest.fail("invalid page arguments accessed SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden_connection)
+    for target in targets:
+        for missing in ({}, {"limit": 1}, {"max_metadata_bytes": 1}):
+            with pytest.raises(TypeError):
+                target.proposal_page("catalogue", **missing)
+        for name in ("limit", "max_metadata_bytes", "after_id", "upper_id"):
+            invalid_values = [True, False, -1, 1.0, "1"]
+            if name != "upper_id":
+                invalid_values.append(None)
+            if name == "limit":
+                invalid_values.append(0)
+            for invalid in invalid_values:
+                options = {"limit": 1, "max_metadata_bytes": 0, name: invalid}
+                with pytest.raises(ValueError):
+                    target.proposal_page("catalogue", **options)
+        with pytest.raises(ValueError, match="^after_id must not exceed upper_id$"):
+            target.proposal_page("catalogue", limit=1, max_metadata_bytes=0, after_id=2, upper_id=1)
+        for scope in (None, " \t", "private-unicode-marker\ud800"):
+            with pytest.raises(ValueError):
+                target.proposal_page(scope, limit=1, max_metadata_bytes=0)
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_proposal_page_count_and_utf8_byte_limits_preserve_unadmitted_row(tmp_path, encoding):
+    path = encoded_database(tmp_path, encoding)
+    store = GoverningStore(path)
+    archive(store, record("Large original." * 10_000), proposal_id="\U0001f9ed", key="e\u0301")  # 4+3 bytes
+    archive(store, record("Original."), proposal_id="A", key="b")  # 1+1 bytes
+    for reader in (store, GoverningStore(path, read_only=True)):
+        before = encoded_snapshot(path), path.read_bytes()
+        exact = reader.proposal_page("catalogue", limit=2, max_metadata_bytes=9)
+        assert [e.proposal_id for e in exact.entries] == ["\U0001f9ed", "A"]
+        assert (exact.upper_id, exact.next_after_id, exact.exhausted) == (2, 2, True)
+        short = reader.proposal_page("catalogue", limit=2, max_metadata_bytes=8)
+        count = reader.proposal_page("catalogue", limit=1, max_metadata_bytes=100)
+        assert short == count
+        assert (short.next_after_id, short.exhausted) == (1, False)
+        assert reader.proposal_page("catalogue", limit=2, max_metadata_bytes=7) == short
+        assert_payload_free_rejection(
+            lambda: reader.proposal_page("catalogue", limit=2, max_metadata_bytes=6),
+            "proposal_page first entry exceeds max_metadata_bytes",
+        )
+        resumed = reader.proposal_page("catalogue", limit=1, max_metadata_bytes=2,
+                                       after_id=short.next_after_id, upper_id=short.upper_id)
+        assert resumed.entries == exact.entries[1:]
+        assert (resumed.next_after_id, resumed.exhausted) == (2, True)
+        done = reader.proposal_page("catalogue", limit=1, max_metadata_bytes=0, after_id=2, upper_id=2)
+        assert (done.entries, done.upper_id, done.next_after_id, done.exhausted) == ((), 2, 2, True)
+        empty = reader.proposal_page("unseen", limit=1, max_metadata_bytes=0)
+        assert (empty.entries, empty.upper_id, empty.next_after_id, empty.exhausted) == ((), 0, 0, True)
+        beyond = reader.proposal_page("catalogue", limit=2**80, max_metadata_bytes=0,
+                                      after_id=2**80, upper_id=2**80)
+        assert (beyond.entries, beyond.next_after_id, beyond.exhausted) == ((), 2**80, True)
+        assert (encoded_snapshot(path), path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_proposal_page_captures_upper_bound_and_rows_in_one_wal_snapshot(tmp_path, monkeypatch, read_only):
+    path = tmp_path / "page-snapshot.sqlite"
+    store = GoverningStore(path)
+    archive(store, record("Original."), proposal_id="first")
+    archive(store, record("Foreign.", scope="foreign"), proposal_id="gap")
+    archive(store, record("Original."), proposal_id="last")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        connection.execute("DELETE FROM plaino_governing_proposals WHERE scope = 'foreign'")
+    reader = GoverningStore(path, read_only=read_only)
+    barrier = Barrier(2)
+    connect = sqlite3.connect
+
+    def append():
+        with closing(connect(path)) as writer, writer:
+            barrier.wait(timeout=10)
+            # Include a new row below the captured boundary: a normal append
+            # alone cannot distinguish one snapshot from two bounded reads.
+            writer.execute("INSERT INTO plaino_governing_proposals "
+                           "(rowid, scope, proposal_id, authority_revision, instruction_key, passage, original_record) "
+                           "SELECT 2, scope, 'in-gap', authority_revision, instruction_key, passage, "
+                           "original_record FROM plaino_governing_proposals WHERE rowid = 1")
+            writer.execute("INSERT INTO plaino_governing_proposals "
+                           "SELECT scope, 'late', authority_revision, instruction_key, passage, "
+                           "original_record FROM plaino_governing_proposals WHERE rowid = 1")
+        barrier.wait(timeout=10)
+
+    class CaptureCursor(sqlite3.Cursor):
+        def fetchone(self):
+            row = super().fetchone()
+            if self.description[0][0] == "COALESCE(MAX(rowid), 0)":
+                assert row == (3,)
+                assert self.connection.in_transaction
+                barrier.wait(timeout=10)
+                barrier.wait(timeout=10)
+            return row
+
+    class CaptureConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            return self.cursor(factory=CaptureCursor).execute(sql, parameters)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(append)
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(
+                *args, **kwargs, factory=CaptureConnection,
+            ))
+            page = reader.proposal_page("catalogue", limit=5, max_metadata_bytes=100)
+        future.result(timeout=10)
+    assert [e.proposal_id for e in page.entries] == ["first", "last"]
+    assert (page.upper_id, page.next_after_id, page.exhausted) == (3, 3, True)
+    current = reader.proposal_page("catalogue", limit=5, max_metadata_bytes=100)
+    assert [e.proposal_id for e in current.entries] == ["first", "in-gap", "last", "late"]
+    assert (current.upper_id, current.next_after_id, current.exhausted) == (4, 4, True)
+
+
 @pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
 def test_proposal_catalogue_selects_original_after_reopen_without_changing_rules(tmp_path, encoding):
     path = encoded_database(tmp_path, encoding)
@@ -156,6 +407,14 @@ def test_proposal_catalogue_reads_no_bodies_and_preserves_deliberate_validation(
     assert ("plaino_governing_proposals", "proposal_id") in reads
     assert ("plaino_governing_proposals", "authority_revision") in reads
     assert statements.count("COMMIT") == statements.count("ROLLBACK") == 2
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", metadata_connection)
+        for reader in readers:
+            page = reader.proposal_page("catalogue", limit=1, max_metadata_bytes=16)
+            assert page.entries == summaries
+            assert (page.upper_id, page.next_after_id, page.exhausted) == (1, 1, True)
+    assert statements.count("COMMIT") == 4
+    assert statements.count("ROLLBACK") == 2
     for reader in readers:
         assert_payload_free_rejection(
             lambda: reader.proposal("catalogue", "candidate"),
@@ -190,6 +449,15 @@ def test_proposal_catalogue_rejects_invalid_metadata_without_leaks_or_writes(tmp
                                (value,))
         before = encoded_snapshot(path), path.read_bytes()
         for target in (GoverningStore(path), GoverningStore(path, read_only=True)):
+            first = target.proposal_page("catalogue", limit=1, max_metadata_bytes=1000)
+            assert first.next_after_id == 1
+            assert not first.exhausted
+            assert_payload_free_rejection(
+                lambda: target.proposal_page("catalogue", limit=1, max_metadata_bytes=1000,
+                                              after_id=first.next_after_id, upper_id=first.upper_id),
+                "invalid stored governing proposal metadata",
+            )
+            assert first == target.proposal_page("catalogue", limit=1, max_metadata_bytes=1000)
             assert_payload_free_rejection(
                 lambda: target.proposal_summaries("catalogue", max_proposals=10, max_metadata_bytes=1000),
                 "invalid stored governing proposal metadata",
@@ -199,6 +467,12 @@ def test_proposal_catalogue_rejects_invalid_metadata_without_leaks_or_writes(tmp
         with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("UPDATE plaino_governing_proposals SET proposal_id = 'pending', "
                                "instruction_key = 'storage', authority_revision = 1 WHERE rowid = 2")
+        resumed = GoverningStore(path, read_only=True).proposal_page(
+            "catalogue", limit=1, max_metadata_bytes=1000,
+            after_id=first.next_after_id, upper_id=first.upper_id,
+        )
+        assert [(e.proposal_id, e.authority_revision) for e in resumed.entries] == [("pending", 1)]
+        assert (resumed.next_after_id, resumed.exhausted) == (2, True)
 
 
 @pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
@@ -217,6 +491,10 @@ def test_proposal_catalogue_rejects_raw_invalid_utf16_metadata(tmp_path, encodin
         path.write_bytes(pristine.replace(marker.encode(codec), replacement))
         before = path.read_bytes()
         for target in (GoverningStore(path), GoverningStore(path, read_only=True)):
+            assert_payload_free_rejection(
+                lambda: target.proposal_page("catalogue", limit=1, max_metadata_bytes=1000),
+                "invalid stored governing proposal metadata",
+            )
             assert_payload_free_rejection(
                 lambda: target.proposal_summaries("catalogue", max_proposals=1, max_metadata_bytes=1000),
                 "invalid stored governing proposal metadata",
@@ -2878,6 +3156,13 @@ def test_load_revision_keeps_one_snapshot_during_concurrent_append(
 
 def inspect_python_history(path, originals, decisions):
     reader = GoverningStore(path, read_only=True)
+    page = reader.proposal_page("catalogue", limit=1, max_metadata_bytes=14)
+    assert [entry.proposal_id for entry in page.entries] == ["python-0"]
+    assert (page.upper_id, page.next_after_id, page.exhausted) == (2, 1, False)
+    final = reader.proposal_page("catalogue", limit=1, max_metadata_bytes=14,
+                                 after_id=page.next_after_id, upper_id=page.upper_id)
+    assert [entry.proposal_id for entry in final.entries] == ["python-1"]
+    assert (final.upper_id, final.next_after_id, final.exhausted) == (2, 2, True)
     authority = reader.load("catalogue")
     old = select(originals[0], start=6, end=21)
     current = select(originals[1], start=6, end=21)
@@ -3268,6 +3553,7 @@ def test_read_only_installed_package_reopens_and_prepares_without_source_checkou
     # pytest or any module from the source checkout into the isolated process.
     scenario = "\n".join(inspect.getsource(function) for function in (
         record, whole, decision, saved_python_history, inspect_python_history,
+        saved_proposal_pages, inspect_proposal_pages,
     ))
     probe = """
 from contextlib import closing
@@ -3293,10 +3579,14 @@ except PermissionError as error:
 else:
     raise AssertionError('read-only mutation admitted')
 assert reader.load('catalogue').revision == 2
+page_path = Path('installed-pages.sqlite')
+page_original = saved_proposal_pages(page_path)
+pages = inspect_proposal_pages(page_path, page_original)
 print(json.dumps({
     'module': str(Path(module.__file__).resolve()),
     'revision': reader.load('catalogue').revision,
     'instructions': [p.text for p in reader.load('catalogue').instructions],
+    'page_sizes': [len(page.entries) for page in pages],
     'runtime_dependencies': [r for r in metadata('plaino').get_all('Requires-Dist', [])
                              if 'extra ==' not in r],
 }))
@@ -3306,3 +3596,4 @@ print(json.dumps({
     assert result["runtime_dependencies"] == []
     assert result["revision"] == 2
     assert result["instructions"] == ["Use Python 3.14"]
+    assert result["page_sizes"] == [2, 2, 1]

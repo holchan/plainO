@@ -51,6 +51,9 @@ with TemporaryDirectory() as directory:
     chosen = "catalogue"
     catalogue = reopened.proposal_summaries(chosen, max_proposals=10,
                                            max_metadata_bytes=1024)
+    page = reopened.proposal_page(chosen, limit=2, max_metadata_bytes=1024)
+    assert page.entries == catalogue
+    assert page.exhausted
     assert [(item.proposal_id, item.instruction_key, item.authority_revision)
             for item in catalogue] == [("suggestion-1", "storage", 0)]
     selected_id = catalogue[0].proposal_id
@@ -202,6 +205,36 @@ with TemporaryDirectory() as directory:
   remain discoverable and later `proposal(scope, selected_id)` inspection can
   fail on malformed bodies. Separate inspection or discovery calls may observe
   subsequent appends; the catalogue does not pin later calls to its snapshot.
+- `proposal_page(scope, *, limit, max_metadata_bytes, after_id=0, upper_id=None) -> ProposalPage`
+  provides resumable bounded discovery on writable and read-only stores, without
+  schema changes. The immutable page has `entries` (a tuple of the same immutable
+  `ProposalSummary` values), `upper_id`, `next_after_id` and `exhausted` fields.
+  `limit` is a required positive integer; `max_metadata_bytes` and `after_id` are
+  nonnegative integers; `upper_id` is a nonnegative integer or `None`. All exclude
+  `bool`, and these arguments and the scalar scope are validated before database
+  access. An explicit `upper_id` smaller than `after_id` is rejected.
+  With `upper_id=None`, one read transaction captures the scope's highest proposal
+  rowid (zero for an empty scope) and reads that same snapshot. Rows satisfy
+  `after_id < rowid <= upper_id` in recording order, without OFFSET pagination.
+  Foreign scopes do not appear, even when their recording positions interleave.
+  Each admitted ID and instruction key consumes its strict UTF-8 byte length;
+  revisions and source bodies consume none of this allowance. Metadata validation
+  and SQLite encoding behavior match `proposal_summaries`.
+  At most `limit` entries are returned. If the next row exceeds the byte allowance,
+  the admitted prefix is returned with `exhausted=False`. That row remains for
+  the next call. If the first eligible row cannot fit, the call raises fixed
+  payload-free `ValueError("proposal_page first entry exceeds max_metadata_bytes")`.
+  It never skips an oversized or malformed row. Failed reads return no page and
+  do not repair storage or change the caller's saved continuation.
+  `next_after_id` is the last admitted rowid, or the supplied `after_id` when no
+  row is admitted. Empty scopes and final pages have `exhausted=True`, including
+  when the final page exactly fills a limit. A count lookahead does not validate
+  metadata beyond that page; byte admission validates the next candidate.
+  The boundary fences ordinary appends, not authenticated snapshot isolation
+  across calls. Each call has its own snapshot; external edits, deletions, rowid
+  reuse or file replacement are not fenced. Positions are caller-owned local
+  continuation values, not authorization tokens. Browsing neither adopts
+  historical suggestions nor pins current authority for later requests.
 - `proposals(scope) -> tuple[ProposalEvidence, ...]` returns proposals in recording
   order, including unaccepted and superseded proposals. It returns `()` for an
   unseen scope.
@@ -217,6 +250,34 @@ with TemporaryDirectory() as directory:
   `Authority` after the same scope/revision and user-decision checks. Unknown or
   already revoked keys fail. Revocation never revives a superseded instruction;
   explicitly adopting that key again places it last.
+
+## Resume discovery after restart
+
+Save the selected scope, `upper_id` and `next_after_id` in application-owned
+continuation state after a successful page. Reopen the same database read-only
+and pass both positions to resume with the same count and byte allowances:
+
+```python
+page = reopened.proposal_page(chosen, limit=2, max_metadata_bytes=1024)
+while not page.exhausted:
+    # Persist these positions before closing; offer page.entries for selection.
+    saved_upper, saved_after = page.upper_id, page.next_after_id
+    reopened = GoverningStore(path, read_only=True)
+    page = reopened.proposal_page(chosen, limit=2, max_metadata_bytes=1024,
+                                  after_id=saved_after, upper_id=saved_upper)
+```
+
+Start a new traversal with `after_id=0, upper_id=None` to include later appends.
+Acquire a deliberately selected ID with `proposal(chosen, selected_id)`; its
+original source revision, role and offsets remain evidence. Metadata browsing
+does not read or validate passage/original bodies, even oversized or malformed
+JSON bodies; acquisition still validates that original. Reload `load(chosen)`
+before context preparation so corrected current instructions govern. Neither
+browsing nor acquisition sends model/tool work or adopts a historical suggestion.
+An oversized first row requires a larger byte allowance; malformed metadata
+requires explicit storage recovery, not advancing past the failed row.
+
+## Original evidence validation
 
 On insertion and readback, each reconstructed proposal's passage must equal the
 selection at its stored offsets from its retained `original_record`. Equality
@@ -424,7 +485,7 @@ redaction. Supply only evidence appropriate for this local database and protect
 the file. Current loading and updating validate full history; historical loading
 validates only the requested prefix and its referenced evidence. Their costs are
 proportional to selected accepted changes; `proposals` returns the full scope's archive.
-Use bounded `proposal_summaries` and deliberate `proposal` acquisition to browse
+Use resumable `proposal_page` (or all-or-error `proposal_summaries`) and deliberate `proposal` acquisition to browse
 without materializing every original. Metadata limits bound admitted results,
 not the size of an individual stored cell or SQLite's internal query work.
 This API targets local instruction histories, not an unbounded event
