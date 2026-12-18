@@ -100,6 +100,37 @@ atomic consumption of one-use authority; see [tool-permissions.md](tool-permissi
 Keep secrets out of tool arguments, outputs and observations retained by the
 [registry](tools.md); stdin/environment are ordinary caller-selected payloads.
 
+Construction rejects statically recognizable coroutine, generator and
+async-generator authorization implementations with the fixed
+`TypeError("authorize must be a synchronous host callable")`, without invoking
+the policy or provider. Ordinary `functools.partial` objects and transparent
+subclasses are followed to the callable they invoke, including callable instances.
+A partial subclass with its own or inherited `__call__` override is classified by
+that override, rather than its stored function. A synchronous override can therefore
+return `True` without entering a stored deferred function, or deliberately consume
+a stored generator itself. Outer partials follow the callable they actually retain;
+Python may flatten nested partials when constructing them.
+
+Classification continues through partial-valued `__call__` implementations using
+the same rules. Recognizable deferred callable objects (including coroutine-marked
+objects) remain rejected before resolving their type's call implementation.
+User-defined callable descriptors are also classified by their `__call__`
+implementation, even when Python's inspection helpers label them as routines.
+Effective `__call__` lookup uses static inspection without invoking descriptor
+binding or call bodies during construction or registration. Built-in
+`staticmethod` and `classmethod` descriptors are inspected through their stored
+functions. An arbitrary descriptor's binding result cannot be predicted; the
+runtime literal-`True` check still governs authorization.
+
+A synchronous wrapper's result cannot be predicted by this inspection. At the
+launch boundary the wrapper is invoked once; a returned coroutine, generator,
+async generator or custom awaitable denies the attempt and is never scheduled or
+iterated. Newly returned native coroutines and generators are closed without
+entering their bodies; other deferred values remain unexecuted. Only literal
+`True` authorizes launch, regardless of a result's truthiness. Denial retains the
+operation ID, so another invocation with that ID cannot reevaluate authority or
+launch; later deliberate work needs a fresh identity.
+
 ## Observations and recovery
 
 Results contain stable `operation_id`, `state`, actual `exit_code` or null,
