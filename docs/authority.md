@@ -44,6 +44,11 @@ assert [(item.kind, item.passage.text) for item in context] == [
 removed = revoke(private, "storage", decision=passage(removal), expected_revision=2)
 assert removed.instructions == ()
 assert len(removed.history) == 3
+replacement, revocation = removed.changes_since(public.revision)
+assert replacement.previous == candidate
+assert replacement.resulting == revocation.previous
+assert revocation.resulting is None
+assert revocation.decision == passage(removal)
 assert public.instructions[0].source.role == "assistant"
 assert originals[0].text == "Publish drafts."
 ```
@@ -87,6 +92,28 @@ Invalid values or preconditions raise `TypeError` or `ValueError`; no new author
 is returned and previous values remain unchanged. Unknown or repeated revocations
 fail. These operations perform no I/O, persistence, model call or external effect.
 They do not record failed attempts; callers may retain those separately.
+
+## Explain changes since a saved turn
+
+Save the project's authority revision with the turn. On return, reload the same
+project using `authority = store.load(scope)` on your `GoverningStore` instance.
+Call `authority.changes_since(saved_revision)` to see what changed.
+The immutable tuple contains one frozen `Transition` for each accepted decision
+after that revision, in increasing revision order. For example, if revision 1
+adopted Python 3.13, a switch to Python 3.14, revocation and re-adoption produce
+three entries at revisions 2, 3 and 4, even though the final rule matches revision 2.
+
+Each entry gives the change `revision`, instruction `key`, `previous` and
+`resulting` proposals for that key, and the exact user `decision` passage with
+its original source and offsets. `previous` is `None` for a newly adopted or
+re-adopted key. `resulting` is `None` for revocation. Proposals retain the
+authority revision at which they were made and their original passage roles.
+
+Pass `0` for all decisions or the snapshot's current revision for `()`.
+Booleans, other non-integers, negative and future revisions raise `ValueError`.
+The query reads only this snapshot's validated history. The caller must match
+the saved turn to the same project and lineage. Use `authority.instructions`
+for the next request so historical decisions stay out of governing context.
 
 ## Retained text boundary
 

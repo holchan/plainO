@@ -7,6 +7,7 @@ import pytest
 from plaino.authority import Authority, Change, Proposal, adopt, propose, revoke
 from plaino.context import Passage, Record, Source, assemble, select
 from plaino.context_request import RequestProvenance, prepare_context_request
+from plaino.governing_state import GoverningStore
 
 
 def record(text, *, key="policy", revision="1", role="user", scope="catalogue"):
@@ -53,11 +54,73 @@ def test_brainstorm_adoption_correction_and_revocation_preserve_original_evidenc
     assert revoked.history[0].proposal == proposed
     assert revoked.history[2].decision == correction
     assert revoked.history[3].proposal is None
+    assert [step.previous for step in revoked.changes_since(0)] == [
+        None, None, proposed, Proposal("catalogue", 2, "storage", whole(local)),
+    ]
     assert [r.text for r in originals] == [
         "Maybe publish every draft.", "Keep drafts private.", "Store labels as UTF-8.",
     ]
     assert public.instructions[0].source.role == "assistant"
     assert revoked.history[0].decision.source.role == "user"
+
+
+def test_explain_governing_changes_since_turn(tmp_path):
+    path = tmp_path / "project.sqlite"
+    store = GoverningStore(path)
+    scope = "catalogue"
+    old = record("Python 3.13", revision="draft", role="assistant")
+    new = record("Python 3.14", revision="corrected", role="developer")
+    decisions = record("Upgrade. Remove it. Restore it.", key="review", revision="final")
+
+    def adopt_python(proposal_id, original, revision, approval):
+        proposal = propose(store.load(scope), "python", whole(original))
+        store.record_proposal(proposal_id, proposal, original_record=original)
+        return store.adopt(scope, proposal_id, expected_revision=revision,
+                           decision=approval, current_record=original)
+
+    saved = adopt_python("initial", old, 0, decision("Use Python 3.13."))
+    assert saved.revision == 1
+    adopt_python("upgrade", new, 1, select(decisions, start=0, end=8))
+    store.revoke(scope, "python", expected_revision=2, decision=select(decisions, start=9, end=19))
+    restored = adopt_python("restore", new, 3, select(decisions, start=20, end=31))
+    history = deepcopy(restored.history)
+
+    project = GoverningStore(path, read_only=True).load(scope)
+    changes = project.changes_since(saved.revision)
+    assert isinstance(changes, tuple)
+    assert [(step.revision, step.key) for step in changes] == [(2, "python"), (3, "python"), (4, "python")]
+    draft = Passage(Source(scope, "policy", "draft", "assistant"), 0, 11, "Python 3.13")
+    corrected = Passage(Source(scope, "policy", "corrected", "developer"), 0, 11, "Python 3.14")
+    upgrade = Proposal(scope, 1, "python", corrected)
+    assert [(step.previous, step.resulting) for step in changes] == [
+        (Proposal(scope, 0, "python", draft), upgrade),
+        (upgrade, None),
+        (None, Proposal(scope, 3, "python", corrected)),
+    ]
+    reviewer = Source(scope, "review", "final", "user")
+    assert [step.decision for step in changes] == [
+        Passage(reviewer, 0, 8, "Upgrade."),
+        Passage(reviewer, 9, 19, "Remove it."),
+        Passage(reviewer, 20, 31, "Restore it."),
+    ]
+    with pytest.raises(FrozenInstanceError):
+        changes[0].previous = None
+    for invalid in (False, True, -1, 5, 1.0):
+        with pytest.raises(ValueError):
+            project.changes_since(invalid)
+    assert project.changes_since(4) == ()
+
+    items = assemble(scope, instructions=project.instructions, max_items=1, max_bytes=100)
+    request = prepare_context_request(scope, items, model="m", max_items=1, max_bytes=2000)
+    assert request.payload == {"model": "m", "instructions": "Python 3.14", "input": []}
+    assert request.provenance == (
+        RequestProvenance(0, "instruction", corrected.source, 0, 11, ("instructions",), 0, 11),
+    )
+    reopened = GoverningStore(path, read_only=True).load(scope)
+    assert project.revision == reopened.revision == 4
+    assert project.history == reopened.history == history
+    revisions = ",".join(str(step.revision) for step in changes)
+    print(f"changes={revisions} current={request.payload['instructions']}")
 
 
 def test_quoted_requirements_tool_output_and_summary_remain_evidence():
