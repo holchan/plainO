@@ -84,6 +84,17 @@ class Change:
 
 
 @dataclass(frozen=True, slots=True)
+class Transition:
+    """One accepted decision and the affected key's proposals before and after it."""
+
+    revision: int
+    key: str
+    previous: Proposal | None
+    resulting: Proposal | None
+    decision: Passage
+
+
+@dataclass(frozen=True, slots=True)
 class Authority:
     """One caller-owned scope's immutable decision history; no evidence archive."""
 
@@ -113,6 +124,24 @@ class Authority:
     @property
     def revision(self) -> int:
         return len(self.history)
+
+    def changes_since(self, revision: int) -> tuple[Transition, ...]:
+        """Return every accepted transition strictly after the given scope revision."""
+        _revision(revision)
+        if revision > self.revision:
+            raise ValueError("revision exceeds the current authority revision")
+        if revision == self.revision:
+            return ()
+
+        latest: dict[str, Proposal | None] = {}
+        transitions = []
+        for change in self.history:
+            if change.revision > revision:
+                transitions.append(Transition(
+                    change.revision, change.key, latest.get(change.key), change.proposal, change.decision,
+                ))
+            latest[change.key] = change.proposal
+        return tuple(transitions)
 
     @property
     def current(self) -> tuple[Proposal, ...]:
