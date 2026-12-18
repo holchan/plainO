@@ -93,11 +93,15 @@ class ChatCompletionsProvider:
 
     No continuation, tools, streaming, cancellation or inspection is implemented.
     Separate instructions use only the explicitly declared native role.
+    include_usage_details opts into reported total and reasoning token counters.
     """
 
     def __init__(self, client: ChatCompletionsClient, *, capabilities: ProviderCapabilities,
                  instruction_role: str, request_limits: SnapshotLimits = SnapshotLimits(),
-                 result_limits: SnapshotLimits = SnapshotLimits()):
+                 result_limits: SnapshotLimits = SnapshotLimits(),
+                 include_usage_details: bool = False):
+        if type(include_usage_details) is not bool:
+            raise TypeError("include_usage_details must be a bool")
         if not isinstance(capabilities, ProviderCapabilities):
             raise TypeError("capabilities must be ProviderCapabilities")
         if instruction_role not in ("system", "developer"):
@@ -120,6 +124,7 @@ class ChatCompletionsProvider:
         self._instruction_role = instruction_role
         self._request_limits = request_limits
         self._result_limits = result_limits
+        self._include_usage_details = include_usage_details
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -259,6 +264,17 @@ class ChatCompletionsProvider:
                 if details.get("cached_tokens") is not None:
                     self._counter(details["cached_tokens"])
                     usage["input_tokens_details"] = {"cached_tokens": details["cached_tokens"]}
+            if self._include_usage_details:
+                if native.get("total_tokens") is not None:
+                    self._counter(native["total_tokens"])
+                    usage["total_tokens"] = native["total_tokens"]
+                output_details = native.get("completion_tokens_details")
+                if output_details is not None:
+                    if type(output_details) is not dict:
+                        raise ValueError
+                    if output_details.get("reasoning_tokens") is not None:
+                        self._counter(output_details["reasoning_tokens"])
+                        usage["output_tokens_details"] = {"reasoning_tokens": output_details["reasoning_tokens"]}
             result["usage"] = usage
         return result
 

@@ -22,6 +22,7 @@ from plaino.providers import ProviderCapabilities, ResponsesProvider, SnapshotLi
 from plaino.responses import ResponsesProtocolError, ResponsesTransportError
 from plaino.session import TurnError, TurnRunner, prepare_conversation_history
 from plaino.store import TurnStore
+from plaino.telemetry import TurnTelemetry
 
 
 CAPABILITIES = ProviderCapabilities(message_roles={"user", "assistant", "system", "developer"},
@@ -59,6 +60,215 @@ class NativeClient:
 def adapter(client, **options):
     return ChatCompletionsProvider(client, capabilities=CAPABILITIES,
                                    instruction_role="developer", **options)
+
+
+def detailed_native_reply():
+    return {"id": "chatcmpl-detailed", "model": "reported-model", "created": 456,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "Reported answer."}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 19,
+                      "prompt_tokens_details": {"cached_tokens": 3},
+                      "completion_tokens_details": {"reasoning_tokens": 2,
+                                                    "accepted_prediction_tokens": 7},
+                      "reasoning_tokens": 999, "provider_counter": 888},
+            "receipt_extension": {"region": "fixture", "sequence": [1, 2]}}
+
+
+@pytest.mark.parametrize("bad", [None, 0, 1, "true", [], {}])
+def test_usage_details_option_rejects_nonbool_before_client_attribute_access(bad):
+    accesses = []
+
+    class Client:
+        @property
+        def create(self):
+            accesses.append("create")
+            raise AssertionError("client must not be inspected")
+
+    with pytest.raises(TypeError, match="^include_usage_details must be a bool$"):
+        adapter(Client(), include_usage_details=bad)
+    assert accesses == []
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_reported_details_are_opt_in_detached_and_consumable_by_telemetry(enabled):
+    raw = detailed_native_reply()
+    original = deepcopy(raw)
+    requests = []
+
+    class Client:
+        def create(self, request):
+            requests.append(deepcopy(request))
+            return raw  # Exercise ownership even when the client retains its reply.
+
+    result = adapter(Client(), include_usage_details=enabled).create({"model": MODEL, "input": "Q"})
+    expected_usage = {"input_tokens": 11, "output_tokens": 4,
+                      "input_tokens_details": {"cached_tokens": 3}}
+    if enabled:
+        expected_usage.update(total_tokens=19, output_tokens_details={"reasoning_tokens": 2})
+    assert result == {"id": "chatcmpl-detailed", "status": "completed", "output": [
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": "Reported answer."}]}],
+        "usage": expected_usage, "provider_evidence": original}
+    assert requests == [{"model": MODEL, "stream": False,
+                         "messages": [{"role": "user", "content": "Q"}]}]
+    if enabled:
+        telemetry = TurnTelemetry(clock=iter([10, 10.5]).__next__, include_usage_details=True)
+        telemetry.record({"type": "response.completed", "response": result})
+        assert telemetry.snapshot()["usage"] == {
+            "input_tokens": 11, "output_tokens": 4, "cached_tokens": 3,
+            "total_tokens": 19, "reasoning_tokens": 2}
+    raw["usage"]["total_tokens"] = 100
+    raw["receipt_extension"]["sequence"].append(3)
+    assert result["provider_evidence"] == original
+    result["provider_evidence"]["usage"]["completion_tokens_details"]["reasoning_tokens"] = 200
+    assert result["usage"] == expected_usage
+    if enabled:
+        result["usage"]["total_tokens"] = 300
+        result["usage"]["output_tokens_details"]["reasoning_tokens"] = 400
+        assert telemetry.snapshot()["usage"]["total_tokens"] == 19
+        assert telemetry.snapshot()["usage"]["reasoning_tokens"] == 2
+        assert result["provider_evidence"]["usage"]["total_tokens"] == 19
+        assert result["provider_evidence"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 200
+        assert raw["usage"]["completion_tokens_details"]["reasoning_tokens"] == 2
+
+
+@pytest.mark.parametrize("usage, expected", [
+    ({"total_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 0}},
+     {"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}}),
+    ({"completion_tokens_details": {"reasoning_tokens": 2}},
+     {"output_tokens_details": {"reasoning_tokens": 2}}),
+    ({"total_tokens": None, "completion_tokens_details": {"reasoning_tokens": 2}},
+     {"output_tokens_details": {"reasoning_tokens": 2}}),
+    ({"total_tokens": 19}, {"total_tokens": 19}),
+    ({"total_tokens": 19, "completion_tokens_details": None}, {"total_tokens": 19}),
+    ({"total_tokens": 19, "completion_tokens_details": {}}, {"total_tokens": 19}),
+    ({"total_tokens": 19, "completion_tokens_details": {"reasoning_tokens": None}},
+     {"total_tokens": 19}),
+    ({}, {}),
+])
+def test_detailed_zero_and_unavailable_counters_remain_distinct(usage, expected):
+    raw = detailed_native_reply()
+    raw["usage"] = {"prompt_tokens": 11, "completion_tokens": 4, **usage}
+    result = adapter(NativeClient(raw), include_usage_details=True).create({"model": MODEL, "input": "Q"})
+    assert result["usage"] == {"input_tokens": 11, "output_tokens": 4, **expected}
+    assert result["provider_evidence"] == raw
+    telemetry = TurnTelemetry(clock=iter([0, 1]).__next__, include_usage_details=True)
+    telemetry.record({"type": "response.completed", "response": result})
+    assert telemetry.snapshot()["usage"] == {
+        "input_tokens": 11, "output_tokens": 4, "cached_tokens": None,
+        "total_tokens": expected.get("total_tokens"),
+        "reasoning_tokens": expected.get("output_tokens_details", {}).get("reasoning_tokens")}
+
+
+@pytest.mark.parametrize("usage", [None, {}])
+def test_enabled_details_do_not_fabricate_missing_usage(usage):
+    raw = detailed_native_reply()
+    raw["usage"] = usage
+    result = adapter(NativeClient(raw), include_usage_details=True).create({"model": MODEL, "input": "Q"})
+    if usage is None:
+        assert "usage" not in result
+    else:
+        assert result["usage"] == {}
+    del raw["usage"]
+    assert "usage" not in adapter(NativeClient(raw), include_usage_details=True).create(
+        {"model": MODEL, "input": "Q"})
+
+
+def test_detailed_normalization_and_entire_native_receipt_survive_reopen(tmp_path):
+    raw = detailed_native_reply()
+    original = deepcopy(raw)
+    client = NativeClient(raw)
+    path = tmp_path / "details.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("s")
+        turn = TurnRunner(adapter(client, include_usage_details=True), store=store).run("s", "Q", model=MODEL)
+        assert turn.messages == ({"role": "user", "content": "Q"},
+                                 {"role": "assistant", "content": "Reported answer."})
+        turn.responses[0]["usage"]["total_tokens"] = 999
+        turn.responses[0]["provider_evidence"]["receipt_extension"] = "mutated return"
+    raw["usage"]["total_tokens"] = 1000
+    with TurnStore(path) as store:
+        retained, = store.recover("s")
+        assert retained["status"] == "published"
+        response, = retained["response"]["responses"]
+        assert response == {"id": "chatcmpl-detailed", "status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": "Reported answer."}]}],
+            "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 19,
+                      "input_tokens_details": {"cached_tokens": 3},
+                      "output_tokens_details": {"reasoning_tokens": 2}},
+            "provider_evidence": original}
+        effect, = retained["effects"]
+        assert effect["result"]["response"] == response
+        assert prepare_conversation_history(store.messages("s")) == [
+            {"role": "user", "content": "Q"}, {"role": "assistant", "content": "Reported answer."}]
+    assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize("details", [
+    {"total_tokens": True}, {"total_tokens": -1}, {"total_tokens": "FAKE-PRIVATE-USAGE"},
+    {"total_tokens": 1.5},
+    {"completion_tokens_details": {"reasoning_tokens": False}},
+    {"completion_tokens_details": {"reasoning_tokens": -1}},
+    {"completion_tokens_details": {"reasoning_tokens": "FAKE-PRIVATE-USAGE"}},
+    {"completion_tokens_details": {"reasoning_tokens": 1.5}},
+    {"completion_tokens_details": []}, {"completion_tokens_details": "FAKE-PRIVATE-USAGE"},
+])
+def test_invalid_detailed_usage_is_opt_in_and_never_publishes_dispatches_or_retries(
+        tmp_path, details, capsys, caplog):
+    raw = detailed_native_reply()
+    raw["choices"][0]["message"]["content"] = "FAKE-PRIVATE-ANSWER"
+    raw["usage"].update(details)
+    legacy = NativeClient(raw)
+    default = adapter(legacy).create({"model": MODEL, "input": "Q"})
+    assert default["usage"] == {"input_tokens": 11, "output_tokens": 4,
+                               "input_tokens_details": {"cached_tokens": 3}}
+    assert default["provider_evidence"] == raw and len(legacy.requests) == 1
+    direct = NativeClient(raw)
+    with pytest.raises(ResponsesProtocolError, match="^Invalid Chat Completions response$"):
+        adapter(direct, include_usage_details=True).create({"model": MODEL, "input": "Q"})
+    assert len(direct.requests) == 1
+
+    dispatches = []
+
+    class Tools:
+        def specifications(self):
+            return []  # Keep the create-only adapter's request representable.
+
+        def dispatch(self, call):
+            dispatches.append(call)
+            raise AssertionError("invalid usage must not dispatch")
+
+    client = NativeClient(raw)
+    path = tmp_path / "invalid-details.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("s")
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(adapter(client, include_usage_details=True), tools=Tools(), store=store).run(
+                "s", "Q", model=MODEL)
+        cause = caught.value.__cause__
+        assert type(cause) is ResponsesProtocolError
+        assert str(cause) == "Invalid Chat Completions response"
+        assert caught.value.result.telemetry["tool_calls"] == 0
+        assert caught.value.result.responses == ()
+        assert store.messages("s") == []
+    fresh = NativeClient()
+    with TurnStore(path) as store:
+        retained, = store.recover("s")
+        effect, = retained["effects"]
+        assert retained["status"] != "published" and retained["response"] is None
+        assert effect["status"] == "unknown" and effect["tool_call"]["type"] == "model_request"
+        with pytest.raises(TurnError) as blocked:
+            TurnRunner(adapter(fresh, include_usage_details=True), tools=Tools(), store=store).run(
+                "s", "Successor", model=MODEL)
+        assert blocked.value.code == "needs_reconciliation"
+        assert store.messages("s") == [] and store.recover("s") == [retained]
+        assert not any(event["type"] == "published" for event in store.events("s"))
+    assert len(client.requests) == 1 and fresh.requests == [] and dispatches == []
+    captured = capsys.readouterr()
+    diagnostics = str(caught.value) + str(cause) + captured.out + captured.err + caplog.text
+    assert "FAKE-PRIVATE-USAGE" not in diagnostics
+    assert "FAKE-PRIVATE-ANSWER" not in diagnostics
 
 
 @pytest.mark.parametrize("role", ["system", "developer"])
@@ -531,12 +741,13 @@ from plaino.chat_completions import ChatCompletionsProvider
 from plaino.providers import ProviderCapabilities
 from plaino.session import TurnRunner, prepare_conversation_history
 from plaino.store import TurnStore
+from plaino.telemetry import TurnTelemetry
 assert Path(chat.__file__).resolve().is_relative_to(Path(sys.argv[1]))
 assert not Path.cwd().is_relative_to(Path(sys.argv[2]))
 CAPABILITIES = ProviderCapabilities(message_roles={"user", "assistant", "developer"}, instructions=True, usage=True)
 RULE, ANSWER, MODEL = "Use Python 3.14", "Use Python 3.14.", "fixture-model"
 '''
-    for definition in (native_reply, NativeClient, adapter, two_prompt_scenario):
+    for definition in (native_reply, detailed_native_reply, NativeClient, adapter, two_prompt_scenario):
         probe += "\n" + inspect.getsource(definition)
     probe += '''
 client = NativeClient()
@@ -544,6 +755,19 @@ two_prompt_scenario(Path.cwd() / "installed.sqlite", lambda: adapter(client))
 assert client.requests[1] == {"model": MODEL, "stream": False, "messages": [
     {"role": "developer", "content": RULE}, {"role": "user", "content": "Which Python applies?"},
     {"role": "assistant", "content": ANSWER}, {"role": "user", "content": "And now?"}]}
+raw = detailed_native_reply()
+with TurnStore(Path.cwd() / "installed-details.sqlite") as store:
+    store.create_session("details")
+    TurnRunner(adapter(NativeClient(raw), include_usage_details=True), store=store).run(
+        "details", "Q", model=MODEL)
+with TurnStore(Path.cwd() / "installed-details.sqlite") as store:
+    retained, = store.recover("details")
+    response, = retained["response"]["responses"]
+    assert response["provider_evidence"] == raw
+    metrics = TurnTelemetry(clock=iter([0, 1]).__next__, include_usage_details=True)
+    metrics.record({"type": "response.completed", "response": response})
+    assert metrics.snapshot()["usage"] == {"input_tokens": 11, "output_tokens": 4,
+        "cached_tokens": 3, "total_tokens": 19, "reasoning_tokens": 2}
 print("Installed Chat Completions two-prompt scenario passed")
 '''
     assert run(sys.executable, "-I", "-S", "-B", "-c", probe, target, root).strip() == (
