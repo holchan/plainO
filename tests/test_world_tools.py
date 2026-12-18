@@ -4,6 +4,7 @@ The local handlers below are explicit fixture bindings, not production search,
 editing or process adapters and not evidence of real-model competence.
 """
 
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -52,7 +53,7 @@ def file_revision(raw):
 
 
 def publication_counts(path):
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return (connection.execute("SELECT count(*) FROM events WHERE kind = 'published'").fetchone()[0],
                 connection.execute("SELECT count(*) FROM messages WHERE role = 'assistant'").fetchone()[0])
 

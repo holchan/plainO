@@ -1,6 +1,6 @@
 """Selected live bytes, atomic SQLite originals, and independently captured wire input."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import FrozenInstanceError, asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
@@ -42,11 +42,39 @@ def revision(raw):
 
 
 def sqlite_rows(database):
-    with sqlite3.connect(database) as db:
+    with closing(sqlite3.connect(database)) as db, db:
         return db.execute("""
             SELECT scope, source_key, revision, role, original_text
             FROM plaino_evidence_records ORDER BY scope, source_key, revision
         """).fetchall()
+
+
+@pytest.mark.parametrize("missing_table", [False, True], ids=["success", "query-failure"])
+def test_sqlite_readback_closes_connection_on_every_exit(tmp_path, monkeypatch, missing_table):
+    database = tmp_path / "memory.sqlite"
+    if not missing_table:
+        EvidenceStore(database, allowed_scopes=(SCOPE,))
+    connect = sqlite3.connect
+    connections = []
+
+    def retain_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", retain_connection)
+    try:
+        if missing_table:
+            with pytest.raises(sqlite3.OperationalError, match="no such table"):
+                sqlite_rows(database)
+        else:
+            assert sqlite_rows(database) == []
+        db, = connections
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            db.execute("SELECT 1")
+    finally:
+        for db in connections:
+            db.close()
 
 
 class ObservedFiles(ScopedFiles):

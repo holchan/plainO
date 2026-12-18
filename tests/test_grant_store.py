@@ -2527,11 +2527,11 @@ def test_receipt_pages_reopen_capture_interleaved_admissions_and_preserve_histor
         assert writer.claim(identity, call, expected_revision=revision,
                             attempt_id=attempt, call_id=call_id, now=now).allowed
     # Corrupt unselected evidence sorts first, but must not enter this conversation.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
                    ("!other-malformed", "call", "other-reuse", 2, 110.5, "private invalid JSON"))
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         records = db.execute("""SELECT r.attempt_id, r.call_id, r.revision, r.claimed_at, r.payload
             FROM plaino_grant_receipts r JOIN plaino_grants g ON g.grant_id = r.grant_id
             WHERE g.conversation_id = ? COLLATE BINARY
@@ -2592,7 +2592,7 @@ def test_receipt_page_rejects_incompatible_insertion_identity_without_mutation(s
     store.create(grant(one_use=False))
     first = claim(store, attempt_id="a").receipt
     captured = store.page_receipts("conversation-7", max_receipts=1, max_bytes=100_000)
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("DROP TABLE plaino_grant_receipts")
         extra = {"generated-rowid": ", RoWiD INTEGER GENERATED ALWAYS AS (1) VIRTUAL",
                  "without-rowid": ""}[layout]
@@ -2626,7 +2626,7 @@ def test_receipt_page_rejects_incompatible_insertion_identity_without_mutation(s
             assert len(errors) == previous_errors + 1
             assert errors and str(errors[-1]) == (
                 "receipt paging requires an unshadowed SQLite insertion rowid")
-            with sqlite3.connect(store.db_path, timeout=0, isolation_level=None) as db:
+            with closing(sqlite3.connect(store.db_path, timeout=0, isolation_level=None)) as db, db:
                 db.execute("BEGIN EXCLUSIVE")
                 db.rollback()
         assert len(errors) == 3
@@ -2672,7 +2672,7 @@ def test_receipt_page_byte_prefix_and_oversize_failure_release_resources(store):
             assert len(errors) == _ + 1
             assert str(errors[-1]) == "next receipt exceeds max_bytes; increase max_bytes"
             # Tracebacks stay alive while independent exclusive access proves cleanup.
-            with sqlite3.connect(store.db_path, timeout=0, isolation_level=None) as db:
+            with closing(sqlite3.connect(store.db_path, timeout=0, isolation_level=None)) as db, db:
                 db.execute("BEGIN EXCLUSIVE")
                 db.rollback()
         assert database_records(store.db_path) == before
@@ -2734,19 +2734,24 @@ def test_receipt_page_defers_corrupt_rows_and_privately_releases_failed_reads(st
     if failure == "owner":
         payload["proposal"]["conversation_id"] = "private-other-conversation"
     payload = "private invalid JSON" if failure == "json" else json.dumps(payload)
-    with sqlite3.connect(store.db_path) as db:
-        db.execute("PRAGMA foreign_keys = ON")
-        db.execute("""INSERT INTO plaino_grant_receipts
-            SELECT CASE WHEN ? = 'attempt' THEN CAST(x'7a00ff' AS TEXT) ELSE 'z' END,
-                   CASE WHEN ? = 'call' THEN CAST(x'ff' AS TEXT) ELSE 'call' END,
-                   grant_id, CASE WHEN ? = 'revision' THEN 'private revision' ELSE revision END,
-                   CASE WHEN ? = 'time' THEN 'private time' ELSE claimed_at END, ?
-            FROM plaino_grant_receipts""", (failure, failure, failure, failure, payload))
-        for attempt in ("zz-1", "zz-2"):
-            db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
-                       (attempt, "call", first.grant.grant_id, first.revision,
-                        first.claimed_at, json.dumps(asdict(first.grant))))
-        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    db = None
+    try:
+        with sqlite3.connect(store.db_path) as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("""INSERT INTO plaino_grant_receipts
+                SELECT CASE WHEN ? = 'attempt' THEN CAST(x'7a00ff' AS TEXT) ELSE 'z' END,
+                       CASE WHEN ? = 'call' THEN CAST(x'ff' AS TEXT) ELSE 'call' END,
+                       grant_id, CASE WHEN ? = 'revision' THEN 'private revision' ELSE revision END,
+                       CASE WHEN ? = 'time' THEN 'private time' ELSE claimed_at END, ?
+                FROM plaino_grant_receipts""", (failure, failure, failure, failure, payload))
+            for attempt in ("zz-1", "zz-2"):
+                db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                           (attempt, "call", first.grant.grant_id, first.revision,
+                            first.claimed_at, json.dumps(asdict(first.grant))))
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        if db is not None:
+            db.close()
     before = database_records(store.db_path)
     reader = GrantStore(store.db_path, read_only=True)
     page = reader.page_receipts("conversation-7", max_receipts=1, max_bytes=100_000)
@@ -2770,7 +2775,7 @@ def test_receipt_page_defers_corrupt_rows_and_privately_releases_failed_reads(st
             for marker in ("private invalid JSON", "private-other-conversation",
                            "private revision", "private time"):
                 assert marker not in diagnostic
-            with sqlite3.connect(store.db_path, timeout=0, isolation_level=None) as db:
+            with closing(sqlite3.connect(store.db_path, timeout=0, isolation_level=None)) as db, db:
                 db.execute("BEGIN EXCLUSIVE")
                 db.rollback()
         assert database_records(store.db_path) == before
@@ -2784,7 +2789,7 @@ def test_receipt_page_captures_boundary_in_its_own_read_snapshot(store, monkeypa
     store.create(grant(one_use=False))
     first = claim(store, attempt_id="m").receipt
     second = claim(store, expected_revision=2, attempt_id="z", now=111).receipt
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("PRAGMA journal_mode = WAL")
     reader = GrantStore(store.db_path, read_only=True)
     selected, committed = Barrier(2), Barrier(2)
