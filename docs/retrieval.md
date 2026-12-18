@@ -60,9 +60,16 @@ does not guess a text field or flatten JSON into a new original.
 
 ## Scopes and revisions
 
-`RetrievalQuery(text, allowed_scopes, revision_policy, limits, pins=())` requires
-explicit tuples of scope names and source pins. An empty scope tuple selects
-nothing. Duplicate scopes or pins fail. Revision policies are:
+`RetrievalQuery(text, allowed_scopes, revision_policy, limits, pins=(), allowed_roles=None)`
+takes tuples of scope names and source pins. An empty scope tuple selects
+nothing. Duplicate scopes or pins fail.
+
+To find a speaker's words across revisions, use `revision_policy="all"` and
+`allowed_roles=("user",)`. The filter matches the original `Source.role` exactly,
+including case and whitespace. Omission or `None` allows every role. An empty
+tuple selects nothing. Supply distinct, nonblank Unicode strings in a tuple.
+Role selection narrows each revision policy and leaves pin validation intact.
+Historical user text remains evidence even when the current rule differs.
 
 | Policy | Eligible originals |
 | --- | --- |
@@ -158,7 +165,15 @@ Unicode word runs excluding underscores, case folding and distinct query word
 overlap divided by distinct query word count. No stemming, synonyms or stop-word
 list is applied. Zero-overlap paragraphs are excluded; punctuation-only queries
 have no results. Ties use scope, key, revision, role, start and end, independent of
-corpus insertion order. Query scope and revision policy are applied before ranking.
+corpus insertion order. The index applies scope, revision and role filters before
+ranking and the `max_candidates` cutoff. With one slot, a search for `Python
+migration` restricted to `user` can return `Python 3.13` even when an assistant
+paragraph matches both words.
+
+`retrieve` rechecks provider claims. A disallowed role counts toward
+`filtered_candidates` and consumes a candidate slot. A claim with an allowed role
+that differs from the original is stale. Retrieval never pulls extra candidates
+to replace rejected claims.
 
 Rebuild is explicit and process-local. A failed lexical rebuild preserves its
 previous index. Added originals are undiscoverable until indexed. Removed sources,
@@ -235,13 +250,13 @@ lifetime.
 | `max_candidates` | Maximum provider rows examined, including stale, filtered and duplicate rows. No overflow probe is consumed. |
 | `max_results` | Maximum admitted passages. |
 | `max_context_bytes` | Sum of admitted passage text UTF-8 bytes; excludes source metadata and subsequent request framing. |
-| `max_query_bytes` | Query text plus scope names and all pin fields; defaults to 4096 bytes. |
+| `max_query_bytes` | UTF-8 bytes of query text, scope names, allowed role labels and all pin fields. Defaults to 4096 bytes. |
 
 Archive/query overflow, invalid Unicode and duplicate identities fail without a
 partial result. Invalid protocol values fail explicitly; iterator/provider errors
 propagate. No automatic retry occurs. Candidate score/range/digest validation is
 performed by `Candidate` construction. Retrieval additionally validates claims
-against the originals, filters disallowed scopes/revisions, deduplicates identical
+against the originals, filters disallowed scopes, revisions and roles, deduplicates identical
 ranges and sorts admitted candidates deterministically. Overlapping distinct
 ranges are distinct evidence and charge their bytes independently.
 
@@ -250,7 +265,7 @@ context space is omitted; a smaller later range may fit. Result-count overflow
 omits remaining valid ranges. No qualifier is cut to fit. Context assembly and
 provider-request framing retain their own separate budgets.
 
-After scope/revision, full-original digest and range checks, deduplication and
+After scope, revision, role, full-original digest and range checks, deduplication and
 result capacity, retrieval first rejects ranges whose character count already
 exceeds the remaining byte allowance. It then counts strict UTF-8 bytes directly
 over the original range in chunks of at most 4096 characters. Live range-counting
@@ -258,7 +273,7 @@ and encoding scratch stays below 64 KiB independently of range length. Only a
 range that fits is copied into a `Passage`; substring and encoding allocations
 for rejected ranges are limited to those chunks. Full archive Unicode
 validation and hashing still precede provider search, including text outside
-selected ranges and disallowed scopes.
+selected ranges and records with disallowed scopes or roles.
 
 Each `RetrievalHit` includes its exact passage, full-original text digest, provider
 score, lexically matched query terms and their coverage, and booleans for covering
