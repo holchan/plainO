@@ -58,6 +58,19 @@ endpoints participate in equality. Strings are opaque: there is no Unicode
 normalization, path resolution or revision ordering. Instructions and messages
 must have the key's scope; deliberately selected evidence may cross scopes.
 
+`ContextKey.from_passages` consumes instructions, selected evidence and messages
+in order. It acquires each group's iterator once and calls its optional
+synchronous `close()` once before opening the next group. This also applies
+when iteration, passage conversion or scope validation fails. Rejection stops
+reading immediately and leaves later groups untouched. The factory never closes
+a separate iterable container. The direct `ContextKey` constructor still copies
+revision groups to tuples without explicitly closing their iterators.
+
+Cleanup failure prevents the factory from returning a key. If conversion or
+iteration already failed, the original exception propagates with the cleanup
+error as its cause. As with `put`, deferred cleanup definitions and results
+raise `TypeError` without running their bodies.
+
 Key labels must contain Unicode scalar values. `ContextKey` validates `scope`
 and `instruction_revision` before opening any supplied group iterator.
 `PassageRevision` validates every source label (scope, key, revision and role)
@@ -170,7 +183,8 @@ The tests use real `Source`, `Record`, `Passage`, `select` and `assemble` values
 They cover stale and mismatched revisions, instruction corrections, independent
 scopes, changed/deleted caller-owned files, mutable containers, Unicode ranges
 and bytes, early key admission, payload-free invalid-body diagnostics, acquired
-file-reader release, cleanup failures and deferred cleanup rejection, failed
+file-reader release during key conversion and insertion, ordered group cleanup,
+cleanup failures and deferred cleanup rejection, failed
 insertions, explicit invalidation and deterministic eviction. They also exercise
 cache-to-request composition and the documented example from an installed wheel
 in an isolated temporary target. Fresh interpreter processes measure accounting
