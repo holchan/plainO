@@ -48,6 +48,16 @@ class ProposalSummary:
     authority_revision: int
 
 
+@dataclass(frozen=True, slots=True)
+class ProposalPage:
+    """Bounded metadata and recording positions for explicit continuation."""
+
+    entries: tuple[ProposalSummary, ...]
+    upper_id: int
+    next_after_id: int
+    exhausted: bool
+
+
 def _unicode(value: str) -> None:
     # Check scalars directly so an encoding exception cannot retain or display
     # caller text in a formatted exception chain.
@@ -116,6 +126,24 @@ def _stored_text(storage: bytes, encoded: bytes) -> str:
         return encoded.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise ValueError(_INVALID_TEXT) from None
+
+
+def _proposal_summary(row: tuple, encoding: str) -> ProposalSummary:
+    id_type, id_bytes, key_type, key_bytes, revision_type, revision = row
+    if (id_type != b"text" or key_type != b"text" or
+            revision_type != b"integer" or type(revision) is not int or revision < 0):
+        raise ValueError("invalid stored governing proposal metadata") from None
+    try:
+        proposal_id = id_bytes.decode(encoding, errors="strict")
+        key = key_bytes.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        raise ValueError("invalid stored governing proposal metadata") from None
+    if (not proposal_id.strip() or not key.strip() or
+            (encoding != "utf-8" and any(
+                "\ufffe" in value or "\uffff" in value for value in (proposal_id, key)
+            ))):
+        raise ValueError("invalid stored governing proposal metadata") from None
+    return ProposalSummary(proposal_id, key, revision)
 
 
 def _passage(value: dict) -> Passage:
@@ -536,28 +564,78 @@ class GoverningStore:
                 FROM plaino_governing_proposals
                 WHERE scope COLLATE BINARY = ? ORDER BY rowid
             """, (scope,))) as rows:
-                for id_type, id_bytes, key_type, key_bytes, revision_type, revision in rows:
+                for row in rows:
                     if len(summaries) >= max_proposals:
                         raise ValueError("proposal_summaries exceeds max_proposals")
-                    if (id_type != b"text" or key_type != b"text" or
-                            revision_type != b"integer" or type(revision) is not int or revision < 0):
-                        raise ValueError("invalid stored governing proposal metadata") from None
-                    try:
-                        proposal_id = id_bytes.decode(encoding, errors="strict")
-                        key = key_bytes.decode(encoding, errors="strict")
-                    except UnicodeDecodeError:
-                        raise ValueError("invalid stored governing proposal metadata") from None
-                    if (not proposal_id.strip() or not key.strip() or
-                            (encoding != "utf-8" and any(
-                                "\ufffe" in value or "\uffff" in value for value in (proposal_id, key)
-                            ))):
-                        raise ValueError("invalid stored governing proposal metadata") from None
-                    size += len(proposal_id.encode("utf-8", errors="strict"))
-                    size += len(key.encode("utf-8", errors="strict"))
+                    summary = _proposal_summary(row, encoding)
+                    size += len(summary.proposal_id.encode("utf-8", errors="strict"))
+                    size += len(summary.instruction_key.encode("utf-8", errors="strict"))
                     if size > max_metadata_bytes:
                         raise ValueError("proposal_summaries exceeds max_metadata_bytes")
-                    summaries.append(ProposalSummary(proposal_id, key, revision))
+                    summaries.append(summary)
         return tuple(summaries)
+
+    def proposal_page(
+        self, scope: str, *, limit: int, max_metadata_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> ProposalPage:
+        """Read bounded metadata after a recording position, fencing appends.
+
+        Preserve upper_id and next_after_id to resume after reopening. Each call
+        owns one read snapshot; the upper bound does not pin snapshots across
+        calls or adopt authority. Bodies are acquired only through proposal().
+        """
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        for name, value in (("max_metadata_bytes", max_metadata_bytes), ("after_id", after_id)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if upper_id is not None and (type(upper_id) is not int or upper_id < 0):
+            raise ValueError("upper_id must be a nonnegative integer or None")
+        if upper_id is not None and after_id > upper_id:
+            raise ValueError("after_id must not exceed upper_id")
+        _name("scope", scope)
+        entries = []
+        size = 0
+        next_after_id = after_id
+        with self._transaction() as connection:
+            _check_encoding(connection, (scope,))
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[
+                            connection.execute("PRAGMA encoding").fetchone()[0]]
+            if upper_id is None:
+                upper_id = connection.execute("""
+                    SELECT COALESCE(MAX(rowid), 0) FROM plaino_governing_proposals
+                    WHERE scope COLLATE BINARY = ?
+                """, (scope,)).fetchone()[0]
+            # Python positions can exceed SQLite's signed rowid range. Clamp
+            # only bound parameters, preserving the caller's continuation.
+            last_rowid = 2**63 - 1
+            with closing(connection.execute("""
+                SELECT rowid, typeof(proposal_id), CAST(proposal_id AS BLOB),
+                       typeof(instruction_key), CAST(instruction_key AS BLOB),
+                       typeof(authority_revision), authority_revision
+                FROM plaino_governing_proposals
+                WHERE scope COLLATE BINARY = ? AND rowid > ? AND rowid <= ?
+                ORDER BY rowid
+            """, (scope, min(after_id, last_rowid), min(upper_id, last_rowid)))) as rows:
+                for row in rows:
+                    # One lookahead establishes exhaustion without validating
+                    # metadata beyond the count allowance.
+                    if len(entries) >= limit:
+                        return ProposalPage(tuple(entries), upper_id, next_after_id, False)
+                    position = row[0]
+                    summary = _proposal_summary(row[1:], encoding)
+                    entry_size = (len(summary.proposal_id.encode("utf-8", errors="strict"))
+                                  + len(summary.instruction_key.encode("utf-8", errors="strict")))
+                    if size + entry_size > max_metadata_bytes:
+                        if not entries:
+                            raise ValueError("proposal_page first entry exceeds max_metadata_bytes")
+                        return ProposalPage(tuple(entries), upper_id, next_after_id, False)
+                    entries.append(summary)
+                    size += entry_size
+                    next_after_id = position
+        return ProposalPage(tuple(entries), upper_id, next_after_id, True)
 
     @staticmethod
     def _check_revision(authority: Authority, expected_revision: int) -> None:
