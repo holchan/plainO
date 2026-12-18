@@ -24,6 +24,32 @@ def entry(text="quote", *, revision="r1", scope="chat"):
     return key, context
 
 
+def test_passage_key_rejection_releases_retained_file_reader(tmp_path):
+    path = tmp_path / "evidence.txt"
+    path.write_text("e\u0301\U0001f642\nunread\n", encoding="utf-8")
+    original = path.read_bytes()
+    opened, pulled = [], []
+
+    def read():
+        with path.open(encoding="utf-8") as stream:
+            opened.append(stream)
+            pulled.append(stream.readline())
+            yield object()
+            pytest.fail("must not drain evidence after rejecting a passage")
+
+    reader = read()
+    try:
+        with pytest.raises(TypeError, match="expected a Passage") as caught:
+            ContextKey.from_passages("chat", instruction_revision="1", selected=reader)
+        assert type(caught.value) is TypeError
+        assert opened[0].closed
+        assert pulled == ["e\u0301\U0001f642\n"]
+        moved = path.rename(tmp_path / "released.txt")
+        assert moved.read_bytes() == original
+    finally:
+        reader.close()
+
+
 def test_round_trip_keeps_instructions_evidence_and_messages_distinct():
     rule = passage("Keep drafts private.", scope="chat", key="policy", revision="2", role="user")
     quote = passage("Publish drafts?", role="assistant")
@@ -588,11 +614,13 @@ class InsertionReader:
         self.items = iter(items)
         self.failure = failure
         self.cleanup = cleanup
+        self.iter_calls = 0
         self.close_calls = 0
         self.next_calls = 0
         self.primary = None
 
     def __iter__(self):
+        self.iter_calls += 1
         return self
 
     def __next__(self):
@@ -609,6 +637,215 @@ class InsertionReader:
         self.primary = sys.exception()
         if self.cleanup is not None:
             return self.cleanup()
+
+
+class PassageGroup:
+    """A container distinct from its acquired, closeable iterator."""
+
+    def __init__(self, name, events, items=(), *, failure=None):
+        self.name = name
+        self.events = events
+        self.acquisitions = 0
+
+        def release():
+            events.append((name, "close"))
+
+        self.reader = InsertionReader(items, failure=failure, cleanup=release)
+
+    def __iter__(self):
+        self.acquisitions += 1
+        assert self.acquisitions == 1, "group must be acquired only once"
+        self.events.append((self.name, "open"))
+        return self.reader
+
+    def close(self):
+        pytest.fail("must close the acquired iterator, not its separate container")
+
+
+def test_passage_key_finalizes_groups_in_order_and_preserves_unicode_provenance():
+    events = []
+    rule_source = Source("chat", "policy", "r-e\u0301", "user")
+    evidence_source = Source("archive", "note", "r-\U0001f642", "assistant")
+    message_source = Source("chat", "reply", "r-3", "assistant")
+    rule = Passage(rule_source, 2, 5, "e\u0301!")
+    evidence = Passage(evidence_source, 7, 10, "\U0001f642e\u0301")
+    message = Passage(message_source, 4, 6, "\u4e2d?")
+    groups = {
+        "instructions": PassageGroup("instructions", events, [rule]),
+        "selected": PassageGroup("selected", events, [evidence, evidence]),
+        "messages": PassageGroup("messages", events, [message]),
+    }
+    key = ContextKey.from_passages("chat", instruction_revision="rules-\u00e9", **groups)
+    expected = ContextKey(
+        "chat", "rules-\u00e9",
+        instructions=(PassageRevision(Source("chat", "policy", "r-e\u0301", "user"), 2, 5),),
+        selected=(PassageRevision(Source("archive", "note", "r-\U0001f642", "assistant"), 7, 10),) * 2,
+        messages=(PassageRevision(Source("chat", "reply", "r-3", "assistant"), 4, 6),),
+    )
+    assert key == expected
+    assert events == [
+        ("instructions", "open"), ("instructions", "close"),
+        ("selected", "open"), ("selected", "close"),
+        ("messages", "open"), ("messages", "close"),
+    ]
+    assert all(group.reader.iter_calls == 0 for group in groups.values())
+    assert [group.reader.next_calls for group in groups.values()] == [2, 3, 2]
+    assert all(group.reader.close_calls == 1 for group in groups.values())
+    context = assemble("chat", instructions=[rule], selected=[evidence, evidence],
+                       messages=[message], max_items=4, max_bytes=100)
+    cache = ContextCache(max_entries=1, max_bytes=2000)
+    assert cache.put(key, context)
+    assert cache.get(expected) == (
+        ContextItem("instruction", rule), ContextItem("evidence", evidence),
+        ContextItem("evidence", evidence), ContextItem("message", message),
+    )
+    prepared = prepare_context_request(
+        "chat", cache.get(expected), model="example-model", max_items=4, max_bytes=2000,
+    )
+    assert [(ref.kind, ref.source, ref.start, ref.end) for ref in prepared.provenance] == [
+        ("instruction", rule_source, 2, 5), ("evidence", evidence_source, 7, 10),
+        ("evidence", evidence_source, 7, 10), ("message", message_source, 4, 6),
+    ]
+    assert prepared.payload["instructions"] == "e\u0301!"
+    assert [item["role"] for item in prepared.payload["input"]] == ["user", "user", "assistant"]
+    assert prepared.payload["input"][-1]["content"][0]["text"] == "\u4e2d?"
+
+
+@pytest.mark.parametrize("field,value", [("scope", ""), ("scope", None),
+                                         ("instruction_revision", " "),
+                                         ("instruction_revision", None)])
+def test_passage_key_labels_are_validated_before_group_acquisition(field, value):
+    events = []
+    groups = {name: PassageGroup(name, events) for name in ("instructions", "selected", "messages")}
+    labels = dict(scope="chat", instruction_revision="1")
+    labels[field] = value
+    with pytest.raises(ValueError, match=field):
+        ContextKey.from_passages(**labels, **groups)
+    assert events == []
+
+
+@pytest.mark.parametrize("failure", ["passage", "source", "iteration"])
+def test_passage_key_failure_closes_reached_group_without_draining_or_opening_next(failure):
+    events = []
+    iteration_error = KeyboardInterrupt("reader interrupted")
+    invalid = Passage(Source("archive", "note", "bad-\ud800", "document"), 0, 1, "x")
+    if failure == "iteration":
+        selected = PassageGroup("selected", events, [passage()], failure=iteration_error)
+    else:
+        rejected = object() if failure == "passage" else invalid
+        selected = PassageGroup("selected", events, [rejected, passage()])
+    messages = PassageGroup("messages", events)
+    error = {"passage": TypeError, "source": ValueError, "iteration": KeyboardInterrupt}[failure]
+    with pytest.raises(error) as caught:
+        ContextKey.from_passages("chat", instruction_revision="1", selected=selected, messages=messages)
+    assert events == [("selected", "open"), ("selected", "close")]
+    assert selected.reader.close_calls == 1
+    assert selected.reader.next_calls == (2 if failure == "iteration" else 1)
+    assert caught.value is selected.reader.primary
+    if failure == "iteration":
+        assert caught.value is iteration_error
+
+
+@pytest.mark.parametrize("group", ["instructions", "messages"])
+def test_passage_key_scope_rejection_does_not_drain_or_acquire_later_groups(group):
+    events = []
+    groups = {name: PassageGroup(name, events) for name in ("instructions", "selected", "messages")}
+    groups[group] = PassageGroup(group, events, [passage(), passage()])
+    with pytest.raises(ValueError, match=f"{group} scope must match"):
+        ContextKey.from_passages("chat", instruction_revision="1", **groups)
+    reached = ["instructions"] if group == "instructions" else ["instructions", "selected", "messages"]
+    assert events == [(name, action) for name in reached for action in ("open", "close")]
+    assert groups[group].reader.next_calls == 1
+    assert all(groups[name].reader.close_calls == 1 for name in reached)
+
+
+def test_passage_key_does_not_close_an_unacquired_group():
+    acquisition_error = RuntimeError("cannot acquire reader")
+
+    class Unacquired:
+        def __iter__(self):
+            raise acquisition_error
+
+        def close(self):
+            pytest.fail("unacquired container must remain untouched")
+
+    events = []
+    instructions = PassageGroup("instructions", events)
+    messages = PassageGroup("messages", events)
+    with pytest.raises(RuntimeError) as caught:
+        ContextKey.from_passages("chat", instruction_revision="1", instructions=instructions,
+                                 selected=Unacquired(), messages=messages)
+    assert caught.value is acquisition_error
+    assert events == [("instructions", "open"), ("instructions", "close")]
+
+
+@pytest.mark.parametrize("primary_failure", [None, "conversion", "iteration"])
+def test_passage_key_cleanup_failure_is_visible_and_preserves_primary_identity(primary_failure):
+    cleanup_error = RuntimeError("release failed")
+    iteration_error = KeyboardInterrupt("reader interrupted")
+    events = []
+
+    def fail_cleanup():
+        raise cleanup_error
+
+    reader = InsertionReader(
+        [object()] if primary_failure == "conversion" else [passage()],
+        failure=iteration_error if primary_failure == "iteration" else None,
+        cleanup=fail_cleanup,
+    )
+    messages = PassageGroup("messages", events)
+    with pytest.raises(BaseException) as caught:
+        ContextKey.from_passages("chat", instruction_revision="1", selected=reader, messages=messages)
+    assert reader.iter_calls == 1
+    assert reader.close_calls == 1 and events == []
+    if primary_failure is None:
+        assert caught.value is cleanup_error
+    else:
+        assert caught.value is reader.primary
+        assert caught.value.__cause__ is cleanup_error
+        if primary_failure == "iteration":
+            assert caught.value is iteration_error
+        else:
+            assert type(caught.value) is TypeError
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async-generator", "awaitable"])
+@pytest.mark.parametrize("definition", [False, True], ids=["result", "definition"])
+def test_passage_key_rejects_deferred_cleanup_without_driving_it(kind, definition):
+    entered = []
+
+    async def coroutine():
+        entered.append("coroutine")
+
+    def generator():
+        entered.append("generator")
+        yield
+
+    async def async_generator():
+        entered.append("async-generator")
+        yield
+
+    class Awaitable:
+        def __await__(self):
+            entered.append("awaitable")
+            yield
+
+    factory = {"coroutine": coroutine, "generator": generator,
+               "async-generator": async_generator, "awaitable": Awaitable}[kind]
+    reader = InsertionReader([passage()])
+    reader.close = factory if definition else lambda: factory()
+    events = []
+    with pytest.raises(TypeError, match="cleanup must be synchronous"):
+        ContextKey.from_passages("chat", instruction_revision="1", selected=reader,
+                                 messages=PassageGroup("messages", events))
+    assert entered == [] and events == []
+
+
+def test_direct_key_constructor_keeps_caller_owned_revision_iterator_contract():
+    reader = InsertionReader([PassageRevision(Source("chat", "note", "1", "user"), 2, 4)])
+    key = ContextKey("chat", "1", messages=reader)
+    assert key.messages == (PassageRevision(Source("chat", "note", "1", "user"), 2, 4),)
+    assert reader.close_calls == 0
 
 
 @pytest.mark.parametrize("case", [

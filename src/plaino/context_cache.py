@@ -51,6 +51,35 @@ class PassageRevision:
         return cls(passage.source, passage.start, passage.end)
 
 
+def _check_scope(scope: str, group: str, ref: PassageRevision) -> None:
+    if group != "selected" and ref.source.scope != scope:
+        raise ValueError(f"{group} scope must match the context scope")
+
+
+def _passage_revisions(
+    scope: str, group: str, passages: Iterable[Passage],
+) -> tuple[PassageRevision, ...]:
+    iterator = iter(passages)
+    try:
+        refs = []
+        while True:
+            try:
+                passage = next(iterator)
+            except StopIteration:
+                break
+            ref = PassageRevision.from_passage(passage)
+            _check_scope(scope, group, ref)
+            refs.append(ref)
+    except BaseException as primary:
+        try:
+            _close_input(iterator)
+        except BaseException as cleanup:
+            raise primary from cleanup
+        raise
+    _close_input(iterator)
+    return tuple(refs)
+
+
 @dataclass(frozen=True, slots=True)
 class ContextKey:
     """Ordered assembly inputs and the caller's governing instruction revision.
@@ -73,8 +102,7 @@ class ContextKey:
             for ref in refs:
                 if not isinstance(ref, PassageRevision):
                     raise TypeError("key groups must contain PassageRevision values")
-                if name != "selected" and ref.source.scope != self.scope:
-                    raise ValueError(f"{name} scope must match the context scope")
+                _check_scope(self.scope, name, ref)
             object.__setattr__(self, name, refs)
 
     @classmethod
@@ -87,14 +115,17 @@ class ContextKey:
         selected: Iterable[Passage] = (),
         messages: Iterable[Passage] = (),
     ) -> "ContextKey":
-        """Describe existing passages without retaining their text or containers."""
+        """Convert and synchronously release each passage iterator in group order.
+
+        Stop at the first failure, chaining any cleanup error to the original.
+        """
         _label("scope", scope)
         _label("instruction_revision", instruction_revision)
         return cls(
             scope, instruction_revision,
-            tuple(map(PassageRevision.from_passage, instructions)),
-            tuple(map(PassageRevision.from_passage, selected)),
-            tuple(map(PassageRevision.from_passage, messages)),
+            _passage_revisions(scope, "instructions", instructions),
+            _passage_revisions(scope, "selected", selected),
+            _passage_revisions(scope, "messages", messages),
         )
 
 
@@ -130,7 +161,7 @@ def _entry_size(key: ContextKey, items: tuple[ContextItem, ...]) -> int:
     return size
 
 
-def _close_input(iterator: Iterator[ContextItem]) -> None:
+def _close_input(iterator: Iterator[object]) -> None:
     close = getattr(iterator, "close", None)
     if close is None:
         return
