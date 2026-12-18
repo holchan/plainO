@@ -2,8 +2,10 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
+from functools import partial
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -799,6 +801,495 @@ assert 'plaino.tools' not in sys.modules
     assert completed.returncode == 0, completed.stderr
 
 
+def deferred_authorities(entries):
+    async def coroutine(*args, **kwargs):
+        entries.append("coroutine-body")
+        return True
+
+    def generator(*args, **kwargs):
+        entries.append("generator-body")
+        yield True
+
+    async def async_generator(*args, **kwargs):
+        entries.append("async-generator-body")
+        yield True
+
+    return dict(coroutine=coroutine, generator=generator, async_generator=async_generator)
+
+
+@pytest.mark.parametrize("kind", ["generator", "coroutine", "async_generator"])
+@pytest.mark.parametrize("form", ["direct", "inherited", "bound", "outer", "nested", "transparent_outer"])
+def test_synchronous_partial_override_constructor_preserves_callback(kind, form):
+    entries = []
+    wrapped = deferred_authorities(entries)[kind]
+
+    class SynchronousPartial(partial):
+        def __call__(self, request):
+            entries.append(request)
+            return True
+
+    class Inherited(SynchronousPartial):
+        pass
+
+    class Transparent(partial):
+        pass
+
+    state = {"private-callback-state-canary": []}
+    policy = (Inherited if form == "inherited" else SynchronousPartial)(wrapped, state, key=state)
+    # CPython otherwise flattens partial subclasses, discarding their override.
+    policy.host_state = state
+    callback = policy
+    if form == "bound":
+        callback = policy.__call__
+    elif form == "outer":
+        callback = partial(policy)
+    elif form == "nested":
+        callback = partial(partial(policy))
+    elif form == "transparent_outer":
+        callback = Transparent(policy)
+    if form in {"outer", "nested", "transparent_outer"}:
+        retained = callback
+        while retained is not policy:
+            assert isinstance(retained, partial)
+            retained = retained.func
+    before = (policy.func, policy.args, dict(policy.keywords), dict(policy.__dict__))
+    provider = FixtureProvider()
+    ProcessWorld(provider, authorize=callback)
+    assert entries == []
+    assert (policy.func, policy.args, policy.keywords, policy.__dict__) == before
+    assert policy.func is wrapped and policy.args[0] is state and policy.keywords["key"] is state
+    assert state == {"private-callback-state-canary": []}
+    assert provider.launches == provider.reads == provider.cancels == []
+
+
+def test_synchronous_partial_override_authorizes_real_verification(tmp_path, provider, monkeypatch):
+    import plaino.process_tools as tools
+
+    entries, bodies = [], []
+
+    def wrapped(*args, **kwargs):
+        bodies.append("private-wrapped-body-canary")
+        yield True
+
+    class SynchronousPartial(partial):
+        def __call__(self, request):
+            entries.append(request)
+            return True
+
+    policy = SynchronousPartial(wrapped, "private-stored-argument-canary", key="private-keyword-canary")
+    values = arguments(tmp_path, "print(6 * 7)")
+    expected = ProcessRequest(sys.executable, ("-I", "-c", "print(6 * 7)"), str(tmp_path),
+                              "replace", {}, 5, "", 0, 4096, 4096)
+    with pytest.raises(FrozenInstanceError):
+        expected.stdin = "changed"
+    with pytest.raises(TypeError):
+        expected.environment["changed"] = "value"
+    assert policy(expected) is True  # Independent normal Python invocation.
+    assert entries == [expected] and bodies == []
+    entries.clear()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("construction or registration launched a child")
+
+    with monkeypatch.context() as construction:
+        construction.setattr(tools, "_JobProcess", forbidden)
+        world = ProcessWorld(provider, authorize=policy)
+        registry = ToolRegistry()
+        register_process_tools(registry, provider=provider, authorize=policy)
+        assert len(registry.specifications()) == 3
+        assert entries == bodies == [] and not provider._handles
+    result = world.run_process(**values)
+    assert entries == [expected] and bodies == []
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    assert result["direct_child_exited"] and result["descendants_quiescent"] is True
+    assert decoded(result) == b"42\r\n" and decoded(result, "stderr") == b""
+    assert result["stdout"]["complete"] and result["stderr"]["complete"]
+    assert world.run_process(**values)["error"]["code"] == "duplicate_operation"
+    assert entries == [expected] and world.read_process("verification") == result
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator"])
+@pytest.mark.parametrize("form", ["function", "method", "instance", "partial_function",
+                                 "nested_function", "transparent_function", "partial_instance",
+                                 "nested_instance", "transparent_instance", "override", "outer_override"])
+def test_recognizably_deferred_authority_is_rejected_without_execution(kind, form, capsys):
+    entries = []
+    deferred = deferred_authorities(entries)[kind]
+
+    class Deferred:
+        __call__ = deferred
+
+        def __repr__(self):
+            return "private-callback-repr-canary"
+
+    class Transparent(partial):
+        pass
+
+    class DeferredPartial(partial):
+        __call__ = deferred
+
+    def synchronous(*args, **kwargs):
+        entries.append("private-synchronous-body-canary")
+        return True
+
+    instance = Deferred()
+    override = DeferredPartial(synchronous)
+    override.host_state = entries  # Keep the overridden instance in outer partials.
+    callbacks = dict(function=deferred, method=instance.__call__, instance=instance,
+                     partial_function=partial(deferred), nested_function=partial(partial(deferred)),
+                     transparent_function=Transparent(deferred), partial_instance=partial(instance),
+                     nested_instance=partial(partial(instance)), transparent_instance=Transparent(instance),
+                     override=override, outer_override=partial(override))
+    callback = callbacks[form]
+    provider = FixtureProvider()
+    for construct in (lambda: ProcessWorld(provider, authorize=callback),
+                      lambda: register_process_tools(ToolRegistry(), provider=provider, authorize=callback)):
+        with pytest.raises(TypeError) as caught:
+            construct()
+        message = "authorize must be a synchronous host callable"
+        assert str(caught.value) == message and repr(caught.value) == f"TypeError({message!r})"
+        assert f"{caught.value}" == message
+    assert entries == [] and provider.launches == provider.reads == provider.cancels == []
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator"])
+@pytest.mark.parametrize("form", ["direct", "partial", "slot", "partial_slot"])
+def test_deferred_callable_descriptor_is_rejected_before_admission(kind, form, capsys):
+    entries = []
+
+    class DeferredDescriptor:
+        __call__ = deferred_authorities(entries)[kind]
+
+        def __get__(self, instance, owner=None):
+            entries.append("private-descriptor-binding-canary")
+            return self
+
+        def __repr__(self):
+            return "private-descriptor-repr-canary"
+
+    descriptor = DeferredDescriptor()
+    # inspect labels user-defined descriptors as routines too; their call body
+    # still determines whether Python invocation returns deferred work.
+    assert inspect.ismethoddescriptor(descriptor) and inspect.isroutine(descriptor)
+    class HostPolicy:
+        __call__ = descriptor
+
+    policy = HostPolicy() if form in {"slot", "partial_slot"} else descriptor
+    if form in {"partial", "partial_slot"}:
+        policy = partial(policy)
+    provider = FixtureProvider()
+    registry = ToolRegistry()
+    for construct in (lambda: ProcessWorld(provider, authorize=policy),
+                      lambda: register_process_tools(registry, provider=provider, authorize=policy)):
+        with pytest.raises(TypeError) as caught:
+            construct()
+        message = "authorize must be a synchronous host callable"
+        assert str(caught.value) == message and repr(caught.value) == f"TypeError({message!r})"
+        assert f"{caught.value}" == message
+    assert entries == [] and registry.specifications() == []
+    assert provider.launches == provider.reads == provider.cancels == []
+    assert capsys.readouterr() == ("", "")
+
+
+def test_synchronous_callable_descriptor_remains_usable(tmp_path):
+    entries = []
+
+    class SynchronousDescriptor:
+        def __call__(self, request):
+            entries.append(request)
+            return True
+
+        def __get__(self, instance, owner=None):
+            pytest.fail("classification must not bind the policy descriptor")
+
+    policy = SynchronousDescriptor()
+    expected = ProcessRequest(sys.executable, ("-I", "-c", "print('verified')"), str(tmp_path),
+                              "replace", {}, 5, "", 0, 4096, 4096)
+    assert policy(expected) is True and entries == [expected]
+    entries.clear()
+    provider = FixtureProvider()
+    world = ProcessWorld(provider, authorize=partial(policy))
+    register_process_tools(ToolRegistry(), provider=provider, authorize=policy)
+    assert entries == [] and provider.launches == provider.reads == provider.cancels == []
+    assert world.run_process(**arguments(tmp_path))["state"] == "exited"
+    assert entries == [expected] and provider.launches == [("verification", expected)]
+
+
+@pytest.mark.parametrize("owner", [partial, object], ids=["partial", "instance"])
+def test_call_descriptor_is_not_bound_before_explicit_verification(
+        tmp_path, provider, monkeypatch, owner):
+    import plaino.process_tools as tools
+
+    entries = []
+
+    def stored_generator(*args, **kwargs):
+        entries.append("stored generator entered")
+        yield True
+
+    class HostCall:
+        def __get__(self, instance, owner=None):
+            entries.append(("descriptor bound", instance is None))
+            return self
+
+        def __call__(self, request):
+            entries.append(request)
+            return True
+
+    class HostPolicy(owner):
+        __call__ = HostCall()
+
+    policy = HostPolicy(stored_generator) if owner is partial else HostPolicy()
+    expected = ProcessRequest(sys.executable, ("-I", "-c", "print(6 * 7)"), str(tmp_path),
+                              "replace", {}, 5, "", 0, 4096, 4096)
+    # Independent normal invocation, matching the retained reviewer regression.
+    assert policy(expected) is True
+    assert entries == [("descriptor bound", False), expected]
+    entries.clear()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("construction or registration launched a child")
+
+    with monkeypatch.context() as construction:
+        construction.setattr(tools, "_JobProcess", forbidden)
+        world = ProcessWorld(provider, authorize=policy)
+        assert entries == [], "construction must not bind the effective call descriptor"
+        registry = ToolRegistry()
+        register_process_tools(registry, provider=provider, authorize=policy)
+        assert entries == [] and len(registry.specifications()) == 3
+        assert not provider._handles
+
+    result = world.run_process(**arguments(tmp_path, "print(6 * 7)"))
+    assert entries == [("descriptor bound", False), expected]
+    assert result["state"] == "exited" and result["exit_code"] == 0
+    assert result["direct_child_exited"] and result["descendants_quiescent"] is True
+    assert decoded(result) == b"42\r\n" and decoded(result, "stderr") == b""
+    assert result["stdout"]["complete"] and result["stderr"]["complete"]
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["synchronous", "coroutine"])
+def test_classmethod_call_override_is_inspected_without_binding(tmp_path, deferred):
+    entries = []
+
+    def synchronous(cls, request):
+        entries.append((cls, request))
+        return True
+
+    async def coroutine(cls, request):
+        entries.append((cls, request))
+        return True
+
+    class HostPolicy(partial):
+        __call__ = classmethod(coroutine if deferred else synchronous)
+
+    policy = HostPolicy(lambda: pytest.fail("stored function must not run"))
+    expected = ProcessRequest(sys.executable, ("-I", "-c", "print('verified')"), str(tmp_path),
+                              "replace", {}, 5, "", 0, 4096, 4096)
+    returned = policy(expected)
+    if deferred:
+        assert inspect.iscoroutine(returned)
+        returned.close()
+        assert entries == []
+    else:
+        assert returned is True and entries == [(HostPolicy, expected)]
+    entries.clear()
+    provider = FixtureProvider()
+    if deferred:
+        with pytest.raises(TypeError, match="^authorize must be a synchronous host callable$"):
+            ProcessWorld(provider, authorize=policy)
+        assert entries == [] and provider.launches == provider.reads == provider.cancels == []
+    else:
+        world = ProcessWorld(provider, authorize=policy)
+        assert entries == [] and provider.launches == provider.reads == provider.cancels == []
+        assert world.run_process(**arguments(tmp_path))["state"] == "exited"
+        assert entries == [(HostPolicy, expected)]
+
+
+def test_synchronous_partial_override_can_deliberately_consume_generator(tmp_path):
+    entries = []
+
+    def wrapped(state, request, *, marker):
+        entries.append((state, request, marker))
+        yield True
+
+    class ConsumingPartial(partial):
+        def __call__(self, request):
+            entries.append("override")
+            return list(super().__call__(request)) == [True]
+
+    policy = ConsumingPartial(wrapped, "state", marker="marker")
+    provider = FixtureProvider()
+    world = ProcessWorld(provider, authorize=policy)
+    assert entries == []
+    assert world.run_process(**arguments(tmp_path))["state"] == "exited"
+    request = provider.launches[0][1]
+    assert entries == ["override", ("state", request, "marker")]
+
+
+def test_recognizable_coroutine_callable_is_rejected_without_execution(capsys):
+    from unittest.mock import AsyncMock
+
+    policy = AsyncMock(name="private-policy-name-canary")
+    assert inspect.iscoroutinefunction(policy)
+    provider = FixtureProvider()
+    registry = ToolRegistry()
+    for construct in (lambda: ProcessWorld(provider, authorize=policy),
+                      lambda: register_process_tools(registry, provider=provider, authorize=policy)):
+        with pytest.raises(TypeError) as caught:
+            construct()
+        message = "authorize must be a synchronous host callable"
+        assert str(caught.value) == message and repr(caught.value) == f"TypeError({message!r})"
+        assert f"{caught.value}" == message
+    policy.assert_not_called()
+    assert registry.specifications() == []
+    assert provider.launches == provider.reads == provider.cancels == []
+    assert capsys.readouterr() == ("", "")
+
+
+def test_partial_valued_call_override_uses_synchronous_implementation(tmp_path):
+    entries, bodies = [], []
+
+    def stored_generator(*args, **kwargs):
+        bodies.append("private-wrapped-body-canary")
+        yield True
+
+    class HostOverride(partial):
+        def __call__(self, request):
+            entries.append(request)
+            return True
+
+    override = HostOverride(stored_generator)
+    override.host_state = bodies  # Force outer partials to retain this override.
+    call = partial(partial(override))
+    assert call.func is override
+
+    class HostPolicy(partial):
+        __call__ = staticmethod(call)
+
+    policy = HostPolicy(stored_generator, "private-stored-argument-canary")
+    expected = ProcessRequest(sys.executable, ["-I", "-c", "print(6 * 7)"], str(tmp_path),
+                              "replace", {}, 5, "", 0, 4096, 4096)
+    assert policy(expected) is True  # Python invokes the slot, ignoring stored func/args.
+    assert entries == [expected] and bodies == []
+    entries.clear()
+    provider = FixtureProvider()
+    world = ProcessWorld(provider, authorize=policy)
+    registry = ToolRegistry()
+    register_process_tools(registry, provider=provider, authorize=policy)
+    assert entries == bodies == []
+    assert provider.launches == provider.reads == provider.cancels == []
+    result = world.run_process(**arguments(tmp_path, "print(6 * 7)"))
+    assert result["state"] == "exited"
+    assert entries == [expected] and bodies == []
+    assert provider.launches == [("verification", expected)]
+    assert policy.func is stored_generator and policy.args == ("private-stored-argument-canary",)
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator"])
+def test_partial_valued_call_override_rejects_deferred_instance(kind, capsys):
+    bodies = []
+    deferred = deferred_authorities(bodies)[kind]
+
+    class Deferred:
+        __call__ = deferred
+
+    instance = Deferred()
+    call = partial(instance)
+
+    class HostPolicy(partial):
+        __call__ = staticmethod(call)
+
+    def synchronous(*args, **kwargs):
+        bodies.append("private-stored-body-canary")
+        return True
+
+    policy = HostPolicy(synchronous, "private-stored-argument-canary")
+    # Independent Python invocation proves the slot returns deferred work.
+    returned = policy(object())
+    if kind == "coroutine":
+        assert inspect.iscoroutine(returned)
+        returned.close()
+    elif kind == "generator":
+        assert inspect.isgenerator(returned)
+        returned.close()
+    else:
+        assert inspect.isasyncgen(returned)
+    assert bodies == []
+    provider = FixtureProvider()
+    registry = ToolRegistry()
+    for construct in (lambda: ProcessWorld(provider, authorize=policy),
+                      lambda: register_process_tools(registry, provider=provider, authorize=policy)):
+        with pytest.raises(TypeError) as caught:
+            construct()
+        message = "authorize must be a synchronous host callable"
+        assert str(caught.value) == message and repr(caught.value) == f"TypeError({message!r})"
+        assert f"{caught.value}" == message
+    assert registry.specifications() == [] and bodies == []
+    assert provider.launches == provider.reads == provider.cancels == []
+    assert call.func is instance and call.args == () and call.keywords == {}
+    assert policy.func is synchronous and policy.args == ("private-stored-argument-canary",)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator", "awaitable",
+                                 "false", "truthy", "exception"])
+def test_synchronous_wrapper_denial_preserves_attempts_and_allows_fresh_work(tmp_path, kind, capsys):
+    bodies, entries, returned = [], [], []
+    deferred = deferred_authorities(bodies)
+
+    class Awaitable:
+        def __await__(self):
+            bodies.append("private-awaitable-body-canary")
+            yield
+
+    class Truthy:
+        def __bool__(self):
+            bodies.append("private-truthiness-canary")
+            return True
+
+    allow = True
+
+    def policy(request):
+        entries.append(request)
+        if allow:
+            return True
+        if kind == "exception":
+            raise RuntimeError("private-policy-error-canary")
+        value = deferred[kind]() if kind in deferred else {
+            "awaitable": Awaitable(), "false": False, "truthy": Truthy()}[kind]
+        returned.append(value)
+        return value
+
+    provider = FixtureProvider()
+    world = ProcessWorld(provider, authorize=policy)
+    assert entries == []
+    earlier = world.run_process(**arguments(tmp_path, operation_id="earlier"))
+    assert earlier["state"] == "exited"
+    allow = False
+    denied = world.run_process(**arguments(tmp_path))
+    assert denied["state"] == "denied" and denied["exit_code"] is None
+    assert denied["error"] is None and decoded(denied) == decoded(denied, "stderr") == b""
+    assert len(entries) == 2 and len(provider.launches) == 1 and bodies == []
+    if kind == "coroutine":
+        assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+    elif kind == "generator":
+        assert inspect.getgeneratorstate(returned[0]) == inspect.GEN_CLOSED
+    elif kind == "async_generator":
+        assert returned[0].ag_frame is not None and not returned[0].ag_running
+    allow = True
+    duplicate = world.run_process(**arguments(tmp_path))
+    assert duplicate == {"error": {"code": "duplicate_operation", "message":
+                                  "Read the original attempt before deciding whether to repeat."}}
+    assert len(entries) == 2 and len(provider.launches) == 1
+    assert world.read_process("verification") == denied
+    assert world.read_process("earlier") == earlier
+    fresh = world.run_process(**arguments(tmp_path, operation_id="fresh"))
+    assert fresh["state"] == "exited" and len(entries) == 3
+    assert [identity for identity, _ in provider.launches] == ["earlier", "fresh"]
+    assert bodies == [] and "canary" not in json.dumps([earlier, denied, duplicate, fresh])
+    assert capsys.readouterr() == ("", "")
+
+
 def test_authority_must_be_synchronous_and_exceptions_deny(tmp_path):
     provider = FixtureProvider()
 
@@ -866,15 +1357,31 @@ def test_installed_wheel_process_api_works_outside_checkout_without_dispatcher(t
     run(sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps", "--target", target,
         next(wheels.glob("*.whl")))
     probe = """import base64, os, pathlib, sys
+from functools import partial
 sys.path.insert(0, sys.argv[1])
 import plaino.process_tools
-from plaino.process_tools import LocalProcessProvider, ProcessWorld
+from plaino.process_tools import LocalProcessProvider, ProcessRequest, ProcessWorld
+entries, bodies = [], []
+def deferred(request):
+    bodies.append(request)
+    yield True
+class HostPolicy(partial):
+    def __call__(self, request):
+        entries.append(request)
+        return True
 with LocalProcessProvider() as provider:
-    world = ProcessWorld(provider, authorize=lambda request: True)
+    world = ProcessWorld(provider, authorize=HostPolicy(deferred))
+    assert entries == bodies == [] and not provider._handles
+    expected = ProcessRequest(sys.executable, ['-I','-c','print(6*7)'], os.getcwd(),
+                              'replace', {}, 5, '', 0, 16, 16)
     result = world.run_process('installed', sys.executable, ['-I','-c','print(6*7)'], os.getcwd(),
                                'replace', {}, 5, '', 0, 16, 16)
+    assert entries == [expected] and bodies == []
     assert result['state'] == 'exited' and result['exit_code'] == 0
+    assert result['direct_child_exited'] and result['descendants_quiescent'] is True
+    assert result['stdout']['complete'] and result['stderr']['complete']
     assert base64.b64decode(result['stdout']['base64']) == b'42\\r\\n'
+    assert base64.b64decode(result['stderr']['base64']) == b''
 assert 'plaino.tools' not in sys.modules
 assert pathlib.Path(plaino.process_tools.__file__).is_relative_to(pathlib.Path(sys.argv[1]))
 print('installed process API verified')

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 import inspect
 import math
 import os
@@ -154,6 +155,34 @@ class _Attempt:
     lock: threading.RLock = field(default_factory=threading.RLock)
 
 
+def _deferred_authority(authorize: Callable) -> bool:
+    seen = set()
+    while authorize is not None and id(authorize) not in seen:
+        seen.add(id(authorize))
+        # Unwrap known descriptors without running even their binding protocol.
+        if isinstance(authorize, (staticmethod, classmethod)):
+            authorize = authorize.__func__
+            continue
+        # inspect unwraps all partials, even when Python invokes an override.
+        # Resolve that call implementation first, including partial-valued slots.
+        if isinstance(authorize, partial):
+            implementation = inspect.getattr_static(type(authorize), "__call__", None)
+            authorize = authorize.func if implementation is partial.__call__ else implementation
+            continue
+        # Some callable objects (e.g. AsyncMock) are recognizable themselves.
+        if any(predicate(authorize) for predicate in (
+                inspect.iscoroutinefunction, inspect.isasyncgenfunction, inspect.isgeneratorfunction)):
+            return True
+        # isroutine also includes user-defined callable descriptors, whose
+        # __call__ still needs inspection. Stop only at actual implementations.
+        if (inspect.isfunction(authorize) or inspect.ismethod(authorize)
+                or inspect.isbuiltin(authorize) or inspect.ismethodwrapper(authorize)):
+            return False
+        # Ordinary class lookup would execute a host descriptor's __get__.
+        authorize = inspect.getattr_static(type(authorize), "__call__", None)
+    return False
+
+
 class ProcessWorld:
     """In-memory attempt owner. Only run_process can launch, once per operation ID.
 
@@ -164,12 +193,7 @@ class ProcessWorld:
     """
 
     def __init__(self, provider: ProcessProvider, *, authorize: Callable[[ProcessRequest], bool]):
-        if not callable(authorize) or any(
-            predicate(target)
-            for target in (authorize, getattr(type(authorize), "__call__", None))
-            for predicate in (inspect.iscoroutinefunction, inspect.isasyncgenfunction,
-                              inspect.isgeneratorfunction)
-        ):
+        if not callable(authorize) or _deferred_authority(authorize):
             raise TypeError("authorize must be a synchronous host callable")
         self.provider = provider
         self._authorize = authorize
