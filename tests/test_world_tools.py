@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -210,6 +211,331 @@ def harness(tmp_path):
         yield value
     finally:
         value.store.close()
+
+
+class CatalogueReader:
+    """Retained reader: neither exhaustion nor GC releases its real handle."""
+
+    def __init__(self, path, entries, *, failure=None, cleanup=None):
+        self.handle = path.open("wb")
+        self.entries = iter(entries)
+        self.failure = failure
+        self.cleanup = cleanup
+        self.acquisitions = 0
+        self.reads = 0
+        self.closes = 0
+        self.primary_at_close = None
+        self.primary_cause_at_close = None
+
+    def __iter__(self):
+        self.acquisitions += 1
+        return self
+
+    def __next__(self):
+        self.reads += 1
+        try:
+            return next(self.entries)
+        except StopIteration:
+            if self.failure is not None:
+                raise self.failure
+            raise
+
+    def close(self):
+        self.closes += 1
+        self.primary_at_close = sys.exc_info()[1]
+        if self.primary_at_close is not None:
+            self.primary_cause_at_close = self.primary_at_close.__cause__
+        self.handle.close()
+        return self.cleanup() if self.cleanup is not None else None
+
+
+class RetainedCatalogue:
+    def __init__(self, reader, acquisition_error=None):
+        self.reader = reader
+        self.acquisition_error = acquisition_error
+        self.acquisitions = 0
+        self.closes = 0
+
+    def __iter__(self):
+        self.acquisitions += 1
+        if self.acquisition_error is not None:
+            raise self.acquisition_error
+        return self.reader
+
+    def close(self):
+        self.closes += 1
+        pytest.fail("construction closed the iterable wrapper")
+
+
+@pytest.fixture
+def catalogue_case(harness, tmp_path):
+    h = harness
+
+    class Case:
+        def __init__(self):
+            self.counts = dict.fromkeys(("preflight", "execute", "selection", "clock", "observation"), 0)
+            self.catalogues = []
+            self.parameters = schema(value="string")
+            self.definitions = [
+                WorldTool("z_selected", "Read café 🙂", self.parameters, "read", "catalogue:β/2",
+                          self.preflight, self.execute),
+                WorldTool("a_selected", "Inspect 日本語", schema(), "read", "catalogue:α/1",
+                          self.preflight, self.execute),
+            ]
+
+        def preflight(self, **arguments):
+            self.counts["preflight"] += 1
+
+        def execute(self, **arguments):
+            self.counts["execute"] += 1
+            return {"selected": arguments["value"]}
+
+        def select(self, item):
+            self.counts["selection"] += 1
+            return h.selected.get(item["call_id"])
+
+        def clock(self):
+            self.counts["clock"] += 1
+            return 110
+
+        def observe(self, item):
+            self.counts["observation"] += 1
+
+        def compose(self, tools):
+            case = self
+
+            class Observations(ToolObservations):
+                def __call__(self, item):
+                    case.observe(item)
+                    super().__call__(item)
+
+            h.observations = Observations()
+            return WorldTools(session_id="chat", store=h.store, grants=h.grants, tools=tools,
+                              select_grant=self.select, observations=h.observations, clock=self.clock)
+
+        def catalogue(self, entries=None, **kwargs):
+            path = tmp_path / f"catalogue-{len(self.catalogues)}.tmp"
+            reader = CatalogueReader(path, self.definitions if entries is None else entries, **kwargs)
+            catalogue = RetainedCatalogue(reader)
+            self.catalogues.append(catalogue)
+            return catalogue
+
+        def records(self):
+            # Reopen both canonical databases, including admissions and receipts.
+            with TurnStore(h.db, read_only=True) as store:
+                turns = (store.messages("chat"), store.events("chat"), store.recover("chat"))
+            grants = GrantStore(h.grants.db_path, read_only=True)
+            return (turns, grants.list_grants("chat", max_grants=100, max_bytes=100000),
+                    grants.list_receipts("chat", max_receipts=100, max_bytes=100000))
+
+        def assert_idle(self, before):
+            assert self.counts == dict.fromkeys(self.counts, 0)
+            assert self.records() == before
+
+        def assert_released(self, catalogue, reads, *, direct_reader=False):
+            assert (catalogue.acquisitions, catalogue.closes) == (0 if direct_reader else 1, 0)
+            assert catalogue.reader.acquisitions == (1 if direct_reader else 0)
+            assert (catalogue.reader.reads, catalogue.reader.closes) == (reads, 1)
+            assert catalogue.reader.handle.closed
+            with pytest.raises(ValueError):
+                catalogue.reader.handle.fileno()
+            path = Path(catalogue.reader.handle.name)
+            path.rename(path.with_suffix(".released"))
+
+    case = Case()
+    # A real unused one-use grant makes accidental admission/consumption visible.
+    h.permit(call("inspect", {"path": "note.txt"}))
+    try:
+        yield case
+    finally:
+        for catalogue in case.catalogues:
+            catalogue.reader.handle.close()
+
+
+@pytest.mark.parametrize("direct_reader", [False, True], ids=["wrapper", "direct_reader"])
+def test_catalogue_reader_release_preserves_selection_and_authorized_turn(catalogue_case, harness,
+                                                                         direct_reader):
+    case, h = catalogue_case, harness
+    before = case.records()
+    catalogue = case.catalogue()
+    h.tools = case.compose(catalogue.reader if direct_reader else catalogue)
+    case.assert_released(catalogue, 3, direct_reader=direct_reader)
+    case.assert_idle(before)
+    expected_schema = schema(value="string")
+    case.parameters["properties"]["value"]["type"] = "integer"
+    assert h.tools.specifications() == [
+        {"type": "function", "name": "z_selected", "description": "Read café 🙂",
+         "parameters": expected_schema, "strict": False},
+        {"type": "function", "name": "a_selected", "description": "Inspect 日本語",
+         "parameters": schema(), "strict": False},
+    ]
+    arguments = {"value": "approved café"}
+    scope = {"schema": "plaino.world.scope/1", "name": "z_selected", "binding": "catalogue:β/2",
+             "parameters": expected_schema, "effect": "read", "arguments": arguments}
+    digest = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=True,
+                                      separators=(",", ":")).encode("ascii")).hexdigest()
+    proposal = PermissionProposal("chat", f"z_selected@sha256:{digest}", "read")
+    assert h.tools.proposal("z_selected", arguments) == proposal
+    item = call("z_selected", arguments, "selected-1")
+    grant_id = h.permit(item, proposal=proposal)
+    h.runner(FixtureModel(item)).run("chat", "Read the approved selected value")
+    assert case.counts == {"preflight": 2, "execute": 1, "selection": 1, "clock": 2, "observation": 2}
+    assert catalogue.reader.closes == 1
+    h.reopen()
+    turn, = h.store.recover("chat")
+    original, = [effect for effect in turn["effects"] if effect["tool_call"] == item]
+    admission, = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "world_admission"]
+    assert turn["status"] == "published"
+    assert json.loads(original["result"]["output"]) == {"selected": "approved café"}
+    evidence = admission["result"]["evidence"]
+    assert evidence == admission["tool_call"]["arguments"]
+    assert (evidence["binding"], evidence["arguments"], evidence["permission"]["tool_name"]) == (
+        "catalogue:β/2", arguments, proposal.tool_name)
+    receipt = h.grants.get_receipt(original["effect_id"], "selected-1")
+    assert (receipt.grant.grant_id, receipt.revision, receipt.grant.consumed_at) == (grant_id, 2, 110)
+    assert evidence["claim"]["attempt_id"] == original["effect_id"]
+
+
+def test_catalogue_plain_sequences_and_empty_readers_remain_usable(catalogue_case):
+    case = catalogue_case
+    before = case.records()
+    for entries in (case.definitions, tuple(case.definitions), [], ()):
+        world = case.compose(entries)
+        assert [item["name"] for item in world.specifications()] == [tool.name for tool in entries]
+    catalogue = case.catalogue([])
+    assert case.compose(catalogue).specifications() == []
+    case.assert_released(catalogue, 1)
+    case.assert_idle(before)
+
+
+@pytest.mark.parametrize("failure", [
+    "duplicate", "iteration", "schema", "cleanup", "combined", "iteration_cleanup",
+])
+def test_catalogue_reader_failures_release_once_and_preserve_primary(catalogue_case, failure):
+    case = catalogue_case
+    before = case.records()
+    iteration_error = RuntimeError("known iteration failure")
+    cleanup_error = OSError("known cleanup failure")
+
+    def fail_cleanup():
+        raise cleanup_error
+
+    entries = case.definitions[:1]
+    if failure in ("duplicate", "combined"):
+        entries = [entries[0], entries[0], case.definitions[1]]
+    elif failure == "schema":
+        entries = [replace(entries[0], parameters={"type": "unsupported"}), case.definitions[1]]
+    catalogue = case.catalogue(entries,
+                               failure=iteration_error if failure.startswith("iteration") else None,
+                               cleanup=fail_cleanup if failure in ("cleanup", "combined", "iteration_cleanup") else None)
+    with pytest.raises((ValueError, RuntimeError, OSError)) as caught:
+        case.compose(catalogue)
+    if failure == "cleanup":
+        assert caught.value is cleanup_error
+    else:
+        assert caught.value is catalogue.reader.primary_at_close
+        if failure.startswith("iteration"):
+            assert caught.value is iteration_error
+        elif failure in ("duplicate", "combined"):
+            assert str(caught.value) == "select only one binding per tool name"
+        assert caught.value.__cause__ is (
+            cleanup_error if failure in ("combined", "iteration_cleanup")
+            else catalogue.reader.primary_cause_at_close)
+    case.assert_released(catalogue, 1 if failure == "schema" else 2)
+    case.assert_idle(before)
+
+
+def test_catalogue_acquisition_failure_does_not_close_unacquired_reader(catalogue_case):
+    case = catalogue_case
+    before = case.records()
+    catalogue = case.catalogue()
+    error = RuntimeError("known acquisition failure")
+    catalogue.acquisition_error = error
+    with pytest.raises(RuntimeError) as caught:
+        case.compose(catalogue)
+    assert caught.value is error
+    assert (catalogue.acquisitions, catalogue.closes) == (1, 0)
+    assert catalogue.reader.acquisitions == 0
+    assert (catalogue.reader.reads, catalogue.reader.closes) == (0, 0)
+    assert not catalogue.reader.handle.closed
+    case.assert_idle(before)
+
+
+@pytest.mark.parametrize("kind", ["awaitable", "coroutine", "suspended_coroutine", "generator", "async_generator"])
+@pytest.mark.parametrize("admission_failure", [False, True])
+def test_catalogue_deferred_cleanup_is_rejected_without_running_work(catalogue_case, kind, admission_failure):
+    case = catalogue_case
+    before = case.records()
+    events = []
+
+    class Awaitable:
+        def __await__(self):
+            events.append("awaited")
+            yield None
+
+    async def coroutine():
+        events.append("coroutine started")
+        try:
+            await Awaitable()
+        finally:
+            events.append("coroutine finalized")
+
+    def generator():
+        try:
+            events.append("generator started")
+            yield None
+        finally:
+            events.append("generator finalized")
+
+    async def async_generator():
+        events.append("async generator started")
+        yield None
+
+    if kind == "awaitable":
+        work = Awaitable()
+    elif kind in ("coroutine", "suspended_coroutine"):
+        work = coroutine()
+        if kind == "suspended_coroutine":
+            work.send(None)
+    elif kind == "generator":
+        work = generator()
+        next(work)  # Closing this suspended generator would run its finally.
+    else:
+        work = async_generator()
+    original_events = list(events)
+    entries = case.definitions[:1]
+    primary = RuntimeError("known primary failure") if admission_failure else None
+    catalogue = case.catalogue(entries, failure=primary, cleanup=lambda: work)
+    try:
+        with pytest.raises((RuntimeError, TypeError)) as caught:
+            case.compose(catalogue)
+        if primary is not None:
+            assert caught.value is primary
+            cleanup_error = caught.value.__cause__
+        else:
+            cleanup_error = caught.value
+        assert type(cleanup_error) is TypeError
+        assert str(cleanup_error) == "catalogue reader close must complete synchronously"
+        assert cleanup_error.args == ("catalogue reader close must complete synchronously",)
+        assert events == original_events
+        if kind == "coroutine":
+            assert inspect.getcoroutinestate(work) == inspect.CORO_CLOSED
+        elif kind == "suspended_coroutine":
+            assert inspect.getcoroutinestate(work) == inspect.CORO_SUSPENDED
+        elif kind == "generator":
+            assert inspect.getgeneratorstate(work) == inspect.GEN_SUSPENDED
+        elif kind == "async_generator":
+            assert work.ag_frame is not None
+        case.assert_released(catalogue, 2)
+        case.assert_idle(before)
+    finally:
+        # Producer-owned teardown, only after observing construction's behavior.
+        if inspect.iscoroutine(work) or inspect.isgenerator(work):
+            work.close()
+        elif inspect.isasyncgen(work):
+            with closing(work.aclose()) as cleanup:
+                with pytest.raises(StopIteration):
+                    cleanup.send(None)
 
 
 def test_deep_dispatch_is_rejected_before_accessing_a_store():

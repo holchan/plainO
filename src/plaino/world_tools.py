@@ -75,6 +75,21 @@ def _refusal(code):
     return {"error": {"code": code, "message": "World tool refused before provider execution."}}
 
 
+def _close_catalogue_reader(reader):
+    close = getattr(reader, "close", None)
+    if close is None:
+        return
+    returned = close()
+    if (inspect.isawaitable(returned) or inspect.isgenerator(returned)
+            or inspect.isasyncgen(returned)):
+        # Only an unstarted native coroutine can be disposed without running
+        # producer code. Suspended and other deferred work stays producer-owned.
+        if (inspect.iscoroutine(returned)
+                and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED):
+            returned.close()
+        raise TypeError("catalogue reader close must complete synchronously")
+
+
 class WorldTools:
     """ToolRegistry-compatible adapter for one serialized session/turn owner.
 
@@ -105,27 +120,41 @@ class WorldTools:
         self._stream_owner = None
         definitions = []
         validation = ToolRegistry()
-        for tool in tools:
-            if (tool.effect not in ("read", "write", "external")
-                    or type(tool.binding) is not str or not tool.binding.strip()
-                    or not callable(tool.preflight) or not callable(tool.execute)):
-                raise ValueError("select an explicit binding, effect, preflight and handler")
-            if tool.name in self._tools:
-                raise ValueError("select only one binding per tool name")
-            captured = WorldTool(tool.name, tool.description, _capture(tool.parameters),
-                                 tool.effect, tool.binding, tool.preflight, tool.execute)
-            # Preserve the registry's synchronous-handler admission even though
-            # the installed handler is an authorization wrapper.
-            validation.register(tool.name, tool.description, captured.parameters, tool.execute)
-            ToolRegistry().register(tool.name, tool.description, captured.parameters, tool.preflight)
-            self._tools[tool.name] = captured
-            handler = partial(self._execute, captured)
-            # Admission must bind the provider's effective invocation before the
-            # authorization wrapper starts. Share the registry's partial-override
-            # inspection; invoke the original provider unchanged after admission.
-            handler.__signature__ = inspect.signature(_signature_target(captured.execute))
-            definitions.append((tool.name, tool.description, captured.parameters,
-                                handler))
+        reader = iter(tools)
+        try:
+            while True:
+                try:
+                    tool = next(reader)
+                except StopIteration:
+                    break
+                if (tool.effect not in ("read", "write", "external")
+                        or type(tool.binding) is not str or not tool.binding.strip()
+                        or not callable(tool.preflight) or not callable(tool.execute)):
+                    raise ValueError("select an explicit binding, effect, preflight and handler")
+                if tool.name in self._tools:
+                    raise ValueError("select only one binding per tool name")
+                captured = WorldTool(tool.name, tool.description, _capture(tool.parameters),
+                                     tool.effect, tool.binding, tool.preflight, tool.execute)
+                # Preserve the registry's synchronous-handler admission even though
+                # the installed handler is an authorization wrapper.
+                validation.register(tool.name, tool.description, captured.parameters, tool.execute)
+                ToolRegistry().register(tool.name, tool.description, captured.parameters, tool.preflight)
+                self._tools[tool.name] = captured
+                handler = partial(self._execute, captured)
+                # Admission must bind the provider's effective invocation before the
+                # authorization wrapper starts. Share the registry's partial-override
+                # inspection; invoke the original provider unchanged after admission.
+                handler.__signature__ = inspect.signature(_signature_target(captured.execute))
+                definitions.append((tool.name, tool.description, captured.parameters,
+                                    handler))
+        except BaseException as primary:
+            try:
+                _close_catalogue_reader(reader)
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+        else:
+            _close_catalogue_reader(reader)
         self._registry = ToolRegistry(observe=observations)
         self._registry.register_many(definitions)
 
