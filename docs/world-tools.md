@@ -40,6 +40,28 @@ from model specifications and cannot be dispatched. Construction and
 `specifications()` do not invoke providers. Definitions are captured independently
 of caller-owned schema dictionaries. There is no automatic provider fallback.
 
+Construction acquires `iter(tools)` once and owns that selected catalogue reader.
+It consumes the acquired reader with `next()` without calling its `__iter__`
+again, including when `tools` is itself the reader.
+If the acquired iterator has a `close()` method, construction calls it exactly
+once after exhaustion or admission/iteration failure, before returning or raising.
+It does not close a distinct iterable wrapper; failed iterator acquisition leaves
+the wrapper and any unacquired reader with the caller. Lists, tuples and empty
+selections remain supported. Acquisition, admission and cleanup invoke no provider,
+grant-selection, clock or observation callbacks and write no turn/admission records
+or grant consumption.
+
+Reader cleanup must complete synchronously. A cleanup exception prevents
+construction from returning a usable adapter. If admission or iteration already
+failed, that same exception remains primary, with a cleanup failure as its explicit
+cause. Awaitable, coroutine, generator and async-generator cleanup results are
+rejected with the payload-free `TypeError` message
+`catalogue reader close must complete synchronously`. Construction never awaits,
+advances, schedules or retries returned work. It disposes only a fresh native
+coroutine without running its body; suspended coroutines and other deferred work
+remain producer-owned. A deferred cleanup rejection also becomes the explicit
+cause of an earlier admission/iteration failure.
+
 JSON snapshots use the registry's inclusive limits: maximum depth 64 (root at
 depth zero) and 200,000 node occurrences. The root, dictionary keys and values,
 list elements, and empty containers each count; a shared subtree pays for every
