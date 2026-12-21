@@ -628,6 +628,217 @@ def test_recovery_page_publication_cannot_split_response_and_observations(tmp_pa
                                     upper_id=page["upper_id"])["rows"] == [{"id": 1, **new[0]}]
 
 
+SESSION_IDENTITIES = ("z-empty", "a-user", "published🚀", "é-unknown", "middle")
+
+
+@pytest.fixture
+def session_pages_database(tmp_path):
+    path = tmp_path / "session-pages.sqlite"
+    with TurnStore(path) as store:
+        for identity in SESSION_IDENTITIES:
+            store.create_session(identity)
+        store.append_user_message("a-user", "Only a user message")
+        store.begin_turn("published🚀", "done", {"input": "Q"})
+        store.publish_turn("done", {"output": "A"})
+        store.begin_turn("é-unknown", "pending", {"input": "Unresolved"})
+        store.record_attempt("pending", "unknown", tool_call())
+    return path
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_session_pages_reopen_insertion_order_and_select_original_recovery(session_pages_database, read_only):
+    before = raw_database_snapshot(session_pages_database)
+    with TurnStore(session_pages_database, read_only=read_only) as store:
+        page = store.session_page(limit=2, max_metadata_bytes=24)
+        rows = list(page["rows"])
+        assert page["upper_id"] == 5
+        while not page["exhausted"]:
+            page = store.session_page(limit=2, max_metadata_bytes=24,
+                                      after_id=page["next_after_id"], upper_id=5)
+            assert page["upper_id"] == 5
+            rows.extend(page["rows"])
+        assert rows == [{"id": i, "session_id": name} for i, name in enumerate(SESSION_IDENTITIES, 1)]
+        assert page["next_after_id"] is None
+        selected = rows[3]["session_id"]
+        assert store.recover(selected) == [{
+            "turn_id": "pending", "session_id": "é-unknown", "status": "needs_reconciliation",
+            "request": {"input": "Unresolved"}, "response": None,
+            "effects": [{"effect_id": "unknown", "call_id": "call-1", "status": "unknown",
+                         "tool_call": {"type": "function_call", "call_id": "call-1", "name": "lookup",
+                                       "arguments": {"key": "cafe"}}, "result": None}],
+        }]
+        assert store.messages(rows[1]["session_id"]) == [
+            {"id": 1, "role": "user", "content": "Only a user message"}]
+        rows[0]["session_id"] = "detached edit"
+        assert store.session_page(limit=1, max_metadata_bytes=7)["rows"] == [
+            {"id": 1, "session_id": "z-empty"}]
+        with closing(sqlite3.connect(session_pages_database, timeout=0)) as writer:
+            writer.execute("UPDATE sessions SET session_id = session_id")
+            writer.commit()
+    assert raw_database_snapshot(session_pages_database)[1:] == before[1:]
+
+
+def test_session_page_boundary_excludes_append_until_new_traversal(session_pages_database):
+    with TurnStore(session_pages_database, read_only=True) as reader:
+        page = reader.session_page(limit=2, max_metadata_bytes=100)
+        rows, boundary = list(page["rows"]), page["upper_id"]
+        with TurnStore(session_pages_database) as writer:
+            writer.create_session("!new-first-lexically")
+        while not page["exhausted"]:
+            page = reader.session_page(limit=2, max_metadata_bytes=100,
+                                       after_id=page["next_after_id"], upper_id=boundary)
+            rows.extend(page["rows"])
+        assert [row["session_id"] for row in rows] == list(SESSION_IDENTITIES)
+        assert reader.session_page(limit=10, max_metadata_bytes=100)["rows"] == rows + [
+            {"id": 6, "session_id": "!new-first-lexically"}]
+
+
+def test_session_page_validates_before_sql_and_handles_empty_and_large_positions(tmp_path):
+    path = tmp_path / "empty-pages.sqlite"
+    with TurnStore(path) as store:
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        for name in ("limit", "max_metadata_bytes", "after_id", "upper_id"):
+            for invalid in (-1, True, False, 1.0, "2", None, 0):
+                if (invalid is None and name == "upper_id") or (type(invalid) is int and invalid == 0 and name != "limit"):
+                    continue
+                arguments = {"limit": 2, "max_metadata_bytes": 100, name: invalid}
+                with pytest.raises(ValueError, match=f"^{name} must be a .* integer$"):
+                    store.session_page(**arguments)
+        assert statements == []
+        store._connection.set_trace_callback(None)
+        assert store.session_page(limit=2, max_metadata_bytes=0) == {
+            "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True}
+        store.create_session("one")
+        huge = 10**100
+        assert store.session_page(limit=huge, max_metadata_bytes=huge, upper_id=huge) == {
+            "rows": [{"id": 1, "session_id": "one"}], "upper_id": huge,
+            "next_after_id": None, "exhausted": True}
+        for after, upper in ((1, 1), (2, 1), (huge, None), (huge, huge), (0, 0)):
+            assert store.session_page(limit=2, max_metadata_bytes=0, after_id=after, upper_id=upper) == {
+                "rows": [], "upper_id": 1 if upper is None else upper, "next_after_id": None, "exhausted": True}
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_session_page_complete_identity_byte_budgets_and_literal_preservation(tmp_path, encoding):
+    path = tmp_path / "session-encoding.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding = '{encoding}'")
+        sql.execute("CREATE TABLE encoding_marker (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session("🚀é")  # Four + one + two UTF-8 bytes, regardless of storage encoding.
+        store.create_session("x")
+    before = raw_database_snapshot(path)
+    with TurnStore(path, read_only=True) as store:
+        assert store.session_page(limit=2, max_metadata_bytes=8) == {
+            "rows": [{"id": 1, "session_id": "🚀é"}, {"id": 2, "session_id": "x"}],
+            "upper_id": 2, "next_after_id": None, "exhausted": True}
+        prefix = store.session_page(limit=2, max_metadata_bytes=7)
+        assert prefix == {"rows": [{"id": 1, "session_id": "🚀é"}],
+                          "upper_id": 2, "next_after_id": 1, "exhausted": False}
+        assert store.session_page(limit=2, max_metadata_bytes=1, after_id=prefix["next_after_id"],
+                                  upper_id=prefix["upper_id"]) == {
+            "rows": [{"id": 2, "session_id": "x"}], "upper_id": 2, "next_after_id": None, "exhausted": True}
+        for allowance in (6, 0):
+            with pytest.raises(ValueError, match="^session identity exceeds max_metadata_bytes; increase max_metadata_bytes$") as caught:
+                store.session_page(limit=2, max_metadata_bytes=allowance)
+            assert not store._connection.in_transaction
+            assert caught.value.__traceback__ is not None
+            with closing(sqlite3.connect(path, timeout=0)) as writer:
+                writer.execute("UPDATE sessions SET session_id = session_id")
+                writer.commit()
+    assert raw_database_snapshot(path)[1:] == before[1:]
+
+
+def test_session_pages_read_only_metadata_despite_corrupt_original_payloads(session_pages_database):
+    with closing(sqlite3.connect(session_pages_database)) as sql:
+        sql.execute("UPDATE messages SET content = CAST(x'ff' AS TEXT)")
+        sql.execute("UPDATE events SET payload_json = '{'")
+        sql.execute("UPDATE turns SET request_json = '{', response_json = '{'")
+        sql.execute("UPDATE effects SET tool_call_json = '{', result_json = '{'")
+        sql.commit()
+    before = raw_database_snapshot(session_pages_database)
+    with TurnStore(session_pages_database, read_only=True) as store:
+        reads = []
+
+        def metadata_only(action, table, *_):
+            if action == sqlite3.SQLITE_READ:
+                reads.append(table)
+                if table != "sessions":
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store._connection.set_authorizer(metadata_only)
+        try:
+            assert store.session_page(limit=10, max_metadata_bytes=100)["rows"] == [
+                {"id": i, "session_id": name} for i, name in enumerate(SESSION_IDENTITIES, 1)]
+        finally:
+            store._connection.set_authorizer(None)
+        assert reads and set(reads) == {"sessions"}
+    assert raw_database_snapshot(session_pages_database) == before
+
+
+@pytest.mark.parametrize("outcome", ["success", "bytes", "decode", "sql"])
+def test_session_page_releases_owned_snapshot_on_every_outcome(session_pages_database, outcome):
+    if outcome == "decode":
+        with closing(sqlite3.connect(session_pages_database)) as sql:
+            sql.execute("UPDATE sessions SET session_id = CAST(x'ff' AS TEXT) WHERE rowid = 5")
+            sql.commit()
+    before = raw_database_snapshot(session_pages_database)
+    with TurnStore(session_pages_database, read_only=True) as store:
+        if outcome == "decode":
+            # Continuation probes must not admit the unselected malformed TEXT.
+            assert store.session_page(limit=2, max_metadata_bytes=100)["next_after_id"] == 2
+        if outcome == "sql":
+            store._connection.set_authorizer(lambda action, table, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "sessions" else sqlite3.SQLITE_OK))
+        try:
+            if outcome == "success":
+                page = store.session_page(limit=1, max_metadata_bytes=100)
+                assert page["exhausted"] is False
+            else:
+                with pytest.raises(sqlite3.DatabaseError if outcome == "sql" else ValueError) as caught:
+                    store.session_page(limit=10, max_metadata_bytes=0 if outcome == "bytes" else 100)
+                assert caught.value.__traceback__ is not None
+                if outcome == "decode":
+                    assert str(caught.value) == "invalid stored turn text"
+                    assert "UnicodeDecodeError" not in "".join(traceback.format_exception(caught.value))
+        finally:
+            store._connection.set_authorizer(None)
+        assert not store._connection.in_transaction
+        assert raw_database_snapshot(session_pages_database) == before
+        with closing(sqlite3.connect(session_pages_database, timeout=0)) as writer:
+            writer.execute("UPDATE messages SET content = content")
+            writer.commit()
+    assert raw_database_snapshot(session_pages_database)[1:] == before[1:]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_session_page_preserves_caller_savepoint_on_success_and_failure(session_pages_database, read_only):
+    before = raw_database_snapshot(session_pages_database)
+    with TurnStore(session_pages_database, read_only=read_only) as store:
+        connection = store._connection
+        connection.execute("SAVEPOINT plaino_session_page")
+        if not read_only:
+            connection.execute("INSERT INTO sessions VALUES ('local draft')")
+        statements = []
+        connection.set_trace_callback(statements.append)
+        page = store.session_page(limit=10, max_metadata_bytes=100)
+        assert len(page["rows"]) == (5 if read_only else 6)
+        if not read_only:
+            assert page["rows"][-1] == {"id": 6, "session_id": "local draft"}
+        with pytest.raises(ValueError, match="session identity exceeds max_metadata_bytes"):
+            store.session_page(limit=2, max_metadata_bytes=0)
+        connection.set_trace_callback(None)
+        assert connection.in_transaction
+        assert not any(sql.split()[0] in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"} for sql in statements)
+        assert raw_database_snapshot(session_pages_database) == before
+        connection.execute("ROLLBACK TO plaino_session_page")
+        connection.execute("RELEASE plaino_session_page")
+        assert not connection.in_transaction
+    assert raw_database_snapshot(session_pages_database)[1:] == before[1:]
+
+
 @pytest.fixture
 def catalogue_database(tmp_path):
     path = tmp_path / "catalogue.sqlite"
@@ -784,8 +995,11 @@ def test_sessions_reject_malformed_identities_and_release_reader(tmp_path, encod
     with TurnStore(path, read_only=True) as store:
         with pytest.raises(ValueError, match="^(invalid stored turn text|session_id must be a nonempty string)$") as caught:
             store.sessions(max_sessions=3, max_metadata_bytes=100)
+        with pytest.raises(ValueError, match="^(invalid stored turn text|session_id must be a nonempty string)$") as page_error:
+            store.session_page(limit=1, max_metadata_bytes=100, after_id=1)
         assert not store._connection.in_transaction
         assert caught.value.__traceback__ is not None
+        assert page_error.value.__traceback__ is not None
         assert raw_database_snapshot(path) == before
         with closing(sqlite3.connect(path, timeout=0)) as writer:
             writer.execute("UPDATE sessions SET session_id = session_id WHERE rowid = 1")
@@ -1085,7 +1299,9 @@ def test_export_atomic_publication_cannot_split_messages_and_events(export_datab
         assert not reader._connection.in_transaction
 
 
-def test_catalogue_pages_and_export_from_isolated_installed_wheel(export_database, catalogue_database, tmp_path):
+def test_catalogue_pages_and_export_from_isolated_installed_wheel(
+    export_database, catalogue_database, session_pages_database, tmp_path
+):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
     wheels.mkdir()
@@ -1104,12 +1320,29 @@ def test_catalogue_pages_and_export_from_isolated_installed_wheel(export_databas
     assert installed.returncode == 0, installed.stdout + installed.stderr
     script = r'''
 import pathlib, sys
-target, database, archive, catalogue = map(pathlib.Path, sys.argv[1:])
+target, database, archive, catalogue, session_catalogue = map(pathlib.Path, sys.argv[1:])
 sys.path.insert(0, str(target))
 import plaino.store
 assert pathlib.Path(plaino.store.__file__).is_relative_to(target)
 from plaino.store import TurnStore
 from plaino.transcript import Limits, import_jsonl
+with TurnStore(session_catalogue, read_only=True) as store:
+    page = store.session_page(limit=2, max_metadata_bytes=24)
+    boundary, rows = page['upper_id'], list(page['rows'])
+    while not page['exhausted']:
+        page = store.session_page(limit=2, max_metadata_bytes=24,
+                                  after_id=page['next_after_id'], upper_id=boundary)
+        rows.extend(page['rows'])
+    assert rows == [
+        {'id': 1, 'session_id': 'z-empty'}, {'id': 2, 'session_id': 'a-user'},
+        {'id': 3, 'session_id': 'published\U0001f680'},
+        {'id': 4, 'session_id': 'e\u0301-unknown'}, {'id': 5, 'session_id': 'middle'},
+    ]
+    assert boundary == 5 and page['next_after_id'] is None
+    recovery, = store.recover(rows[3]['session_id'])
+    assert recovery['turn_id'] == 'pending' and recovery['status'] == 'needs_reconciliation'
+    effect, = recovery['effects']
+    assert effect['effect_id'] == 'unknown' and effect['status'] == 'unknown' and effect['result'] is None
 with TurnStore(catalogue, read_only=True) as store:
     identities = store.sessions(max_sessions=3, max_metadata_bytes=17)
     assert identities == ('empty', 'caf\u00e9', 'e\u0301\U0001f680')
@@ -1165,15 +1398,17 @@ print('installed wheel catalogue, pages and export/import passed')
 '''
     before = raw_database_snapshot(export_database)
     catalogue_before = raw_database_snapshot(catalogue_database)
+    session_catalogue_before = raw_database_snapshot(session_pages_database)
     smoke = subprocess.run(
         [sys.executable, "-I", "-B", "-c", script, str(target), str(export_database),
-         str(tmp_path / "wheel.jsonl"), str(catalogue_database)],
+         str(tmp_path / "wheel.jsonl"), str(catalogue_database), str(session_pages_database)],
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )
     assert smoke.returncode == 0, smoke.stdout + smoke.stderr
     assert smoke.stdout.strip() == "installed wheel catalogue, pages and export/import passed"
     assert raw_database_snapshot(export_database) == before
     assert raw_database_snapshot(catalogue_database) == catalogue_before
+    assert raw_database_snapshot(session_pages_database) == session_catalogue_before
 
 
 def tool_call(call_id="call-1"):

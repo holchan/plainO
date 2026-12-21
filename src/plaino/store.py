@@ -289,6 +289,67 @@ class TurnStore:
                 identities.append(identity)
         return tuple(identities)
 
+    def session_page(
+        self, *, limit: int, max_metadata_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Browse complete session identities within count and UTF-8 budgets.
+
+        Reuse upper_id to exclude later inserts. Positions are local catalogue
+        locators, not chronology or recovery facts. A byte-limited prefix can
+        be continued; an identity too large for an empty page raises ValueError.
+        """
+        for name, value, minimum in (
+            ("limit", limit, 1), ("max_metadata_bytes", max_metadata_bytes, 0),
+            ("after_id", after_id, 0), ("upper_id", 0 if upper_id is None else upper_id, 0),
+        ):
+            if type(value) is not int or value < minimum:
+                qualifier = "positive" if minimum else "nonnegative"
+                raise ValueError(f"{name} must be a {qualifier} integer")
+
+        owns_snapshot = not self._connection.in_transaction
+        if owns_snapshot:
+            with closing(self._connection.execute("SAVEPOINT plaino_session_page")):
+                pass
+        try:
+            with closing(self._connection.cursor()) as cursor:
+                if upper_id is None:
+                    cursor.execute("SELECT COALESCE(MAX(rowid), 0) FROM sessions")
+                    upper_id = cursor.fetchone()[0]
+                # Match the other page APIs without overflowing SQLite bindings.
+                sqlite_max = 2**63 - 1
+                cursor.execute(
+                    "SELECT rowid AS id, CAST(session_id AS BLOB) AS session_id, "
+                    "typeof(session_id) AS session_id_type FROM sessions "
+                    "WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?",
+                    (min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
+                )
+                result = []
+                size = 0
+                for row in cursor:
+                    identity = _identifier("session_id", _stored_text(row, "session_id", self._text_encoding))
+                    identity_bytes = len(identity.encode("utf-8", errors="strict"))
+                    if size + identity_bytes > max_metadata_bytes:
+                        if not result:
+                            raise ValueError("session identity exceeds max_metadata_bytes; increase max_metadata_bytes")
+                        break
+                    result.append({"id": row["id"], "session_id": identity})
+                    size += identity_bytes
+                last_id = result[-1]["id"] if result else after_id
+                cursor.execute(
+                    "SELECT rowid FROM sessions WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 1",
+                    (min(last_id, sqlite_max), min(upper_id, sqlite_max)),
+                )
+                exhausted = cursor.fetchone() is None
+                return {
+                    "rows": result, "upper_id": upper_id,
+                    "next_after_id": None if exhausted else last_id, "exhausted": exhausted,
+                }
+        finally:
+            if owns_snapshot:
+                with closing(self._connection.execute("RELEASE SAVEPOINT plaino_session_page")):
+                    pass
+
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         session_id = _identifier("session_id", session_id)
         with closing(self._connection.execute(

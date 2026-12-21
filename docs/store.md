@@ -118,9 +118,9 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
     turns = store.recover("chat")
 ```
 
-Read-only stores support `sessions`, `messages`, `events`, `message_page`,
+Read-only stores support `sessions`, `session_page`, `messages`, `events`, `message_page`,
 `event_page`, `recovery_page`, `recover` and `export_transcript` with their normal
-detached return values and ordering. Except for `sessions`, these APIs include original payloads; use
+detached return values and ordering. Except for `sessions` and `session_page`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
 `append_user_message`, `begin_turn`, `record_attempt`, `record_observation`,
@@ -184,6 +184,71 @@ authentication, authority, grants or evidence that an external effect completed.
 Catalogue discovery does not search other files, validate their payloads, create
 sessions, change schema, reconcile effects or execute model/tool work. Hosts own
 file selection, identity presentation and subsequent deliberate selection.
+
+### Page through a large catalogue
+
+Use `session_page(*, limit, max_metadata_bytes, after_id=0, upper_id=None)` when
+the complete catalogue exceeds one read allowance. It works on writable and
+read-only stores and uses the same canonical `sessions` table:
+
+```python
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    page = store.session_page(limit=20, max_metadata_bytes=4096)
+    boundary = page["upper_id"]
+    while True:
+        for row in page["rows"]:
+            print(row["session_id"])
+        if page["exhausted"]:
+            break
+        page = store.session_page(
+            limit=20, max_metadata_bytes=4096,
+            after_id=page["next_after_id"], upper_id=boundary,
+        )
+    # After deliberate selection, use the exact identity with existing APIs.
+    selected = "chat"
+    recovery = store.recover(selected)
+```
+
+Each detached page contains `rows` of `{id, session_id}`, a reusable `upper_id`,
+`next_after_id` and `exhausted`. Rows follow insertion order, preserving complete
+identities literally. `limit` is a required positive integer; the byte allowance
+and positions are nonnegative integers. All exclude `bool` and nonintegers;
+invalid arguments raise `ValueError` naming the argument before SQL. Arbitrarily
+large finite Python integers are accepted without SQLite binding overflow.
+
+An omitted upper boundary captures the maximum session insertion position in
+the call's snapshot, or zero for an empty catalogue. `after_id` is exclusive and
+`upper_id` inclusive. Reuse the captured boundary to exclude later inserts even
+when their names sort before existing names; explicitly start a new traversal
+to include them. More matching identities yield `exhausted=False` and the last
+returned position as `next_after_id`. Otherwise `exhausted=True` and
+`next_after_id=None`, including full final pages, empty catalogues and positions
+at or beyond the boundary. Keep positions with their source file. They are local
+catalogue locators, never chronology, permission or evidence of completion.
+
+The byte charge is the sum of strict UTF-8 session identity bytes, excluding row
+IDs and page framing and independent of SQLite's UTF-8/UTF-16 storage encoding.
+Exact fits succeed. If the next identity exceeds the remaining allowance after
+a nonempty prefix, that prefix is returned and continuation leaves the identity
+unconsumed. An identity that cannot fit an empty page raises the fixed actionable
+`ValueError('session identity exceeds max_metadata_bytes; increase max_metadata_bytes')`.
+Increase the allowance to continue; identities are never truncated and a
+nonadvancing empty success is never returned. Zero bytes permits only an empty
+range. `sessions` retains its existing all-or-error contract.
+
+Only session metadata is queried. Selected identities pass the same private
+TEXT/type/encoding and nonempty admission described above; continuation probes
+read positions alone. Malformed original payloads in other tables cannot block
+browsing, and unknown attempts retain their original recovery facts. Each call
+captures its boundary and rows in one read snapshot. Owned cursors and snapshots
+close on success or failure before returning, so detached pages and retained
+exceptions do not keep a read lock. A caller-owned transaction/savepoint supplies
+its own snapshot and local changes and is neither committed nor rolled back.
+Pages reserve no writer and change no records or journal mode. Later calls may
+see newer commits; the boundary fences inserts, not external rewrites, deletions
+or database replacement. One selected identity can still require proportional
+memory before its byte allowance is checked. Browsing performs no dispatch,
+publication or reconciliation.
 
 ## Browse bounded pages
 
