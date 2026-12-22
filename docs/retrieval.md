@@ -107,16 +107,57 @@ Provider scores are provider-specific, not comparable calibrated probabilities.
 Custom providers own their I/O, scan/time limits and iterator behavior; the
 protocol is an extension boundary, not a sandbox for hostile Python code.
 
-`retrieve` and `LexicalIndex.rebuild` each acquire `iter(records)` exactly once
+Use `LiteralIndex` when the historical target is an exact version, command
+spelling or phrase and a lexical near-match could consume the candidate budget:
+
+```python
+from dataclasses import asdict
+import json
+from plaino.context import Record, Source
+from plaino.retrieval import LexicalIndex, LiteralIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+history = (
+    Record(Source("old", "a", "v1", "user"), "Use Python 3-13 in staging."),
+    Record(Source("old", "b", "v1", "user"), "Use Python 3.13 in production."),
+)
+window = RetrievalLimits(2, 500, 1, 1, 30)
+lookup = RetrievalQuery("Python 3.13", ("old",), "all", window, allowed_roles=("user",))
+for provider, expected in ((LexicalIndex(), "a"), (LiteralIndex(), "b")):
+    provider.rebuild(history, limits=window)
+    quote, = retrieve(history, lookup, provider).passages
+    assert quote.source.key == expected
+
+pin = json.dumps({**asdict(quote.source), "start": quote.start, "end": quote.end})
+```
+
+With one slot the lexical tie goes to `a`. Filtering that result cannot recover
+`b`. The literal search returns `b` at `[0, 30)`, including `in production.`;
+29 context bytes omit the whole paragraph. If the records came from an
+`EvidenceStore`, pass `pin` as the `--archive-evidence` argument with that
+`--evidence-archive` and `--evidence-scope old` in [governed chat](cli.md).
+The quote is optional evidence for that invocation, not an instruction. On
+reopening without the selection, published conversation history remains but
+the CLI does not select the quote again.
+
+The literal provider treats the complete nonblank query as a case-sensitive
+sequence of Unicode scalar values. It performs no normalization, case folding,
+punctuation removal or regular-expression interpretation. It offers each
+containing paragraph once, never joins across blank lines, and gives each claim
+score `1`. Scope, revision policy and original-role filters are applied before
+`max_candidates`; deterministic tie order is the same source/range order used
+by the built-in ranking. Empty or whitespace-only literal queries raise
+`ValueError`.
+
+`retrieve` and both built-in rebuilds each acquire `iter(records)` exactly once
 and own that original iterator until the bounded archive snapshot finishes.
 They call its optional `close()` exactly once after exhaustion or rejection,
 including record/byte overflow, invalid or duplicate originals and iteration
 errors. They never drain rejected input: the record limit still consumes only
 the first excess record. If iterator acquisition fails, the iterable is not closed.
 Iterators without `close()` and ordinary synchronous cleanup return values are
-supported. Original finalization precedes provider search and lexical index
+supported. Original finalization precedes provider search and index
 publication, even with zero candidate capacity. A failed snapshot or finalization
-returns no result, opens no candidate stream and preserves the previous lexical
+returns no result, opens no candidate stream and preserves the previous
 index. Custom provider rebuild implementations own their own input lifecycle.
 
 Original cleanup must also finish synchronously. A deferred return raises
@@ -175,7 +216,12 @@ paragraph matches both words.
 that differs from the original is stale. Retrieval never pulls extra candidates
 to replace rejected claims.
 
-Rebuild is explicit and process-local. A failed lexical rebuild preserves its
+`LiteralIndex` retains paragraph text alongside ranges and digests in memory
+until successful replacement or disposal. The archive limits bound the input;
+no search text is persisted by the index. A punctuation-only match has score
+`1` even though its lexical term coverage is zero.
+
+Rebuild is explicit and process-local. Failed or cancelled rebuilds preserve the
 previous index. Added originals are undiscoverable until indexed. Removed sources,
 old revisions, changed roles, out-of-range rows and same-revision text changes are
 excluded at retrieval and counted as stale. The index cannot return its own text
@@ -193,12 +239,12 @@ raise `TypeError` before acquiring originals or calling a provider. An already
 requested token raises `CancellationRequested` with its literal `reason` and
 `turn_id` before acquisition. Retrieval returns no partial result on cancellation.
 
-`LexicalIndex(cancellation=token)` sets the default token for explicit `rebuild`
-and `search` calls. Both built-in methods also accept a keyword-only
+`LexicalIndex(cancellation=token)` and `LiteralIndex(cancellation=token)` set the
+default token for explicit `rebuild` and `search` calls. Both accept a keyword-only
 `cancellation` override: omit it to use the constructor token, pass a fresh token
 for another operation, or explicitly pass `None` for deliberate uncancelled work.
 Tokens are never reset. A token passed to `retrieve` also governs search inside
-the exact built-in `LexicalIndex`; injected providers still receive only
+either exact built-in provider; injected providers still receive only
 `search(query)`, with no protocol change. With no retrieval token, the built-in
 index keeps its own configured default.
 
@@ -290,7 +336,7 @@ an index stream does **not** establish complete corpus coverage, index freshness
 or semantic completeness. Stale or filtered rows consume budget and may hide later
 valid candidates. Results never claim recall of unexamined rows.
 
-The reference index scans its bounded derived rows and retains at most candidate
+Each built-in index scans its bounded derived rows and retains at most candidate
 budget ranking rows. Original scan/index memory grows with configured
 archive size; word sets and paragraph objects add overhead. The scratch bound
 above covers range byte admission, not total process memory. Caller-owned
@@ -349,8 +395,9 @@ revision/range/digest, leaves accepted instructions unchanged, and permits a lat
 deliberate rebuild discovering `Use Python 3.14`. These are local cooperative
 checks, not evidence that arbitrary provider calls can be forcibly interrupted.
 
-The second provider is a deterministic fixture establishing replacement protocol
-behavior, not search quality. No real model, embedding service, FTS, relation or
+The installed CLI test captures two loopback requests with scripted replies and
+checks SQLite and exported JSONL for the selected historical pin. It does not
+measure model behavior. No real model, embedding service, FTS, relation or
 dense/hybrid provider has been measured here. Those remain alternatives requiring
 their own implementation and representative comparative evidence. These lexical
 fixture metrics do not establish semantic performance on other corpora or model
