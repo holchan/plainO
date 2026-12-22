@@ -149,9 +149,72 @@ does not consume a browsing continuation or enforce its revision. Keep the
 selected export unchanged across discovery and deliberate acquisition when that
 binding matters; no acquisition API is changed by browsing.
 
+## Read selected originals at a browsed revision
+
+`select_jsonl(path, *, limits, identities, expected_revision,
+max_selected_count, max_selected_bytes, cancellation=None)` reads selected
+messages, tools and events without importing the collection of archive bodies.
+It returns a tuple of existing `Evidence` values in **requested identity order**,
+after validating the entire named archive. Fields are frozen; nested content has
+the same mutable JSON ownership as imported evidence. Selection does not adapt
+system-role text into governing instructions, install conversation history,
+execute tools, reconcile unknown events or publish outcomes.
+
+```python
+from plaino.transcript import browse_jsonl, select_jsonl
+
+page = browse_jsonl("conversation.jsonl", limits=limits, page_count=2,
+                    max_metadata_bytes=4096)
+# Deliberately select discovered identities; this call reopens the named file.
+originals = select_jsonl(
+    "conversation.jsonl", limits=limits,
+    identities=tuple(record.identity for record in reversed(page.records)),
+    expected_revision=page.revision,
+    max_selected_count=2, max_selected_bytes=200_000,
+)
+```
+
+`identities` must be a tuple of unique nonempty Unicode strings, excluding blank
+strings and surrogate code points. Its length must fit both `max_selected_count`
+and `limits.max_records`; each identity must fit `limits.max_record_bytes` as
+strict UTF-8. Both selection limits are nonnegative integers, excluding bool.
+`expected_revision` is a required lowercase 64-hex SHA-256 of literal archive
+bytes, such as the revision returned by browsing. All arguments are admitted
+before path access. Empty selection with zero selection allowances is valid and
+still checks the complete pinned archive.
+
+`max_selected_bytes` sums the selected **full canonical record encodings**:
+strict UTF-8 `json.dumps(ensure_ascii=False, allow_nan=False, sort_keys=True,
+separators=(",", ":"))`, including each optional stored `sha256`, plus **one LF
+per record**. It excludes the header and tuple wrapper. Wire whitespace, CRLF
+and escape spelling affect the literal revision but not this canonical allowance.
+An exact fit succeeds. An absent digest stays absent, and no digest is generated.
+This allowance is separate from the wire line limit: compact numeric spellings
+can expand in canonical JSON, and their selected encoding may exceed
+`limits.max_record_bytes` when the original line and hash validation fit it.
+
+Every record, including unselected tails, receives the same validation and global
+`Limits` checks as browsing. A missing identity fails with
+`selected evidence identity not found`; there is no positional, same-body or
+latest-revision substitution. Changed literal bytes fail with
+`transcript revision changed; restart browsing`. Selection reuses browse's
+handle/path identity, size and timestamp checks during the scan; detected changes
+fail with `transcript changed during selection; restart browsing`. The same local
+filesystem limitations and need for external writer coordination apply. A
+replacement containing exactly identical bytes still matches the revision.
+
+The scanner retains selected bodies, identity bookkeeping bounded by
+`limits.max_records`, and scratch for one bounded decoded/encoded record. It
+does not retain aggregate unselected payloads. Selection count and byte failures
+are explicit; no partial tuple is returned, and the source file is never modified.
+As with browsing, this is portable format readback, not authenticated provenance
+or evidence that an external effect has settled. The separate
+`transcript_memory.import_messages` and CLI acquisition paths keep their existing
+contracts; they do not acquire this revision binding automatically.
+
 ## Cooperative cancellation
 
-`export_jsonl`, `import_jsonl` and `browse_jsonl` accept the optional keyword-only
+`export_jsonl`, `import_jsonl`, `browse_jsonl` and `select_jsonl` accept the optional keyword-only
 `cancellation=None`. Supply a `plaino.cancellation.CancellationToken` to let the
 host request a stop. Other values raise `TypeError` before path resolution,
 file opening, iterator acquisition or staging. An already requested token raises
@@ -172,8 +235,9 @@ except CancellationRequested as stopped:
 
 Checks run before each input pull/read, after each returned record/line, around
 bounded record validation, encoding and hashing, and before a completed import
-returns. Cancellation never returns a partial tuple or metadata page. Import and
-browse files close;
+returns. Selection also checks between identity admission and selection encoding,
+and before returning its complete tuple. Cancellation never returns a partial
+tuple or metadata page. Import, browse and selection files close;
 export finalizes only its acquired reader and removes staging. If cancellation
 and export input cleanup both fail, the original cancellation exception remains
 primary and the cleanup failure is its `__cause__`.
@@ -232,7 +296,7 @@ missing its final LF, is rejected rather than silently discarded or repaired.
 
 ## Limits and failures
 
-All three APIs require a `Limits` instance. Every limit is a nonnegative integer;
+All four APIs require a `Limits` instance. Every limit is a nonnegative integer;
 booleans are rejected. Byte allowances are mathematical integers with no platform
 maximum: values such as `sys.maxsize`, `sys.maxsize + 1` and `10**100` are accepted.
 `max_records` counts evidence records, excluding the header.
@@ -302,6 +366,8 @@ temporary files and independent wire/digest fixtures, including cancellation,
 failed replacement and malformed input. The installed-wheel scenario builds
 offline with the configured build dependency, installs into its own temporary
 target without using the package cache, and runs outside the source import path.
-It also browses an exported fixture after reopening and preserves its exact
-metadata. The large real-file scenario measures browser and full-import peak
-Python allocations in separate processes to distinguish retained body storage.
+It also browses an exported fixture after reopening, selects exact originals
+in caller order and rejects a whitespace edit at the old revision. Large real-file
+checks measure browse, selection and full-import peak Python allocations in separate
+processes, with fixture creation outside measurement, to distinguish retained
+body storage. Deterministic local checks establish portable format behavior only.

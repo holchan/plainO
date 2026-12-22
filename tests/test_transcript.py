@@ -15,7 +15,7 @@ import pytest
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.transcript import (
     Evidence, Limits, TranscriptContinuation, TranscriptError, TranscriptMetadata,
-    browse_jsonl, export_jsonl, import_jsonl,
+    browse_jsonl, export_jsonl, import_jsonl, select_jsonl,
 )
 
 
@@ -1218,7 +1218,26 @@ second = transcript.browse_jsonl(exported, limits=limits, page_count=2,
 assert first.continuation.position == 2 and second.continuation is None
 assert first.revision == second.revision
 metadata = first.records + second.records
+selection = dict(limits=limits, identities=(metadata[3].identity, metadata[1].identity,
+                                           metadata[0].identity),
+                 expected_revision=first.revision, max_selected_count=3, max_selected_bytes=10000)
+original = exported.read_bytes()
+selected = transcript.select_jsonl(exported, **selection)
+assert exported.read_bytes() == original
+changed = b" " + original
+exported.write_bytes(changed)
+stale = None
+try:
+    stale = transcript.select_jsonl(exported, **selection)
+except transcript.TranscriptError as error:
+    assert str(error) == "transcript revision changed; restart browsing"
+else:
+    raise AssertionError("stale revision returned a selection")
+assert stale is None and exported.read_bytes() == changed
 print(json.dumps({"file": str(Path(transcript.__file__).resolve()),
+                  "selected": [{field: getattr(record, field) for field in
+                                ("identity", "kind", "role", "order", "state", "content", "sha256")}
+                               for record in selected],
                   "metadata": [{field: getattr(record, field) for field in
                                 ("identity", "kind", "role", "order", "state", "sha256")}
                                for record in metadata],
@@ -1229,6 +1248,8 @@ print(json.dumps({"file": str(Path(transcript.__file__).resolve()),
     result = json.loads(run("-I", "-S", "-c", probe, installed, source))
     assert Path(result["file"]).is_relative_to(installed)
     assert tuple(Evidence(**record) for record in result["records"]) == TRANSFER_EVIDENCE
+    assert tuple(Evidence(**record) for record in result["selected"]) == (
+        TRANSFER_EVIDENCE[3], TRANSFER_EVIDENCE[1], TRANSFER_EVIDENCE[0])
     assert tuple(TranscriptMetadata(**record) for record in result["metadata"]) == tuple(
         TranscriptMetadata(item.identity, item.kind, item.role, item.order, item.state, item.sha256)
         for item in TRANSFER_EVIDENCE
@@ -1427,8 +1448,7 @@ def test_cancelled_browse_closes_real_file_and_later_browse_succeeds(tmp_path, c
     assert source.read_bytes() == TRANSFER_ARCHIVE
 
 
-@pytest.mark.parametrize("change", ["append", "same-size-edit", "replace"])
-def test_browse_detects_file_changes_during_real_scan(tmp_path, monkeypatch, change):
+def changing_archive_reader(tmp_path, monkeypatch, change):
     source = tmp_path / "archive.jsonl"
     source.write_bytes(TRANSFER_ARCHIVE)
     real_open = open
@@ -1480,8 +1500,26 @@ def test_browse_detects_file_changes_during_real_scan(tmp_path, monkeypatch, cha
         return ChangingFile(handle)
 
     monkeypatch.setattr("plaino.transcript.open", opening, raising=False)
+    return source, handles
+
+
+@pytest.mark.parametrize("change", ["append", "same-size-edit", "replace"])
+def test_browse_detects_file_changes_during_real_scan(tmp_path, monkeypatch, change):
+    source, handles = changing_archive_reader(tmp_path, monkeypatch, change)
     with pytest.raises(TranscriptError, match="transcript changed during browse; restart browsing"):
         browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000)
+    assert handles and all(handle.closed for handle in handles)
+
+
+@pytest.mark.parametrize("change", ["append", "same-size-edit", "replace"])
+def test_select_detects_file_changes_during_real_scan(tmp_path, monkeypatch, change):
+    source, handles = changing_archive_reader(tmp_path, monkeypatch, change)
+    result = None
+    with pytest.raises(TranscriptError, match="^transcript changed during selection; restart browsing$"):
+        result = select_jsonl(source, limits=LIMITS, identities=("m1",),
+                              expected_revision=hashlib.sha256(TRANSFER_ARCHIVE).hexdigest(),
+                              max_selected_count=1, max_selected_bytes=1000)
+    assert result is None
     assert handles and all(handle.closed for handle in handles)
 
 
@@ -1524,6 +1562,37 @@ print(json.dumps({"peak": tracemalloc.get_traced_memory()[1]}))
     assert peaks["browse"] * 4 < peaks["import"], peaks
 
 
+def test_select_large_real_archive_retains_only_requested_bodies(tmp_path):
+    source = tmp_path / "selection.jsonl"
+    body_size, count = 256 * 1024, 128
+    records = (message(identity=f"m{index}", content="x" * body_size) for index in range(count))
+    assert export_jsonl(records, source, limits=Limits(count, 40_000_000, 300_000)) == count
+    selection_probe = '''
+import json, sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+from plaino.transcript import Limits, browse_jsonl, select_jsonl
+limits = Limits(128, 40_000_000, 300_000)
+revision = browse_jsonl(sys.argv[2], limits=limits, page_count=1,
+                        max_metadata_bytes=1000).revision
+tracemalloc.start()
+result = select_jsonl(sys.argv[2], limits=limits, identities=("m127", "m0"),
+                      expected_revision=revision, max_selected_count=2,
+                      max_selected_bytes=600_000)
+assert [item.identity for item in result] == ["m127", "m0"]
+assert all(item.content == "x" * (256 * 1024) for item in result)
+print(json.dumps({"peak": tracemalloc.get_traced_memory()[1]}))
+'''
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", selection_probe,
+         str(Path(__file__).resolve().parents[1] / "src"), str(source)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    peak = json.loads(completed.stdout)["peak"]
+    assert peak < 6 * 1024 * 1024, peak
+    assert peak * 4 < body_size * (count - 2), peak
+
+
 def test_discovered_message_identity_can_be_deliberately_acquired(tmp_path):
     from plaino.evidence_store import EvidenceStore
     from plaino.transcript_memory import import_messages
@@ -1545,3 +1614,232 @@ def test_discovered_message_identity_can_be_deliberately_acquired(tmp_path):
     )
     assert acquired.inserted_count == 1
     assert archive.get(acquired.sources[0]).text == "Historical café"
+
+
+def test_select_reopens_browsed_originals_in_requested_order_without_activation(tmp_path):
+    source = tmp_path / "archive.jsonl"
+    with source.open("wb") as writer:
+        writer.write(TRANSFER_ARCHIVE)
+    page = browse_jsonl(source, limits=LIMITS, page_count=4, max_metadata_bytes=2000)
+    assert page.revision == hashlib.sha256(TRANSFER_ARCHIVE).hexdigest()
+    identities = tuple(item.identity for item in reversed(page.records))
+    originals = select_jsonl(source, limits=LIMITS, identities=identities,
+                             expected_revision=page.revision,
+                             max_selected_count=4, max_selected_bytes=2000)
+    assert type(originals) is tuple
+    assert originals == tuple(reversed(TRANSFER_EVIDENCE))
+    assert originals[0].state == "unknown"
+    assert originals[1].role == "system"
+    assert originals[2].content == {"text": "雪🙂e\u0301", "values": [None, True, 3]}
+    assert originals[2].sha256 == SECOND_DIGEST
+    assert originals[3].sha256 == DIGEST
+    with pytest.raises(AttributeError):
+        originals[0].state = "published"
+    assert source.read_bytes() == TRANSFER_ARCHIVE
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_select_charges_canonical_full_records_with_hashes_unicode_and_lf(tmp_path):
+    source = tmp_path / "spaced.jsonl"
+    raw = (HEADER + HASHED + SECOND_HASHED).replace(b'"order":', b'"order":  ')
+    raw = raw.replace(b"\n", b"\r\n")
+    source.write_bytes(raw)
+    page = browse_jsonl(source, limits=LIMITS, page_count=2, max_metadata_bytes=1000)
+    canonical_first = ORIGINAL.replace(b'"state":', b'"sha256":"' + DIGEST.encode() + b'","state":')
+    exact = len(canonical_first) + len(SECOND_HASHED)
+    assert exact < len(raw) - len(HEADER)
+    args = dict(limits=LIMITS, identities=("t:提案", "m1"), expected_revision=page.revision,
+                max_selected_count=2, max_selected_bytes=exact)
+    assert select_jsonl(source, **args) == (replace(SECOND_EVIDENCE, sha256=SECOND_DIGEST),
+                                           message(sha256=DIGEST))
+    result = None
+    with pytest.raises(TranscriptError, match="^selection exceeds max_selected_bytes$"):
+        result = select_jsonl(source, **(args | {"max_selected_bytes": exact - 1}))
+    assert result is None and source.read_bytes() == raw
+
+
+@pytest.mark.parametrize("hashed", [False, True])
+def test_select_canonical_numeric_bytes_use_selection_allowance_not_wire_limit(tmp_path, hashed):
+    wire = (
+        b'{"content":[1e15,1e15,1e15,1e15,1e15],"identity":"n",'
+        b'"kind":"message","order":0,"role":"user","state":"recorded"}\n'
+    )
+    canonical = (
+        b'{"content":[1000000000000000.0,1000000000000000.0,1000000000000000.0,'
+        b'1000000000000000.0,1000000000000000.0],"identity":"n",'
+        b'"kind":"message","order":0,"role":"user","state":"recorded"}\n'
+    )
+    digest = hashlib.sha256(canonical[:-1]).hexdigest() if hashed else None
+    if hashed:
+        hash_field = b'"sha256":"' + digest.encode("ascii") + b'","state":'
+        wire = wire.replace(b'"state":', hash_field)
+        canonical = canonical.replace(b'"state":', hash_field)
+    assert len(wire) == (190 if hashed else 114)
+    assert len(canonical) == (260 if hashed else 184)
+    source = tmp_path / "numbers.jsonl"
+    raw = HEADER + wire
+    source.write_bytes(raw)
+    limits = Limits(1, len(raw), len(wire))
+    page = browse_jsonl(source, limits=limits, page_count=1, max_metadata_bytes=1000)
+    expected = (Evidence("n", "message", "user", 0, "recorded",
+                         [1000000000000000.0] * 5, digest),)
+    assert page.revision == hashlib.sha256(raw).hexdigest()
+    assert page.records[0].sha256 == digest
+    assert import_jsonl(source, limits=limits) == expected
+    args = dict(limits=limits, identities=("n",), expected_revision=page.revision,
+                max_selected_count=1, max_selected_bytes=len(canonical))
+    assert select_jsonl(source, **args) == expected
+    result = None
+    with pytest.raises(TranscriptError, match="^selection exceeds max_selected_bytes$"):
+        result = select_jsonl(source, **(args | {"max_selected_bytes": len(canonical) - 1}))
+    assert result is None and source.read_bytes() == raw
+
+
+def test_select_configuration_and_cancellation_are_rejected_before_path_access():
+    class NoPath:
+        def __fspath__(self):
+            pytest.fail("invalid selection accessed path")
+
+    defaults = dict(limits=LIMITS, identities=("m1",), expected_revision="0" * 64,
+                    max_selected_count=1, max_selected_bytes=1000)
+    for name in ("max_selected_count", "max_selected_bytes"):
+        for value in (True, False, -1, 1.0, None, "2"):
+            with pytest.raises(ValueError, match=name):
+                select_jsonl(NoPath(), **(defaults | {name: value}))
+    for change, category, diagnostic in (
+        ({"limits": None}, TypeError, "limits"),
+        ({"cancellation": object()}, TypeError, "cancellation"),
+        ({"identities": ["m1"]}, TypeError, "identities must be a tuple"),
+        ({"identities": ("",)}, ValueError, "nonempty Unicode"),
+        ({"identities": (" \t",)}, ValueError, "nonempty Unicode"),
+        ({"identities": (None,)}, ValueError, "nonempty Unicode"),
+        ({"identities": ("\ud800",)}, TranscriptError, "invalid Unicode"),
+        ({"identities": ("m1", "m1"), "max_selected_count": 2}, ValueError, "unique"),
+        ({"identities": ("m1", "other")}, TranscriptError, "max_selected_count"),
+        ({"limits": replace(LIMITS, max_records=0)}, TranscriptError, "max_records"),
+        ({"identities": ("x" * 10_001,)}, TranscriptError, "max_record_bytes"),
+    ):
+        with pytest.raises(category, match=diagnostic):
+            select_jsonl(NoPath(), **(defaults | change))
+    for revision in (None, 42, "", "A" * 64, "0" * 63, "g" * 64, "0" * 64 + "\n"):
+        with pytest.raises(ValueError, match="expected_revision"):
+            select_jsonl(NoPath(), **(defaults | {"expected_revision": revision}))
+    token = CancellationToken(turn_id="selected originals")
+    token.request(" stop before open 雪 ")
+    with pytest.raises(CancellationRequested) as stopped:
+        select_jsonl(NoPath(), **defaults, cancellation=token)
+    assert stopped.value.reason == " stop before open 雪 "
+    assert stopped.value.turn_id == "selected originals"
+
+
+@pytest.mark.parametrize("tail, diagnostic", [
+    (b'{bad}\n', "invalid UTF-8 JSON record"),
+    (ORIGINAL, "duplicate evidence identity"),
+    (SECOND_HASHED.replace(SECOND_DIGEST.encode(), b"0" * 64), "sha256 integrity mismatch"),
+])
+def test_select_validates_unselected_tail_even_for_empty_selection(tmp_path, tail, diagnostic):
+    source = tmp_path / "archive.jsonl"
+    raw = HEADER + ORIGINAL + tail
+    source.write_bytes(raw)
+    for identities in (("m1",), ()):
+        result = None
+        with pytest.raises(TranscriptError, match=f"^{diagnostic}$"):
+            result = select_jsonl(source, limits=LIMITS, identities=identities,
+                                  expected_revision=hashlib.sha256(raw).hexdigest(),
+                                  max_selected_count=1, max_selected_bytes=1000)
+        assert result is None and source.read_bytes() == raw
+
+
+def test_select_enforces_global_limits_and_validates_empty_selection_to_eof(tmp_path, recording_reader):
+    source = tmp_path / "archive.jsonl"
+    raw = HEADER + ORIGINAL + SECOND
+    source.write_bytes(raw)
+    args = dict(identities=(), expected_revision=hashlib.sha256(raw).hexdigest(),
+                max_selected_count=0, max_selected_bytes=0)
+    requests = recording_reader(LIMITS)
+    assert select_jsonl(source, limits=LIMITS, **args) == ()
+    assert len(requests) == 4 and requests[-1][0] == len(raw)
+    for limits, diagnostic in (
+        (replace(LIMITS, max_records=1), "max_records"),
+        (replace(LIMITS, max_bytes=len(raw) - 1), "max_bytes"),
+        (replace(LIMITS, max_record_bytes=len(SECOND) - 1), "max_record_bytes"),
+    ):
+        recording_reader(limits)
+        result = None
+        with pytest.raises(TranscriptError, match=diagnostic):
+            result = select_jsonl(source, limits=limits, **args)
+        assert result is None and source.read_bytes() == raw
+    source.write_bytes(HEADER)
+    recording_reader(LIMITS)
+    assert select_jsonl(source, limits=LIMITS, **(args | {
+        "expected_revision": hashlib.sha256(HEADER).hexdigest()})) == ()
+
+
+@pytest.mark.parametrize("change", ["whitespace", "reorder", "replace"])
+def test_select_rejects_changed_literal_archive_since_browse(tmp_path, change):
+    source = tmp_path / "archive.jsonl"
+    source.write_bytes(HEADER + ORIGINAL + SECOND)
+    page = browse_jsonl(source, limits=LIMITS, page_count=2, max_metadata_bytes=1000)
+    if change == "whitespace":
+        raw = (HEADER + ORIGINAL + SECOND).replace(b'"order":7', b'"order": 7')
+        source.write_bytes(raw)
+    elif change == "reorder":
+        raw = HEADER + SECOND + ORIGINAL
+        source.write_bytes(raw)
+    else:
+        raw = HEADER + ORIGINAL + SECOND.replace(b'"proposal"', b'"attempted"')
+        replacement = tmp_path / "replacement.jsonl"
+        replacement.write_bytes(raw)
+        os.replace(replacement, source)
+    result = None
+    with pytest.raises(TranscriptError, match="^transcript revision changed; restart browsing$"):
+        result = select_jsonl(source, limits=LIMITS, identities=("m1",),
+                              expected_revision=page.revision,
+                              max_selected_count=1, max_selected_bytes=1000)
+    assert result is None and source.read_bytes() == raw
+
+
+def test_select_requires_exact_identity_and_never_substitutes_same_body(tmp_path):
+    source = tmp_path / "archive.jsonl"
+    raw = HEADER + ORIGINAL.replace(b'"m1"', b'"same-body"')
+    source.write_bytes(raw)
+    page = browse_jsonl(source, limits=LIMITS, page_count=1, max_metadata_bytes=1000)
+    result = None
+    with pytest.raises(TranscriptError, match="^selected evidence identity not found$"):
+        result = select_jsonl(source, limits=LIMITS, identities=("same-body", "m1"),
+                              expected_revision=page.revision,
+                              max_selected_count=2, max_selected_bytes=1000)
+    assert result is None and source.read_bytes() == raw
+
+
+@pytest.mark.parametrize("boundary", ["read", "eof", "close", "encoding"])
+def test_cancelled_selection_closes_reader_and_returns_no_tuple(
+    tmp_path, cancelling_file, monkeypatch, boundary,
+):
+    import plaino.transcript as transcript
+
+    source = tmp_path / "archive.jsonl"
+    raw = HEADER + ORIGINAL + SECOND if boundary == "encoding" else TRANSFER_ARCHIVE
+    source.write_bytes(raw)
+    token = CancellationToken(turn_id="selection")
+    handles, lines = cancelling_file(token, after_line={"read": 2, "eof": 6}.get(boundary),
+                                     on_close=boundary == "close")
+    if boundary == "encoding":
+        encode = transcript._encode
+
+        def cancel_encoded_record(*args, **kwargs):
+            result = encode(*args, **kwargs)
+            token.request("selection encoding finished")
+            return result
+
+        monkeypatch.setattr(transcript, "_encode", cancel_encoded_record)
+    result = None
+    with pytest.raises(CancellationRequested) as stopped:
+        result = select_jsonl(source, limits=LIMITS, identities=("m1",),
+                              expected_revision=hashlib.sha256(raw).hexdigest(),
+                              max_selected_count=2, max_selected_bytes=1000, cancellation=token)
+    assert stopped.value.turn_id == "selection"
+    assert result is None and handles and all(handle.closed for handle in handles)
+    assert len(lines) == (2 if boundary in ("read", "encoding") else 6)
+    assert source.read_bytes() == raw
+    assert not token.snapshot().stopped
