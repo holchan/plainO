@@ -1149,48 +1149,16 @@ def test_literal_paragraphs_preserve_unicode_punctuation_and_original_bounds():
             retrieve((original,), query(text=blank, limits=replace(LIMITS, max_candidates=0)), index)
 
 
-def test_literal_lines_match_bodies_once_and_retain_physical_terminators():
-    with pytest.raises(ValueError, match="unit"):
-        LiteralIndex(unit="sentence")
-    first = "x" * 4092 + "\U0001f642Go\r\n"
-    original = record("mixed", first + "Go\u2028Go\nGo\rGo")
-    index = LiteralIndex(unit="line")
-    index.rebuild((original,), limits=LIMITS)
-    result = retrieve((original,), query(text="Go"), index)
-    assert result.passages == (
-        Passage(original.source, 0, 4097, first),
-        Passage(original.source, 4097, 4103, "Go\u2028Go\n"),
-        Passage(original.source, 4103, 4106, "Go\r"),
-        Passage(original.source, 4106, 4108, "Go"),
-    )
-    assert result.metrics.candidates_examined == 4
-    assert not any(hit.whole_record or hit.whole_paragraph for hit in result.hits)
-    assert tuple(index.search(query(text="Go\u2028Go"))) == (claim(original, start=4097, end=4103),)
-    for phrase in ("go", "Go\r", "Go\n", "Go\r\nGo", "Go\rGo", "Go\nGo"):
-        assert not tuple(index.search(query(text=phrase)))
-    with pytest.raises(ValueError, match="nonblank"):
-        index.search(query(text=" \t"))
-
-    single = record("single", "Go\r\n")
-    last = record("last", "No\n\nGo")
-    index.rebuild((single, last), limits=LIMITS)
-    partial, complete = retrieve((single, last), query(text="Go"), index).hits
-    assert partial.whole_paragraph and not partial.whole_record
-    assert complete.whole_paragraph and complete.whole_record
-
-
-@pytest.mark.parametrize("unit", ["paragraph", "line"])
-def test_literal_window_crossing_and_eligibility_precede_identity_cutoff(unit):
+def test_literal_window_crossing_and_eligibility_precede_identity_cutoff():
     phrase = "--flag=\U0001f680"
     target = record("b", "x" * 4095 + phrase, "2")
     other = record("a", phrase, scope="foreign")
     older = record("b", phrase, "1")
     later = record("c", phrase)
-    wrong_role = record("a", phrase, role="assistant")
-    originals = (later, other, older, target, wrong_role)
-    index = LiteralIndex(unit=unit)
+    originals = (later, other, older, target)
+    index = LiteralIndex()
     index.rebuild(originals, limits=LIMITS)
-    one = replace(query(text=phrase, limits=replace(LIMITS, max_candidates=1)), allowed_roles=("document",))
+    one = query(text=phrase, limits=replace(LIMITS, max_candidates=1))
     assert tuple(index.search(one)) == (claim(older),)
     for policy in ("current", "pinned"):
         selection = replace(one, revision_policy=policy, pins=(later.source, target.source))
@@ -1203,14 +1171,13 @@ def test_literal_window_crossing_and_eligibility_precede_identity_cutoff(unit):
             retrieve((older, later), selection, index)
 
 
-@pytest.mark.parametrize("unit, scanner, ending", [("paragraph", "_paragraphs", ""), ("line", "_lines", "\n")])
-def test_literal_stale_original_and_interrupted_replacement(monkeypatch, unit, scanner, ending):
+def test_literal_stale_original_and_interrupted_replacement(monkeypatch):
     import plaino.retrieval as retrieval
 
     old = record("old", "prefix\n\nship --dry-run")
     changed = replace(old, text="edited\n\nship --dry-run")
     new = record("new", "ship --live\n\nship --force")
-    index = LiteralIndex(unit=unit)
+    index = LiteralIndex()
     index.rebuild((old,), limits=LIMITS)
     search = query(text="ship")
     stale = retrieve((changed,), search, index)
@@ -1219,43 +1186,28 @@ def test_literal_stale_original_and_interrupted_replacement(monkeypatch, unit, s
         index.rebuild((new, new), limits=LIMITS)
     assert tuple(index.search(search)) == (claim(old, start=8),)
     token = CancellationToken()
-    ranges = getattr(retrieval, scanner)
+    paragraphs = retrieval._paragraphs
 
     def interrupt(text, cancellation):
-        for bounds in ranges(text, cancellation):
+        for bounds in paragraphs(text, cancellation):
             yield bounds
-            token.request("stop after first range")
+            token.request("stop after first paragraph")
 
     with monkeypatch.context() as patch:
-        patch.setattr(retrieval, scanner, interrupt)
-        with pytest.raises(CancellationRequested, match="stop after first range"):
+        patch.setattr(retrieval, "_paragraphs", interrupt)
+        with pytest.raises(CancellationRequested, match="stop after first paragraph"):
             index.rebuild((new,), limits=LIMITS, cancellation=token)
     assert retrieve((old, new), search, index).passages == (Passage(old.source, 8, 22, "ship --dry-run"),)
     index.rebuild((new,), limits=LIMITS)
     assert [item.text for item in retrieve((old, new), search, index).passages] == [
-        "ship --live" + ending, "ship --force",
+        "ship --live", "ship --force",
     ]
 
 
-@pytest.fixture
-def installed(installed_cli):
+def test_literal_history_pin_reaches_governed_cli_before_cutoff(tmp_path, installed_cli, provider):
     destination, target = installed_cli
-    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
-
-    def run(script, *args):
-        result = subprocess.run(
-            [sys.executable, "-I", "-S", "-B", "-c", bootstrap + script, *args], cwd=destination,
-            env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, encoding="utf-8", timeout=30,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert result.stderr == ""
-        return result.stdout
-
-    return run
-
-
-def test_literal_history_pin_reaches_governed_cli_before_cutoff(tmp_path, installed, provider):
     archive = tmp_path / "originals.sqlite"
+    state = tmp_path / "session.sqlite"
     governing = tmp_path / "rules.sqlite"
     adopt_cli_rule(governing, "Use Python 3.14")
     authority = GoverningStore(governing, read_only=True).load("catalogue")
@@ -1265,6 +1217,17 @@ def test_literal_history_pin_reaches_governed_cli_before_cutoff(tmp_path, instal
         record("0", "Use Python 3.13.", "v1", "old", "assistant"),
     )) == 3
     original_bytes = archive.read_bytes()
+    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", bootstrap + script, *args], cwd=destination,
+            env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
     lookup = installed('''
 from dataclasses import asdict, replace
 import json
@@ -1297,13 +1260,149 @@ print(json.dumps([asdict(retrieve(originals, search, index)) for search, index i
     assert short["hits"] == [] and short["metrics"]["context_omissions"] == 1
     assert short["metrics"]["context_bytes"] == 0
 
-    assert_governed_quote(tmp_path, installed, provider, passage, expected, revision=1,
-                          answer="Historical target: Python 3.13.", export_name="atdd-literal-history.jsonl")
+    pin = {**passage["source"], "start": passage["start"], "end": passage["end"]}
+    base_url, posts, replies = provider
+    answer = "Historical target: Python 3.13."
+    replies.extend(sse_reply(sse_wire(stream_events(text))) for text in (answer, "Current: Python 3.14."))
+    cli = "runpy.run_module('plaino.cli', run_name='__main__')"
+    session = ["--state", state, "--session-id", "returning"]
+    chat = [*session, "--durable-stream", "--governing-state", governing, "--project-scope", "catalogue",
+            "--base-url", base_url, "--model", "fixture", "--api-key-env", "CHAT_KEY"]
+    first = installed(cli, *chat, "--evidence-archive", archive, "--evidence-scope", "old",
+                      "--archive-evidence", json.dumps(pin), "Historical target?")
+    assert first == answer + "\n"
+    print(first, end="")
+    assert installed(cli, *chat, "Current target?") == "Current: Python 3.14.\n"
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v1/responses"]
+    initial, reopened = (post["body"] for post in posts)
+    assert initial["instructions"] == reopened["instructions"] == "Use Python 3.14"
+    assert initial["stream"] is reopened["stream"] is True
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    quote, question = initial["input"]
+    envelope = quote["content"][0]["text"]
+    assert quote == message("user", envelope)
+    assert json.loads(envelope) == {"kind": "evidence", **expected}
+    assert question == message("user", "Historical target?")
+    assert reopened["input"] == [question, message("assistant", answer), message("user", "Current target?")]
+    with closing(sqlite3.connect(state)) as database:
+        original, later = (json.loads(row[0]) for row in database.execute(
+            "SELECT request_json FROM turns WHERE session_id = 'returning' ORDER BY rowid"))
+    context = original["context"]
+    assert context["origins"] == ["governing", "selected", "current_input"]
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": "returning",
+                                  "authority_revision": 1}
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 0, "end": 30,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    assert later["context"]["origins"] == ["governing", "recent", "recent", "current_input"]
     assert GoverningStore(governing, read_only=True).load("catalogue") == authority
     assert archive.read_bytes() == original_bytes
 
+    export = Path(__file__).resolve().parents[1] / ".state" / "atdd-literal-history.jsonl"
+    export.parent.mkdir(exist_ok=True)
+    receipt = json.loads(installed(cli, *session, "--export-transcript", export))
+    header, *rows = map(json.loads, export.read_text(encoding="utf-8").splitlines())
+    assert header == {"format": "plaino.transcript", "version": 1}
+    assert receipt == {"session_id": "returning", "records": len(rows)}
+    proposals = [row["content"]["data"] for row in rows if row["kind"] == "event" and row["state"] == "proposal"]
+    assert proposals == [original, later]
+    request = proposals[0]["request"]
+    assert request["instructions"] == "Use Python 3.14"
+    assert json.loads(request["input"][0]["content"][0]["text"]) == {"kind": "evidence", **expected}
+    assert len(posts) == 2
 
-def test_archived_file_line_reaches_reopened_governed_cli(tmp_path, installed, provider):
+
+def test_literal_lines_match_bodies_once_and_retain_physical_terminators():
+    with pytest.raises(ValueError, match="unit"):
+        LiteralIndex(unit="sentence")
+    first = "x" * 4092 + "\U0001f642Go\r\n"
+    original = record("mixed", first + "Go\u2028Go\nGo\rGo")
+    index = LiteralIndex(unit="line")
+    index.rebuild((original,), limits=LIMITS)
+    result = retrieve((original,), query(text="Go"), index)
+    assert result.passages == (
+        Passage(original.source, 0, 4097, first),
+        Passage(original.source, 4097, 4103, "Go\u2028Go\n"),
+        Passage(original.source, 4103, 4106, "Go\r"),
+        Passage(original.source, 4106, 4108, "Go"),
+    )
+    assert result.metrics.candidates_examined == 4
+    assert not any(hit.whole_record or hit.whole_paragraph for hit in result.hits)
+    assert tuple(index.search(query(text="Go\u2028Go"))) == (claim(original, start=4097, end=4103),)
+    for phrase in ("go", "Go\r", "Go\n", "Go\r\nGo", "Go\rGo", "Go\nGo"):
+        assert not tuple(index.search(query(text=phrase)))
+    with pytest.raises(ValueError, match="nonblank"):
+        index.search(query(text=" \t"))
+
+    single = record("single", "Go\r\n")
+    last = record("last", "No\n\nGo")
+    index.rebuild((single, last), limits=LIMITS)
+    partial, complete = retrieve((single, last), query(text="Go"), index).hits
+    assert partial.whole_paragraph and not partial.whole_record
+    assert complete.whole_paragraph and complete.whole_record
+
+
+def test_literal_line_window_and_filters_precede_candidate_cutoff():
+    phrase = "--flag=\U0001f680"
+    line = "x" * 4095 + phrase + "\r\n"
+    target = record("b", "first\n" + line + "last", "2")
+    older = record("b", phrase, "1")
+    later = record("c", phrase)
+    originals = (later, record("a", phrase, scope="foreign"), older, target, record("a", phrase, role="assistant"))
+    index = LiteralIndex(unit="line")
+    index.rebuild(originals, limits=LIMITS)
+    one = replace(query(text=phrase, limits=replace(LIMITS, max_candidates=1)), allowed_roles=("document",))
+    assert tuple(index.search(one)) == (claim(older),)
+    for policy in ("current", "pinned"):
+        selection = replace(one, revision_policy=policy, pins=(later.source, target.source))
+        assert tuple(index.search(selection)) == (claim(target, start=6, end=4111),)
+        assert retrieve(originals, selection, index).passages == (Passage(target.source, 6, 4111, line),)
+        with pytest.raises(MissingSourceError):
+            retrieve((later,), selection, index)
+        with pytest.raises(StaleSourceError):
+            retrieve((older, later), selection, index)
+
+
+def test_literal_line_stale_original_and_interrupted_replacement(monkeypatch):
+    import plaino.retrieval as retrieval
+
+    old = record("old", "ship --dry-run\r\nprivate")
+    changed = replace(old, text="ship --dry-run\r\nrevised")
+    new = record("new", "ship --live\nship --force")
+    index = LiteralIndex(unit="line")
+    index.rebuild((old,), limits=LIMITS)
+    search = query(text="ship")
+    stale = retrieve((changed,), search, index)
+    assert not stale.hits and stale.metrics.stale_candidates == 1
+    with pytest.raises(ValueError, match="duplicate archive"):
+        index.rebuild((new, new), limits=LIMITS)
+    assert tuple(index.search(search)) == (claim(old, end=16),)
+    token = CancellationToken()
+    lines = retrieval._lines
+
+    def interrupt(text, cancellation):
+        for bounds in lines(text, cancellation):
+            yield bounds
+            token.request("stop after first line")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retrieval, "_lines", interrupt)
+        with pytest.raises(CancellationRequested, match="stop after first line"):
+            index.rebuild((new,), limits=LIMITS, cancellation=token)
+    assert retrieve((old, new), search, index).passages == (Passage(old.source, 0, 16, "ship --dry-run\r\n"),)
+    index.rebuild((new,), limits=LIMITS)
+    assert [item.text for item in retrieve((old, new), search, index).passages] == [
+        "ship --live\n", "ship --force",
+    ]
+
+
+def test_archived_file_line_reaches_reopened_governed_cli(tmp_path, installed_cli, provider):
+    destination, target = installed_cli
+    state = tmp_path / "session.sqlite"
     archive = tmp_path / "originals.sqlite"
     governing = tmp_path / "rules.sqlite"
     adopt_cli_rule(governing, "Use Python 3.13")
@@ -1327,6 +1426,17 @@ selection = FileSelection(metadata["path"], metadata["revision"])
 pin, = acquire_files(files, store, scope="old", selections=(selection,), max_files=1, max_archive_bytes=500)
 print(json.dumps(asdict(pin)))
 '''
+    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", bootstrap + script, *args], cwd=destination,
+            env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
     live.write_bytes(raw)
     saved = json.loads(installed(capture, archive, root))
     assert saved == source
@@ -1373,18 +1483,9 @@ print(json.dumps([asdict(retrieve(originals, search, index)) for search, index i
     assert hit["passage"] == expected and hit["sha256"] == digest
     assert not hit["whole_paragraph"] and not hit["whole_record"]
     assert exact["metrics"]["context_bytes"] == 17
-    assert_governed_quote(tmp_path, installed, provider, hit["passage"], expected, revision=2,
-                          answer="History: 3.13; current: 3.14.", export_name="atdd-archived-file-line.jsonl")
-    wire = json.dumps(provider[1], ensure_ascii=False)
-    assert "\U0001f642old" not in wire and "private tail" not in wire
-    assert not live.exists() and archive.read_bytes() == original_bytes
-    assert GoverningStore(governing, read_only=True).load("catalogue") == authority
 
-
-def assert_governed_quote(tmp_path, installed, provider, passage, expected, *, revision, answer, export_name):
-    archive = tmp_path / "originals.sqlite"
-    state = tmp_path / "session.sqlite"
-    governing = tmp_path / "rules.sqlite"
+    passage = hit["passage"]
+    answer = "History: 3.13; current: 3.14."
     pin = {**passage["source"], "start": passage["start"], "end": passage["end"]}
     base_url, posts, replies = provider
     replies.extend(sse_reply(sse_wire(stream_events(text))) for text in (answer, "Current: Python 3.14."))
@@ -1393,7 +1494,7 @@ def assert_governed_quote(tmp_path, installed, provider, passage, expected, *, r
     chat = [*session, "--durable-stream", "--governing-state", governing, "--project-scope", "catalogue",
             "--base-url", base_url, "--model", "fixture", "--api-key-env", "CHAT_KEY"]
     first = installed(cli, *chat, "--evidence-archive", archive, "--evidence-scope", "old",
-                      "--max-evidence-bytes", str(len(expected["text"].encode("utf-8"))),
+                      "--max-evidence-bytes", "17",
                       "--archive-evidence", json.dumps(pin), "Historical target?")
     assert first == answer + "\n"
     print(first, end="")
@@ -1418,15 +1519,14 @@ def assert_governed_quote(tmp_path, installed, provider, passage, expected, *, r
     context = original["context"]
     assert context["origins"] == ["governing", "selected", "current_input"]
     assert context["binding"] == {"project_scope": "catalogue", "session_scope": "returning",
-                                  "authority_revision": revision}
+                                  "authority_revision": 2}
     assert context["provenance"][1] == {
-        "item_index": 1, "kind": "evidence", "source": expected["source"],
-        "start": expected["start"], "end": expected["end"],
+        "item_index": 1, "kind": "evidence", "source": source, "start": 6, "end": 23,
         "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
     }
     assert later["context"]["origins"] == ["governing", "recent", "recent", "current_input"]
 
-    export = Path(__file__).resolve().parents[1] / ".state" / export_name
+    export = Path(__file__).resolve().parents[1] / ".state" / "atdd-archived-file-line.jsonl"
     export.parent.mkdir(exist_ok=True)
     receipt = json.loads(installed(cli, *session, "--export-transcript", export))
     header, *rows = map(json.loads, export.read_text(encoding="utf-8").splitlines())
@@ -1438,6 +1538,10 @@ def assert_governed_quote(tmp_path, installed, provider, passage, expected, *, r
     assert request["instructions"] == "Use Python 3.14"
     assert json.loads(request["input"][0]["content"][0]["text"]) == {"kind": "evidence", **expected}
     assert len(posts) == 2
+    wire = json.dumps(posts, ensure_ascii=False)
+    assert "\U0001f642old" not in wire and "private tail" not in wire
+    assert not live.exists() and archive.read_bytes() == original_bytes
+    assert GoverningStore(governing, read_only=True).load("catalogue") == authority
 
 
 def test_injected_role_claims_stay_within_candidate_and_authority_limits():
