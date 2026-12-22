@@ -1,6 +1,7 @@
 """Bounded JSONL storage of caller-selected original evidence, without activation."""
 
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -129,21 +130,26 @@ def _check_json(value: object, budget: int, depth: int = 0) -> int:
     return budget
 
 
-def _encode(value: object, maximum: int) -> bytes:
+def _encode(value: object, maximum: int, *,
+            overflow_message: str = "record exceeds max_record_bytes") -> bytes:
     encoded = bytearray()
     try:
         for part in _ENCODER.iterencode(value):
             if len(part) > maximum - len(encoded) - 1:
-                raise TranscriptError("record exceeds max_record_bytes")
+                raise TranscriptError(overflow_message)
             encoded.extend(part.encode("utf-8"))
             if len(encoded) + 1 > maximum:
-                raise TranscriptError("record exceeds max_record_bytes")
+                raise TranscriptError(overflow_message)
     except (ValueError, UnicodeEncodeError, RecursionError) as error:
         if isinstance(error, TranscriptError):
             raise
         raise TranscriptError("record cannot be encoded as strict UTF-8 JSON") from None
     encoded.append(10)
     return bytes(encoded)
+
+
+def _unsigned_record(evidence: Evidence) -> dict:
+    return {name: getattr(evidence, name) for name in _FIELDS}
 
 
 def _record(evidence: Evidence, maximum: int, include_hashes: bool) -> dict:
@@ -157,7 +163,7 @@ def _record(evidence: Evidence, maximum: int, include_hashes: bool) -> dict:
         raise TranscriptError("kind must be message, tool or event")
     if type(evidence.order) is not int or evidence.order < 0:
         raise TranscriptError("order must be a nonnegative integer")
-    record = {name: getattr(evidence, name) for name in _FIELDS}
+    record = _unsigned_record(evidence)
     _check_json(record, maximum)
     if evidence.sha256 is not None or include_hashes:
         # The digest covers metadata as well as the original payload. The LF is
@@ -392,6 +398,31 @@ def _file_stamp(status: os.stat_result) -> tuple[int, ...]:
             status.st_mtime_ns, status.st_ctime_ns)
 
 
+@contextmanager
+def _stable_reader(named_path: Path, cancellation: CancellationToken | None,
+                   operation: str):
+    """Check the open handle and named path against their own initial stamps."""
+    changed = f"transcript changed during {operation}; restart browsing"
+    _checkpoint(cancellation)
+    with open(named_path, "rb") as stream:
+        stamp = _file_stamp(os.fstat(stream.fileno()))
+        path_stamp = _file_stamp(named_path.stat())
+        # Windows fstat/stat may expose different ctime semantics. Compare
+        # each timestamp source to itself, and shared identity fields together.
+        if path_stamp[:4] != stamp[:4]:
+            raise TranscriptError(changed)
+        yield stream
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            raise TranscriptError(changed)
+    _checkpoint(cancellation)
+    try:
+        current_path_stamp = _file_stamp(named_path.stat())
+    except FileNotFoundError:
+        raise TranscriptError(changed) from None
+    if current_path_stamp != path_stamp:
+        raise TranscriptError(changed)
+
+
 def browse_jsonl(
     path: str | os.PathLike[str], *, limits: Limits, page_count: int,
     max_metadata_bytes: int, continuation: TranscriptContinuation | None = None,
@@ -423,14 +454,7 @@ def browse_jsonl(
     metadata_bytes = count = 0
     full = oversized = False
     digest = hashlib.sha256()
-    _checkpoint(cancellation)
-    with open(named_path, "rb") as stream:
-        stamp = _file_stamp(os.fstat(stream.fileno()))
-        path_stamp = _file_stamp(named_path.stat())
-        # Windows fstat/stat may expose different ctime semantics. Compare
-        # each timestamp source to itself, and shared identity fields together.
-        if path_stamp[:4] != stamp[:4]:
-            raise TranscriptError("transcript changed during browse; restart browsing")
+    with _stable_reader(named_path, cancellation, "browse") as stream:
         for evidence in _validated_records(stream, limits, cancellation, digest):
             position = count
             count += 1
@@ -450,15 +474,6 @@ def browse_jsonl(
                 del value
             del evidence
             _checkpoint(cancellation)
-        if _file_stamp(os.fstat(stream.fileno())) != stamp:
-            raise TranscriptError("transcript changed during browse; restart browsing")
-    _checkpoint(cancellation)
-    try:
-        current_path_stamp = _file_stamp(named_path.stat())
-    except FileNotFoundError:
-        raise TranscriptError("transcript changed during browse; restart browsing") from None
-    if current_path_stamp != path_stamp:
-        raise TranscriptError("transcript changed during browse; restart browsing")
     revision = digest.hexdigest()
     if continuation is not None and continuation.revision != revision:
         raise TranscriptError("transcript revision changed; restart browsing")
@@ -469,5 +484,71 @@ def browse_jsonl(
     next_position = start + len(records)
     following = TranscriptContinuation(revision, next_position) if next_position < count else None
     result = TranscriptPage(tuple(records), revision, metadata_bytes, following)
+    _checkpoint(cancellation)
+    return result
+
+
+def select_jsonl(
+    path: str | os.PathLike[str], *, limits: Limits, identities: tuple[str, ...],
+    expected_revision: str, max_selected_count: int, max_selected_bytes: int,
+    cancellation: CancellationToken | None = None,
+) -> tuple[Evidence, ...]:
+    """Read selected originals in requested order after full pinned validation.
+
+    Selection bytes sum canonical full record encodings, including optional
+    stored hashes and one framing LF per record. Unselected bodies are scanned
+    but not retained. An empty selection still validates the entire revision.
+    No history, instructions, effects or context are installed or activated.
+    """
+    _checkpoint(cancellation)
+    _limits(limits)
+    for name, value in (("max_selected_count", max_selected_count),
+                        ("max_selected_bytes", max_selected_bytes)):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    if (type(expected_revision) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None):
+        raise ValueError("expected_revision must contain 64 lowercase hexadecimal digits")
+    if type(identities) is not tuple:
+        raise TypeError("identities must be a tuple")
+    if len(identities) > max_selected_count:
+        raise TranscriptError("selection exceeds max_selected_count")
+    if len(identities) > limits.max_records:
+        raise TranscriptError("selection exceeds max_records")
+    requested: set[str] = set()
+    for identity in identities:
+        _checkpoint(cancellation)
+        if type(identity) is not str or not identity or identity.isspace():
+            raise ValueError("identities must contain nonempty Unicode strings")
+        _check_json(identity, limits.max_record_bytes)
+        if identity in requested:
+            raise ValueError("identities must be unique")
+        requested.add(identity)
+    _checkpoint(cancellation)
+    named_path = Path(path).absolute()
+    selected: dict[str, Evidence] = {}
+    selected_bytes = 0
+    digest = hashlib.sha256()
+    with _stable_reader(named_path, cancellation, "selection") as stream:
+        for evidence in _validated_records(stream, limits, cancellation, digest):
+            _checkpoint(cancellation)
+            if evidence.identity in requested:
+                record = _unsigned_record(evidence)
+                if evidence.sha256 is not None:
+                    record["sha256"] = evidence.sha256
+                _checkpoint(cancellation)
+                selected_bytes += len(_encode(
+                    record, max_selected_bytes - selected_bytes,
+                    overflow_message="selection exceeds max_selected_bytes"))
+                del record
+                _checkpoint(cancellation)
+                selected[evidence.identity] = evidence
+            del evidence
+            _checkpoint(cancellation)
+    if digest.hexdigest() != expected_revision:
+        raise TranscriptError("transcript revision changed; restart browsing")
+    if len(selected) != len(identities):
+        raise TranscriptError("selected evidence identity not found")
+    result = tuple(selected[identity] for identity in identities)
     _checkpoint(cancellation)
     return result
