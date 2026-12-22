@@ -375,6 +375,67 @@ class LexicalIndex:
         return result
 
 
+class LiteralIndex:
+    """Match an unmodified, nonblank query within individual original paragraphs."""
+
+    def __init__(self, *, cancellation: CancellationToken | None = None) -> None:
+        _validate_cancellation(cancellation)
+        _checkpoint(cancellation)
+        self._cancellation = cancellation
+        self._rows: tuple[tuple[Candidate, str], ...] = ()
+
+    def _operation_cancellation(
+        self, cancellation: CancellationToken | None | _DefaultCancellation,
+    ) -> CancellationToken | None:
+        if cancellation is _DEFAULT_CANCELLATION:
+            cancellation = self._cancellation
+        _validate_cancellation(cancellation)
+        _checkpoint(cancellation)
+        return cancellation
+
+    def rebuild(self, records: Iterable[Record], *, limits: RetrievalLimits,
+                cancellation: CancellationToken | None | _DefaultCancellation = _DEFAULT_CANCELLATION) -> None:
+        cancellation = self._operation_cancellation(cancellation)
+        if not isinstance(limits, RetrievalLimits):
+            raise TypeError("limits must be RetrievalLimits")
+        originals = _snapshot(records, limits, cancellation)
+        rows = []
+        for record, digest in originals.values():
+            for start, end in _paragraphs(record.text, cancellation):
+                _checkpoint(cancellation)
+                rows.append((Candidate(record.source, start, end, digest, 1), record.text[start:end]))
+        replacement = tuple(rows)
+        _checkpoint(cancellation)
+        self._rows = replacement
+
+    @staticmethod
+    def _validate_query(query: RetrievalQuery) -> None:
+        if not query.text or query.text.isspace():
+            raise ValueError("literal query must be nonblank")
+
+    def search(self, query: RetrievalQuery, *,
+               cancellation: CancellationToken | None | _DefaultCancellation = _DEFAULT_CANCELLATION) -> Iterable[Candidate]:
+        cancellation = self._operation_cancellation(cancellation)
+        self._validate_query(query)
+        width = len(query.text)
+        step = max(4096, width)
+
+        def matches() -> Iterator[Candidate]:
+            for row, paragraph in self._rows:
+                _checkpoint(cancellation)
+                if not _allowed(row.source, query):
+                    continue
+                for start in range(0, len(paragraph) - width + 1, step):
+                    _checkpoint(cancellation)
+                    if paragraph.find(query.text, start, start + step + width - 1) != -1:
+                        yield row
+                        break
+
+        result = heapq.nsmallest(query.limits.max_candidates, matches(), key=_rank)
+        _checkpoint(cancellation)
+        return result
+
+
 @dataclass(frozen=True, slots=True)
 class RetrievalHit:
     passage: Passage
@@ -454,10 +515,9 @@ def retrieve(
     exhausted = False
     if query.limits.max_candidates:
         _checkpoint(cancellation)
-        # Only the exact built-in implementation accepts our local override;
-        # injected providers retain the unchanged search(query) protocol.
+        builtin = type(provider) is LexicalIndex or type(provider) is LiteralIndex
         offered = (provider.search(query, cancellation=cancellation)
-                   if type(provider) is LexicalIndex and cancellation is not None
+                   if builtin and cancellation is not None
                    else provider.search(query))
         _checkpoint(cancellation)
         iterator = iter(offered)
@@ -485,6 +545,9 @@ def retrieve(
                 if primary is not None:
                     raise primary from cleanup
                 raise
+
+    elif type(provider) is LiteralIndex:
+        provider._validate_query(query)
 
     filtered = stale = duplicates = context_omissions = result_omissions = used = 0
     seen = set()
