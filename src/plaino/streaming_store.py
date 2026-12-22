@@ -13,7 +13,7 @@ from .session import (
     ToolObservations, TurnError, _pending_context_turns, _preflight_calls,
     _prepare_submission, prepare_conversation_history,
 )
-from .store import TurnStore
+from .store import TurnStore, _compact_json_bytes
 from .streaming_turn import (
     StreamingTurn, StreamingTurnLimits, StreamingTurnResult, _validate_cancellation,
     _validate_on_output,
@@ -153,24 +153,48 @@ class DurableStreamingTurnRunner:
         """Read only: unpublished streams require explicit reconciliation too."""
         turns = self.store.recover(session_id)
         for turn in turns:
-            if turn["request"].get("schema") != _PROPOSAL or turn["status"] == "published":
-                continue
-            reconciled = any(
-                effect["tool_call"].get("type") == "stream_reconciliation"
-                and isinstance(effect["result"], dict)
-                and effect["result"].get("schema") == _RECONCILIATION
-                for effect in turn["effects"]
-            )
-            if reconciled and all(e["status"] == "observed" for e in turn["effects"]):
-                turn["status"] = "reconciled"
-                continue
-            turn["status"] = "needs_reconciliation"
-            turn["unknown"] = "model_or_evidence" if any(
-                e["status"] == "unknown"
-                and e["tool_call"].get("type") != "stream_publication"
-                for e in turn["effects"]
-            ) else "publication"
+            self._classify_recovery(turn)
         return turns
+
+    def recovery_page(self, session_id, *, limit, max_effects, max_bytes,
+                      after_id=0, upper_id=None):
+        """Read a bounded store page, charging bytes for classified row objects.
+
+        The store owns validation, complete-record admission and the read
+        snapshot. Classification uses only detached evidence from that snapshot;
+        page completion never authorizes new work.
+        """
+        page = self.store.recovery_page(
+            session_id, limit=limit, max_effects=max_effects, max_bytes=max_bytes,
+            after_id=after_id, upper_id=upper_id,
+        )
+        remaining = max_bytes
+        for turn in page["rows"]:
+            self._classify_recovery(turn)
+            remaining -= _compact_json_bytes(turn)
+            if remaining < 0:
+                raise ValueError("recovery page exceeds max_bytes")
+        return page
+
+    @staticmethod
+    def _classify_recovery(turn):
+        if turn["request"].get("schema") != _PROPOSAL or turn["status"] == "published":
+            return
+        reconciled = any(
+            effect["tool_call"].get("type") == "stream_reconciliation"
+            and isinstance(effect["result"], dict)
+            and effect["result"].get("schema") == _RECONCILIATION
+            for effect in turn["effects"]
+        )
+        if reconciled and all(effect["status"] == "observed" for effect in turn["effects"]):
+            turn["status"] = "reconciled"
+            return
+        turn["status"] = "needs_reconciliation"
+        turn["unknown"] = "model_or_evidence" if any(
+            effect["status"] == "unknown"
+            and effect["tool_call"].get("type") != "stream_publication"
+            for effect in turn["effects"]
+        ) else "publication"
 
     def reconcile(self, session_id, turn_id, evidence):
         """Explicitly record caller-established facts; never replay or publish.

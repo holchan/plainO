@@ -62,6 +62,68 @@ Invalid admission creates no proposal, attempt or observation and leaves prior
 history intact. Empty text, whitespace, controls, supplementary characters,
 combining sequences and literal backslash-u text retain their exact spelling.
 
+## Browse streamed recovery after restart
+
+`runner.recovery_page(session_id, *, limit, max_effects, max_bytes, after_id=0,
+upper_id=None)` reads bounded, complete turn records using the public
+[`TurnStore.recovery_page`](store.md#browse-bounded-recovery-records) operation.
+It returns `rows`, `upper_id`, `next_after_id` and `exhausted`, with the store's
+argument validation, insertion positions, aggregate effect budget and strict
+stored TEXT/JSON admission. It does not call unbounded `recover`, initialize
+storage, admit a writer, reconcile, publish or enter the client.
+
+Choose a positive `limit` in turns and nonnegative `max_effects` and `max_bytes`
+for the entire page. Use integer values only. A zero effect budget admits only
+turns without attempts. A zero byte budget admits only an empty page. After a
+budget error, keep the same `after_id` (exclusive) and captured `upper_id`
+(inclusive) when requesting fewer turns or increasing the budget.
+
+```python
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    runner = DurableStreamingTurnRunner(client, store)
+    page = runner.recovery_page("chat", limit=10, max_effects=100, max_bytes=262_144)
+    boundary = page["upper_id"]
+    while True:
+        for turn in page["rows"]:
+            print(turn["id"], turn["status"], turn.get("unknown"))
+        if page["exhausted"]:
+            break
+        page = runner.recovery_page(
+            "chat", limit=10, max_effects=100, max_bytes=262_144,
+            after_id=page["next_after_id"], upper_id=boundary,
+        )
+```
+
+Rows retain the complete request, response and every correlated effect/result,
+plus the turn's insertion `id`. Classification matches the runner's `recover`:
+published streamed turns remain published; an explicit retained
+`stream_reconciliation` marker with a `plaino.streaming.reconciliation/1` result
+and all effects observed yields `reconciled`. Every other unpublished streamed
+turn is `needs_reconciliation`. Its `unknown` is `model_or_evidence` when a
+nonpublication effect remains unknown, otherwise `publication`, including an
+observed but unpublished stream. An interrupted reconciliation marker still
+fences the turn. Ordinary direct turns keep the store's generic status.
+
+`max_bytes` charges the sum of compact `ensure_ascii=False`, `allow_nan=False`,
+`separators=(",", ":")` strict UTF-8 JSON bytes for the **classified row
+dictionaries**, including `id`, changed status and added `unknown` fields. Outer
+page/list framing is excluded. Exact fits succeed; one byte less raises
+`ValueError("recovery page exceeds max_bytes")` without returning a prefix.
+Classification can exceed a budget that fits the generic store rows. Effect
+overflow raises `ValueError("recovery page exceeds max_effects")`; no effects
+are truncated to produce a reassuring status. Malformed evidence keeps the
+store's fixed `invalid stored turn text` / `invalid stored turn JSON` errors;
+SQLite read errors propagate. Owned cursors and snapshots close on failure,
+while a caller's transaction remains owned by that caller.
+
+Each call classifies detached evidence from one store read snapshot. Reusing
+`upper_id` excludes later turn inserts, but later pages can see newly committed
+observations or publication for included turns. It does not freeze the whole
+traversal. Positions may have gaps belonging to other sessions. Exhaustion only
+means the captured turn range has been browsed: the host must inspect live
+recovery and serialize execution/reconciliation before new work. Page completion
+grants no authority to continue and establishes no remote quiescence.
+
 ## Reported detailed usage
 
 Construct `DurableStreamingTurnRunner(client, store, include_usage_details=True)`
