@@ -88,6 +88,87 @@ order, preserving provider, source role, scope and opaque revision. For example,
 It does not rank, choose a latest revision, read contents or activate procedures.
 The host explicitly chooses a returned descriptor for `acquire_skill`.
 
+## Browse a larger catalogue in pages
+
+`discover_skill_page(provider, *, scope, applicability, limit,
+max_page_metadata_bytes, max_scanned=1000, max_scan_metadata_bytes=1000000,
+continuation=None, cancellation=None)` browses metadata without acquiring bodies.
+Existing listing and discovery retain their whole-result semantics.
+
+```python
+from plaino.skills import discover_skill_page
+
+old_source = Source("reporting", "csv-totals", "1", "document")
+old = Skill(SkillDescriptor("team-handbook", old_source, ("csv-total",)),
+            Record(old_source, "Read the first amount only."))
+catalogue = MemorySkillProvider("team-handbook", (skill, old))
+query = dict(scope="reporting", applicability="csv-total", limit=1,
+             max_page_metadata_bytes=64)
+first = discover_skill_page(catalogue, **query)
+assert first.descriptors == (descriptor,) and not first.exhausted
+last = discover_skill_page(catalogue, **query, continuation=first.continuation)
+assert last.descriptors == (old.descriptor,) and last.exhausted
+selected = acquire_skill(catalogue, last.descriptors[0], applicability="csv-total")
+assert selected.record == old.record
+```
+
+The immutable `SkillPage` contains a tuple of immutable `descriptors`, an explicit
+`exhausted` flag and a `SkillContinuation` only when another match remains.
+Matches retain catalogue order, including different opaque revisions of one key.
+`limit` must be a positive integer. Byte and scan limits must be nonnegative
+integers; booleans are rejected. Scope and applicability are exact nonblank
+Unicode scalar strings, without normalization. Invalid configuration is rejected
+before provider access.
+
+Each emitted descriptor independently charges strict UTF-8 bytes of provider,
+source scope/key/revision/role and every tag, including repeated strings. Framing
+is excluded. Only whole descriptors are admitted; exact fits succeed. Matching
+count or byte capacity can end a nonempty page. If the next descriptor cannot fit
+an empty page, the fixed `ValueError` is
+`next skill descriptor exceeds max_page_metadata_bytes; increase the page allowance`.
+Increase that allowance and deliberately retry; no empty nonterminal page is
+returned. No matches returns an empty exhausted page, even with zero page bytes.
+
+Every page validates the **complete** finite catalogue, including nonmatches and
+the tail after page capacity: descriptor types, provider/scope, unique
+scope/key/revision pins, scan count and all metadata bytes. `max_scanned` permits
+at most one excess pull to detect overflow; metadata scanning stops at its first
+overflow, without copying or inspecting the remaining tags of that descriptor.
+An infinite catalogue therefore fails within the scan allowance.
+`max_scan_metadata_bytes` is separate from the page allowance. A malformed tail
+invalidates the requested page instead of publishing a successful prefix.
+
+Continuation binds the exact provider, scope, applicability, next matching
+position and SHA-256 digest of the complete ordered descriptor metadata. The
+versioned digest uses descriptor field counts and UTF-8 byte-length prefixes, so
+field/tag/descriptor boundaries are unambiguous. A separate SHA-256 checksum
+binds that digest to the provider, scope, tag and next matching position. Pass
+the continuation back unchanged. The checksum catches a spliced query or position
+even when that position is in range. Both hashes exclude page capacities.
+A fresh provider instance with identical identity and ordered metadata can reuse
+the continuation; capacities may change. Reuse returns the same page for the same
+capacities. Metadata changes, removals and reordering invalidate it, even for
+nonmatches. Bodies are excluded from this metadata digest; providers still must
+not reuse altered body pins. The hashes detect inconsistent state. Anyone can
+recompute them, so they provide no authentication or permission.
+
+Malformed state, cross-query/provider reuse, out-of-range positions and catalogue
+changes raise `SkillContinuationError` (`ValueError`). No state is clamped,
+silently restarted or replaced with a latest revision. Correct invalid state or
+explicitly begin a new browse with `continuation=None`, then select a pin anew.
+
+Paging owns only the iterator successfully acquired from `provider.list(scope)`.
+It releases that iterator synchronously on success, stale continuation, scan or
+page overflow, malformed tail, iteration failure and cancellation, preserving
+the original failure as primary if cleanup also fails. It uses the same close,
+deferred-cleanup rejection and cooperative cancellation contract described below.
+Cancellation checks surround pulls, metadata processing and return; blocking
+provider calls are not interrupted. Provider internals may load a bounded archive
+(as `TranscriptSkillProvider` does). This operation bounds returned metadata and
+explicit scan work, not arbitrary injected-provider allocation.
+
+## Exact acquisition
+
 `acquire_skill(provider, descriptor, *, applicability, max_records=100,
 max_bytes=1000000, cancellation=None)` requires exact applicability tag membership before reading.
 Tags are provider declarations, not a semantic suitability judgment. A changed
@@ -100,7 +181,7 @@ and checked for consistency, not cryptographically attested.
 
 ## Bounds and failures
 
-All three operations accept an optional keyword-only `CancellationToken` from
+All four operations accept an optional keyword-only `CancellationToken` from
 `plaino.cancellation`. Other values raise `TypeError` before provider identity,
 listing, reading or iterator access. An already requested token raises
 `CancellationRequested` with its literal `reason` and `turn_id`, without entering
@@ -131,7 +212,8 @@ Provider failures still propagate. The host owns the token and any local-stop
 observation; these APIs neither close it nor claim remote stop. Cancellation does
 not execute procedures, adopt instructions or undo provider side effects.
 
-All limits accept nonnegative integers, excluding booleans. Invalid limits fail
+Except for paging's positive `limit`, all limits accept nonnegative integers,
+excluding booleans. Invalid limits fail
 before adapter calls; listing also validates scope and provider identity before
 requesting a catalogue. Listing counts descriptors and the strict UTF-8 bytes of
 their provider, source fields and applicability tags, including repetitions. It
@@ -245,6 +327,16 @@ Tests exercise the memory and real JSONL providers with applicable, inapplicable
 old, corrected and missing pins; independent archive fixtures, reopen and changed
 archives; bounded Unicode contents; hostile authority claims; explicit evidence
 admission; and the executable example above.
+
+Paging tests traverse five matching descriptors with smaller page allowances,
+reopen a dedicated JSONL archive per page and acquire an old pin from a later
+page. They verify literal current instructions, historical evidence envelopes
+and exact original roles/revisions/ranges. Changed metadata, malformed tails,
+Unicode byte budgets, scan overflow, cancellation and retained real-file iterator
+cleanup have separate behavioral assertions. An isolated installed-wheel test
+imports outside the checkout and traverses/acquires exact pins without installing
+into the shared dependency environment. These deterministic checks establish local
+paging and provenance behavior, not live-service compatibility or skill effectiveness.
 
 Discovery checks independently count matching descriptors, scan pulls, content
 reads and real file-handle release. They cover exact tags, distinct revisions,
