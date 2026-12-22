@@ -12,6 +12,7 @@ import pytest
 
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.responses import ResponsesClient
+from plaino.streaming_turn import StreamingTurn
 import plaino.streaming as streaming
 from plaino.streaming import (
     MAX_FRAME_BYTES,
@@ -1295,6 +1296,104 @@ def test_finite_float_boundaries_preserve_values_and_support_strict_json():
 def test_ignored_frames_and_empty_streams_yield_nothing():
     assert list(iter_sse(())) == []
     assert list(iter_sse((b"", b"\n\r\n: heartbeat\n\nevent: ping\nid: 2\n\n"))) == []
+
+
+def test_bound_cumulative_sse_input_bytes(file_chunks):
+    event = {"type": "response.output_text.delta", "item_id": "msg-1",
+             "output_index": 0, "content_index": 0, "delta": "Hi"}
+    delta = b"data: " + json.dumps(event).encode() + b"\n\n"
+    comment = b": waiting\r\n\r\n"
+    prefix = delta + comment * 2
+    wire = prefix + comment * 100
+
+    class Client:
+        def stream(self, payload):
+            return iter_sse(source, close_chunks=True, max_stream_bytes=len(prefix))
+
+    for chunks, expected_pulls in [
+        ([wire], 1),
+        ([delta, comment, comment, b":", wire[len(prefix) + 1:]], 4),
+    ]:
+        source = file_chunks(chunks)
+        reader = source.reader
+        observed = []
+
+        def preview_output(output):
+            observed.append((output.event.text, output.event.complete, reader.next_calls, reader.file.closed))
+
+        turn = StreamingTurn(Client(), {"input": "Say hello"}, on_output=preview_output)
+        assert source.iter_calls == reader.next_calls == 0
+        with pytest.raises(streaming.SSEStreamTooLargeError, match="max_stream_bytes"):
+            turn.run(raise_errors=True)
+        result = turn.result
+        assert result.status == "failed" and result.terminal_status is None
+        assert result.raw_evidence == (event,)
+        assert observed == [("Hi", False, 1, False)]
+        output, = result.output_events
+        preview = output.event.text
+        completed = output.event.complete
+        assert preview == "Hi" and completed is False
+        assert reader.next_calls == expected_pulls
+        assert reader.file.closed and reader.close_calls == 1
+        assert source.close_calls == 0
+    print(f"preview={preview} completed={str(completed).lower()} owned_closes={reader.close_calls}")
+
+
+def test_stream_byte_limit_includes_done_delimiter_but_excludes_trailing_bytes(file_chunks):
+    completed = {"type": "response.completed", "response": {
+        "id": "resp-1", "status": "completed", "output": [],
+    }}
+    prefix = b"\xef\xbb\xbfevent: message\r\n\r\ndata: " + json.dumps(completed).encode() + b"\n\n"
+    for ending in (b"\r\n", b"\r", b"\n"):
+        wire = prefix + b"data: [DONE]" + ending * 2
+        source = file_chunks([wire + b"\xff", b"caller tail"])
+        assert list(iter_sse(source, max_stream_bytes=len(wire))) == [completed]
+        assert next(source.reader) == b"caller tail"
+        events = iter_sse([wire[:-1], wire[-1:]], max_stream_bytes=len(wire) - 1)
+        assert next(events) == completed
+        with pytest.raises(streaming.SSEStreamTooLargeError):
+            next(events)
+
+
+def test_stream_byte_limit_counts_pending_utf8_before_another_pull(file_chunks):
+    prefix = b"id: 5\n\n: \xf0"
+    chunks = [prefix, b"\x9f", b"\x8c\x8d\n\n"]
+    assert list(iter_sse(chunks, max_stream_bytes=len(b"".join(chunks)))) == []
+    source = file_chunks(chunks)
+    with pytest.raises(streaming.SSEStreamTooLargeError):
+        next(iter_sse(source, max_stream_bytes=len(prefix)))
+    assert source.reader.next_calls == 2 and source.reader.close_calls == 0
+    assert next(source.reader) == b"\x8c\x8d\n\n"
+
+
+def test_stream_limit_only_decodes_and_checks_frames_within_allowance():
+    prefix = b": ready\n\n: pending"
+    wire = prefix + b"\xffmore"
+    with pytest.raises(streaming.SSEStreamTooLargeError):
+        next(iter_sse([wire], max_stream_bytes=len(prefix)))
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        next(iter_sse([wire], max_stream_bytes=len(prefix) + 1))
+    with pytest.raises(SSEFrameTooLargeError):
+        next(iter_sse([b":" + b"x" * MAX_FRAME_BYTES], max_stream_bytes=MAX_FRAME_BYTES + 1))
+
+
+def test_cancellation_during_pull_precedes_stream_byte_limit(file_chunks):
+    token = CancellationToken()
+    source = file_chunks([b": waiting\n\n"], on_pull=lambda pull: token.request("stop"))
+    with pytest.raises(CancellationRequested, match="stop"):
+        next(iter_sse(source, max_stream_bytes=1, cancellation=token, close_chunks=True))
+    assert source.reader.file.closed and source.reader.close_calls == 1
+
+
+def test_invalid_stream_byte_limit_rejected_before_acquisition(file_chunks):
+    source = file_chunks([b"data: {}\n\n"])
+    for invalid in (True, False, 1.0, "1"):
+        with pytest.raises(TypeError, match="max_stream_bytes"):
+            iter_sse(source, max_stream_bytes=invalid)
+    for invalid in (0, -1):
+        with pytest.raises(ValueError, match="max_stream_bytes"):
+            iter_sse(source, max_stream_bytes=invalid)
+    assert source.iter_calls == source.reader.next_calls == source.reader.close_calls == 0
 
 
 def test_frame_limit_counts_utf8_comments_and_crlf_delimiters_and_resets():

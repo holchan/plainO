@@ -9,7 +9,8 @@ unknown event types, and provider `error` events. The caller owns transport,
 turn lifecycle, and interpretation of those events.
 
 The API is `iter_sse(chunks: Iterable[bytes], *, close_chunks: bool = False,
-cancellation: CancellationToken | None = None) -> Iterator[dict]`.
+cancellation: CancellationToken | None = None, max_stream_bytes: int | None = None)
+-> Iterator[dict]`.
 The keyword-only ownership option requires an actual bool;
 other values raise `TypeError("close_chunks must be a bool")` immediately,
 before acquiring or advancing the input. Valid construction is lazy:
@@ -135,6 +136,23 @@ successful response. Events received before it remain yielded, and later chunks
 are not requested. Trailing bytes in the chunk containing `[DONE]` are ignored,
 including malformed UTF-8 or JSON. A lone CR is resolved on the next byte or
 EOF so a split CRLF is counted as one line ending.
+
+Use `iter_sse(chunks, max_stream_bytes=8_388_608)` to limit the parser to
+8 MiB across the whole stream, including heartbeat bytes between events.
+This is an opt-in parser limit. `ResponsesClient.stream` and the CLI use the
+default `None`, which leaves the cumulative size unlimited. Supply a
+positive integer. Other types (including booleans) raise `TypeError` and zero
+or negative integers raise `ValueError` before the parser acquires input.
+
+The allowance counts raw bytes once, including the initial BOM, ignored fields,
+comments, empty frames, line endings and incomplete UTF-8 sequences. It never
+resets between events. An exact fit through the blank line after `[DONE]`
+succeeds even if the same chunk contains more bytes. The first excess byte
+before termination raises `SSEStreamTooLargeError` (a `ValueError`) without
+another reader pull. Earlier events remain available as partial evidence and
+the usual cancellation and reader ownership rules apply. The reader controls
+chunk sizes and may already have fetched more bytes than the parser consumes.
+This limit provides no timeout for a blocked reader or repeated empty chunks.
 
 Each frame is limited to `plaino.streaming.MAX_FRAME_BYTES` (1 MiB, including
 comments, ignored fields, the initial BOM, and all line endings through the
