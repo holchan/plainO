@@ -11,6 +11,8 @@ from .cancellation import CancellationToken
 from .context import ContextItem, Passage, Source
 from .messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
 
+_EVIDENCE_TEXT_FIELD = ',"text":'
+
 
 @dataclass(frozen=True, slots=True)
 class RequestProvenance:
@@ -31,11 +33,98 @@ class RequestProvenance:
 
 
 @dataclass(frozen=True, slots=True)
+class RequestCharacter:
+    """One content character in an original occurrence, before request escaping."""
+
+    item_index: int
+    kind: Literal["instruction", "evidence", "message"]
+    source: Source
+    original_offset: int
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedContextRequest:
     """Caller-owned mutable wire payload and immutable local provenance."""
 
     payload: dict[str, object]
     provenance: tuple[RequestProvenance, ...]
+
+    def trace_position(
+        self,
+        items: Iterable[ContextItem],
+        *,
+        scope: str,
+        model: str,
+        request_path: tuple[str | int, ...],
+        position: int,
+        max_items: int,
+        max_bytes: int,
+    ) -> RequestCharacter | None:
+        """Validate the whole request and trace a Python character in a payload string.
+
+        Envelope framing, metadata and instruction separators have no origin.
+        Invalid selections and mismatched requests raise ValueError.
+        """
+        _bound("position", position)
+        if not _valid_path(request_path):
+            raise ValueError("invalid request_path")
+        expected = prepare_context_request(
+            scope, items, model=model, max_items=max_items, max_bytes=max_bytes,
+        )
+        if type(self.payload) is not dict or self.payload != expected.payload:
+            raise ValueError("request payload differs from original context")
+        if (type(self.provenance) is not tuple or self.provenance != expected.provenance
+                or not all(_valid_coordinates(entry) for entry in self.provenance)):
+            raise ValueError("request provenance differs from original context")
+
+        for entry in expected.provenance:
+            if entry.request_path != request_path or position >= entry.request_end:
+                continue
+            if position < entry.request_start:
+                return None
+            offset = position - entry.request_start
+            if entry.kind == "evidence":
+                envelope = expected.payload["input"][request_path[1]]["content"][0]["text"]
+                offset = _evidence_offset(envelope, position)
+                if offset is None:
+                    return None
+            return RequestCharacter(entry.item_index, entry.kind, entry.source, entry.start + offset)
+        raise ValueError("request_path or position outside prepared text")
+
+
+def _valid_path(path: tuple[str | int, ...]) -> bool:
+    if type(path) is not tuple or len(path) not in (1, 5):
+        return False
+    if not all(type(part) in (str, int) for part in path):
+        return False
+    return path == ("instructions",) or (
+        len(path) == 5 and type(path[1]) is int and path[1] >= 0
+        and path == ("input", path[1], "content", 0, "text")
+    )
+
+
+def _valid_coordinates(entry: RequestProvenance) -> bool:
+    """Equality alone would accept booleans or floats in integer fields."""
+    return (_valid_path(entry.request_path) and all(type(value) is int for value in (
+        entry.item_index, entry.start, entry.end, entry.request_start, entry.request_end,
+    )))
+
+
+def _evidence_offset(envelope: str, position: int) -> int | None:
+    """Walk the verified compact JSON text field one original character at a time."""
+    cursor = envelope.index(_EVIDENCE_TEXT_FIELD) + len(_EVIDENCE_TEXT_FIELD) + 1
+    if position < cursor or position >= len(envelope) - 2:
+        return None
+    offset = 0
+    while cursor < position:
+        if envelope[cursor] == "\\":
+            cursor += 6 if envelope[cursor + 1] == "u" else 2
+        else:
+            cursor += 1
+        if cursor > position:
+            return offset
+        offset += 1
+    return offset
 
 
 def _close_iterator(iterator: Iterator[ContextItem]) -> None:
@@ -131,7 +220,7 @@ def _evidence_chunks(
     yield str(passage.start)
     yield ',"end":'
     yield str(passage.end)
-    yield ',"text":'
+    yield _EVIDENCE_TEXT_FIELD
     yield from _json_string_chunks(passage.text, cancellation)
     yield '}'
 

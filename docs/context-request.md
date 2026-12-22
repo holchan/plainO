@@ -110,6 +110,48 @@ is local metadata and is excluded from the provider payload. It describes the
 payload at preparation time; callers that edit the payload must prepare again
 before relying on its locations.
 
+## Trace a selected character
+
+Call `prepared.trace_position` with the original assembled items, scope and
+model. Supply a tuple path and a zero-based Python character position in the
+payload string at that path. Continuing the example, select the first letter
+of the archived quote in its envelope.
+
+```python
+path = ("input", 0, "content", 0, "text")
+envelope = prepared.payload["input"][0]["content"][0]["text"]
+hit = prepared.trace_position(
+    items, scope="chat", model="example-model", request_path=path,
+    position=envelope.index("Publish"), max_items=4, max_bytes=4096,
+)
+assert (hit.item_index, hit.kind) == (1, "evidence")
+assert hit.source == archive.source
+assert hit.original_offset == 5
+```
+
+The immutable `RequestCharacter` identifies the occurrence in `items`, its
+kind, the exact `Source` including original role, and the absolute character
+offset in that revision. Duplicate passages have distinct item indices.
+
+- `("instructions",)` addresses joined instructions. Each inserted LF returns
+  `None`. LFs inside an instruction retain their source.
+- `("input", index, "content", 0, "text")` addresses a conversation string or
+  evidence envelope. Conversation characters map directly. Only the contents
+  of the evidence `text` field map to the passage. Metadata, punctuation and
+  the enclosing quotes return `None`. Both characters of `\n` and all six of
+  `\u0000` map to their respective single source characters. A supplementary
+  character occupies one position. Use the string before outer wire encoding.
+
+Each lookup rebuilds the complete request using the preparation limits below
+and compares the payload and all provenance before attributing any character.
+Pass explicit `max_items` and `max_bytes` for that rebuild. The same iterator
+consumption and cleanup rules apply, so retain the assembled tuple for repeated
+lookups. The lookup leaves the prepared request and originals unchanged and
+sends nothing. A mismatch, unsupported path, missing index or position outside
+the string raises `ValueError`. Indices and positions require nonnegative
+integers and reject booleans. After a mismatch, check the original inputs and
+prepare again.
+
 ## Bounds and failure behavior
 
 Pass a caller-owned [CancellationToken](cancellation.md) as `cancellation` to
