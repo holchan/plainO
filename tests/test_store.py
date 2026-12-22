@@ -7,6 +7,7 @@ import sys
 import threading
 import traceback
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -398,6 +399,156 @@ def test_recovery_pages_reopen_complete_records_and_preserve_originals(recovery_
         assert reader.recovery_page("chat", limit=4, max_effects=3, max_bytes=10_000)["rows"] == RECOVERY_ROWS
         assert not reader._connection.in_transaction
     assert (raw_database_snapshot(recovery_pages_database), recovery_pages_database.read_bytes()) == before
+
+
+def test_unobserved_page_validates_before_sql_and_handles_empty_and_large_positions(tmp_path):
+    path = tmp_path / "empty-pages.sqlite"
+    with TurnStore(path) as store:
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        for name in ("limit", "max_metadata_bytes", "after_id", "upper_id"):
+            for invalid in (-1, True, False, 1.0, "2", None, 0):
+                if (invalid is None and name == "upper_id") or (type(invalid) is int and invalid == 0 and name != "limit"):
+                    continue
+                arguments = {"limit": 2, "max_metadata_bytes": 100, name: invalid}
+                with pytest.raises(ValueError, match=f"^{name} must be a .* integer$"):
+                    store.unobserved_page(**arguments)
+        assert statements == []
+        store._connection.set_trace_callback(None)
+        assert store.unobserved_page(limit=2, max_metadata_bytes=0) == {
+            "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True}
+        store.create_session("one")
+        store.begin_turn("one", "turn", {})
+        store.record_attempt("turn", "effect", tool_call())
+        huge = 10**100
+        assert store.unobserved_page(limit=huge, max_metadata_bytes=huge, upper_id=huge) == {
+            "rows": [{"id": 1, "turn_position": 1, "session_id": "one", "turn_id": "turn",
+                      "effect_id": "effect", "call_id": "call-1"}], "upper_id": huge,
+            "next_after_id": None, "exhausted": True}
+        for after, upper in ((1, 1), (2, 1), (huge, None), (huge, huge), (0, 0)):
+            assert store.unobserved_page(limit=2, max_metadata_bytes=0, after_id=after, upper_id=upper) == {
+                "rows": [], "upper_id": 1 if upper is None else upper, "next_after_id": None, "exhausted": True}
+
+
+def test_unobserved_page_uses_one_snapshot_for_boundary_rows_and_lookahead(paged_database):
+    with closing(sqlite3.connect(paged_database)) as sql:
+        assert sql.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with TurnStore(paged_database) as writer, TurnStore(paged_database, read_only=True) as reader:
+        writer.record_attempt("other-pending", "next", tool_call("next-call"))
+        commits = []
+
+        def observe_between_reads(statement):
+            if statement.startswith("SELECT") and "MAX(" not in statement and not commits:
+                writer.record_observation("pending", "unknown", {"output": "settled"})
+                writer.record_observation("other-pending", "next", {"output": "settled"})
+                commits.append(True)
+
+        reader._connection.set_trace_callback(observe_between_reads)
+        try:
+            page = reader.unobserved_page(limit=1, max_metadata_bytes=100)
+        finally:
+            reader._connection.set_trace_callback(None)
+        assert commits and page["upper_id"] == 4 and page["next_after_id"] == 3
+        assert page["rows"][0]["effect_id"] == "unknown" and not page["exhausted"]
+        assert reader.unobserved_page(limit=1, max_metadata_bytes=0) == {
+            "rows": [], "upper_id": 4, "next_after_id": None, "exhausted": True}
+
+
+def test_unobserved_page_fences_inserts_but_drops_new_observations(paged_database):
+    with TurnStore(paged_database) as writer:
+        writer.record_attempt("other-pending", "next", tool_call("next-call"))
+        writer.record_attempt("pending", "seen", tool_call("seen-call"))
+        writer.record_observation("pending", "seen", {"output": "done"})
+    with closing(sqlite3.connect(paged_database)) as sql, sql:
+        sql.execute("UPDATE turns SET request_json = '{'")
+        sql.execute("UPDATE effects SET tool_call_json = CAST(x'ff' AS TEXT)")
+        sql.execute("UPDATE effects SET result_json = 'null' WHERE effect_id = 'seen'")
+    with TurnStore(paged_database, read_only=True) as store:
+        reads = []
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ:
+                reads.append((table, column))
+                if table not in ("turns", "effects") or column in ("request_json", "response_json", "tool_call_json"):
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store._connection.set_authorizer(metadata_only)
+        first = store.unobserved_page(limit=1, max_metadata_bytes=100)
+        assert ("effects", "result_json") in reads
+        assert first == {
+            "rows": [{"id": 3, "turn_position": 3, "session_id": "chat", "turn_id": "pending",
+                      "effect_id": "unknown", "call_id": "pending-call"}],
+            "upper_id": 5, "next_after_id": 3, "exhausted": False,
+        }
+        with TurnStore(paged_database) as writer:
+            writer.record_observation("other-pending", "next", {"output": "settled"})
+            writer.record_attempt("other-pending", "new", tool_call("new-call"))
+        second = store.unobserved_page(
+            limit=1, max_metadata_bytes=0, after_id=first["next_after_id"], upper_id=first["upper_id"],
+        )
+        assert second == {"rows": [], "upper_id": 5, "next_after_id": None, "exhausted": True}
+        assert store.unobserved_page(limit=10**30, max_metadata_bytes=100, after_id=3)["rows"] == [{
+            "id": 6, "turn_position": 4, "session_id": "other", "turn_id": "other-pending",
+            "effect_id": "new", "call_id": "new-call",
+        }]
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16be"])
+def test_unobserved_page_charges_complete_literal_identities(tmp_path, encoding):
+    path = tmp_path / "unobserved-budget.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding = '{encoding}'")
+        sql.execute("CREATE TABLE encoding_marker (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session(" caf\u00e9 ")
+        store.begin_turn(" caf\u00e9 ", "\U0001f680", {})
+        store.record_attempt("\U0001f680", "e\u0301", tool_call("\u03b2"))
+        store.record_attempt("\U0001f680", "a", tool_call("b"))
+    with TurnStore(path, read_only=True) as store:
+        with pytest.raises(ValueError, match="max_metadata_bytes") as caught:
+            store.unobserved_page(limit=2, max_metadata_bytes=15)
+        assert not store._connection.in_transaction and caught.value.__traceback__
+        first = store.unobserved_page(limit=2, max_metadata_bytes=16)
+        assert first == {
+            "rows": [{"id": 1, "turn_position": 1, "session_id": " caf\u00e9 ", "turn_id": "\U0001f680",
+                      "effect_id": "e\u0301", "call_id": "\u03b2"}],
+            "upper_id": 2, "next_after_id": 1, "exhausted": False,
+        }
+        last = store.unobserved_page(limit=1, max_metadata_bytes=13, after_id=1, upper_id=2)
+        assert last["exhausted"] and last["next_after_id"] is None
+        assert store.unobserved_page(limit=2, max_metadata_bytes=28) == first
+        assert store.unobserved_page(limit=2, max_metadata_bytes=29)["rows"] == first["rows"] + last["rows"]
+
+
+@pytest.mark.parametrize("bad_call", ["CAST(x'ff' AS TEXT)", "x'61'", "' '"])
+def test_unobserved_page_rejects_selected_corruption_and_releases_snapshot(paged_database, bad_call):
+    with TurnStore(paged_database) as writer:
+        writer.record_attempt("other-pending", "late", tool_call("late-call"))
+        writer.record_attempt("other-pending", "last", tool_call("last-call"))
+    with closing(sqlite3.connect(paged_database)) as sql, sql:
+        sql.execute(f"UPDATE effects SET call_id = {bad_call} WHERE effect_id = 'late'")
+    with TurnStore(paged_database, read_only=True) as store:
+        assert store.unobserved_page(limit=1, max_metadata_bytes=100)["next_after_id"] == 3
+        with pytest.raises(ValueError, match="invalid stored turn text|call_id must be a nonempty string") as error:
+            store.unobserved_page(limit=3, max_metadata_bytes=100)
+        assert error.value.__traceback__ and not store._connection.in_transaction
+        with closing(sqlite3.connect(paged_database, timeout=0)) as writer, writer:
+            writer.execute("UPDATE effects SET call_id = 'restored' WHERE effect_id = 'late'")
+
+
+def test_unobserved_page_preserves_caller_changes_and_savepoint(paged_database):
+    with TurnStore(paged_database) as store:
+        connection = store._connection
+        connection.execute("SAVEPOINT caller")
+        connection.execute("UPDATE effects SET call_id = 'local' WHERE effect_id = 'unknown'")
+        assert store.unobserved_page(limit=1, max_metadata_bytes=100)["rows"][0]["call_id"] == "local"
+        with pytest.raises(ValueError, match="max_metadata_bytes"):
+            store.unobserved_page(limit=1, max_metadata_bytes=0)
+        assert connection.in_transaction
+        connection.execute("ROLLBACK TO caller")
+        connection.execute("RELEASE caller")
+        assert store.unobserved_page(limit=1, max_metadata_bytes=100)["rows"][0]["call_id"] == "pending-call"
 
 
 def test_recovery_page_boundary_fences_membership_but_not_later_observations(recovery_pages_database):
@@ -1409,6 +1560,169 @@ print('installed wheel catalogue, pages and export/import passed')
     assert raw_database_snapshot(export_database) == before
     assert raw_database_snapshot(catalogue_database) == catalogue_before
     assert raw_database_snapshot(session_pages_database) == session_catalogue_before
+
+
+@pytest.fixture
+def installed_store(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+    wheels.mkdir()
+    built = subprocess.run(
+        [sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps", "--no-build-isolation",
+         "--wheel-dir", str(wheels), str(root)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=90,
+    )
+    assert built.returncode == 0, built.stdout + built.stderr
+    wheel, = wheels.glob("*.whl")
+    installed = subprocess.run(
+        [sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps", "--no-compile",
+         "--target", str(target), str(wheel)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=90,
+    )
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    return target
+
+
+@pytest.fixture
+def interrupted_stream():
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            posts.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for event in (
+                {"type": "response.created", "response": {"id": "resp_notes", "status": "in_progress"}},
+                {"type": "response.output_text.delta", "item_id": "msg_notes", "output_index": 0,
+                 "content_index": 0, "delta": "Partial answer."},
+            ):
+                self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", posts
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+def test_locate_unobserved_attempts_across_reopened_cli_sessions(tmp_path, installed_store, interrupted_stream):
+    base_url, posts = interrupted_stream
+    database = tmp_path / "attempts.sqlite"
+    archive = Path(__file__).resolve().parents[1] / ".state" / "atdd-outstanding.jsonl"
+    archive.parent.mkdir(exist_ok=True)
+
+    def run(*args, expected=0):
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-S", "-W", "error", *args], cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(installed_store), "OPENAI_API_KEY": "fixture-notes-only",
+                 "NO_PROXY": "127.0.0.1"}, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        return result
+
+    run("-c", r'''
+import sys, pathlib, plaino.store
+assert pathlib.Path(plaino.store.__file__).resolve().is_relative_to(sys.argv[1])
+with plaino.store.TurnStore(sys.argv[2]) as store:
+    store.create_session("notes")
+    store.begin_turn("notes", "earlier", {"input": "x" * 65536})
+    store.publish_turn("earlier", {"output": "Saved answer."})
+''', installed_store, database)
+    cli = ["-m", "plaino.cli", "--state", database, "--session-id", "notes"]
+    send = [*cli, "--durable-stream", "--base-url", base_url, "--model", "fixture-model"]
+    stopped = run(*send, "Continue notes", expected=1)
+    assert stopped.stdout == "Partial answer." and "displayed text is partial" in stopped.stderr
+    assert len(posts) == 1 and posts[0][0] == "/v1/responses"
+    request = json.loads(posts[0][1])
+    assert request["stream"] is True and request["input"][-1] == {"role": "user", "content": "Continue notes"}
+
+    run("-c", r'''
+import sys
+from plaino.store import TurnStore
+with TurnStore(sys.argv[1]) as store:
+    store.create_session("other")
+    store.begin_turn("other", "independent", {})
+    store.record_attempt("independent", "pending", {"call_id": "other-call", "name": "send", "arguments": {}})
+''', database)
+    before = raw_database_snapshot(database)
+    host = run("-c", r'''
+import json, sys
+from plaino.store import TurnStore
+with TurnStore(sys.argv[1], read_only=True) as store:
+    rows, after, upper = [], 0, None
+    while True:
+        page = store.unobserved_page(limit=1, max_metadata_bytes=512, after_id=after, upper_id=upper)
+        row, = page["rows"]
+        assert row["id"] > after and upper in (None, page["upper_id"])
+        rows.append(row)
+        if page["exhausted"]:
+            assert page["next_after_id"] is None
+            break
+        after, upper = page["next_after_id"], page["upper_id"]
+        assert after == row["id"]
+    selected = next(row for row in rows if row["session_id"] == "notes")
+    position = selected["turn_position"]
+    bounds = dict(limit=1, max_effects=3, max_bytes=16384)
+    try:
+        store.recovery_page("notes", **bounds)
+    except ValueError as error:
+        assert str(error) == "recovery page exceeds max_bytes"
+    else:
+        raise AssertionError("the earlier oversized request unexpectedly fit")
+    turn, = store.recovery_page("notes", after_id=position - 1, upper_id=position, **bounds)["rows"]
+    assert (turn["id"], turn["turn_id"], turn["session_id"]) == (position, selected["turn_id"], "notes")
+    unknown = [effect for effect in turn["effects"] if effect["status"] == "unknown"]
+    assert [effect["tool_call"]["type"] for effect in unknown] == ["model_request", "stream_publication"]
+    assert [(effect["effect_id"], effect["call_id"]) for effect in unknown] == [
+        (row["effect_id"], row["call_id"]) for row in rows if row["turn_id"] == turn["turn_id"]]
+    print(json.dumps(rows))
+''', database)
+    rows = json.loads(host.stdout)
+    with closing(sqlite3.connect(database)) as sql:
+        sql.row_factory = sqlite3.Row
+        expected = sql.execute(
+            "SELECT effects.rowid AS id, turns.rowid AS turn_position, session_id, turn_id, effect_id, call_id "
+            "FROM turns JOIN effects USING (turn_id) WHERE result_json IS NULL ORDER BY effects.rowid"
+        ).fetchall()
+        assert rows == [dict(row) for row in expected]
+        diagnostic, = sql.execute("SELECT effect_id, result_json FROM effects WHERE result_json IS NOT NULL")
+        assert json.loads(diagnostic["result_json"]) == {"type": "stream_evidence_recorded"}
+        assert diagnostic["effect_id"] not in {row["effect_id"] for row in rows}
+    sessions = [row["session_id"] for row in rows]
+    assert sessions == ["notes", "notes", "other"]
+    print("; ".join(f"{name}: {sessions.count(name)} unobserved" for name in dict.fromkeys(sessions)))
+    status = run(*cli, "--state-status", "--durable-stream")
+    print(status.stdout, end="")
+    earlier, interrupted = json.loads(status.stdout)["turns"]
+    assert earlier["status"] == "published" and interrupted["status"] == "needs_reconciliation"
+    assert interrupted["turn_id"] == rows[0]["turn_id"] == rows[1]["turn_id"]
+    blocked = run(*send, "Do not repeat", expected=1)
+    assert "retained outcomes require inspection" in blocked.stderr and not blocked.stdout
+    assert len(posts) == 1 and raw_database_snapshot(database) == before
+    run(*cli, "--export-transcript", archive)
+    header, *records = [json.loads(line) for line in archive.read_text(encoding="utf-8").splitlines()]
+    assert header == {"format": "plaino.transcript", "version": 1}
+    assert all(record["content"]["session_id"] == "notes" for record in records)
+    events = [record for record in records if record["content"].get("turn_id") == interrupted["turn_id"]]
+    assert [(record["state"], record["content"]["effect_id"]) for record in events] == [
+        ("proposal", None), ("attempt", rows[0]["effect_id"]), ("attempt", rows[1]["effect_id"]),
+        ("attempt", diagnostic["effect_id"]), ("observation", diagnostic["effect_id"]),
+    ]
+    assert events[2]["content"]["data"]["type"] == "stream_publication"
+    observation = events[3]["content"]["data"]["arguments"]["observation"]
+    assert observation["terminal_status"] is None and observation["raw_evidence"][-1]["delta"] == "Partial answer."
+    assert events[-1]["content"]["data"] == {"type": "stream_evidence_recorded"}
+    assert [json.loads(record["content"]["content"]) for record in records if record["kind"] == "message"] == [
+        {"output": "Saved answer."}]
+    assert len(posts) == 1 and raw_database_snapshot(database) == before
 
 
 def tool_call(call_id="call-1"):

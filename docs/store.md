@@ -119,8 +119,9 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
 ```
 
 Read-only stores support `sessions`, `session_page`, `messages`, `events`, `message_page`,
-`event_page`, `recovery_page`, `recover` and `export_transcript` with their normal
-detached return values and ordering. Except for `sessions` and `session_page`, these APIs include original payloads; use
+`event_page`, `recovery_page`, `unobserved_page`, `recover` and `export_transcript`
+with their normal detached return values and ordering. Except for `sessions`,
+`session_page` and `unobserved_page`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
 `append_user_message`, `begin_turn`, `record_attempt`, `record_observation`,
@@ -345,6 +346,59 @@ including local changes, and retains its lifetime. Subsequent calls normally
 see newer commits while still honoring an explicitly reused upper boundary.
 These reads do not create a second journal, reconcile, publish, or execute work.
 Existing complete reads and transcript export retain their contracts.
+
+## Locate unobserved attempts
+
+```python
+unobserved_page(*, limit, max_metadata_bytes, after_id=0, upper_id=None)
+```
+
+Use this cross-session locator after reopening a selected database. It joins
+`effects` to `turns` and returns only effects whose stored `result_json` is
+SQL `NULL`, without decoding request, response, tool-call, observation, event
+or message bodies. Each row is an identity-only locator:
+`{id, turn_position, session_id, turn_id, effect_id, call_id}`. `id` is the
+effect insertion position; `turn_position` is the turn insertion position used
+by `recovery_page`. Rows are ordered by effect position, not grouped by session.
+To inspect a selected attempt without loading earlier turns:
+
+```python
+from plaino.store import TurnStore
+
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    page = store.unobserved_page(limit=20, max_metadata_bytes=4096)
+    if page["rows"]:
+        selected = page["rows"][0]
+        position = selected["turn_position"]
+        turns = store.recovery_page(
+            selected["session_id"], after_id=position - 1, upper_id=position,
+            limit=1, max_effects=20, max_bytes=65_536,
+        )["rows"]
+        if turns and turns[0]["turn_id"] == selected["turn_id"]:
+            for effect in turns[0]["effects"]:
+                if (effect["effect_id"], effect["call_id"]) == (selected["effect_id"], selected["call_id"]):
+                    print(effect["status"])
+```
+
+The page dictionary contains `rows`, `upper_id`, `next_after_id` and
+`exhausted`. Its cursor and snapshot rules match `session_page`: `limit` is
+positive, the byte allowance and positions are nonnegative, and an omitted
+`upper_id` captures the maximum position of **all** effects (zero if empty).
+Until exhausted, pass `next_after_id` as the exclusive `after_id` and reuse
+the inclusive `upper_id`. The byte budget counts only the four exact text
+identities per row in strict UTF-8. Exact fits succeed. If the next row does
+not fit, the page stops before it; if even the first row cannot fit, increase
+`max_metadata_bytes` after `ValueError`. Positions and framing cost no bytes.
+
+Each call uses one read snapshot and preserves any caller transaction and
+its snapshot. Otherwise later pages see newly committed observations: those
+effects disappear, but attempts beyond the captured boundary stay excluded.
+Malformed selected identities fail admission; unrelated damaged bodies do not
+block discovery. Keep both positions with their database. Rewrites, `VACUUM`
+or file replacement can invalidate positions; recheck identities and current
+status, and restart discovery on mismatch. An empty page is **not** clearance
+to resend: even a proposal with no unobserved attempts can still block work.
+Only the runner or reconciliation owner can authorize continuation.
 
 ## Browse bounded recovery records
 
