@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from functools import partial
 import importlib
@@ -16,10 +17,13 @@ import time
 
 import pytest
 
+from test_cli import installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
+
 from plaino.process_tools import (
     AmbiguousLaunch, CapturedOutput, LocalProcessProvider, ProcessObservation,
-    ProcessRequest, ProcessWorld, register_process_tools,
+    ProcessRequest, ProcessWorld, process_turn_observer, register_process_tools,
 )
+from plaino.session import ToolObservations
 from plaino.tools import ToolRegistry
 
 
@@ -87,12 +91,14 @@ class NativeProcess:
 
 
 def test_registered_dispatch_returns_real_exit_and_exact_binary_output(tmp_path, provider):
-    registry = ToolRegistry()
+    observations = ToolObservations()
+    registry = ToolRegistry(observe=process_turn_observer(observations))
     world = register_process_tools(registry, provider=provider, authorize=lambda request: True)
     values = arguments(tmp_path, "import os; os.write(1,b'\\x00\\xffOK'); os.write(2,b'warning'); raise SystemExit(7)")
     result = dispatch(registry, "run_process", "call-1", **values)
     assert result["operation_id"] == "verification"
     assert result["state"] == "exited" and result["exit_code"] == 7
+    assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
     assert result["direct_child_exited"] is True and result["descendants_quiescent"] is True
     assert decoded(result) == b"\x00\xffOK" and decoded(result, "stderr") == b"warning"
     assert result["stdout"] == dict(base64="AP9PSw==", retained_bytes=4, observed_bytes=4,
@@ -630,6 +636,53 @@ def test_ambiguous_launch_without_handle_never_invents_completion_or_retries(tmp
     assert world.cancel_process("verification")["state"] == "unknown"
     assert world.run_process(**values)["error"]["code"] == "duplicate_operation"
     assert len(provider.launches) == 1 and provider.reads == [] and provider.cancels == []
+
+
+def test_process_turn_observer_distinguishes_lookup_refusal_and_unsettled_cancel(tmp_path):
+    provider = FixtureProvider()
+    provider.error = AmbiguousLaunch(provider.handle)
+    provider.observation = ProcessObservation()
+    observations = ToolObservations()
+    registry = ToolRegistry(observe=process_turn_observer(observations))
+    register_process_tools(registry, provider=provider, authorize=lambda request: not request.environment)
+    registry.register("other", "Unrelated", {"type": "object"}, lambda: {"state": "unknown"})
+    assert len(registry.specifications()) == 4 and observations.events() == []
+    assert not provider.launches
+    assert dispatch(registry, "other", "other") == {"state": "unknown"}
+    denied = arguments(tmp_path, operation_id="denied", environment={"EXTRA": "yes"})
+    assert dispatch(registry, "run_process", "denied", **denied)["state"] == "denied"
+    assert dispatch(registry, "run_process", "bad", **arguments(tmp_path, timeout_seconds=0))["error"]["code"] == "invalid_arguments"
+    assert dispatch(registry, "run_process", "run", **arguments(tmp_path))["state"] == "unknown"
+    assert dispatch(registry, "read_process", "read", operation_id="verification")["state"] == "unknown"
+    cancelled = dispatch(registry, "cancel_process", "cancel", operation_id="verification")
+    assert cancelled["cancellation_requested"] and cancelled["state"] == "unknown"
+    assert len(provider.launches) == 1 and provider.cancels == [provider.handle]
+    events = observations.events()
+    assert [event["phase"] for event in events[::2]] == ["attempted"] * 6
+    assert [event["phase"] for event in events[1::2]] == [
+        "completed", "completed", "completed", "failed", "completed", "failed"]
+
+
+def test_process_turn_observer_fences_running_malformed_and_mismatched_results(tmp_path):
+    registry_events = []
+    registry = ToolRegistry(observe=registry_events.append)
+    register_process_tools(registry, provider=FixtureProvider(), authorize=lambda request: True)
+    native = dispatch(registry, "run_process", "verify", **arguments(tmp_path))
+    completed = registry_events[-1]
+    for output in ("{", "null", "{}", json.dumps(dict(native, operation_id="other")),
+                   json.dumps(dict(native, state="running", cancellation_requested=True)),
+                   json.dumps(dict(native, exit_code=False)), json.dumps(dict(native, descendants_quiescent=False)),
+                   json.dumps(dict(native, stdout=dict(native["stdout"], eof=False, complete=False)))):
+        source = deepcopy(completed)
+        source["result"]["output"] = output
+        original = deepcopy(source)
+        forwarded = []
+        process_turn_observer(forwarded.append)(source)
+        terminal, = forwarded
+        assert source == original
+        assert terminal == {**original, "phase": "failed", "registry_observation": original}
+        source["result"]["output"] = "changed"
+        assert terminal["registry_observation"] == original
 
 
 def test_unobserved_completion_and_descendants_remain_unknown_after_cancel(tmp_path):
@@ -1337,6 +1390,197 @@ def test_documented_example_runs(tmp_path, monkeypatch):
     example = guide.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     exec(compile(example, str(guide), "exec"), {})
+
+
+def _installed_verification():
+    from contextlib import closing
+    import json
+    from pathlib import Path
+    import sqlite3
+    import subprocess
+    import sys
+    import time
+
+    target, base, mode, transcript = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.process_tools
+    from plaino.process_tools import (
+        AmbiguousLaunch, LocalProcessProvider, ProcessRequest, process_turn_observer, register_process_tools,
+    )
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tools import ToolRegistry
+
+    assert Path(plaino.process_tools.__file__).is_relative_to(target)
+    root = Path.cwd()
+    state = root / "turns.sqlite"
+    receipt = root / "verified.txt"
+    client = ResponsesClient(base, timeout=5)
+    code = "with open('verified.txt', 'a', encoding='utf-8') as receipt: print('verified', file=receipt)"
+    expected = ProcessRequest(sys.executable, ("-I", "-c", code), str(root), "replace", {}, 5, "", 0, 4096, 4096)
+    admissions, launches = [], []
+
+    def authorize(request):
+        admissions.append(request)
+        return request == expected and len(admissions) == 1
+
+    class LostAcknowledgement(LocalProcessProvider):
+        def launch(self, operation_id, request):
+            launches.append(operation_id)
+            assert admissions == [request] and request == expected and launches == ["verify-7"]
+            handle = super().launch(operation_id, request)
+            raise AmbiguousLaunch(handle)
+
+    def cli(*options):
+        result = subprocess.run([sys.executable, "-E", "-S", "-B", "-W", "error", "-m", "plaino.cli",
+                                 "--state", str(state), "--session-id", "chat", *options], cwd=target,
+                                capture_output=True, text=True, encoding="utf-8", timeout=15,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        assert result.returncode == 0 and not result.stderr, (result.stdout, result.stderr)
+        return result.stdout
+
+    def blocked(runner, prompt):
+        try:
+            runner.run("chat", prompt, max_tool_rounds=1)
+        except (TurnError, DurableStreamingTurnError) as error:
+            assert error.code == "needs_reconciliation", error
+        else:
+            raise AssertionError("unresolved launch allowed publication")
+
+    with LostAcknowledgement() as provider:
+        observations = ToolObservations()
+        tools = ToolRegistry(observe=process_turn_observer(observations))
+        world = register_process_tools(tools, provider=provider, authorize=authorize)
+        assert len(tools.specifications()) == 3 and not admissions and not launches
+        with TurnStore(state) as store:
+            store.create_session("chat")
+            runner = DurableStreamingTurnRunner if mode == "stream" else TurnRunner
+            blocked(runner(client, store=store, tools=tools, tool_observations=observations), "Verify once")
+        assert admissions == [expected] and launches == ["verify-7"]
+        deadline = time.monotonic() + 5
+        while not receipt.exists() or not receipt.stat().st_size:
+            assert time.monotonic() < deadline, "no native verification receipt"
+            time.sleep(0.01)
+        assert receipt.read_text(encoding="utf-8") == "verified\n"
+
+        status = cli("--state-status", "--durable-stream")
+        print(status, end="")
+        saved, = json.loads(status)["turns"]
+        assert saved["status"] == "needs_reconciliation"
+        outstanding = {effect["call_id"]: effect for effect in saved["effects"] if effect["status"] == "unknown"}
+        expected_ids = {"check-1"}
+        if mode == "stream":
+            expected_ids.add(saved["turn_id"] + ":publication")
+        assert set(outstanding) == expected_ids
+        unknown = outstanding["check-1"]
+        cli("--export-transcript", transcript)
+        header, *records = [json.loads(line) for line in Path(transcript).read_text(encoding="utf-8").splitlines()]
+        assert header == {"format": "plaino.transcript", "version": 1}
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT turn_id, response_json FROM turns").fetchall() == [(saved["turn_id"], None)]
+            assert database.execute("SELECT * FROM messages").fetchall() == []
+            pending = {identity: json.loads(payload) for identity, payload in database.execute(
+                "SELECT effect_id, tool_call_json FROM effects WHERE result_json IS NULL")}
+            assert pending.keys() == {item["effect_id"] for item in outstanding.values()}
+            original = unknown["effect_id"]
+            call = pending[original]
+            assert call["call_id"] == "check-1" and call["name"] == "run_process"
+            assert json.loads(call["arguments"])["operation_id"] == "verify-7"
+            rows = database.execute("SELECT event_id, kind, effect_id, payload_json FROM events ORDER BY event_id")
+            events = [(number, kind, effect, json.loads(data)) for number, kind, effect, data in rows]
+        assert [(record["order"], record["state"], record["content"]["effect_id"], record["content"]["data"])
+                for record in records] == events
+        assert not any(kind == "published" for _, kind, _, _ in events)
+        assert [(kind, data) for _, kind, effect, data in events if effect == original] == [("attempt", call)]
+        diagnostic, = [effect for _, kind, effect, data in events
+                       if kind == "attempt" and data.get("type") == "dispatch_observation"
+                       and data["arguments"]["effect_id"] == original]
+        assert diagnostic != original
+        fact, = [data for _, kind, effect, data in events if effect == diagnostic and kind == "observation"]
+        terminal = fact["dispatch"] if mode == "stream" else fact
+        attempted, failed = observations.events()
+        assert attempted == {"phase": "attempted", "call": {key: call[key] for key in ("name", "arguments", "call_id")}}
+        assert terminal == failed and terminal["phase"] == "failed" and terminal["handler_started"] is True
+        assert terminal["registry_observation"] == {"phase": "completed", "handler_started": True,
+                                                    "call": attempted["call"], "result": terminal["result"]}
+        native = json.loads(terminal["result"]["output"])
+        assert (native["operation_id"], native["state"], native["error"]) == ("verify-7", "unknown", "acceptance_unknown")
+
+        with TurnStore(state) as store:
+            fresh = ToolObservations()
+            registry = ToolRegistry(observe=process_turn_observer(fresh))
+            register_process_tools(registry, provider=provider, authorize=authorize)
+            durable = DurableStreamingTurnRunner(client, store, tools=registry, tool_observations=fresh)
+            blocked(TurnRunner(client, registry, store, tool_observations=fresh), "Try direct")
+            blocked(durable, "Try streamed")
+            assert fresh.events() == [] and store.messages("chat") == []
+            deadline = time.monotonic() + 5
+            readback = world.read_process("verify-7")
+            while readback["state"] != "exited":
+                assert time.monotonic() < deadline, readback
+                time.sleep(0.01)
+                readback = world.read_process("verify-7")
+            assert readback["operation_id"] == native["operation_id"] and readback["exit_code"] == 0
+            assert readback["descendants_quiescent"] and readback["stdout"]["eof"] and readback["stderr"]["eof"]
+            blocked(durable, "Readback alone cannot release work")
+            if mode == "stream":
+                durable.reconcile("chat", saved["turn_id"], {
+                    "effect": unknown, "readback": readback, "publication": "not published",
+                    "decision": "Allow new work; never repeat verification",
+                })
+                reconciled, = durable.recover("chat")
+                assert reconciled["status"] == "reconciled" and store.messages("chat") == []
+                effect, = [item for item in reconciled["effects"] if item["call_id"] == "check-1"]
+                assert effect["result"]["evidence"]["readback"] == readback
+                result = durable.run("chat", "New question")
+                assert result.publication["messages"][-1]["content"] == "New answer"
+        assert admissions == [expected] and launches == ["verify-7"]
+    assert receipt.read_text(encoding="utf-8") == "verified\n"
+
+
+def _exercise_installed_verification(tmp_path, installed_cli, responses_server, mode, transcript):
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    code = "with open('verified.txt', 'a', encoding='utf-8') as receipt: print('verified', file=receipt)"
+    call = {"type": "function_call", "id": "item-1", "status": "completed", "name": "run_process",
+            "call_id": "check-1", "arguments": json.dumps(arguments(tmp_path, code, operation_id="verify-7"))}
+    created, terminal = stream_events()
+    terminal["response"]["output"] = [call]
+    if mode == "stream":
+        replies.append(sse_reply(sse_wire([created, terminal])))
+        successor = stream_events("New answer")
+        successor[0]["response"]["id"] = successor[-1]["response"]["id"] = "new-reply"
+        replies.append(sse_reply(sse_wire(successor)))
+    else:
+        replies.append(terminal["response"])
+    probe = inspect.getsource(_installed_verification) + "\n_installed_verification()"
+    run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                          str(target), base, mode, str(transcript)], cwd=tmp_path, capture_output=True,
+                         text=True, encoding="utf-8", timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+    print(run.stdout, end="")
+    assert run.returncode == 0 and not run.stderr, run.stderr
+    assert len(requests) == (2 if mode == "stream" else 1)
+    assert all(request["path"] == "/v1/responses" for request in requests)
+    prompts = ["Verify once", "New question"] if mode == "stream" else ["Verify once"]
+    assert [request["body"]["input"] for request in requests] == [[{"role": "user", "content": text}] for text in prompts]
+    assert all(request["body"].get("stream", False) is (mode == "stream") for request in requests)
+    header, *records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
+    assert header == {"format": "plaino.transcript", "version": 1}
+    assert [record["content"]["data"] for record in records if record["state"] == "attempt"
+            and record["content"]["data"].get("call_id") == "check-1"] == [call]
+    assert (tmp_path / "verified.txt").read_text(encoding="utf-8") == "verified\n"
+
+
+def test_reopen_ambiguous_registered_verification(tmp_path, installed_cli, responses_server):
+    transcript = Path(__file__).resolve().parents[1] / ".state" / "atdd-process-unknown.jsonl"
+    transcript.parent.mkdir(exist_ok=True)
+    _exercise_installed_verification(tmp_path, installed_cli, responses_server, "stream", transcript)
+
+
+def test_direct_ambiguous_registered_verification(tmp_path, installed_cli, responses_server):
+    _exercise_installed_verification(tmp_path, installed_cli, responses_server, "direct", tmp_path / "direct.jsonl")
 
 
 def test_installed_wheel_process_api_works_outside_checkout_without_dispatcher(tmp_path):

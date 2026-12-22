@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 import inspect
+import json
 import math
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ from types import MappingProxyType
 from typing import Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from plaino.session import ToolObservations
     from plaino.tools import ToolRegistry
 
 
@@ -183,6 +186,15 @@ def _deferred_authority(authorize: Callable) -> bool:
     return False
 
 
+def _process_error(code: str) -> dict:
+    messages = {
+        "invalid_arguments": "Invalid bounded process request.",
+        "duplicate_operation": "Read the original attempt before deciding whether to repeat.",
+        "unknown_operation": "No retained operation handle.",
+    }
+    return {"error": {"code": code, "message": messages[code]}}
+
+
 class ProcessWorld:
     """In-memory attempt owner. Only run_process can launch, once per operation ID.
 
@@ -212,11 +224,11 @@ class ProcessWorld:
                                      timeout_seconds, stdin, max_input_bytes,
                                      max_stdout_bytes, max_stderr_bytes)
         except (ValueError, TypeError):
-            return {"error": {"code": "invalid_arguments", "message": "Invalid bounded process request."}}
+            return _process_error("invalid_arguments")
         attempt = _Attempt(request)
         with self._lock:
             if operation_id in self._attempts:
-                return {"error": {"code": "duplicate_operation", "message": "Read the original attempt before deciding whether to repeat."}}
+                return _process_error("duplicate_operation")
             self._attempts[operation_id] = attempt
         # No request text is treated as host authority, executable code or a shell.
         try:
@@ -337,14 +349,14 @@ class ProcessWorld:
     def read_process(self, operation_id: str) -> dict:
         attempt = self._find(operation_id)
         if attempt is None:
-            return {"error": {"code": "unknown_operation", "message": "No retained operation handle."}}
+            return _process_error("unknown_operation")
         self._observe(attempt)
         return self._result(operation_id, attempt)
 
     def cancel_process(self, operation_id: str) -> dict:
         attempt = self._find(operation_id)
         if attempt is None:
-            return {"error": {"code": "unknown_operation", "message": "No retained operation handle."}}
+            return _process_error("unknown_operation")
         attempt.cancel_requested.set()
         with attempt.lock:
             if attempt.handle is not None:
@@ -801,6 +813,78 @@ class LocalProcessProvider:
 
     def __exit__(self, *args):
         self.close()
+
+
+def _unique_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate process field")
+    return fields
+
+
+def _capture_from_result(stream: dict) -> CapturedOutput:
+    capture = CapturedOutput(base64.b64decode(stream["base64"], validate=True),
+                             stream["observed_bytes"], stream["eof"])
+    if (type(capture.observed_bytes) is not int or capture.observed_bytes < len(capture.data)
+            or type(capture.eof) is not bool or type(stream["retained_bytes"]) is not int
+            or type(stream["complete"]) is not bool or type(stream["truncated"]) is not bool
+            or stream != capture.to_mapping()):
+        raise ValueError("invalid process capture")
+    return capture
+
+
+def _process_settled(call: dict, result: dict) -> bool:
+    try:
+        if (result["type"] != "function_call_output" or result["call_id"] != call["call_id"]
+                or type(result["output"]) is not str or type(call["arguments"]) is not str):
+            return False
+        arguments = json.loads(call["arguments"], object_pairs_hook=_unique_fields)
+        native = json.loads(result["output"], object_pairs_hook=_unique_fields)
+        if type(native) is not dict or type(arguments) is not dict or "operation_id" not in arguments:
+            return False
+        if set(native) == {"error"}:
+            codes = (("invalid_arguments", "duplicate_operation") if call["name"] == "run_process"
+                     else ("unknown_operation",))
+            return any(native == _process_error(code) for code in codes)
+        operation_id = arguments.pop("operation_id")
+        _text(operation_id, "operation_id")
+        if (native["state"] not in ("denied", "launch_failed", "cancelled_before_launch", "exited")
+                or native["operation_id"] != operation_id or len(operation_id) > 128 or native["error"] is not None
+                or type(native["cancellation_requested"]) is not bool
+                or type(native["deadline_exceeded"]) is not bool
+                or type(native["input_complete"]) is not bool
+                or type(native["input_bytes_written"]) is not int or native["input_bytes_written"] < 0):
+            return False
+        observed = ProcessObservation(native["exit_code"], native["descendants_quiescent"],
+                                      _capture_from_result(native["stdout"]),
+                                      _capture_from_result(native["stderr"]),
+                                      native["input_bytes_written"], native["input_complete"],
+                                      native["deadline_exceeded"])
+        if call["name"] == "run_process":
+            ProcessWorld._validate_observation(observed, ProcessRequest(**arguments))
+        if native["state"] != "exited":
+            return (native["direct_child_exited"] is False and observed == ProcessObservation()
+                    and (native["state"] != "cancelled_before_launch" or native["cancellation_requested"]))
+        return (native["direct_child_exited"] is True
+                and type(observed.exit_code) is int and ProcessWorld._settled(observed))
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def process_turn_observer(observations: ToolObservations) -> Callable[[dict], None]:
+    """Adapt registry completion to native settlement for either turn runner.
+
+    Pass the same caller-owned ToolObservations to the runner. A failed terminal
+    preserves the serialization fact without discharging the attempted effect.
+    """
+    def observe(event: dict) -> None:
+        if (event.get("phase") == "completed" and event.get("handler_started") is True
+                and event["call"].get("name") in ("run_process", "cancel_process")
+                and not _process_settled(event["call"], event.get("result"))):
+            event = {**event, "phase": "failed", "registry_observation": deepcopy(event)}
+        return observations(event)
+
+    return observe
 
 
 def register_process_tools(registry: ToolRegistry, *, provider: ProcessProvider,

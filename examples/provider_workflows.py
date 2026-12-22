@@ -20,7 +20,7 @@ from plaino.conversation_context import ConversationBinding, prepare_conversatio
 from plaino.evidence_store import EvidenceStore
 from plaino.governing_state import GoverningStore
 from plaino.grant_store import GrantStore
-from plaino.process_tools import LocalProcessProvider, register_process_tools
+from plaino.process_tools import LocalProcessProvider, process_turn_observer, register_process_tools
 from plaino.providers import FixtureProvider, ProviderCapabilities, ResponsesProvider
 from plaino.responses import ResponsesClient
 from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
@@ -195,17 +195,7 @@ def workflow_tools(root, path, presentation, observations, *, grant_calls=True):
                 user_event_id="approve-" + call_id, grant_id=call_id,
                 now=now, expires_at=now + 600,
             ))
-    def observe_dispatch(event):
-        # Registry completion proves serialization, not native process settlement.
-        # Use the runner's failed-dispatch path to retain diagnostics separately
-        # while leaving the original effect unresolved. Preserve the raw event.
-        if (event.get("phase") == "completed"
-                and event["call"]["name"] == "run_process"
-                and json.loads(event["result"]["output"]).get("state") in {"unknown", "running"}):
-            event = {**event, "phase": "failed", "registry_observation": event}
-        observations(event)
-
-    registry = ToolRegistry(observe=observe_dispatch)
+    registry = ToolRegistry(observe=process_turn_observer(observations))
     register_search_tools(registry, allowed_root=root, max_files=10, max_bytes=4096, max_results=5)
     with LocalProcessProvider() as processes:
         def authorize_process(request):
