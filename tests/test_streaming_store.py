@@ -3000,6 +3000,361 @@ def test_invalid_output_observer_does_not_create_durable_proposal(tmp_path):
         assert store.recover("chat") == store.events("chat") == store.messages("chat") == []
 
 
+class InspectionClient:
+    def __init__(self):
+        self.calls = 0
+
+    def stream(self, payload):
+        self.calls += 1
+        pytest.fail("inspection entered the provider")
+
+
+@pytest.fixture
+def streamed_recovery_pages(tmp_path):
+    path = tmp_path / "recovery-pages.sqlite"
+    proposal = {"schema": "plaino.streaming.proposal/1", "request": {"input": "caf\u00e9 \U0001f680"}}
+    observation = {"schema": "plaino.streaming.observation/1", "raw_evidence": [
+        {"type": "response.completed", "response": {"id": "original", "output": ["caf\u00e9"]}}]}
+    receipt = {"type": "stream_publication_recorded"}
+    reconciliation = {"schema": "plaino.streaming.reconciliation/1",
+                      "evidence": {"operator": "Allow a new question after readback."}}
+    publication = {"schema": "plaino.session.turn/1", "messages": [
+        {"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]}
+    # Literal insertion order, independent expected classifications and evidence.
+    cases = [
+        ("chat", "z-published", proposal,
+         [("model_request", observation), ("stream_publication", receipt)], publication, "published", None),
+        ("other", "other-unknown", proposal, [("model_request", None)], None,
+         "needs_reconciliation", "model_or_evidence"),
+        ("chat", "a-unknown", proposal,
+         [("model_request", None), ("stream_publication", None)], None,
+         "needs_reconciliation", "model_or_evidence"),
+        ("other", "other-direct", {}, [], {"answer": "Ordinary"}, "published", None),
+        ("chat", "observed", proposal,
+         [("model_request", observation), ("stream_publication", None)], None,
+         "needs_reconciliation", "publication"),
+        ("chat", "reconciled", proposal,
+         [("model_request", reconciliation), ("stream_publication", reconciliation),
+          ("stream_reconciliation", reconciliation)], None, "reconciled", None),
+        ("other", "other-observed", proposal, [("model_request", observation)], None,
+         "needs_reconciliation", "publication"),
+        ("chat", "interrupted", proposal,
+         [("model_request", reconciliation), ("stream_publication", reconciliation),
+          ("stream_reconciliation", None)], None, "needs_reconciliation", "model_or_evidence"),
+        ("chat", "direct-proposed", {"input": "Ordinary draft"}, [], None, "proposed", None),
+        ("chat", "direct-observed", {}, [("function_call", {"output": "Done"})], None, "proposed", None),
+        ("chat", "direct-unknown", {}, [("function_call", None)], None, "needs_reconciliation", None),
+        ("chat", "direct-published", {}, [], {"answer": "Done"}, "published", None),
+        ("chat", "stream-proposed", proposal, [], None, "needs_reconciliation", "publication"),
+    ]
+    expected = {"chat": [], "other": []}
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.create_session("other")
+        for position, (session, turn, request, effects, response, status, unknown) in enumerate(cases, 1):
+            store.begin_turn(session, turn, request)
+            evidence = []
+            for index, (kind, result) in enumerate(effects):
+                identity = f"{turn}:{index}"
+                call = {"type": kind, "call_id": identity, "name": kind,
+                        "arguments": {"original": ["\u00e9", None, True]}}
+                store.record_attempt(turn, identity, call)
+                if result is not None:
+                    store.record_observation(turn, identity, result)
+                evidence.append({"effect_id": identity, "call_id": identity,
+                                 "status": "unknown" if result is None else "observed",
+                                 "tool_call": call, "result": result})
+            if response is not None:
+                store.publish_turn(turn, response)
+            row = {"id": position, "turn_id": turn, "session_id": session, "status": status,
+                   "request": request, "response": response, "effects": evidence}
+            if unknown is not None:
+                row["unknown"] = unknown
+            expected[session].append(row)
+    return path, expected
+
+
+def test_streamed_pages_reopen_classify_complete_records_without_writes(streamed_recovery_pages, monkeypatch):
+    path, expected = streamed_recovery_pages
+    before = path.read_bytes(), receipt_database_snapshot(path)
+    client = InspectionClient()
+    with TurnStore(path, read_only=True) as store:
+        durable = DurableStreamingTurnRunner(client, store)
+        # Check ordinary recover separately against the independent oracle.
+        for session in expected:
+            assert durable.recover(session) == [{k: v for k, v in row.items() if k != "id"}
+                                                for row in expected[session]]
+        monkeypatch.setattr(store, "recover", lambda *a: pytest.fail("unbounded recovery"))
+        monkeypatch.setattr(store, "_write", lambda: pytest.fail("writer admission"))
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        for session, rows in expected.items():
+            after, seen = 0, []
+            boundary = rows[-1]["id"]
+            while True:
+                page = durable.recovery_page(session, limit=2, max_effects=6, max_bytes=20_000,
+                                             after_id=after, upper_id=boundary)
+                offset = len(seen)
+                assert page["rows"] == rows[offset:offset + 2]
+                seen.extend(page["rows"])
+                assert page["upper_id"] == boundary
+                assert page["exhausted"] == (len(seen) == len(rows))
+                assert page["next_after_id"] == (None if page["exhausted"] else seen[-1]["id"])
+                assert not store._connection.in_transaction
+                if page["exhausted"]:
+                    break
+                after = page["next_after_id"]
+            assert seen == rows
+        empty = durable.recovery_page("missing", limit=1, max_effects=0, max_bytes=0)
+        assert empty == {"rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True}
+        assert durable.recovery_page("chat", limit=10**100, max_effects=10**100, max_bytes=10**100,
+                                     after_id=10**100, upper_id=10**100) == {
+            "rows": [], "upper_id": 10**100, "next_after_id": None, "exhausted": True}
+        assert not any(sql.split()[0] in {"BEGIN", "INSERT", "UPDATE", "DELETE", "CREATE", "PRAGMA"}
+                       for sql in statements)
+    assert client.calls == 0
+    assert (path.read_bytes(), receipt_database_snapshot(path)) == before
+
+
+def test_streamed_page_boundary_excludes_inserts_but_refreshes_evidence(streamed_recovery_pages):
+    path, expected = streamed_recovery_pages
+    client = InspectionClient()
+    with TurnStore(path, read_only=True) as store:
+        durable = DurableStreamingTurnRunner(client, store)
+        first = durable.recovery_page("chat", limit=1, max_effects=2, max_bytes=10_000)
+        assert first == {"rows": expected["chat"][:1], "upper_id": 13, "next_after_id": 1, "exhausted": False}
+        result = {"schema": "plaino.streaming.observation/1", "raw_evidence": ["Later readback"]}
+        with TurnStore(path) as writer:
+            writer.begin_turn("chat", "later", {})
+            writer.record_observation("a-unknown", "a-unknown:0", result)
+        updated = json.loads(json.dumps(expected["chat"][1]))
+        updated["effects"][0].update(status="observed", result=result)
+        updated["unknown"] = "publication"
+        rest = durable.recovery_page("chat", limit=20, max_effects=20, max_bytes=30_000,
+                                    after_id=first["next_after_id"], upper_id=first["upper_id"])
+        assert rest == {"rows": [updated, *expected["chat"][2:]], "upper_id": 13,
+                        "next_after_id": None, "exhausted": True}
+        assert durable.recovery_page("chat", limit=1, max_effects=0, max_bytes=10_000,
+                                     after_id=13)["rows"][0]["turn_id"] == "later"
+    assert client.calls == 0
+
+
+def test_exhausted_streamed_page_does_not_authorize_work_past_its_boundary(tmp_path):
+    path = tmp_path / "live-recovery.sqlite"
+    create_database(path)
+    client = InspectionClient()
+    with TurnStore(path) as store:
+        durable = DurableStreamingTurnRunner(client, store)
+        page = durable.recovery_page("chat", limit=1, max_effects=0, max_bytes=0)
+        assert page == {"rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True}
+        with TurnStore(path) as writer:
+            writer.begin_turn("chat", "later", {"schema": "plaino.streaming.proposal/1"})
+            writer.record_attempt("later", "model", {
+                "type": "model_request", "name": "model", "call_id": "call", "arguments": {}})
+            writer.record_observation("later", "model", {"raw_evidence": ["Terminal retained."]})
+        before = store.messages("chat"), store.events("chat")
+        assert durable.recovery_page("chat", limit=1, max_effects=0, max_bytes=0,
+                                     upper_id=page["upper_id"]) == page
+        with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+            durable.run("chat", "Continue")
+        assert (store.messages("chat"), store.events("chat")) == before
+    assert client.calls == 0
+
+
+def test_streamed_page_charges_classified_compact_utf8_without_prefix(streamed_recovery_pages):
+    path, expected = streamed_recovery_pages
+    client = InspectionClient()
+    before = path.read_bytes(), durable_rows(path)
+    with TurnStore(path, read_only=True) as store:
+        durable = DurableStreamingTurnRunner(client, store)
+        for row in expected["chat"]:
+            encoded = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            arguments = {"limit": 1, "max_effects": len(row["effects"]), "after_id": row["id"] - 1,
+                         "upper_id": row["id"]}
+            assert durable.recovery_page("chat", max_bytes=len(encoded), **arguments)["rows"] == [row]
+            with pytest.raises(ValueError, match="^recovery page exceeds max_bytes$"):
+                durable.recovery_page("chat", max_bytes=len(encoded) - 1, **arguments)
+            if row["status"] == "reconciled" or "unknown" in row:
+                generic = store.recovery_page("chat", max_bytes=len(encoded), **arguments)["rows"][0]
+                generic_size = len(json.dumps(generic, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                assert generic_size < len(encoded)
+                with pytest.raises(ValueError, match="^recovery page exceeds max_bytes$"):
+                    durable.recovery_page("chat", max_bytes=generic_size, **arguments)
+            assert not store._connection.in_transaction
+            with closing(sqlite3.connect(path, timeout=0)) as writer:
+                writer.execute("BEGIN EXCLUSIVE").close()
+                writer.rollback()
+        rows = expected["chat"][:2]
+        size = sum(len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) for row in rows)
+        assert durable.recovery_page("chat", limit=2, max_effects=4, max_bytes=size)["rows"] == rows
+        for budget in ({"max_bytes": size - 1}, {"max_effects": 3}):
+            with pytest.raises(ValueError, match="^recovery page exceeds max_(bytes|effects)$"):
+                durable.recovery_page("chat", **{"limit": 2, "max_effects": 4, "max_bytes": size, **budget})
+    assert client.calls == 0
+    assert (path.read_bytes(), durable_rows(path)) == before
+
+
+def test_streamed_page_validates_before_database_or_client_entry(tmp_path, monkeypatch):
+    path = tmp_path / "invalid-page.sqlite"
+    create_database(path)
+    client = InspectionClient()
+
+    class NoDatabase:
+        def __getattr__(self, name):
+            pytest.fail("invalid page arguments entered database")
+
+    with TurnStore(path) as store, monkeypatch.context() as patch:
+        durable = DurableStreamingTurnRunner(client, store)
+        patch.setattr(store, "_connection", NoDatabase())
+        defaults = {"limit": 1, "max_effects": 0, "max_bytes": 0, "after_id": 0, "upper_id": None}
+        for name in defaults:
+            for value in (True, -1, 1.5, "1", *([0] if name == "limit" else [])):
+                with pytest.raises(ValueError, match=f"^{name} must be a .* integer$"):
+                    durable.recovery_page("chat", **{**defaults, name: value})
+        for session in (None, 4, "", "  "):
+            with pytest.raises(ValueError, match="^session_id must be a nonempty string$"):
+                durable.recovery_page(session, **defaults)
+    assert client.calls == 0
+
+
+@pytest.mark.parametrize("failure", ["json", "text", "sql", "effects", "bytes"])
+def test_streamed_page_retains_read_errors_and_releases_owned_snapshot(streamed_recovery_pages, failure):
+    path, expected = streamed_recovery_pages
+    if failure in ("json", "text"):
+        with closing(sqlite3.connect(path)) as sql, sql:
+            if failure == "json":
+                sql.execute("UPDATE effects SET result_json = ? WHERE effect_id = 'a-unknown:0'",
+                            ('{"private-body":1,"private-body":2}',)).close()
+            else:
+                sql.execute("UPDATE turns SET request_json = CAST(x'ff' AS TEXT) WHERE rowid = 3").close()
+    before = path.read_bytes()
+    client = InspectionClient()
+    with TurnStore(path, read_only=True) as store:
+        durable = DurableStreamingTurnRunner(client, store)
+        assert durable.recovery_page("chat", limit=1, max_effects=2, max_bytes=10_000)["rows"] == expected["chat"][:1]
+        cursors = set()
+
+        def retain_cursor(cursor, values):
+            cursors.add(cursor)
+            return sqlite3.Row(cursor, values)
+
+        store._connection.row_factory = retain_cursor
+        if failure == "sql":
+            store._connection.set_authorizer(lambda action, table, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "effects" else sqlite3.SQLITE_OK))
+        try:
+            with pytest.raises(sqlite3.DatabaseError if failure == "sql" else ValueError) as caught:
+                durable.recovery_page("chat", limit=3, max_effects=1 if failure == "effects" else 6,
+                                      max_bytes=0 if failure == "bytes" else 10_000)
+        finally:
+            store._connection.set_authorizer(None)
+            store._connection.row_factory = sqlite3.Row
+        if failure in ("json", "text"):
+            assert str(caught.value) == f"invalid stored turn {'JSON' if failure == 'json' else 'text'}"
+            assert "private-body" not in "".join(traceback.format_exception(caught.value))
+        elif failure in ("effects", "bytes"):
+            assert str(caught.value) == f"recovery page exceeds max_{failure}"
+        assert cursors
+        for cursor in cursors:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+                cursor.fetchone()
+        assert not store._connection.in_transaction
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            writer.execute("BEGIN EXCLUSIVE").close()
+            writer.rollback()
+    assert client.calls == 0
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("outcome", ["success", "bytes", "classified-bytes", "effects", "json", "sql"])
+def test_streamed_page_preserves_caller_transaction(streamed_recovery_pages, outcome):
+    path, expected = streamed_recovery_pages
+    before = path.read_bytes(), durable_rows(path)
+    client = InspectionClient()
+    with TurnStore(path) as store:
+        connection = store._connection
+        connection.execute("SAVEPOINT plaino_recovery_page").close()
+        connection.execute("INSERT INTO turns VALUES ('local', 'chat', '{}', NULL)").close()
+        if outcome == "json":
+            connection.execute("UPDATE turns SET request_json = '{' WHERE rowid = 1").close()
+        if outcome == "sql":
+            connection.set_authorizer(lambda action, table, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "effects" else sqlite3.SQLITE_OK))
+        statements = []
+        connection.set_trace_callback(statements.append)
+        arguments = {"limit": 20, "max_effects": 20, "max_bytes": 30_000}
+        if outcome in ("bytes", "effects"):
+            arguments["max_" + outcome] = 0
+        elif outcome == "classified-bytes":
+            row = expected["chat"][3]  # Fully observed reconciliation grows the generic status.
+            size = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            arguments.update(limit=1, after_id=5, max_bytes=size - 1)
+        try:
+            durable = DurableStreamingTurnRunner(client, store)
+            if outcome == "success":
+                assert durable.recovery_page("chat", **arguments)["rows"] == [*expected["chat"], {
+                    "id": 14, "turn_id": "local", "session_id": "chat", "status": "proposed",
+                    "request": {}, "response": None, "effects": []}]
+            else:
+                with pytest.raises(sqlite3.DatabaseError if outcome == "sql" else ValueError):
+                    durable.recovery_page("chat", **arguments)
+        finally:
+            connection.set_authorizer(None)
+            connection.set_trace_callback(None)
+        assert connection.in_transaction
+        assert not any(sql.split()[0] in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"} for sql in statements)
+        with closing(connection.execute("SELECT turn_id FROM turns WHERE turn_id = 'local'")) as cursor:
+            assert cursor.fetchone()[0] == "local"
+        connection.execute("ROLLBACK TO plaino_recovery_page").close()
+        connection.execute("RELEASE plaino_recovery_page").close()
+    assert client.calls == 0
+    assert durable_rows(path) == before[1]
+
+
+def test_streamed_page_classification_uses_one_concurrent_commit_snapshot(tmp_path):
+    path = tmp_path / "page-snapshot.sqlite"
+    with TurnStore(path) as store:
+        with closing(store._connection.execute("PRAGMA journal_mode = WAL")) as cursor:
+            assert cursor.fetchone()[0] == "wal"
+        store.create_session("chat")
+        store.begin_turn("chat", "stream", {"schema": "plaino.streaming.proposal/1"})
+        store.record_attempt("stream", "publication", {
+            "type": "stream_publication", "call_id": "publish", "name": "stream.publish", "arguments": {}})
+    client = InspectionClient()
+    with TurnStore(path, read_only=True) as reader, closing(sqlite3.connect(path)) as writer:
+        writer.execute("UPDATE effects SET result_json = '{\"type\":\"stream_publication_recorded\"}'").close()
+        writer.execute("UPDATE turns SET response_json = '{\"answer\":\"Done\"}'").close()
+        commits, errors = [], []
+
+        def commit_before_effects(statement):
+            if "FROM effects WHERE turn_id" in statement and not commits:
+                try:
+                    writer.commit()
+                    commits.append(True)
+                except BaseException as error:
+                    errors.append(error)
+                    raise
+
+        reader._connection.set_trace_callback(commit_before_effects)
+        durable = DurableStreamingTurnRunner(client, reader)
+        try:
+            page = durable.recovery_page("chat", limit=1, max_effects=1, max_bytes=10_000)
+        finally:
+            reader._connection.set_trace_callback(None)
+        if errors:
+            raise errors[0]
+        assert commits == [True] and errors == []
+        turn, = page["rows"]
+        assert turn["response"] is None and turn["effects"][0]["result"] is None
+        assert turn["status"] == "needs_reconciliation" and turn["unknown"] == "publication"
+        later = durable.recovery_page("chat", limit=1, max_effects=1, max_bytes=10_000, upper_id=page["upper_id"])
+        assert later["rows"][0]["status"] == "published" and "unknown" not in later["rows"][0]
+        assert later["rows"][0]["response"] == {"answer": "Done"}
+        assert later["rows"][0]["effects"][0]["result"] == {"type": "stream_publication_recorded"}
+        assert not reader._connection.in_transaction
+    assert client.calls == 0
+
+
 def test_installed_wheel_opts_into_durable_tool_continuation_outside_checkout(tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
@@ -3074,6 +3429,31 @@ with TurnStore('installed.sqlite') as store:
         assert models[index]['result']['telemetry']['usage'] == usage
         assert turn['response']['rounds'][index]['stream']['telemetry']['usage'] == usage
     assert prepare_conversation_history(store.messages('chat')) == result.publication['messages']
+    store.begin_turn('chat', 'observed-unpublished', {'schema': 'plaino.streaming.proposal/1'})
+    store.record_attempt('observed-unpublished', 'observed-model', {
+        'type': 'model_request', 'call_id': 'model', 'name': 'responses.stream', 'arguments': {}})
+    store.record_observation('observed-unpublished', 'observed-model', {
+        'schema': 'plaino.streaming.observation/1', 'raw_evidence': ['Terminal retained.']})
+class NoStream:
+    calls = 0
+    def stream(self, payload):
+        self.calls += 1
+        raise AssertionError('inspection opened a provider request')
+client = NoStream()
+with TurnStore('installed.sqlite', read_only=True) as store:
+    messages, events = store.messages('chat'), store.events('chat')
+    inspection = durable.DurableStreamingTurnRunner(client, store)
+    page = inspection.recovery_page('chat', limit=1, max_effects=20, max_bytes=100_000)
+    assert page['rows'][0]['id'] == 1 and page['rows'][0]['status'] == 'published'
+    assert page['upper_id'] == 2 and page['next_after_id'] == 1 and not page['exhausted']
+    last = inspection.recovery_page('chat', limit=1, max_effects=1, max_bytes=10_000,
+                                    after_id=page['next_after_id'], upper_id=page['upper_id'])
+    assert last['exhausted'] and last['next_after_id'] is None and last['upper_id'] == 2
+    row, = last['rows']
+    assert row['id'] == 2 and row['status'] == 'needs_reconciliation' and row['unknown'] == 'publication'
+    assert row['effects'][0]['result']['raw_evidence'] == ['Terminal retained.']
+    assert store.messages('chat') == messages and store.events('chat') == events
+assert client.calls == 0
 print(json.dumps(result.publication['telemetry']))
 '''
     first = tool_stream(tool_call(arguments=json.dumps(selection)))
