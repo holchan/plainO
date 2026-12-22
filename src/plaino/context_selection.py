@@ -3,13 +3,16 @@
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import inspect
+import re
 from typing import TypeVar
 
 from .cancellation import CancellationToken
 from .context import Passage, Record, select
 
 _Entry = TypeVar("_Entry")
+_CHUNK_CHARS = 4096
 
 
 @contextmanager
@@ -55,6 +58,7 @@ class RecordSelection:
     revision: str
     start: int
     end: int
+    expected_sha256: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("scope", "key", "revision"):
@@ -68,6 +72,11 @@ class RecordSelection:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if self.end < self.start:
             raise ValueError("end must be at least start")
+        if self.expected_sha256 is not None and (
+            not isinstance(self.expected_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.expected_sha256) is None
+        ):
+            raise ValueError("expected_sha256 must be a lowercase SHA-256 digest") from None
 
 
 class MissingSourceError(LookupError):
@@ -75,7 +84,22 @@ class MissingSourceError(LookupError):
 
 
 class StaleSourceError(LookupError):
-    """The requested source exists, but not at the pinned revision."""
+    """The requested source exists but fails its revision or original digest pin."""
+
+
+def _verify_original(text: str, expected: str, cancellation: CancellationToken | None) -> None:
+    digest = hashlib.sha256()
+    for offset in range(0, len(text), _CHUNK_CHARS):
+        if cancellation is not None:
+            cancellation.checkpoint()
+        try:
+            digest.update(text[offset:offset + _CHUNK_CHARS].encode("utf-8", errors="strict"))
+        except UnicodeEncodeError:
+            raise ValueError("original text must be valid UTF-8") from None
+        if cancellation is not None:
+            cancellation.checkpoint()
+    if digest.hexdigest() != expected:
+        raise StaleSourceError("requested original digest does not match") from None
 
 
 def select_records(
@@ -94,7 +118,8 @@ def select_records(
     is selected. Selection order controls output order, independent of record
     iteration order. Repeated selections are preserved. Duplicate records with
     the same pinned identity are rejected as ambiguous. Nothing is read from the
-    filesystem and record contents never affect selection or authority.
+    filesystem. An optional expected_sha256 pin verifies the complete strict
+    UTF-8 body without changing instruction authority or selected-byte charges.
 
     Limits count source entries, selection entries (including empty ranges),
     and aggregate strict UTF-8 passage bytes (including repeated ranges).
@@ -189,15 +214,17 @@ def select_records(
                 raise ValueError("selection exceeds max_selected_bytes; select less text")
             if not 0 <= selection.start <= selection.end <= len(record.text):
                 raise ValueError("selection must satisfy 0 <= start <= end <= text length")
+            if selection.expected_sha256 is not None:
+                _verify_original(record.text, selection.expected_sha256, cancellation)
             try:
                 # Each 4096-character slice and its strict encoding need at most
                 # 16 KiB of payload apiece, keeping counting scratch below 64 KiB.
                 # Finish admission even after byte overflow: an invalid tail must
                 # retain precedence over the byte-limit diagnostic.
-                for offset in range(selection.start, selection.end, 4096):
+                for offset in range(selection.start, selection.end, _CHUNK_CHARS):
                     if cancellation is not None:
                         cancellation.checkpoint()
-                    chunk_end = min(offset + 4096, selection.end)
+                    chunk_end = min(offset + _CHUNK_CHARS, selection.end)
                     selected_bytes += len(record.text[offset:chunk_end].encode("utf-8", errors="strict"))
                     if cancellation is not None:
                         cancellation.checkpoint()
