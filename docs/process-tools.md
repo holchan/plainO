@@ -51,6 +51,51 @@ with TemporaryDirectory() as directory, LocalProcessProvider() as provider:
     assert world.read_process("verification-attempt")["exit_code"] == 0
 ```
 
+## Process calls in turns
+
+Registry completion means the handler returned serializable data, not that a
+child stopped. Opt in to native settlement with one `ToolObservations` per
+serialized registry/runner pair. Given a host-owned client, provider, current
+authorization policy and open `TurnStore`:
+
+```python
+from plaino.process_tools import process_turn_observer, register_process_tools
+from plaino.session import ToolObservations
+from plaino.streaming_store import DurableStreamingTurnRunner
+from plaino.tools import ToolRegistry
+
+observations = ToolObservations()
+registry = ToolRegistry(observe=process_turn_observer(observations))
+world = register_process_tools(registry, provider=provider, authorize=authorize)
+runner = DurableStreamingTurnRunner(client, store=store, tools=registry,
+                                    tool_observations=observations)
+```
+
+`plaino.session.TurnRunner` accepts the same keywords. The adapter neither
+dispatches nor changes the handler result. For an unsettled launch or cancellation
+(`unknown`, `running`, malformed or mismatched result), it forwards one failed
+handler-started terminal with the original `registry_observation`. The runner
+retains that diagnostic separately, leaves the effect unknown and stops before
+continuation or publication. A read-only lookup, known pre-launch refusal or
+observed exit remains a completed dispatch. A nonzero exit is settled, not a
+successful verification.
+
+After reopening the database, inspect `--state FILE --state-status --durable-stream`
+and `--state FILE --export-transcript FILE.jsonl` with the same `--session-id`.
+Match the pending call to its operation ID (for example `check-1` to `verify-7`).
+With the original world and provider still alive, use `world.read_process("verify-7")`
+and check the exit, both EOFs, descendant quiescence and actual verification
+output. Neither readback nor cancellation releases the turn. For an unpublished
+stream, establish all pending outcomes, then explicitly call
+`runner.reconcile(session_id, turn_id, evidence)` with the matching effect IDs,
+readback, publication status and host decision. The runner records the host's
+attestation; it cannot authenticate it. Send a new prompt, not a replay.
+
+If the native handle is gone, use independent provider or external audit evidence
+that identifies the original operation and establishes its outcome. A PID, elapsed
+time or a new world's missing lookup is insufficient. Without adequate evidence,
+keep the turn unresolved; do not launch another verifier.
+
 ## Inputs and authorization
 
 `ProcessWorld(provider, *, authorize)` exposes `run_process`, `read_process` and
