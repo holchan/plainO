@@ -1,5 +1,5 @@
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import subprocess
@@ -873,6 +873,115 @@ def test_duplicate_and_empty_ranges_remain_distinct_occurrences():
     assert targets[:4] == ["\U0001f642", "\U0001f642", "", ""]
     assert [json.loads(text)["text"] for text in targets[4:8]] == targets[:4]
     assert targets[8:] == targets[:4]
+
+
+def test_trace_prepared_request_text_to_original():
+    archive = record('prefix|A\n\U0001f642"|tail', scope="archive", key="quote", role="assistant")
+    quote = select(archive, start=7, end=11)
+    rule = select(record("old:Keep", key="rule"), start=4, end=8)
+    question = select(record("Q:Why?", key="question"), start=2, end=6)
+    items = assemble(
+        "chat", instructions=(whole(record("One")), rule), selected=(quote, quote),
+        messages=(question,), max_items=5, max_bytes=100,
+    )
+    original = deepcopy((archive, items))
+    prepared = prepare(items)
+    before = deepcopy(prepared)
+
+    def trace(path, position):
+        return prepared.trace_position(
+            items, scope="chat", model="example-model", request_path=path, position=position,
+            max_items=5, max_bytes=10_000,
+        )
+
+    first = ("input", 0, "content", 0, "text")
+    second = ("input", 1, "content", 0, "text")
+    part = prepared.payload["input"][1]["content"][0]
+    envelope = part["text"]
+    newline = envelope.index(r"\n")
+    assert envelope[newline - 1:newline + 5] == 'A\\n\U0001f642\\"'
+    earlier = trace(first, newline)
+    left = trace(second, newline)
+    right = trace(second, newline + 1)
+    following = trace(second, newline + 2)
+    assert (earlier.item_index, left.item_index) == (2, 3)
+    assert earlier.original_offset == 8
+    assert left == right
+    assert following.item_index == 3
+    for hit in (earlier, left, right, following):
+        assert hit.kind == "evidence"
+        assert hit.source == Source("archive", "quote", "1", "assistant")
+    offsets = (left.original_offset, right.original_offset)
+    assert offsets == (8, 8)
+    assert following.original_offset == 9
+    assert [trace(second, newline + delta).original_offset for delta in (3, 4)] == [10, 10]
+    for position in (0, envelope.index("assistant"), newline - 2, len(envelope) - 2, len(envelope) - 1):
+        assert trace(second, position) is None
+
+    assert prepared.payload["instructions"] == "One\n\nKeep"
+    assert trace(("instructions",), 3) is None
+    assert trace(("instructions",), 4) is None
+    instruction = trace(("instructions",), 5)
+    assert (instruction.item_index, instruction.kind, instruction.source, instruction.original_offset) == (
+        1, "instruction", rule.source, 4,
+    )
+    message = trace(("input", 2, "content", 0, "text"), 3)
+    assert (message.item_index, message.kind, message.source, message.original_offset) == (
+        4, "message", question.source, 5,
+    )
+    assert prepared == before
+    part["text"] = envelope.replace(r"\n", r"\t")
+    with pytest.raises(ValueError, match="payload") as failure:
+        trace(second, newline)
+    assert part["text"] == envelope.replace(r"\n", r"\t")
+    assert (archive, items) == original
+    status = "rejected" if failure.type is ValueError else "unexpected"
+    print(f"newline_offsets={offsets[0]},{offsets[1]} "
+          f"next_offset={following.original_offset} mutated={status}")
+
+
+def test_trace_validates_the_whole_request_and_exact_limits_before_attribution():
+    items = (item("instruction", "One"), item("message", "Two"))
+    prepared = prepare(items)
+    wire = json.dumps(prepared.payload, ensure_ascii=False, separators=(",", ":")).encode()
+    options = dict(scope="chat", model="example-model", max_items=2, max_bytes=len(wire),
+                   request_path=("instructions",), position=0)
+    assert prepared.trace_position(items, **options).original_offset == 0
+    for change in ({"max_items": 1}, {"max_bytes": len(wire) - 1}, {"max_items": True},
+                   {"model": "other"}, {"position": False}, {"position": -1}, {"position": 3}):
+        with pytest.raises(ValueError):
+            prepared.trace_position(items, **(options | change))
+
+    instruction, message = prepared.provenance
+    for path in (("model",), ("input", 0, "role"), ("input", False, "content", 0, "text"),
+                 ("input", 0, "content", 0.0, "text"), ("input", 1, "content", 0, "text")):
+        with pytest.raises(ValueError):
+            prepared.trace_position(items, **(options | {"request_path": path}))
+
+    for altered in (replace(message, item_index=True), replace(message, start=False),
+                    replace(message, request_path=("input", 0, "content", False, "text")),
+                    replace(message, source=replace(message.source, revision="2"))):
+        changed = replace(prepared, provenance=(instruction, altered))
+        with pytest.raises(ValueError, match="provenance"):
+            changed.trace_position(items, **options)
+    with pytest.raises(ValueError, match="payload"):
+        prepared.trace_position((items[0], item("message", "New")), **options)
+    prepared.payload["input"][0]["role"] = "assistant"
+    with pytest.raises(ValueError, match="payload"):
+        prepared.trace_position(items, **options)
+
+
+def test_trace_distinguishes_control_escape_from_literal_backslash_in_evidence():
+    items = (item("evidence", "\x00\\n", key='\x00,"text":"'),)
+    prepared = prepare(items)
+    envelope = prepared.payload["input"][0]["content"][0]["text"]
+    body = r"\u0000\\n"
+    start = envelope.index(body)
+    hits = [prepared.trace_position(
+        items, scope="chat", model="example-model", max_items=1, max_bytes=1000,
+        request_path=("input", 0, "content", 0, "text"), position=start + index,
+    ) for index in range(len(body))]
+    assert [hit.original_offset for hit in hits] == [0, 0, 0, 0, 0, 0, 1, 1, 2]
 
 
 def test_standalone_unicode_payload_and_provenance_are_lossless_at_exact_capacity():
