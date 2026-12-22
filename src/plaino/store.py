@@ -133,6 +133,27 @@ _RECOVERY_COLUMNS = (
     "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
 )
 
+_UNOBSERVED_SELECT = (
+    "SELECT e.rowid AS id, t.rowid AS turn_position, "
+    "CAST(t.session_id AS BLOB) AS session_id, typeof(t.session_id) AS session_id_type, "
+    "CAST(t.turn_id AS BLOB) AS turn_id, typeof(t.turn_id) AS turn_id_type, "
+    "CAST(e.effect_id AS BLOB) AS effect_id, typeof(e.effect_id) AS effect_id_type, "
+    "CAST(e.call_id AS BLOB) AS call_id, typeof(e.call_id) AS call_id_type "
+    "FROM effects e LEFT JOIN turns t ON t.turn_id = e.turn_id "
+    "WHERE e.result_json IS NULL AND e.rowid > ? AND e.rowid <= ? "
+    "ORDER BY e.rowid LIMIT ?"
+)
+
+
+def _validate_metadata_page(limit: int, max_metadata_bytes: int, after_id: int, upper_id: int | None) -> None:
+    for name, value, minimum in (
+        ("limit", limit, 1), ("max_metadata_bytes", max_metadata_bytes, 0),
+        ("after_id", after_id, 0), ("upper_id", 0 if upper_id is None else upper_id, 0),
+    ):
+        if type(value) is not int or value < minimum:
+            qualifier = "positive" if minimum else "nonnegative"
+            raise ValueError(f"{name} must be a {qualifier} integer")
+
 
 class TurnStore:
     """Persist sessions, proposed turns, effect attempts, and published results.
@@ -299,13 +320,7 @@ class TurnStore:
         locators, not chronology or recovery facts. A byte-limited prefix can
         be continued; an identity too large for an empty page raises ValueError.
         """
-        for name, value, minimum in (
-            ("limit", limit, 1), ("max_metadata_bytes", max_metadata_bytes, 0),
-            ("after_id", after_id, 0), ("upper_id", 0 if upper_id is None else upper_id, 0),
-        ):
-            if type(value) is not int or value < minimum:
-                qualifier = "positive" if minimum else "nonnegative"
-                raise ValueError(f"{name} must be a {qualifier} integer")
+        _validate_metadata_page(limit, max_metadata_bytes, after_id, upper_id)
 
         owns_snapshot = not self._connection.in_transaction
         if owns_snapshot:
@@ -741,6 +756,70 @@ class TurnStore:
         finally:
             if owns_snapshot:
                 with closing(self._connection.execute("RELEASE SAVEPOINT plaino_recovery_page")):
+                    pass
+
+    def unobserved_page(
+        self, *, limit: int, max_metadata_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Locate unobserved effects without decoding their turn payloads.
+
+        The effect row position is the continuation cursor. Reusing the
+        captured upper boundary fences later attempts, while each call reads
+        the current ``result_json IS NULL`` state.
+        """
+        _validate_metadata_page(limit, max_metadata_bytes, after_id, upper_id)
+
+        owns_snapshot = not self._connection.in_transaction
+        if owns_snapshot:
+            with closing(self._connection.execute("SAVEPOINT plaino_unobserved_page")):
+                pass
+        try:
+            with closing(self._connection.cursor()) as cursor:
+                if upper_id is None:
+                    cursor.execute("SELECT COALESCE(MAX(rowid), 0) FROM effects")
+                    upper_id = cursor.fetchone()[0]
+                sqlite_max = 2**63 - 1
+                cursor.execute(
+                    _UNOBSERVED_SELECT,
+                    (min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
+                )
+                result = []
+                exhausted = True
+                size = 0
+                for row in cursor:
+                    identities = {
+                        name: _identifier(name, _stored_text(row, name, self._text_encoding))
+                        for name in ("session_id", "turn_id", "effect_id", "call_id")
+                    }
+                    identity_bytes = sum(
+                        len(value.encode("utf-8", errors="strict")) for value in identities.values()
+                    )
+                    if size + identity_bytes > max_metadata_bytes:
+                        if not result:
+                            raise ValueError(
+                                "unobserved effect identities exceed max_metadata_bytes; "
+                                "increase max_metadata_bytes"
+                            )
+                        exhausted = False
+                        break
+                    result.append({
+                        "id": row["id"], "turn_position": row["turn_position"], **identities,
+                    })
+                    size += identity_bytes
+                if len(result) == limit:
+                    cursor.execute(
+                        "SELECT rowid FROM effects WHERE result_json IS NULL AND rowid > ? AND rowid <= ? "
+                        "ORDER BY rowid LIMIT 1", (result[-1]["id"], min(upper_id, sqlite_max)),
+                    )
+                    exhausted = cursor.fetchone() is None
+                return {
+                    "rows": result, "upper_id": upper_id,
+                    "next_after_id": None if exhausted else result[-1]["id"], "exhausted": exhausted,
+                }
+        finally:
+            if owns_snapshot:
+                with closing(self._connection.execute("RELEASE SAVEPOINT plaino_unobserved_page")):
                     pass
 
     def recover(self, session_id: str | None = None) -> list[dict[str, Any]]:
