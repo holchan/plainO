@@ -1,6 +1,7 @@
 """Correlate one unresolved streamed model attempt with one remote observation."""
 
 from dataclasses import dataclass
+import json
 from typing import Protocol
 
 from .providers import ProviderCapabilities, UnsupportedCapability
@@ -57,12 +58,12 @@ def _diagnostic(effects: list[dict], effect_id: str) -> tuple[dict, str]:
     return evidence, _identifier("response_id", observation.get("response_id"))
 
 
-def inspect_stream_attempt(
-    store: TurnStore, provider: InspectionProvider, *, session_id: str, turn_id: str,
+def _stream_attempt(
+    store: TurnStore, *, session_id: str, turn_id: str,
     effect_id: str, limit: int, max_effects: int, max_bytes: int,
-    after_id: int = 0, upper_id: int | None = None,
-) -> StreamReadback:
-    """Inspect once within one recovery page. The caller serializes session work."""
+    after_id: int, upper_id: int | None,
+) -> tuple[dict, dict, dict, str]:
+    """Resolve one unknown model effect within one bounded recovery page."""
     _identifier("session_id", session_id)
     _identifier("turn_id", turn_id)
     _identifier("effect_id", effect_id)
@@ -79,7 +80,19 @@ def inspect_stream_attempt(
         raise ValueError("Expected one matching unknown model_request effect")
     model = matches[0]
     evidence, response_id = _diagnostic(effects, effect_id)
+    return turns[0], model, evidence, response_id
 
+
+def inspect_stream_attempt(
+    store: TurnStore, provider: InspectionProvider, *, session_id: str, turn_id: str,
+    effect_id: str, limit: int, max_effects: int, max_bytes: int,
+    after_id: int = 0, upper_id: int | None = None,
+) -> StreamReadback:
+    """Inspect once within one recovery page. The caller serializes session work."""
+    _, model, evidence, response_id = _stream_attempt(
+        store, session_id=session_id, turn_id=turn_id, effect_id=effect_id,
+        limit=limit, max_effects=max_effects, max_bytes=max_bytes, after_id=after_id, upper_id=upper_id,
+    )
     capabilities = getattr(provider, "capabilities", None)
     if not isinstance(capabilities, ProviderCapabilities) or not capabilities.outcome_inspection:
         raise UnsupportedCapability("outcome_inspection")
@@ -94,3 +107,52 @@ def inspect_stream_attempt(
         local_status=model["status"], evidence_effect_id=evidence["effect_id"],
         evidence_call_id=evidence["call_id"], response_id=response_id, observation=observation,
     )
+
+
+def prepare_stream_reconciliation(
+    store: TurnStore, readback: StreamReadback, *, readback_id: str, actor: str, decision: str,
+    limit: int, max_effects: int, max_bytes: int, after_id: int = 0, upper_id: int | None = None,
+) -> dict:
+    """Draft CLI evidence from one fresh page, without lookup, settlement or replay."""
+    if not isinstance(readback, StreamReadback):
+        raise TypeError("readback must be a StreamReadback")
+    _identifier("readback_id", readback_id)
+    _identifier("actor", actor)
+    if type(decision) is not str or decision != "allow_new_turn":
+        raise ValueError("Expected explicit allow_new_turn decision")
+    turn, model, evidence, response_id = _stream_attempt(
+        store, session_id=readback.session_id, turn_id=readback.turn_id, effect_id=readback.effect_id,
+        limit=limit, max_effects=max_effects, max_bytes=max_bytes, after_id=after_id, upper_id=upper_id,
+    )
+    if (readback.local_status != model["status"] or readback.call_id != model["call_id"]
+            or readback.evidence_effect_id != evidence["effect_id"]
+            or readback.evidence_call_id != evidence["call_id"]
+            or readback.response_id != response_id or not isinstance(readback.observation, dict)
+            or readback.observation.get("id") != response_id):
+        raise ValueError("Readback does not match the recorded stream attempt")
+    status = readback.observation.get("status")
+    if type(status) is not str or status not in ("completed", "failed", "cancelled"):
+        raise ValueError("Expected a terminal provider status")
+    arguments = model["tool_call"].get("arguments")
+    publications = [effect for effect in turn["effects"]
+                    if effect["tool_call"].get("type") == "stream_publication"]
+    if (turn["request"].get("schema") != "plaino.streaming.proposal/1" or turn["response"] is not None
+            or not isinstance(arguments, dict) or arguments.get("stream") is not True
+            or len(turn["effects"]) != 3 or len(publications) != 1
+            or publications[0]["status"] != "unknown"
+            or publications[0]["tool_call"].get("arguments") != {"model_effect_id": model["effect_id"]}):
+        raise ValueError("Expected a single unpublished stream with a linked unknown publication")
+    for effect in turn["effects"]:
+        if effect["tool_call"].get("call_id") != _identifier("call_id", effect["call_id"]):
+            raise ValueError("Inconsistent stored call identity")
+    draft = {
+        "session_id": turn["session_id"], "turn_id": turn["turn_id"],
+        "effect_ids": [_identifier("effect_id", effect["effect_id"]) for effect in turn["effects"]
+                       if effect["status"] == "unknown"],
+        "provider": {"response_id": response_id, "status": status, "readback_id": readback_id},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": actor, "decision": decision},
+    }
+    if len(json.dumps(draft, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        raise ValueError("Reconciliation exceeds 64 KiB")
+    return draft
