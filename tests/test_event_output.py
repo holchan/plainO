@@ -2167,6 +2167,21 @@ def test_batch_cancel_after_successful_work_prevents_completed_return(boundary, 
     assert reader.pulls == (1 if boundary == "feed" else 2)
 
 
+def test_batch_exhaustion_does_not_attach_reader_return_value_to_cancellation():
+    token = CancellationToken(turn_id="saved-preview")
+
+    def saved_events():
+        yield terminal(text="Saved answer")
+        token.request("Stop saved preview")
+        return "private archive metadata"
+
+    with pytest.raises(CancellationRequested) as caught:
+        adapt_response_events(saved_events(), response_id="resp_1", cancellation=token)
+    assert caught.value.reason == "Stop saved preview"
+    assert caught.value.turn_id == "saved-preview"
+    assert caught.value.__context__ is None
+
+
 @pytest.mark.parametrize("failure_at", ["acquisition", "pull", "feed"])
 def test_batch_caller_failure_stays_primary_over_unobserved_request_and_cleanup(failure_at, monkeypatch):
     token = CancellationToken()

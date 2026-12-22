@@ -76,6 +76,8 @@ successful reader cleanup before return. A request observed after acquisition
 releases that reader once without pulling; one observed after a yield prevents
 feeding that event or pulling another. A request during exhaustion or successful
 `close()` prevents a completed batch from returning. No partial tuple is returned.
+Normal exhaustion is not an error: a generator's return value does not appear
+in the cancellation exception chain.
 If cancellation is observed before cleanup fails, the exact
 `CancellationRequested` remains primary with cleanup as its explicit cause.
 Existing caller exceptions remain primary; input is never retried or drained.

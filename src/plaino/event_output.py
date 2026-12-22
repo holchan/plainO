@@ -470,17 +470,17 @@ def adapt_response_events(
     iterator = iter(events)
     primary: BaseException | None = None
     try:
-        _checkpoint(cancellation)
         while True:
             _checkpoint(cancellation)
             try:
                 event = next(iterator)
             except StopIteration:
-                _checkpoint(cancellation)
                 break
             _checkpoint(cancellation)
-            result.extend(adapter.feed(event))
+            outputs = adapter.feed(event)
             _checkpoint(cancellation)
+            result.extend(outputs)
+        _checkpoint(cancellation)
         batch = tuple(result)
         _checkpoint(cancellation)
     except BaseException as error:
