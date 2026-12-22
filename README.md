@@ -50,3 +50,9 @@ python -m pip wheel --no-index --no-build-isolation --no-deps --wheel-dir dist .
 ```
 
 The package tests check source and wheel contents and install a wheel into a separate environment. See [developer architecture](docs/architecture.md) and [project instructions](AGENTS.md) for implementation boundaries and additional checks.
+
+## License
+
+Copyright (C) 2026 Holchan Souza Gomes.
+
+plainO is dual-licensed under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (see [`LICENSE`](LICENSE)) and a **commercial license** for proprietary or closed-source use/SaaS deployment (see [`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md), contact `holchan@ufmg.br`). External contributions require agreeing to [`CLA.md`](CLA.md).

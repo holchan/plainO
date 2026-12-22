@@ -7,6 +7,9 @@ name = "plaino"
 version = "0.1.0"
 description = "Standalone atomic conversational harness"
 readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "Holchan Souza Gomes", email = "holchan@ufmg.br"}]
 requires-python = ">=3.11"
 dependencies = []
 
