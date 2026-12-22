@@ -55,7 +55,8 @@ class RegexFixtureProvider:
                     continue
                 found = ({"source": snapshot["source"], "start": match.start(),
                           "end": match.end(), "text": match.group()}
-                         for match in re.finditer(re.escape(request.query), snapshot["text"]))
+                         for match in re.finditer(re.escape(request.query), snapshot["text"],
+                                                  re.IGNORECASE if request.ignore_case else 0))
             for result in found:
                 if len(results) >= request.max_results:
                     sources.reasons.add("max_results")
@@ -173,6 +174,99 @@ def test_literal_unicode_ranges_order_revisions_and_file_selection(tmp_path, inv
         assert evidence["kind"] == "evidence" and evidence["text"] == match["text"]
     literal = invoke(query="a+b")
     assert [(m["start"], m["end"]) for m in literal["results"]] == [(0, 3), (4, 7)]
+
+
+def test_ignore_case_preserves_literal_original_ranges_and_pinned_reentry(tmp_path, invoke):
+    raw = b"Falcon falcon FALCON a+b A+B"
+    file = tmp_path / "Falcon.txt"
+    file.write_bytes(raw)
+    pin = "sha256:" + hashlib.sha256(raw).hexdigest()
+    for query, expected in [
+        ("falcon", [(0, 6, "Falcon"), (7, 13, "falcon"), (14, 20, "FALCON")]),
+        ("a+b", [(21, 24, "a+b"), (25, 28, "A+B")]),
+    ]:
+        default = invoke(query=query)
+        assert invoke(query=query, ignore_case=False) == default
+        assert [(m["start"], m["end"], m["text"]) for m in default["results"]] == [
+            (7, 13, "falcon") if query == "falcon" else (21, 24, "a+b"),
+        ]
+        result = invoke(query=query, ignore_case=True, max_results=len(expected),
+                        expected_revisions={"Falcon.txt": pin})
+        assert result["status"] == "complete" and result["limits_reached"] == []
+        assert result["bytes_read"] == len(raw)
+        assert [(m["start"], m["end"], m["text"]) for m in result["results"]] == expected
+        for match in result["results"]:
+            assert match["source"]["revision"] == pin
+            evidence = ScopedFiles(tmp_path).read_file(
+                "Falcon.txt", pin, match["start"], match["end"], 32,
+            )
+            assert evidence["kind"] == "evidence" and evidence["text"] == match["text"]
+        bounded = invoke(query=query, ignore_case=True, max_results=1)
+        assert bounded["status"] == "truncated"
+        assert bounded["limits_reached"] == ["max_results"]
+        assert bounded["results"] == result["results"][:1]
+    # Content matching never changes filename discovery or filter semantics.
+    assert invoke("discover_files", query="falcon")["results"] == []
+    assert invoke(query="falcon", ignore_case=True, include=["falcon.*"])["results"] == []
+    assert invoke(query="falcon", ignore_case=True, exclude=["Falcon.*"])["results"] == []
+    file.write_bytes(b"replacement FALCON")
+    stale = invoke(query="falcon", ignore_case=True, expected_revisions={"Falcon.txt": pin})
+    assert stale["status"] == "stale" and stale["results"] == []
+    assert stale["issues"] == [{"path": "Falcon.txt", "code": "stale_revision"}]
+
+
+def test_ignore_case_unicode_uses_original_character_coordinates_without_normalization(tmp_path, invoke):
+    raw = "\U0001f642\u00c9 \u00e9 E\u0301 e\u0301 \u0130 \u0131 \u017f \u212a \u00df SS AaAAA".encode("utf-8")
+    (tmp_path / "unicode.txt").write_bytes(raw)
+    pin = "sha256:" + hashlib.sha256(raw).hexdigest()
+    # Independent expectations include Unicode regex equivalences, but neither
+    # canonical normalization nor expanding casefold (sharp s -> ss).
+    for query, expected in [
+        ("\u00e9", [(1, 2, "\u00c9"), (3, 4, "\u00e9")]),
+        ("e\u0301", [(5, 7, "E\u0301"), (8, 10, "e\u0301")]),
+        ("i", [(11, 12, "\u0130"), (13, 14, "\u0131")]),
+        ("s", [(15, 16, "\u017f"), (21, 22, "S"), (22, 23, "S")]),
+        ("k", [(17, 18, "\u212a")]),
+        ("ss", [(21, 23, "SS")]),
+        ("aa", [(24, 26, "Aa"), (26, 28, "AA")]),
+    ]:
+        outcome = invoke(query=query, ignore_case=True)
+        assert outcome["status"] == "complete"
+        assert [(m["start"], m["end"], m["text"]) for m in outcome["results"]] == expected
+        for match in outcome["results"]:
+            assert match["source"]["revision"] == pin
+            selected = ScopedFiles(tmp_path).read_file(
+                "unicode.txt", pin, match["start"], match["end"], 32,
+            )
+            assert selected["kind"] == "evidence" and selected["text"] == match["text"]
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["direct", "registry"])
+def test_ignore_case_context_retains_original_qualifiers_and_aggregate_utf8_budget(tmp_path, registered):
+    text = "\u00c9 FALCON only; falcon never."
+    raw = text.encode("utf-8")
+    (tmp_path / "policy.txt").write_bytes(raw)
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path)
+    for budget in (len(raw) * 2, len(raw) * 2 - 1):
+        arguments = {**LIMITS, "query": "falcon", "ignore_case": True,
+                     "context_chars": 100, "max_context_bytes": budget}
+        outcome = (dispatch(registry, "search_text", str(budget), **arguments) if registered
+                   else search.search_text(**arguments))
+        assert outcome["status"] == ("complete" if budget == len(raw) * 2 else "truncated")
+        assert outcome["limits_reached"] == ([] if budget == len(raw) * 2 else ["max_context_bytes"])
+        assert outcome["bytes_read"] == len(raw)
+        assert [(m["start"], m["end"], m["text"]) for m in outcome["results"]] == [
+            (2, 8, "FALCON"), (15, 21, "falcon"),
+        ]
+        for index, match in enumerate(outcome["results"]):
+            assert match["source"]["revision"] == revision(raw)
+            if index == 0 or budget == len(raw) * 2:
+                assert match["context"] == {"start": 0, "end": 28, "text": text}
+                selected = ScopedFiles(tmp_path).read_file("policy.txt", revision(raw), 0, 28, len(raw))
+                assert selected["kind"] == "evidence" and selected["text"] == text
+            else:
+                assert "context" not in match
 
 
 @pytest.mark.parametrize("registered", [False, True], ids=["direct", "registry"])
@@ -397,10 +491,40 @@ def test_context_settings_reach_injected_provider_once_with_compatible_defaults(
         ("text_search", 9, 65), ("file_discovery", 0, 0),
     ]
     assert calls[0] == SearchRequest("text_search", "hit", "", ("*",), (), 100, 4096, 100)
+    assert all(call.ignore_case is False for call in calls)
+    assert search.search_text("hit", ignore_case=True, **LIMITS) is outcome
+    assert dispatch(registry, "search_text", "case-mode", query="hit", ignore_case=True, **LIMITS) == outcome
+    assert len(calls) == 6 and all(call.ignore_case is True for call in calls[4:])
     parameters = inspect.signature(search.search_text).parameters
+    assert parameters["ignore_case"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameters["ignore_case"].default is False
     for name in ("context_chars", "max_context_bytes"):
         assert parameters[name].kind == inspect.Parameter.KEYWORD_ONLY
         assert parameters[name].default == 0
+
+
+def test_invalid_ignore_case_never_enters_provider_or_reads_sources(tmp_path, monkeypatch):
+    class ForbiddenProvider:
+        def execute(self, sources, request):
+            pytest.fail("invalid case mode entered provider")
+
+    def forbidden(*args):
+        pytest.fail("invalid case mode accessed sources")
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=ForbiddenProvider())
+    monkeypatch.setattr(os, "read", forbidden)
+    monkeypatch.setattr(os, "scandir", forbidden)
+    specs = {spec["name"]: spec["parameters"] for spec in registry.specifications()}
+    assert specs["search_text"]["properties"]["ignore_case"]["type"] == "boolean"
+    assert "ignore_case" not in specs["search_text"]["required"]
+    assert "ignore_case" not in specs["discover_files"]["properties"]
+    for index, value in enumerate((0, 1, -1, 0.0, 1.0, None, "true", [], {})):
+        assert search.search_text("hit", ignore_case=value, **LIMITS)["error"]["code"] == "invalid_arguments"
+        assert dispatch(registry, "search_text", str(index), query="hit", ignore_case=value,
+                        **LIMITS)["error"]["code"] == "invalid_arguments"
+    assert dispatch(registry, "discover_files", "discovery", query="hit", ignore_case=True,
+                    **LIMITS)["error"]["code"] == "invalid_arguments"
 
 
 def test_invalid_context_arguments_and_schema_failures_never_enter_provider(tmp_path):
@@ -577,6 +701,30 @@ def test_exact_limits_can_complete_and_oversized_file_is_not_partially_searched(
     result = invoke(query="hit", max_bytes=2)
     assert result["status"] == "truncated"
     assert result["bytes_read"] == 0 and result["results"] == []
+
+
+def test_ignore_case_keeps_scan_ceilings_and_stale_precedence(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"HIT")
+    search = ScopedSearch(tmp_path, max_entries=1)
+    exact = search.search_text("hit", ignore_case=True, max_files=1, max_bytes=3, max_results=1)
+    assert exact["status"] == "complete" and len(exact["results"]) == 1
+    oversized = search.search_text("hit", ignore_case=True, **{**LIMITS, "max_bytes": 2})
+    assert oversized["status"] == "truncated" and oversized["limits_reached"] == ["max_bytes"]
+    assert oversized["results"] == [] and oversized["bytes_read"] == 0
+    (tmp_path / "b.txt").write_bytes(b"HIT")
+    overflow = search.search_text("hit", ignore_case=True, **LIMITS)
+    assert overflow["status"] == "truncated" and overflow["limits_reached"] == ["max_entries"]
+    assert overflow["results"] == [] and overflow["bytes_read"] == 0
+    search = ScopedSearch(tmp_path)
+    limited = search.search_text("hit", ignore_case=True, **{**LIMITS, "max_files": 1})
+    assert limited["status"] == "truncated" and limited["limits_reached"] == ["max_files"]
+    assert limited["bytes_read"] == 3 and len(limited["results"]) == 1
+    for pinned in ("b.txt", "missing.txt"):
+        stale = search.search_text("hit", ignore_case=True, context_chars=1, max_context_bytes=1,
+                                   expected_revisions={pinned: revision(b"old")}, **LIMITS)
+        assert stale["status"] == "stale" and stale["limits_reached"] == ["max_context_bytes"]
+        assert stale["issues"] == [{"path": pinned, "code": "stale_revision" if pinned == "b.txt"
+                                    else "source_changed"}]
 
 
 @pytest.mark.parametrize("path", ["../outside", "a/../../outside", "/outside", "C:/outside", "C:outside",
@@ -1100,7 +1248,8 @@ def test_cancellation_after_real_read_stops_before_another_chunk_or_file(tmp_pat
     assert_cancelled_sources_released(file, raw, token)
 
 
-def test_cancellation_after_first_literal_match_prevents_more_matches_or_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ignore_case", [False, True])
+def test_cancellation_after_first_literal_match_prevents_more_matches_or_files(tmp_path, monkeypatch, ignore_case):
     parent = tmp_path / "sources"
     parent.mkdir()
     raw = "caf\u00e9 hit hit hit".encode("utf-8")
@@ -1118,6 +1267,13 @@ def test_cancellation_after_first_literal_match_prevents_more_matches_or_files(t
             token.request("stop matching")
             return offset
 
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if ignore_case:
+                matches.append(key.start)
+                token.request("stop matching")
+            return value
+
     def observe_read(sources, path):
         snapshot = real_read(sources, path)
         reads.append(path)
@@ -1126,7 +1282,8 @@ def test_cancellation_after_first_literal_match_prevents_more_matches_or_files(t
 
     monkeypatch.setattr(SearchSources, "read", observe_read)
     with pytest.raises(CancellationRequested, match="stop matching"):
-        ScopedSearch(parent, cancellation=token).search_text("hit", **LIMITS)
+        ScopedSearch(parent, cancellation=token).search_text("HIT" if ignore_case else "hit",
+                                                          ignore_case=ignore_case, **LIMITS)
     assert matches == [5]
     assert reads == ["a.txt"]
     assert_cancelled_sources_released(file, raw, token)
@@ -1656,7 +1813,7 @@ def test_installed_wheel_search_and_registry_survive_process_reopen(tmp_path):
 
     sources = tmp_path / "sources"
     sources.mkdir()
-    raw = "A\U0001f642 café\r\ncafé".encode("utf-8")
+    raw = "A\U0001f642 café\r\ncafé CAFÉ".encode("utf-8")
     file = sources / "notes.txt"
     file.write_bytes(raw)
     (sources / "binary.bin").write_bytes(b"\xff")
@@ -1675,6 +1832,7 @@ search = ScopedSearch(root)
 direct = search.search_text("café", expected_revisions=pins, **limits)
 discovery = search.discover_files("notes", **limits)
 from plaino.tools import ToolRegistry
+from plaino.file_tools import ScopedFiles
 registry = ToolRegistry()
 register_search_tools(registry, allowed_root=root)
 receipt = registry.dispatch({
@@ -1685,7 +1843,24 @@ assert receipt["call_id"] == "installed-search"
 registered = json.loads(receipt["output"])
 assert registered == direct
 bounded = search.search_text("café", **{**limits, "max_results": 1})
-print(json.dumps({"search": direct, "discovery": discovery, "bounded": bounded}))
+enabled = search.search_text("CAFÉ", ignore_case=True, expected_revisions=pins,
+                             **{**limits, "max_results": 3})
+case_receipt = registry.dispatch({
+    "call_id": "installed-case-search", "name": "search_text",
+    "arguments": json.dumps({"query": "CAFÉ", "ignore_case": True,
+                             "expected_revisions": pins, **{**limits, "max_results": 3}}),
+})
+assert case_receipt["call_id"] == "installed-case-search"
+assert json.loads(case_receipt["output"]) == enabled
+for outcome in (direct, enabled):
+    for match in outcome["results"]:
+        source = match["source"]
+        selected = ScopedFiles(root).read_file(source["path"], source["revision"],
+                                               match["start"], match["end"], 32)
+        assert selected["kind"] == "evidence" and selected["text"] == match["text"]
+case_bounded = search.search_text("CAFÉ", ignore_case=True, **{**limits, "max_results": 2})
+print(json.dumps({"search": direct, "discovery": discovery, "bounded": bounded,
+                  "enabled": enabled, "case_bounded": case_bounded}))
 '''
     observed = json.loads(run(interpreter, "-I", "-B", "-c", probe, "{}"))
     outcome = observed["search"]
@@ -1696,6 +1871,18 @@ print(json.dumps({"search": direct, "discovery": discovery, "bounded": bounded})
         ("notes.txt", revision(raw), 9, 13, "café"),
     ]
     assert outcome["bytes_read"] == len(raw) + 1
+    enabled = observed["enabled"]
+    assert enabled["status"] == "complete" and enabled["limits_reached"] == []
+    assert [(match["source"]["path"], match["source"]["revision"],
+             match["start"], match["end"], match["text"]) for match in enabled["results"]] == [
+        ("notes.txt", revision(raw), 3, 7, "café"),
+        ("notes.txt", revision(raw), 9, 13, "café"),
+        ("notes.txt", revision(raw), 14, 18, "CAFÉ"),
+    ]
+    assert enabled["bytes_read"] == len(raw) + 1
+    assert observed["case_bounded"]["status"] == "truncated"
+    assert observed["case_bounded"]["limits_reached"] == ["max_results"]
+    assert observed["case_bounded"]["results"] == enabled["results"][:2]
     assert outcome["issues"] == [{"path": "binary.bin", "code": "binary_file"}]
     discovered, = observed["discovery"]["results"]
     assert discovered["path"] == "notes.txt"
@@ -1715,3 +1902,4 @@ print(json.dumps({"search": direct, "discovery": discovery, "bounded": bounded})
         {"path": "binary.bin", "code": "binary_file"},
         {"path": "notes.txt", "code": "stale_revision"},
     ]
+    assert reopened["enabled"] == reopened["search"]

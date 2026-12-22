@@ -50,6 +50,24 @@ case-sensitive literal matches, including newlines; neither operation treats the
 query as a regex. Queries are nonempty Unicode scalar strings of at most 4096
 characters. There are at most 32 patterns in each filter list.
 
+Text search accepts keyword-only `ignore_case=False`. Only an exact boolean is
+valid; other values return `invalid_arguments` before provider entry or source
+reads. Omission and `False` preserve exact-case matching. With `True`, the standard
+provider finds non-overlapping Python Unicode `re.IGNORECASE` matches of
+`re.escape(query)`, without locale flags or regex interpretation. File discovery
+and path filters remain case-sensitive.
+
+For example, searching `Falcon falcon FALCON a+b A+B` for `falcon` with
+`ignore_case=True` returns `(0, 6, "Falcon")`, `(7, 13, "falcon")` and
+`(14, 20, "FALCON")`; searching for `a+b` returns `(21, 24, "a+b")` and
+`(25, 28, "A+B")`. Each tuple describes the original start, end and text.
+Accented letters match their case variants, but precomposed `é` does not match
+decomposed `e\u0301`. Python Unicode matching also equates `i` with `İ` and `ı`,
+`s` with `ſ`, and `k` with `K`; it does not expand `ß` into `ss`. No normalization
+or lowercased surrogate changes evidence: spellings, character coordinates,
+context and source hashes always describe the original snapshot. A supplementary
+character such as `🙂` counts as one character; combining marks count separately.
+
 Text search additionally accepts keyword-only `context_chars=0` and
 `max_context_bytes=0`. Both must be nonnegative integers (excluding booleans,
 floats and non-finite numbers); a positive radius requires a positive byte
@@ -209,7 +227,10 @@ protocol has one synchronous method: `execute(sources: SearchSources,
 request: SearchRequest) -> dict`. `SearchRequest` is immutable and captures the
 operation, query, path, filters, limits and sorted revision pins. Its appended
 `context_chars` and `max_context_bytes` fields default to zero for compatibility;
-explicit settings reach the selected provider in the same single invocation.
+the final `ignore_case` field defaults to `False`. Explicit settings reach the
+selected provider in the same single invocation. Providers must honor the requested
+case mode with the Unicode literal semantics above; admission does not substitute
+a provider when a selected provider cannot implement them.
 
 Each call receives a fresh `SearchSources`. Providers enumerate `sources.paths()`
 once and call `sources.read(path)` only on yielded candidates. Both enforce the
@@ -350,6 +371,8 @@ The suite also builds a wheel offline and installs it into a private temporary
 environment. Isolated Python processes outside the checkout exercise discovery,
 Unicode match ranges, byte/result limits and real registry dispatch, then reopen
 after a source edit to reject the original revision pin. This requires the declared
-build and test dependencies; it does not install into the caller's environment.
+build and test dependencies. Both case modes exercise direct/registry equality
+and revision-pinned `ScopedFiles.read_file` readback of original matched ranges.
+The check does not install into the caller's environment.
 A failure to launch the temporary interpreter is an environment verification
 failure, not evidence of a completed search or a passing installed-product check.

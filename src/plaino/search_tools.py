@@ -118,6 +118,7 @@ class SearchRequest:
     expected_revisions: tuple[tuple[str, str], ...] = ()
     context_chars: int = 0
     max_context_bytes: int = 0
+    ignore_case: bool = False
 
 
 class SearchProvider(Protocol):
@@ -341,12 +342,13 @@ def _context_window(sources: SearchSources, text: str, start: int, end: int,
 
 
 class StandardSearchProvider:
-    """Standard-library reference provider: case-sensitive literal text and path search."""
+    """Standard-library reference provider for literal text and path search."""
 
     def execute(self, sources: SearchSources, request: SearchRequest) -> dict:
         results = []
         seen = set()
         context_bytes = 0
+        pattern = re.compile(re.escape(request.query), re.IGNORECASE) if request.ignore_case else None
         for candidate in sources.paths():
             sources.checkpoint()
             path = candidate["path"]
@@ -367,13 +369,19 @@ class StandardSearchProvider:
             text = snapshot["text"]
             while True:
                 sources.checkpoint()
-                start = text.find(request.query, start)
-                if start == -1:
-                    break
+                if pattern is None:
+                    start = text.find(request.query, start)
+                    if start == -1:
+                        break
+                    end = start + len(request.query)
+                else:
+                    found = pattern.search(text, start)
+                    if found is None:
+                        break
+                    start, end = found.span()
                 if len(results) == request.max_results:
                     sources.reasons.add("max_results")
                     break
-                end = start + len(request.query)
                 match = {"source": snapshot["source"], "start": start, "end": end,
                          "text": text[start:end]}
                 if request.context_chars:
@@ -428,11 +436,14 @@ class ScopedSearch:
         self._provider = StandardSearchProvider() if provider is None else provider
 
     def _execute(self, operation, query, path, include, exclude, max_files, max_bytes,
-                 max_results, expected_revisions, context_chars=0, max_context_bytes=0) -> dict:
+                 max_results, expected_revisions, context_chars=0, max_context_bytes=0,
+                 ignore_case=False) -> dict:
         if self._cancellation is not None:
             self._cancellation.checkpoint()
         try:
             _text(query)
+            if type(ignore_case) is not bool:
+                raise ValueError("ignore_case must be a boolean.")
             _path(path)
             include, exclude = _patterns(include), _patterns(exclude)
             for value, ceiling in zip((max_files, max_bytes, max_results), self._ceilings):
@@ -452,7 +463,7 @@ class ScopedSearch:
                     raise ValueError("Pins must belong to the selected search paths.")
             request = SearchRequest(operation, query, path, include, exclude, max_files,
                                     max_bytes, max_results, tuple(sorted(expected_revisions.items())),
-                                    context_chars, max_context_bytes)
+                                    context_chars, max_context_bytes, ignore_case)
         except (ValueError, TypeError):
             return {"error": {"code": "invalid_arguments",
                               "message": "Use valid relative paths, query, filters, revision pins and finite limits."}}
@@ -483,11 +494,12 @@ class ScopedSearch:
 
     def search_text(self, query: str, max_files: int, max_bytes: int, max_results: int,
                     path: str = "", include=("*",), exclude=(), expected_revisions=None, *,
-                    context_chars: int = 0, max_context_bytes: int = 0) -> dict:
+                    context_chars: int = 0, max_context_bytes: int = 0,
+                    ignore_case: bool = False) -> dict:
         """Find non-overlapping literal matches in complete revision-pinned snapshots."""
         return self._execute("text_search", query, path, include, exclude, max_files,
                              max_bytes, max_results, {} if expected_revisions is None else expected_revisions,
-                             context_chars, max_context_bytes)
+                             context_chars, max_context_bytes, ignore_case)
 
 
 def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
@@ -508,6 +520,7 @@ def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
         ("search_text", "Search scoped UTF-8 sources; return literal ranges and exact content revisions.",
          {"type": "object", "properties": {
              **properties, "expected_revisions": {"type": "object"},
+             "ignore_case": {"type": "boolean", "description": "Use Python Unicode case-insensitive literal matching; default false."},
              "context_chars": {"type": "integer", "description": "Nonnegative radius in Unicode characters; default 0."},
              "max_context_bytes": {"type": "integer", "description": "Nonnegative aggregate strict UTF-8 context budget; default 0."},
          },
