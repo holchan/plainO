@@ -1,13 +1,23 @@
+from contextlib import closing
 from copy import copy, deepcopy
 from dataclasses import FrozenInstanceError, replace
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
 import traceback
 
 import pytest
 
+import plaino
 from plaino.authority import Authority, Change, Proposal, adopt, propose, revoke
 from plaino.context import Passage, Record, Source, assemble, select
 from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.governing_state import GoverningStore
+from test_cli import adopt_cli_rule, provider, sse_reply, sse_wire, stream_events
 
 
 def record(text, *, key="policy", revision="1", role="user", scope="catalogue"):
@@ -62,6 +72,259 @@ def test_brainstorm_adoption_correction_and_revocation_preserve_original_evidenc
     ]
     assert public.instructions[0].source.role == "assistant"
     assert revoked.history[0].decision.source.role == "user"
+
+
+def test_verify_ordered_instruction_basis_before_correction_and_revocation():
+    original = record("draft: private rule", revision="old", role="assistant")
+    first = select(original, start=7, end=19)
+    initial = Authority("catalogue")
+    saved = adopt(initial, propose(initial, "storage", first), decision=decision(), current_record=original)
+    second = record("Keep local.", key="location")
+    saved = accept(saved, second, key="location")
+    corrected = accept(saved, record("Public.", revision="new"))
+    current = revoke(corrected, "storage", expected_revision=3, decision=decision("Remove."))
+    history = deepcopy(current.history)
+    basis = (first, whole(second))
+    current.verify_instruction_basis(0, ())
+    current.verify_instruction_basis(2, basis)
+    current.verify_instruction_basis(3, (whole(record("Public.", revision="new")), whole(second)))
+    current.verify_instruction_basis(4, (whole(second),))
+    for invalid in (False, True, 2.0, -1, 5):
+        with pytest.raises(ValueError):
+            current.verify_instruction_basis(invalid, ())
+    changed = [replace(first, source=replace(first.source, **{field: "different"}))
+               for field in ("scope", "key", "revision", "role")]
+    changed.extend((replace(first, start=0, end=12), replace(first, text="private RULE")))
+    for wrong in (list(basis), basis[:1], basis[::-1], basis + (first,),
+                  *((item, whole(second)) for item in changed)):
+        with pytest.raises(ValueError, match="^governing history mismatch$"):
+            current.verify_instruction_basis(2, wrong)
+    assert current.history == history and current.instructions == (whole(second),)
+
+
+@pytest.fixture
+def governed_chat(tmp_path, provider):
+    state, rules = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
+    base_url, posts, replies = provider
+
+    def run(*arguments, chat=True):
+        options = ["--durable-stream", "--governing-state", rules, "--project-scope", "catalogue",
+                   "--model", "fixture-model", "--base-url", base_url, "--api-key-env", "CHAT_KEY"] if chat else []
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "plaino.cli", "--state", state, *options, *arguments],
+            env={**os.environ, "PYTHONPATH": str(Path(plaino.__file__).resolve().parents[1]),
+                 "CHAT_KEY": "test-only-loopback-token"},
+            cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=15,
+        )
+
+    return run, state, rules, posts, replies
+
+
+def database_snapshot(path):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+        schema = connection.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
+        rows = {name: connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
+                for kind, name, *_ in schema if kind == "table"}
+    return schema, rows
+
+
+def test_governed_cli_rejects_replaced_history_then_accepts_correction(governed_chat, tmp_path):
+    run, state, rules, posts, replies = governed_chat
+    old, new = "Use Python 3.13", "Use Python 3.14"
+    transient = "Only for this invocation."
+    adopt_cli_rule(rules, old)
+    original = tmp_path / "original.sqlite"
+    shutil.copyfile(rules, original)
+    replies.append(sse_reply(sse_wire(stream_events("Using Python 3.13."))))
+    first = run("--instructions", transient, "Which version?")
+    assert (first.returncode, first.stdout, first.stderr) == (0, "Using Python 3.13.\n", "")
+    assert len(posts) == 1 and posts[0]["body"]["instructions"] == old + "\n\n" + transient
+    assert database_snapshot(rules) == database_snapshot(original)
+    saved = database_snapshot(state)
+    proposal = json.loads(saved[1]["turns"][0][2])
+    assert proposal["context"]["binding"]["authority_revision"] == 1
+    assert [entry["source"]["key"] for entry in proposal["context"]["provenance"][:2]] == [
+        "storage", "cli-process-instructions",
+    ]
+
+    empty, zero = tmp_path / "empty.sqlite", tmp_path / "zero.sqlite"
+    empty.touch()
+    GoverningStore(zero)
+    divergent, repinned = tmp_path / "divergent.sqlite", tmp_path / "repinned.sqlite"
+    adopt_cli_rule(divergent, "Use Python 3.12")
+    adopt_cli_rule(repinned, old, source_key="other")
+    for replacement in (empty, zero, divergent, repinned):
+        shutil.copyfile(replacement, rules)
+        before = database_snapshot(rules)
+        rejected = run("Do not send")
+        assert rejected.returncode == 1 and rejected.stdout == ""
+        assert "governing history mismatch" in rejected.stderr
+        assert len(posts) == 1 and database_snapshot(state) == saved
+        assert database_snapshot(rules) == before and rules.read_bytes() == replacement.read_bytes()
+    print(rejected.stderr, file=sys.stderr, end="")
+
+    shutil.copyfile(original, rules)
+    adopt_cli_rule(rules, new)
+    corrected = database_snapshot(rules)
+    replies.append(sse_reply(sse_wire(stream_events("Using Python 3.14."))))
+    result = run("And now?")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Using Python 3.14.\n", "")
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2
+    assert posts[1]["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": new,
+        "input": [{"role": role, "content": [{"type": "input_text", "text": text}]}
+                  for role, text in (("user", "Which version?"), ("assistant", "Using Python 3.13."),
+                                     ("user", "And now?"))],
+    }
+    assert database_snapshot(rules) == corrected
+    turns = [json.loads(row[2]) for row in database_snapshot(state)[1]["turns"]]
+    assert turns[0] == proposal
+    assert [turn["context"]["binding"]["authority_revision"] for turn in turns] == [1, 2]
+    destination = Path.cwd() / ".state" / "atdd-governed-continuity.jsonl"
+    destination.parent.mkdir(exist_ok=True)
+    exported = run("--export-transcript", destination, chat=False)
+    assert exported.returncode == 0 and exported.stderr == "" and len(posts) == 2
+    header, *records = [json.loads(line) for line in destination.read_text(encoding="utf-8").splitlines()]
+    assert header == {"format": "plaino.transcript", "version": 1}
+    assert [item["content"]["data"] for item in records if item["state"] == "proposal"] == turns
+    print(result.stdout, end="")
+
+
+@pytest.mark.parametrize("prefix", ["", "Policy: "])
+def test_governed_cli_distinguishes_process_source_at_admission(governed_chat, tmp_path, prefix):
+    run, state, rules, posts, replies = governed_chat
+    version = "Use Python 3.14"
+    adopt_cli_rule(rules, version, source_key="version.txt", source_revision="v1")
+    store = GoverningStore(rules)
+    policy = record(prefix + "No public uploads", key="cli-process-instructions", revision="process")
+    passage = select(policy, start=len(prefix), end=len(policy.text))
+    store.record_proposal("policy", propose(store.load("catalogue"), "uploads", passage), original_record=policy)
+    store.adopt("catalogue", "policy", expected_revision=1, decision=decision(), current_record=policy)
+    original = database_snapshot(rules)
+    replies.extend(sse_reply(sse_wire(stream_events("OK."))) for _ in range(3))
+    if not prefix:
+        for arguments in [("First?",), ("--instructions", "Be brief.", "Again?")]:
+            rejected = run(*arguments)
+            assert rejected.returncode == 1 and "reserved" in rejected.stderr
+            assert not posts and database_snapshot(rules) == original
+            rows = database_snapshot(state)[1]
+            assert not any(rows[table] for table in ("turns", "effects", "messages"))
+        return
+
+    for prompt in ("First?", "Again?"):
+        assert run(prompt).returncode == 0
+        assert posts[-1]["body"]["instructions"] == version + "\n\nNo public uploads"
+    before = database_snapshot(state)
+    replacement = tmp_path / "divergent.sqlite"
+    adopt_cli_rule(replacement, "Use Python 3.13", source_key="version.txt", source_revision="v0")
+    adopt_cli_rule(replacement, version, source_key="version.txt", source_revision="v1")
+    shutil.copyfile(replacement, rules)
+    rejected = run("Now?")
+    assert rejected.returncode == 1 and "governing history mismatch" in rejected.stderr
+    assert len(posts) == 2 and database_snapshot(state) == before
+
+
+def test_governed_cli_never_skips_latest_proposal_without_context(governed_chat, tmp_path):
+    run, state, rules, posts, replies = governed_chat
+    replies.extend(sse_reply(sse_wire(stream_events("OK."))) for _ in range(3))
+    adopt_cli_rule(rules, "Use Python 3.13")
+    earlier = tmp_path / "earlier.sqlite"
+    shutil.copyfile(rules, earlier)
+    assert run("First?").returncode == 0
+    adopt_cli_rule(rules, "Use Python 3.14")
+    assert run("Second?").returncode == 0
+    assert [post["body"]["instructions"] for post in posts] == ["Use Python 3.13", "Use Python 3.14"]
+    shutil.copyfile(earlier, rules)
+    with closing(sqlite3.connect(state)) as connection, connection:
+        turn_id, saved = connection.execute(
+            "SELECT turn_id, request_json FROM turns ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        proposal = json.loads(saved)
+        assert proposal.pop("context")["binding"]["authority_revision"] == 2
+        connection.execute("UPDATE turns SET request_json=? WHERE turn_id=?", (json.dumps(proposal), turn_id))
+    before = database_snapshot(state)
+    rejected = run("Do not send")
+    assert rejected.returncode == 1 and "governing history mismatch" in rejected.stderr
+    assert len(posts) == 2 and database_snapshot(state) == before
+
+
+def test_governed_cli_empty_project_then_reconciled_basis_and_revocation(governed_chat, tmp_path):
+    run, state, rules, posts, replies = governed_chat
+    GoverningStore(rules)
+    empty = tmp_path / "empty-project.sqlite"
+    shutil.copyfile(rules, empty)
+    replies.append(sse_reply(sse_wire(stream_events("No rules."))))
+    first = run("First?")
+    assert (first.returncode, first.stdout, first.stderr) == (0, "No rules.\n", "")
+    assert posts[0]["body"]["instructions"] == ""
+
+    adopt_cli_rule(rules, "Keep local.")
+    original = tmp_path / "original.sqlite"
+    shutil.copyfile(rules, original)
+    replies.append(sse_reply(sse_wire(stream_events("Partial.")[:-1])))
+    stopped = run("Interrupted?")
+    assert (stopped.returncode, stopped.stdout) == (1, "Partial.")
+    assert posts[1]["body"]["instructions"] == "Keep local."
+    shutil.copyfile(empty, rules)
+    blocked = run("Not yet")
+    assert blocked.returncode == 1 and "retained outcomes require inspection" in blocked.stderr
+    status = run("--state-status", "--durable-stream", chat=False)
+    assert status.returncode == 0
+    turn = json.loads(status.stdout)["turns"][-1]
+    assert turn["status"] == "needs_reconciliation"
+    evidence = tmp_path / "readback.json"
+    evidence.write_text(json.dumps({
+        "session_id": "chat", "turn_id": turn["turn_id"],
+        "effect_ids": [effect["effect_id"] for effect in turn["effects"] if effect["status"] == "unknown"],
+        "provider": {"status": "cancelled", "response_id": "resp_fixture", "readback_id": "lookup-1"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "operator", "decision": "allow_new_turn"},
+    }), encoding="utf-8")
+    reconciled = run("--reconcile-turn", turn["turn_id"], "--reconciliation", evidence, chat=False)
+    assert reconciled.returncode == 0 and json.loads(reconciled.stdout)["turns"][-1]["status"] == "reconciled"
+    before = database_snapshot(state)
+    rejected = run("Not on revision zero")
+    assert rejected.returncode == 1 and "governing history mismatch" in rejected.stderr
+    assert len(posts) == 2 and database_snapshot(state) == before
+
+    shutil.copyfile(original, rules)
+    GoverningStore(rules).revoke("catalogue", "storage", expected_revision=1, decision=decision("Remove."))
+    replies.append(sse_reply(sse_wire(stream_events("Revoked."))))
+    final = run("Now?")
+    assert (final.returncode, final.stdout, final.stderr) == (0, "Revoked.\n", "")
+    assert len(posts) == 3 and posts[-1]["body"]["instructions"] == ""
+    assert [item["content"][0]["text"] for item in posts[-1]["body"]["input"]] == ["First?", "No rules.", "Now?"]
+
+
+def test_governed_cli_rejects_inconsistent_saved_instruction_locations(governed_chat):
+    run, state, rules, posts, replies = governed_chat
+    adopt_cli_rule(rules, "Rule")
+    replies.append(sse_reply(sse_wire(stream_events("Published."))))
+    assert run("--instructions", "Rule", "First?").returncode == 0
+    original = json.loads(database_snapshot(state)[1]["turns"][0][2])
+    for field, value in (("session_scope", "other"), ("origin", "selected"), ("request_path", ["input", 0]),
+                         ("interval", (6, 10)), ("process_scope", "other"), ("wire", "Rule\n\nChanged")):
+        proposal = deepcopy(original)
+        context = proposal["context"]
+        rule, transient = context["provenance"][:2]
+        if field == "session_scope":
+            context["binding"][field] = value
+        elif field == "origin":
+            context["origins"][0] = value
+        elif field == "interval":
+            rule["request_start"], rule["request_end"] = value
+        elif field == "process_scope":
+            transient["source"]["scope"] = value
+        elif field == "wire":
+            proposal["request"]["instructions"] = value
+        else:
+            rule[field] = value
+        with closing(sqlite3.connect(state)) as connection, connection:
+            connection.execute("UPDATE turns SET request_json=?", (json.dumps(proposal),))
+        before = database_snapshot(state)
+        rejected = run("Again?")
+        assert rejected.returncode == 1 and "governing history mismatch" in rejected.stderr, field
+        assert len(posts) == 1 and database_snapshot(state) == before
 
 
 def test_explain_governing_changes_since_turn(tmp_path):

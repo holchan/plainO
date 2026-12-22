@@ -146,13 +146,24 @@ class Authority:
     @property
     def current(self) -> tuple[Proposal, ...]:
         """Active proposals in first-adoption order; replacements keep position."""
+        return self._active_at(self.revision)
+
+    def _active_at(self, revision: int) -> tuple[Proposal, ...]:
         active: dict[str, Proposal] = {}
-        for change in self.history:
+        for change in self.history[:revision]:
             if change.proposal is None:
                 del active[change.key]
             else:
                 active[change.key] = change.proposal
         return tuple(active.values())
+
+    def verify_instruction_basis(self, revision: int, passages: tuple[Passage, ...]) -> None:
+        """Check the exact ordered project instructions at a saved revision."""
+        _revision(revision)
+        if (revision > self.revision or type(passages) is not tuple
+                or any(not isinstance(item, Passage) for item in passages)
+                or passages != tuple(proposal.passage for proposal in self._active_at(revision))):
+            raise ValueError("governing history mismatch")
 
     @property
     def instructions(self) -> tuple[Passage, ...]:
