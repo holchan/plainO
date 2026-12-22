@@ -142,11 +142,44 @@ the CLI does not select the quote again.
 The literal provider treats the complete nonblank query as a case-sensitive
 sequence of Unicode scalar values. It performs no normalization, case folding,
 punctuation removal or regular-expression interpretation. It offers each
-containing paragraph once, never joins across blank lines, and gives each claim
-score `1`. Scope, revision policy and original-role filters are applied before
+matching unit once, even for repeated occurrences, and gives each claim score
+`1`. Scope, revision policy and original-role filters are applied before
 `max_candidates`; deterministic tie order is the same source/range order used
 by the built-in ranking. Empty or whitespace-only literal queries raise
 `ValueError`.
+
+### Choose a paragraph or a physical line
+
+`LiteralIndex()` defaults to `unit="paragraph"`: a phrase can span lines in
+one paragraph, but not cross a blank-line separator. A paragraph that exceeds
+the context budget is omitted, never shortened. Choose `unit="line"` explicitly
+when the line stands on its own. This loses neighboring context, including any
+qualifications on the preceding or following line. Other units raise `ValueError`.
+
+Line mode searches only the body, not the terminator. Matches cannot consume or
+cross CRLF, LF or lone CR. The returned range **includes** the original terminator
+if present. U+2028 remains ordinary content. Offsets count Python characters
+from the start of the full original; the budget counts selected UTF-8 bytes.
+
+For example, given `originals` reopened from an [archived file](file-memory.md)
+and the `pin` returned by `acquire_files` for `runtime.txt` containing
+`"\U0001f642old\r\nUse Python 3.13\r\nprivate tail"`:
+
+```python
+from plaino.retrieval import LiteralIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+limits = RetrievalLimits(2, 500, 1, 1, 17)
+index = LiteralIndex(unit="line")
+index.rebuild(originals, limits=limits)
+query = RetrievalQuery("Python 3.13", (pin.scope,), "pinned", limits, (pin,), allowed_roles=("tool",))
+quote, = retrieve(originals, query, index).passages
+assert (quote.source, quote.start, quote.end, quote.text) == (pin, 6, 23, "Use Python 3.13\r\n")
+```
+
+At 16 bytes the entire line is omitted. Its digest still covers the complete
+original, so changing even the unselected tail invalidates a same-revision claim.
+
+### Iterator ownership and index storage
 
 `retrieve` and both built-in rebuilds each acquire `iter(records)` exactly once
 and own that original iterator until the bounded archive snapshot finishes.
@@ -216,7 +249,7 @@ paragraph matches both words.
 that differs from the original is stale. Retrieval never pulls extra candidates
 to replace rejected claims.
 
-`LiteralIndex` retains paragraph text alongside ranges and digests in memory
+`LiteralIndex` retains paragraph text or line bodies alongside ranges and digests in memory
 until successful replacement or disposal. The archive limits bound the input;
 no search text is persisted by the index. A punctuation-only match has score
 `1` even though its lexical term coverage is zero.
@@ -267,8 +300,8 @@ claims = index.search(query, cancellation=None)
 Checkpoints run before original acquisition, provider search and each iterator
 pull, after yielded items, between local scan/ranking steps and before returning
 results or publishing replacement rows. Unicode validation, strict UTF-8
-accounting/hashing, word extraction and paragraph recognition check in chunks of
-at most 4096 Python characters. Words and blank-line separators crossing chunk
+accounting/hashing, word extraction and paragraph or line recognition check in chunks of
+at most 4096 Python characters. Words, CRLF and blank-line separators crossing chunk
 boundaries keep their original semantics and offsets. This is cooperative local
 stopping: a checkpoint cannot interrupt arbitrary injected provider code, a
 single blocking iterator pull, synchronous cleanup or an individual Python
@@ -324,7 +357,7 @@ selected ranges and records with disallowed scopes or roles.
 Each `RetrievalHit` includes its exact passage, full-original text digest, provider
 score, lexically matched query terms and their coverage, and booleans for covering
 the whole record or one whole paragraph. These flags describe text boundaries,
-not semantic completeness. A custom provider may select a partial paragraph;
+not semantic completeness. A line or custom range may cover only part of a paragraph;
 the flag then reports false. No model is consulted to judge relevance or whether
 all necessary facts were found.
 
@@ -338,7 +371,7 @@ valid candidates. Results never claim recall of unexamined rows.
 
 Each built-in index scans its bounded derived rows and retains at most candidate
 budget ranking rows. Original scan/index memory grows with configured
-archive size; word sets and paragraph objects add overhead. The scratch bound
+archive size; word sets and individual paragraph or line rows add overhead. The scratch bound
 above covers range byte admission, not total process memory. Caller-owned
 originals, archive/index storage, provider computation, candidate/result
 bookkeeping, admitted substrings and output, and lexical term sets and boundary
@@ -395,8 +428,9 @@ revision/range/digest, leaves accepted instructions unchanged, and permits a lat
 deliberate rebuild discovering `Use Python 3.14`. These are local cooperative
 checks, not evidence that arbitrary provider calls can be forcibly interrupted.
 
-The installed CLI test captures two loopback requests with scripted replies and
-checks SQLite and exported JSONL for the selected historical pin. It does not
+The installed CLI tests capture loopback requests with scripted replies and
+check SQLite and exported JSONL for the selected historical paragraph or file
+line and its absence as a selection on the next prompt. This does not
 measure model behavior. No real model, embedding service, FTS, relation or
 dense/hybrid provider has been measured here. Those remain alternatives requiring
 their own implementation and representative comparative evidence. These lexical

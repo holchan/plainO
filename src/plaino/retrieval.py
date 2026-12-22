@@ -126,6 +126,20 @@ def _paragraphs(text: str, cancellation: CancellationToken | None = None) -> Ite
         yield start, len(text)
 
 
+def _lines(text: str, cancellation: CancellationToken | None) -> Iterator[tuple[int, int]]:
+    start = offset = 0
+    for chunk in _chunks(text, cancellation):
+        for terminator in re.finditer(r"[\r\n]", chunk):
+            end = offset + terminator.end()
+            if terminator[0] == "\r" and text.startswith("\n", end):
+                continue
+            yield start, end
+            start = end
+        offset += len(chunk)
+    if start < len(text):
+        yield start, len(text)
+
+
 @dataclass(frozen=True, slots=True)
 class RetrievalLimits:
     """Finite scan, candidate, output and UTF-8 text/metadata allowances."""
@@ -376,11 +390,15 @@ class LexicalIndex:
 
 
 class LiteralIndex:
-    """Match an unmodified, nonblank query within individual original paragraphs."""
+    """Match a nonblank literal in original paragraphs or physical line bodies."""
 
-    def __init__(self, *, cancellation: CancellationToken | None = None) -> None:
+    def __init__(self, *, unit: Literal["paragraph", "line"] = "paragraph",
+                 cancellation: CancellationToken | None = None) -> None:
+        if unit not in ("paragraph", "line"):
+            raise ValueError("unit must be 'paragraph' or 'line'")
         _validate_cancellation(cancellation)
         _checkpoint(cancellation)
+        self._unit = unit
         self._cancellation = cancellation
         self._rows: tuple[tuple[Candidate, str], ...] = ()
 
@@ -400,10 +418,16 @@ class LiteralIndex:
             raise TypeError("limits must be RetrievalLimits")
         originals = _snapshot(records, limits, cancellation)
         rows = []
+        ranges = _lines if self._unit == "line" else _paragraphs
         for record, digest in originals.values():
-            for start, end in _paragraphs(record.text, cancellation):
+            for start, end in ranges(record.text, cancellation):
                 _checkpoint(cancellation)
-                rows.append((Candidate(record.source, start, end, digest, 1), record.text[start:end]))
+                body = record.text[start:end]
+                if self._unit == "line":
+                    body = body.rstrip("\r\n")
+                    if not body or body.isspace():
+                        continue
+                rows.append((Candidate(record.source, start, end, digest, 1), body))
         replacement = tuple(rows)
         _checkpoint(cancellation)
         self._rows = replacement
@@ -421,13 +445,13 @@ class LiteralIndex:
         step = max(4096, width)
 
         def matches() -> Iterator[Candidate]:
-            for row, paragraph in self._rows:
+            for row, body in self._rows:
                 _checkpoint(cancellation)
                 if not _allowed(row.source, query):
                     continue
-                for start in range(0, len(paragraph) - width + 1, step):
+                for start in range(0, len(body) - width + 1, step):
                     _checkpoint(cancellation)
-                    if paragraph.find(query.text, start, start + step + width - 1) != -1:
+                    if body.find(query.text, start, start + step + width - 1) != -1:
                         yield row
                         break
 

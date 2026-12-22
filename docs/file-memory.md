@@ -72,6 +72,14 @@ current accepted governing revision. If today's accepted rule is
 `tool` role and character range. Submit the prepared request explicitly through
 the chosen turn API. Retaining or retrieving the original does not send it.
 
+For a multiline file, keep the complete capture and choose the quote later.
+Rebuild [`LiteralIndex(unit="line")`](retrieval.md#choose-a-paragraph-or-a-physical-line)
+over reopened records and search with the saved `tool` pin. This needs no live
+file and never substitutes a newer revision of the same path. Use the resulting
+passage's source fields and `start`/`end` as the [CLI archive selection](cli.md)
+for one prompt. The line ending counts toward the byte budget. Prefer the default
+paragraph when adjacent lines qualify the statement; line mode omits them.
+
 ## Public contract and limits
 
 ```python
