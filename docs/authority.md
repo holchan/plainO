@@ -93,6 +93,28 @@ is returned and previous values remain unchanged. Unknown or repeated revocation
 fail. These operations perform no I/O, persistence, model call or external effect.
 They do not record failed attempts; callers may retain those separately.
 
+## Check the instructions behind a saved turn
+
+Load one current snapshot and check the ordered tuple of project `Passage`
+values retained with the earlier submission, excluding invocation-only text:
+
+```python
+authority = GoverningStore(path, read_only=True).load(scope)
+authority.verify_instruction_basis(saved_revision, saved_passages)
+next_instructions = authority.instructions
+```
+
+The check returns `None` if the active instructions at that history prefix
+match exactly, including source scope, key, revision, role, original character
+offsets and literal text. Revision zero expects `()`. An invalid or future
+revision or mismatched tuple raises `ValueError` without quoting the input.
+Verification neither adopts nor restores anything. Later corrections and
+revocations apply to `next_instructions`.
+
+This is a local continuity check, not file authentication or a comparison of
+every decision. Two histories with the same ordered active passages at the
+checked revision are indistinguishable, even if earlier decisions differ.
+
 ## Explain changes since a saved turn
 
 Save the project's authority revision with the turn. On return, reload the same

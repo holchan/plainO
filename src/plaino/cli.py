@@ -701,7 +701,59 @@ def _selected_evidence(args):
         raise _EvidenceRejected from None
 
 
-def _submission_options(args, prompt, secret, store):
+class _GoverningHistoryMismatch(ValueError):
+    """The bound project cannot establish the saved instruction basis."""
+
+
+class _ReservedInstructionSource(ValueError):
+    """A project passage would be indistinguishable from invocation text."""
+
+
+def _is_process_instruction(passage, process_source):
+    return passage.source == process_source and passage.start == 0
+
+
+def _verify_saved_governing_basis(authority, proposal, session_id, process_source):
+    from plaino.context import Passage, Source
+
+    context = proposal["context"]
+    binding = context["binding"]
+    instructions = context["request"]["instructions"]
+    origins, provenance = context["origins"], context["provenance"]
+    if (context["schema"] != "plaino.conversation.submission/1"
+            or binding["project_scope"] != authority.scope or binding["session_scope"] != session_id
+            or not isinstance(instructions, str) or instructions != proposal["request"]["instructions"]
+            or not isinstance(origins, list) or not isinstance(provenance, list)
+            or not origins or origins[-1] != "current_input"):
+        raise _GoverningHistoryMismatch
+
+    passages = []
+    cursor = 0
+    for index, (origin, entry) in enumerate(zip(origins, provenance, strict=True)):
+        if origin != "governing":
+            if entry["kind"] == "instruction" or entry["request_path"] == ["instructions"]:
+                raise _GoverningHistoryMismatch
+            continue
+        start, end = entry["request_start"], entry["request_end"]
+        separator = "\n\n" if index else ""
+        if (index != len(passages) or entry["kind"] != "instruction"
+                or type(entry["item_index"]) is not int or entry["item_index"] != index
+                or entry["request_path"] != ["instructions"]
+                or type(start) is not int or type(end) is not int
+                or start != cursor + len(separator) or instructions[cursor:start] != separator
+                or not start <= end <= len(instructions)):
+            raise _GoverningHistoryMismatch
+        passages.append(Passage(Source(**entry["source"]), entry["start"], entry["end"], instructions[start:end]))
+        cursor = end
+    if cursor != len(instructions):
+        raise _GoverningHistoryMismatch
+
+    if passages and _is_process_instruction(passages[-1], process_source):
+        passages.pop()
+    authority.verify_instruction_basis(binding["authority_revision"], tuple(passages))
+
+
+def _submission_options(args, prompt, secret, store, turns):
     if args.governing_state is None:
         return {"instructions": args.instructions}
     from dataclasses import asdict
@@ -710,7 +762,15 @@ def _submission_options(args, prompt, secret, store):
     from plaino.governing_state import GoverningStore
     from plaino.session import prepare_conversation_history
 
-    authority = GoverningStore(args.governing_state).load(args.project_scope)
+    process_source = Source(args.project_scope, "cli-process-instructions", "process", "user")
+    try:
+        authority = GoverningStore(args.governing_state, read_only=True).load(args.project_scope)
+        if turns:
+            _verify_saved_governing_basis(authority, turns[-1]["request"], args.session_id, process_source)
+    except (sqlite3.Error, OSError, KeyError, TypeError, ValueError):
+        raise _GoverningHistoryMismatch from None
+    if any(_is_process_instruction(rule, process_source) for rule in authority.instructions):
+        raise _ReservedInstructionSource
 
     def passage(scope, key, revision, role, text):
         record = Record(Source(scope, key, revision, role), text)
@@ -733,8 +793,7 @@ def _submission_options(args, prompt, secret, store):
 
         authority = InvocationAuthority(
             scope=authority.scope, history=authority.history,
-            process_instruction=passage(args.project_scope, "cli-process-instructions", "process", "user",
-                                        args.instructions),
+            process_instruction=Passage(process_source, 0, len(args.instructions), args.instructions),
         )
     history = prepare_conversation_history(store.messages(args.session_id))
     prepared = prepare_conversation_context(
@@ -758,14 +817,14 @@ def _submission_options(args, prompt, secret, store):
     return {"prepared_context": prepared, "authority": authority}
 
 
-def _recovery_status(runner, session_id):
+def _recovery_status(turns, session_id):
     return {
         "session_id": session_id,
         "turns": [{
             "turn_id": turn["turn_id"], "status": turn["status"],
             "effects": [{key: effect[key] for key in ("effect_id", "call_id", "status")}
                         for effect in turn["effects"]],
-        } for turn in runner.recover(session_id)],
+        } for turn in turns],
     }
 
 
@@ -835,7 +894,8 @@ def _reconcile(args):
             if [e["effect_id"] for e in current["effects"] if e["status"] == "unknown"] != unknown:
                 raise ValueError("recovery changed; inspect again")
             runner.reconcile(args.session_id, args.reconcile_turn, evidence)
-            print(json.dumps(_recovery_status(runner, args.session_id), ensure_ascii=False, allow_nan=False))
+            status = _recovery_status(runner.recover(args.session_id), args.session_id)
+            print(json.dumps(status, ensure_ascii=False, allow_nan=False))
         return 0
     except Exception:
         print("plaino: reconciliation rejected or not fully recorded; inspect --state-status. "
@@ -852,19 +912,10 @@ def _state_status(path: str, session_id: str, *, durable=False) -> int:
         with TurnStore(path, read_only=True) as store:
             if durable:
                 from plaino.streaming_store import DurableStreamingTurnRunner
-                print(json.dumps(_recovery_status(
-                    DurableStreamingTurnRunner(_NoProvider(), store), session_id,
-                ), ensure_ascii=False, allow_nan=False))
-                return 0
-            turns = store.recover(session_id)
-        status = {
-            "session_id": session_id,
-            "turns": [{
-                "turn_id": turn["turn_id"], "status": turn["status"],
-                "effects": [{key: effect[key] for key in ("effect_id", "call_id", "status")}
-                            for effect in turn["effects"]],
-            } for turn in turns],
-        }
+                turns = DurableStreamingTurnRunner(_NoProvider(), store).recover(session_id)
+            else:
+                turns = store.recover(session_id)
+        status = _recovery_status(turns, session_id)
         print(json.dumps(status, ensure_ascii=False, allow_nan=False))
         return 0
     except Exception:
@@ -1044,13 +1095,15 @@ def main(argv=None, *, components=None) -> int:
                 stage = "turn"
                 client.response = None
                 if args.durable_stream:
-                    status = _recovery_status(runner, args.session_id)
-                    if any(t["status"] not in ("published", "reconciled") for t in status["turns"]):
+                    recovered = runner.recover(args.session_id)
+                    if any(turn["status"] not in ("published", "reconciled") for turn in recovered):
+                        status = _recovery_status(recovered, args.session_id)
                         print("plaino: retained outcomes require inspection; no work sent. "
                               "Use --state-status --durable-stream, then explicit reconciliation.", file=sys.stderr)
                         print(json.dumps(status, ensure_ascii=False, allow_nan=False), file=sys.stderr)
                         return 1
-                    options = _submission_options(args, prompt, secret, store)
+                    options = _submission_options(args, prompt, secret, store, recovered)
+                    del recovered
                     result = runner.run(args.session_id, prompt, model=args.model, **options)
                     if client.pending:
                         print(client.pending, end="", flush=True)
@@ -1089,6 +1142,14 @@ def main(argv=None, *, components=None) -> int:
     except _PromptTooLarge:
         print("plaino: prompt exceeds --max-prompt-bytes; chat stopped. No automatic retry.",
               file=sys.stderr)
+        return 1
+    except _ReservedInstructionSource:
+        print("plaino: project rule uses the reserved invocation source; no work sent. "
+              "Adopt the rule with a distinct source before continuing.", file=sys.stderr)
+        return 1
+    except _GoverningHistoryMismatch:
+        print("plaino: governing history mismatch; no work sent. Restore the project history "
+              "or use a new session ID.", file=sys.stderr)
         return 1
     except _EvidenceRejected:
         kind = "archive" if args.archive_evidence else "file"

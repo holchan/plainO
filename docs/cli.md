@@ -239,8 +239,33 @@ An existing unbound conversation cannot be retroactively bound. Keep the files
 at their selected locations. Serialize processes using the same session,
 including reconciliation: the runner has no cross-process session lease.
 
-Each new prompt reloads current authority, including corrections made between
-piped lines. `prepare_conversation_context` supplies complete context with
+After the unresolved-work check, each prompt opens the existing governing
+store read-only, including between piped lines. A new session can start with
+a valid empty project. On return, the CLI checks the latest proposal in the
+bound session, even if explicitly reconciled rather than published. Missing
+context stops the prompt; the CLI never falls back to an older turn. Its project
+and session binding, instruction locations, literal rules and source ranges
+must match the active project instructions at the saved revision. The CLI
+checks a trailing process instruction separately and never restores it.
+Selected evidence and published messages do not supply project rules.
+
+The CLI reserves the project-scoped `cli-process-instructions` source with
+revision `process`, role `user` and start offset zero for `--instructions`.
+It refuses an active project rule with this exact identity before sending,
+even without `--instructions`. Adopt the rule with a distinct source instead.
+This restriction belongs to CLI admission, not `GoverningStore`. Older turns
+that used this exact identity for a project rule cannot be distinguished from
+invocation text by their saved provenance alone.
+
+`governing history mismatch` means the CLI could not verify that basis. It
+exits 1 without sending the prompt, recording a new turn or repairing the
+governing database. Restore the original history at the bound path to continue,
+or deliberately choose a new `--session-id` for a different valid project
+history. This check cannot authenticate a file or distinguish histories with
+identical active passages at that revision. See [instruction basis](authority.md#check-the-instructions-behind-a-saved-turn).
+
+The new request uses the current end of that same snapshot, so later
+corrections and revocations take effect. `prepare_conversation_context` supplies complete context with
 explicit project/session/revision binding. History comes from the durable
 runner's published conversation and the new input occurs exactly once.
 The CLI submits `prepared_context` and `authority` to the runner, retaining the
