@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 import inspect
+from itertools import chain
 import json
 from pathlib import Path
 from typing import Protocol
@@ -257,30 +258,24 @@ def discover_skill_page(
             if descriptor.provider != identity or descriptor.source.scope != scope:
                 raise ValueError("catalogue provider or scope mismatch")
             source = descriptor.source
-            pin = (source.scope, source.key, source.revision)
-            if pin in seen:
-                raise ValueError("duplicate skill source pin")
-            strings = _descriptor_strings(descriptor)
+            fields = (descriptor.provider, *_source_strings(source))
+            digest.update((len(fields) + len(descriptor.applicability)).to_bytes(8, "big"))
             before = remaining
-            try:
-                remaining = _charge(strings, remaining, cancellation)
-            except ValueError as error:
-                raise ValueError("catalogue metadata invalid or exceeds max_scan_metadata_bytes") from error
-            size = before - remaining
-            seen.add(pin)
-            # Field count and byte-length prefixes distinguish descriptors, tags
-            # and string boundaries, even when values contain separators/NULs.
-            digest.update(len(strings).to_bytes(8, "big"))
-            for value in strings:
-                _checkpoint(cancellation)
-                size_bytes = 0
-                for offset in range(0, len(value), 4096):
-                    _checkpoint(cancellation)
-                    size_bytes += len(value[offset:offset + 4096].encode("utf-8"))
-                digest.update(size_bytes.to_bytes(8, "big"))
+            for value in chain(fields, descriptor.applicability):
+                field_start = remaining
+                try:
+                    remaining = _charge((value,), remaining, cancellation)
+                except ValueError as error:
+                    raise ValueError("catalogue metadata invalid or exceeds max_scan_metadata_bytes") from error
+                digest.update((field_start - remaining).to_bytes(8, "big"))
                 for offset in range(0, len(value), 4096):
                     _checkpoint(cancellation)
                     digest.update(value[offset:offset + 4096].encode("utf-8"))
+            size = before - remaining
+            pin = (source.scope, source.key, source.revision)
+            if pin in seen:
+                raise ValueError("duplicate skill source pin")
+            seen.add(pin)
             if applicability not in descriptor.applicability:
                 continue
             position = matching

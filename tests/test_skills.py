@@ -1552,6 +1552,28 @@ def test_page_utf8_budgets_charge_each_field_and_all_tags_exactly():
         discover_skill_page(provider, **(options | {"max_scan_metadata_bytes": 25}), max_page_metadata_bytes=26)
 
 
+def test_page_scan_stops_within_nonmatching_metadata_at_first_overflow(page_catalogue):
+    visited = []
+
+    class ObservedTags(tuple):
+        def __iter__(self):
+            for tag in super().__iter__():
+                visited.append(tag)
+                yield tag
+
+    entry = replace(page_catalogue[0], applicability=ObservedTags(("draw", "paint", "print")))
+    provider = FixtureProvider((entry,))
+    for allowance, expected in ((0, []), (33, ["draw"]), (34, ["draw", "paint"])):
+        visited.clear()
+        with pytest.raises(ValueError, match="max_scan_metadata_bytes"):
+            browse_page(provider, max_scan_metadata_bytes=allowance)
+        assert visited == expected
+    visited.clear()
+    assert browse_page(provider, max_scan_metadata_bytes=44) == SkillPage((), True, None)
+    assert visited == ["draw", "paint", "print"]
+    assert provider.reads == []
+
+
 def test_page_empty_catalogue_and_nonmatches_have_explicit_exhaustion(page_catalogue):
     assert browse_page(FixtureProvider(()), max_scanned=0, max_scan_metadata_bytes=0,
                        max_page_metadata_bytes=0) == SkillPage((), True, None)

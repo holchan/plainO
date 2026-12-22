@@ -98,16 +98,18 @@ Existing listing and discovery retain their whole-result semantics.
 ```python
 from plaino.skills import discover_skill_page
 
-page = discover_skill_page(provider, scope="reporting", applicability="csv-total",
-                           limit=2, max_page_metadata_bytes=1024)
-descriptors = list(page.descriptors)
-while not page.exhausted:
-    page = discover_skill_page(provider, scope="reporting", applicability="csv-total",
-                               limit=2, max_page_metadata_bytes=1024,
-                               continuation=page.continuation)
-    descriptors.extend(page.descriptors)
-assert descriptors == [descriptor]
-# Acquisition remains a separate deliberate operation on an exact descriptor.
+old_source = Source("reporting", "csv-totals", "1", "document")
+old = Skill(SkillDescriptor("team-handbook", old_source, ("csv-total",)),
+            Record(old_source, "Read the first amount only."))
+catalogue = MemorySkillProvider("team-handbook", (skill, old))
+query = dict(scope="reporting", applicability="csv-total", limit=1,
+             max_page_metadata_bytes=64)
+first = discover_skill_page(catalogue, **query)
+assert first.descriptors == (descriptor,) and not first.exhausted
+last = discover_skill_page(catalogue, **query, continuation=first.continuation)
+assert last.descriptors == (old.descriptor,) and last.exhausted
+selected = acquire_skill(catalogue, last.descriptors[0], applicability="csv-total")
+assert selected.record == old.record
 ```
 
 The immutable `SkillPage` contains a tuple of immutable `descriptors`, an explicit
@@ -131,7 +133,8 @@ Every page validates the **complete** finite catalogue, including nonmatches and
 the tail after page capacity: descriptor types, provider/scope, unique
 scope/key/revision pins, scan count and all metadata bytes. `max_scanned` permits
 at most one excess pull to detect overflow; metadata scanning stops at its first
-overflow. An infinite catalogue therefore fails within the scan allowance.
+overflow, without copying or inspecting the remaining tags of that descriptor.
+An infinite catalogue therefore fails within the scan allowance.
 `max_scan_metadata_bytes` is separate from the page allowance. A malformed tail
 invalidates the requested page instead of publishing a successful prefix.
 
