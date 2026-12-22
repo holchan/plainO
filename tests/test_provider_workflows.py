@@ -1,25 +1,34 @@
 """Complete public compositions with literal oracles and real restart boundaries."""
 
 import base64
-from contextlib import closing
+from contextlib import closing, contextmanager
+from copy import deepcopy
 import hashlib
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from plaino.composition import compose_host
+from plaino.context import Record, Source
+from plaino.conversation_context import ConversationBinding
 from plaino.evidence_store import EvidenceStore
 from plaino.governing_state import GoverningStore
 from plaino.grant_store import GrantStore
-from plaino.process_tools import AmbiguousLaunch
+from plaino.patch_tools import LocalPatchProvider
+from plaino.process_tools import AmbiguousLaunch, LocalProcessProvider, ProcessRequest
 from plaino.responses import ResponsesTransportError
-from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery
+from plaino.session import MemoryTurnStore, ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tool_permissions import PermissionProposal
@@ -31,6 +40,11 @@ EXAMPLE = ROOT / "examples" / "provider_workflows.py"
 spec = importlib.util.spec_from_file_location("provider_workflows", EXAMPLE)
 workflow = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workflow)
+embedded_spec = importlib.util.spec_from_file_location(
+    "embedded_composition", ROOT / "examples" / "embedded_composition.py",
+)
+embedded = importlib.util.module_from_spec(embedded_spec)
+embedded_spec.loader.exec_module(embedded)
 
 RULE = "Set TIMEOUT = 30 for staging only. Keep production unchanged."
 EVIDENCE_TEXT = "Staging incident: timeout was ten seconds; retry storm observed."
@@ -296,6 +310,14 @@ raise AssertionError("Crash point was not reached")
                 TurnRunner(client, tools, store, tool_observations=observations).run(
                     "chat", "Repeat the edit.", instructions=RULE)
             assert blocked.value.code == "needs_reconciliation"
+            host = compose_host(client, tools=tools, store=store, streaming=True,
+                                tool_observations=observations)
+            with pytest.raises(TurnError) as ordinary_blocked:
+                host.turns.run("chat", "Repeat the edit.", instructions=RULE)
+            assert ordinary_blocked.value.code == "needs_reconciliation"
+            with pytest.raises(DurableStreamingTurnError) as stream_blocked:
+                host.streams.run("chat", "Repeat the edit.", instructions=RULE)
+            assert stream_blocked.value.code == "needs_reconciliation"
             assert requests == [] and observations.events() == []
             assert ledger_rows(path) == before
             assert GoverningStore(path).load("project").instructions[0].text == RULE
@@ -569,6 +591,357 @@ def test_default_direct_chat_requires_neither_tools_nor_memory():
     assert result.telemetry["usage"] == {"input_tokens": 7, "output_tokens": 3, "cached_tokens": 0}
 
 
+def test_optional_host_composition(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = embedded.FixtureClient("ordinary")
+    ordinary = compose_host(client)
+    assert ordinary.tools is ordinary.store is ordinary.tool_observations is None
+    assert ordinary.memory is ordinary.governing is ordinary.evidence is ordinary.streams is None
+    assert isinstance(ordinary.turns.store, MemoryTurnStore)
+    assert not client.requests
+    ordinary.turns.run("chat", "First prompt.")
+    ordinary.turns.run("chat", "Second prompt.")
+    assert [request["input"] for request in client.requests] == [
+        [{"role": "user", "content": "First prompt."}],
+        [{"role": "user", "content": "First prompt."}, {"role": "assistant", "content": "Hello."},
+         {"role": "user", "content": "Second prompt."}],
+    ]
+    assert not list(tmp_path.iterdir())
+
+    submissions = embedded.run(tmp_path)
+    first = {"role": "user", "content": "Which file changed?"}
+    reply = {"role": "assistant", "content": "staging.py"}
+    second = {"role": "user", "content": "What was the verification result?"}
+    assert submissions == [
+        {"model": "fixture", "stream": True, "tools": [], "input": [first]},
+        {"model": "fixture", "stream": True, "tools": [], "input": [first, reply, second]},
+    ]
+    with closing(sqlite3.connect(tmp_path / "composition.sqlite")) as db, db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM events WHERE session_id='chat' AND kind='published'"
+        ).fetchone()[0] == 2
+        rows = db.execute(
+            "SELECT payload_json FROM events WHERE session_id='chat' AND kind='published' ORDER BY event_id"
+        ).fetchall()
+    published = [json.loads(payload) for payload, in rows]
+    assert [turn["messages"] for turn in published] == [
+        [first, reply], [second, {"role": "assistant", "content": "Verification passed."}],
+    ]
+    assert [turn["stream"]["response_id"] for turn in published] == ["first", "switched"]
+
+
+def test_replayed_prompt_in_place_of_new_submission_is_detected(tmp_path, monkeypatch, capsys):
+    stream = embedded.FixtureClient.stream
+
+    def replace_prompt(client, payload):
+        if client.identity == "switched":
+            payload["input"][-1] = payload["input"][0]
+        yield from stream(client, payload)
+
+    monkeypatch.setattr(embedded.FixtureClient, "stream", replace_prompt)
+    with pytest.raises(ValueError, match="Unexpected submission history for switched"):
+        embedded.run(tmp_path)
+    assert "replay=0" not in capsys.readouterr().out
+
+
+def search_project(tmp_path, proposal):
+    path = tmp_path / "project.sqlite"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "staging.py").write_bytes(BEFORE)
+    (source / "production.py").write_bytes(PRODUCTION)
+    workflow.seed_context(path)
+    replies = [proposal, workflow.text_reply("fixture", "found-response", "Found staging timeout.")]
+    with workflow.offline_provider("fixture", replies) as (client, requests), TurnStore(path) as store:
+        store.create_session("chat")
+        host = embedded.project_search_host(client, source, store, GoverningStore(path),
+                                            EvidenceStore(path, allowed_scopes=("earlier-chat",)))
+        authority = host.governing.load("project")
+        original = host.evidence.get(workflow.HISTORY.source)
+        limits = RetrievalLimits(max_records=2, max_archive_bytes=4096, max_candidates=4,
+                                 max_results=1, max_context_bytes=256)
+        index = LexicalIndex()
+        index.rebuild((original,), limits=limits)
+        acquired = host.memory.acquire_pinned(RetrievalQuery(
+            "staging incident", ("earlier-chat",), "pinned", limits, pins=(original.source,),
+        ), index)
+        prepared = host.memory.prepare(
+            ConversationBinding("project", "chat", authority.revision), acquisitions=(acquired,),
+            current_input=workflow.whole(Record(Source("chat", "question", "1", "user"), QUESTION)),
+            model="workflow-fixture", max_items=4, max_bytes=1024, max_request_bytes=4096, max_candidates=4,
+        )
+        assert requests == [] and host.tool_observations.events() == [] and store.events("chat") == []
+        host.turns.run("chat", QUESTION, model="workflow-fixture", prepared_context=prepared.context,
+                       authority=authority, max_tool_rounds=1)
+        assert [request["governing"] for request in requests] == [RULE, RULE]
+        for request in requests:
+            assert [tool["name"] for tool in request["functions"]] == ["search_text"]
+        envelope = json.loads(requests[0]["dialogue"][0]["parts"][0]["text"])
+        assert envelope == {"kind": "evidence", "text": EVIDENCE_TEXT, "start": 21, "end": 85,
+                            "source": {"scope": "earlier-chat", "key": "incident",
+                                       "revision": "saved-1", "role": "assistant"}}
+        attempted, completed = host.tool_observations.events()
+        assert attempted["call"] == completed["call"] and completed["phase"] == "completed"
+        result = host.tools.view.format_result(completed["result"])
+        assert result["tool_call_id"] == "search-call"
+        hit, = json.loads(result["content"])["results"]
+        assert hit["source"]["revision"] == "sha256:" + hashlib.sha256(BEFORE).hexdigest()
+        assert (hit["source"]["path"], hit["text"]) == ("staging.py", "TIMEOUT = 10")
+        first, = store.recover("chat")
+    return SimpleNamespace(path=path, source=source, first=first, authority=authority,
+                           hit=hit, envelope=envelope, original=original)
+
+
+def test_project_search_rejects_legacy_edit_before_launch(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    launches = []
+    launch = LocalProcessProvider.launch
+
+    def count_launch(provider, operation_id, request):
+        launches.append(operation_id)
+        return launch(provider, operation_id, request)
+
+    monkeypatch.setattr(LocalProcessProvider, "launch", count_launch)
+    proposal = workflow.call_reply("fixture", "early-edit", "unexpected-call", "run_process",
+                                   expected_process(source, "edit-operation", workflow.EDIT_CODE))
+    with pytest.raises(TurnError) as denied:
+        search_project(tmp_path, proposal)
+    assert denied.value.code == "unapproved_tool" and denied.value.result.messages == ()
+    assert launches == []
+    assert (source / "staging.py").read_bytes() == BEFORE
+    assert (source / "production.py").read_bytes() == PRODUCTION
+    assert not (source / "edit-receipts.txt").exists()
+    with TurnStore(tmp_path / "project.sqlite") as store:
+        rejected, = store.recover("chat")
+        assert rejected["response"] is None and rejected["status"] != "published"
+        assert not store.messages("chat")
+        model, attempt = rejected["effects"]
+        assert model["tool_call"]["type"] == "model_request"
+        assert attempt["call_id"] == "unexpected-call" and attempt["tool_call"]["name"] == "run_process"
+
+
+@pytest.fixture
+def searched_project(tmp_path):
+    proposal = workflow.call_reply("fixture", "search-response", "search-call", "search_text", expected_search())
+    project = search_project(tmp_path, proposal)
+    hit, source = project.hit, project.source
+
+    patch = {"operation_id": "edit-operation", "path": hit["source"]["path"],
+             "identity": hit["source"]["identity"], "revision": hit["source"]["revision"],
+             "edits": [{"start": hit["start"], "end": hit["end"], "expected": hit["text"],
+                        "replacement": "TIMEOUT = 30"}]}
+    verify = expected_process(source, "verify-operation", (
+        "from pathlib import Path\n"
+        f"assert Path('staging.py').read_bytes() == {AFTER!r}\n"
+        f"assert Path('production.py').read_bytes() == {PRODUCTION!r}\n"
+        "print('verified')"
+    ))
+    with LocalProcessProvider() as processes:
+        yield SimpleNamespace(**vars(project), patch=patch, verify=verify,
+                              patches=LocalPatchProvider(source), processes=processes)
+
+
+@contextmanager
+def switched_project(project, observations, *, denied_patch=None):
+    proposed = project.patch if denied_patch is None else denied_patch
+    replies = [workflow.call_reply("responses", "edit", "edit-call", "apply_edit", proposed)]
+    if denied_patch is None:
+        replies.extend([workflow.call_reply("responses", "verify", "verify-call", "run_process", project.verify),
+                        workflow.text_reply("responses", "done", "Checked staging.")])
+    else:
+        replies.append(workflow.text_reply("responses", "denied", "Edit rejected."))
+    with (workflow.offline_provider("responses", replies) as (client, requests),
+          TurnStore(project.path) as store):
+        governing = GoverningStore(project.path)
+        approved = ProcessRequest(**{key: value for key, value in project.verify.items() if key != "operation_id"})
+        registry, world = embedded.project_tools(observations, governing, project.authority, project.patches,
+                                                 project.patch, project.processes, approved)
+        host = compose_host(client, tools=registry, store=store, governing=governing,
+                            tool_observations=observations, streaming=True)
+        assert host.memory is host.evidence is None
+        assert host.streams.recover("chat") == [project.first] and not requests
+        assert host.governing.load("project") == project.authority
+        yield host, requests, world
+
+
+def apply_and_verify(host):
+    return host.turns.run("chat", "Apply the staging change and verify both files.", model="workflow-fixture",
+                          instructions=host.governing.load("project").instructions[0].text, max_tool_rounds=2)
+
+
+def test_composed_project_uses_pinned_search_hit_after_provider_switch(searched_project):
+    project = searched_project
+    with switched_project(project, ToolObservations()) as (host, requests, _):
+        apply_and_verify(host)
+        assert [request["instructions"] for request in requests] == [RULE] * 3
+        assert [request["input"][0]["call_id"] for request in requests[1:]] == ["edit-call", "verify-call"]
+
+    with TurnStore(project.path) as reopened:
+        search, edit = reopened.recover("chat")
+    assert search == project.first and search["status"] == edit["status"] == "published"
+    provenance = search["request"]["context"]["provenance"][1]
+    assert (provenance["source"], provenance["start"], provenance["end"]) == (project.envelope["source"], 21, 85)
+    archive = EvidenceStore(project.path, allowed_scopes=("earlier-chat",))
+    assert archive.get(project.original.source) == workflow.HISTORY
+    assert GoverningStore(project.path).load("project").instructions[0].text == RULE
+    applied, checked = [effect for effect in edit["effects"] if effect["call_id"] in ("edit-call", "verify-call")]
+    assert json.loads(applied["tool_call"]["arguments"]) == project.patch
+    assert json.loads(applied["result"]["output"])["status"] == "applied"
+    verification = json.loads(checked["result"]["output"])
+    assert verification["state"] == "exited" and verification["exit_code"] == 0
+    assert base64.b64decode(verification["stdout"]["base64"]).splitlines() == [b"verified"]
+    assert (project.source / "staging.py").read_bytes() == AFTER
+    assert (project.source / "production.py").read_bytes() == PRODUCTION
+
+
+@pytest.mark.parametrize("uncertain", ["edit", "process"])
+def test_composed_unknown_dispatch_fences_both_runners_until_readback(searched_project, uncertain, monkeypatch):
+    project = searched_project
+    replace = os.replace
+    launch = project.processes.launch
+    writes, launches = [], []
+
+    def replace_file(source, target, **options):
+        replace(source, target, **options)
+        if Path(target).name == "staging.py":
+            writes.append(target)
+            if uncertain == "edit":
+                raise OSError("lost replacement acknowledgement")
+
+    def launch_check(operation_id, request):
+        handle = launch(operation_id, request)
+        launches.append(operation_id)
+        raise AmbiguousLaunch(handle)
+
+    monkeypatch.setattr(os, "replace", replace_file)
+    monkeypatch.setattr(project.processes, "launch", launch_check)
+    observations = ToolObservations()
+    with switched_project(project, observations) as (host, requests, world):
+        with pytest.raises(TurnError) as stopped:
+            apply_and_verify(host)
+        assert stopped.value.code == "needs_reconciliation" and stopped.value.result.messages == ()
+        assert len(requests) == (1 if uncertain == "edit" else 2)
+        search, pending = host.store.recover("chat")
+        assert search == project.first and pending["response"] is None
+        assert pending["status"] == "needs_reconciliation"
+        with pytest.raises(ValueError, match="unobserved effect"):
+            host.store.publish_turn(pending["turn_id"], {"messages": []})
+
+    unknown, = [effect for effect in pending["effects"] if effect["status"] == "unknown"]
+    diagnostic, = [effect for effect in pending["effects"] if effect["tool_call"].get("type") == "dispatch_observation"]
+    assert unknown["result"] is None and unknown["effect_id"] == stopped.value.pending_observation["effect_id"]
+    assert diagnostic["tool_call"]["arguments"]["effect_id"] == unknown["effect_id"]
+    dispatch = diagnostic["result"]
+    assert dispatch == stopped.value.pending_observation["dispatch"] and dispatch["phase"] == "failed"
+    raw = dispatch["registry_observation"]
+    assert raw["phase"] == "completed" and raw["handler_started"] is True
+    assert raw["call"] == {key: unknown["tool_call"][key] for key in ("name", "call_id", "arguments")}
+    assert raw["result"] == dispatch["result"] == stopped.value.pending_observation["result"]
+    assert raw["result"]["call_id"] == unknown["call_id"] == ("edit-call" if uncertain == "edit" else "verify-call")
+    returned = json.loads(raw["result"]["output"])
+    if uncertain == "edit":
+        assert returned["status"] == "unknown" and returned["requires_readback"] is True
+        assert returned["operation_id"] == "edit-operation" and launches == []
+    else:
+        assert returned["state"] == "unknown" and returned["error"] == "acceptance_unknown"
+        assert returned["operation_id"] == "verify-operation" and launches == ["verify-operation"]
+    assert len(writes) == 1 and (project.source / "staging.py").read_bytes() == AFTER
+    assert (project.source / "production.py").read_bytes() == PRODUCTION
+    before, events = ledger_rows(project.path), observations.events()
+    client = embedded.FixtureClient("acknowledged", "Readback noted.")
+    with TurnStore(project.path) as store:
+        recovered = compose_host(client, tools=host.tools, store=store, tool_observations=observations,
+                                 governing=GoverningStore(project.path), streaming=True)
+        assert recovered.streams.recover("chat") == [project.first, pending]
+        for runner, error in ((recovered.turns, TurnError), (recovered.streams, DurableStreamingTurnError)):
+            with pytest.raises(error) as blocked:
+                runner.run("chat", "Repeat the edit.", instructions=RULE)
+            assert blocked.value.code == "needs_reconciliation"
+        assert not client.requests and observations.events() == events and ledger_rows(project.path) == before
+        if uncertain == "edit":
+            readback = project.patches.readback_edit("edit-operation")
+            assert readback["status"] == "readback" and readback["observed_state"] == "expected"
+            assert readback["source"]["revision"] == "sha256:" + hashlib.sha256(AFTER).hexdigest()
+            assert readback["attempt"] == returned
+        else:
+            deadline = time.monotonic() + 5
+            readback = world.read_process("verify-operation")
+            while readback["state"] != "exited" and time.monotonic() < deadline:
+                time.sleep(0.01)
+                readback = world.read_process("verify-operation")
+            assert readback["state"] == "exited" and readback["exit_code"] == 0
+            assert readback["direct_child_exited"] is readback["descendants_quiescent"] is True
+            assert base64.b64decode(readback["stdout"]["base64"]).splitlines() == [b"verified"]
+        assert readback["operation_id"] == returned["operation_id"]
+        assert ledger_rows(project.path) == before
+        store.record_observation(pending["turn_id"], unknown["effect_id"], readback)
+        store.publish_turn(pending["turn_id"], {
+            "schema": "plaino.session.turn/1", "messages": [], "host_reconciliation": readback,
+        })
+        assert not client.requests
+        recovered.turns.run("chat", "Acknowledge the readback.", instructions=RULE)
+        assert len(client.requests) == 1 and client.requests[0]["input"][-1]["content"] == "Acknowledge the readback."
+        assert client.requests[0]["input"] == [
+            {"role": "user", "content": QUESTION},
+            {"role": "assistant", "content": "Found staging timeout."},
+            {"role": "user", "content": "Acknowledge the readback."},
+        ]
+    with TurnStore(project.path) as store:
+        search, reconciled, followup = store.recover("chat")
+        assert search == project.first and reconciled["turn_id"] == pending["turn_id"]
+        assert reconciled["status"] == followup["status"] == "published"
+        effects = {effect["effect_id"]: effect for effect in reconciled["effects"]}
+        assert effects[unknown["effect_id"]] == {**unknown, "status": "observed", "result": readback}
+        assert effects[diagnostic["effect_id"]] == diagnostic
+    assert observations.events() == events and len(writes) == 1
+    assert launches == ([] if uncertain == "edit" else ["verify-operation"])
+
+
+@pytest.mark.parametrize("change", ["authority", "target", "replacement"])
+def test_composed_edit_rejects_stale_or_unapproved_patch_before_writer(searched_project, change, monkeypatch):
+    project = searched_project
+    proposed = deepcopy(project.patch)
+    if change == "target":
+        production = project.patches.inspect_edit_file("production.py")
+        proposed.update({key: production["source"][key] for key in ("path", "identity", "revision")})
+    if change == "replacement":
+        proposed["edits"][0]["replacement"] = "TIMEOUT = 99"
+    writer = Mock(wraps=project.patches.apply_edit)
+    monkeypatch.setattr(project.patches, "apply_edit", writer)
+
+    class ProjectObservations(ToolObservations):
+        def __call__(self, event):
+            super().__call__(event)
+            if change == "authority" and event["phase"] == "attempted" and event["call"]["name"] == "apply_edit":
+                assert json.loads(event["call"]["arguments"]) == project.patch
+                governing = GoverningStore(project.path)
+                rule = Record(Source("project", "timeout", "3", "user"), "Do not edit any project file.")
+                decision = Record(Source("project", "approval", "3", "user"), "Adopt the no-edit correction.")
+                governing.record_proposal("3", workflow.propose(project.authority, "timeout", workflow.whole(rule)),
+                                          original_record=rule)
+                governing.adopt("project", "3", expected_revision=project.authority.revision,
+                                decision=workflow.whole(decision), current_record=rule)
+
+    with switched_project(project, ProjectObservations(), denied_patch=proposed) as (host, requests, _):
+        result = apply_and_verify(host)
+        writer.assert_not_called()
+        assert result.messages[-1] == {"role": "assistant", "content": "Edit rejected."}
+        assert len(requests) == 2 and requests[0]["instructions"] == RULE
+        output, = requests[1]["input"]
+        assert output["call_id"] == "edit-call"
+        rejection = json.loads(output["output"])
+        assert rejection["status"] == "rejected" and rejection["applied_edits"] == []
+        assert rejection["error"]["code"] == ("stale_authority" if change == "authority" else "unapproved_patch")
+    with TurnStore(project.path) as store:
+        search, denied = store.recover("chat")
+        assert search == project.first
+        edit, = [effect for effect in denied["effects"] if effect["call_id"] == "edit-call"]
+        assert edit["result"] == output
+    assert GoverningStore(project.path).load("project").revision == (3 if change == "authority" else 2)
+    assert (project.source / "staging.py").read_bytes() == BEFORE
+    assert (project.source / "production.py").read_bytes() == PRODUCTION
+
+
 def test_process_authorization_and_presentation_do_not_grant_or_replay(tmp_path):
     path = tmp_path / "permissions.sqlite"
     workflow.seed_context(path)
@@ -628,7 +1001,7 @@ def test_complete_examples_run_against_an_isolated_installed_wheel(tmp_path):
         "sys.argv = [sys.argv[2]]; runpy.run_path(sys.argv[0], run_name='__main__')"
     )
     completed = subprocess.run([
-        sys.executable, "-I", "-B", "-c", script, str(target), str(EXAMPLE),
+        sys.executable, "-I", "-B", "-W", "error", "-c", script, str(target), str(EXAMPLE),
     ], cwd=tmp_path, capture_output=True, text=True, timeout=90)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     report = json.loads(completed.stdout)
@@ -642,3 +1015,13 @@ def test_complete_examples_run_against_an_isolated_installed_wheel(tmp_path):
                and r["verification_exit_code"] == 0 and r["stream_status"] == "completed"
                and r["stream_usage"] == {"input_tokens": 7, "output_tokens": 3, "cached_tokens": 0}
                for r in report["workflows"])
+    embedded_run = subprocess.run([
+        sys.executable, "-I", "-B", "-W", "error", "-c", script, str(target),
+        str(ROOT / "examples" / "embedded_composition.py"),
+    ], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert embedded_run.returncode == 0, embedded_run.stdout + embedded_run.stderr
+    assert embedded_run.stdout.strip() == (
+        "Reused host: direct=ephemeral history=in-memory\n"
+        "Fresh runner per prompt: direct=stateless selected=governed,evidence,tools,durable_stream "
+        "replay=0 provider=switched published=2"
+    )

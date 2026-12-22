@@ -11,7 +11,8 @@ From the repository root on Windows, use the configured Python environment:
 ```powershell
 $env:PYTHONPATH = "src"
 python -B examples/provider_workflows.py
-python -B -m pytest tests/test_provider_workflows.py -q -o pythonpath=src
+python -B examples/embedded_composition.py
+python -B -W error -m pytest tests/test_provider_workflows.py -q -o pythonpath=src
 ```
 
 With plainO already installed, the example also runs from a writable directory
@@ -38,6 +39,54 @@ Ledger snapshots close their readback connection before returning, including
 when a required table is missing. An isolated regression checks the exact rows,
 closed connection, immediate file release and absence of resource warnings;
 crash and reconciliation comparisons retain their original snapshots.
+
+## Embed only the runners you need
+
+For stateless chat, use a fresh `TurnRunner(client).run("chat", prompt)` per
+prompt. Reuse a runner or `compose_host(client)` for in-memory session history.
+On reopen or provider switch, `compose_host` wires the journal, registry and
+observer once for both runners. No app, graph or particular provider is required.
+
+```python
+from plaino.composition import compose_host
+from plaino.store import TurnStore
+
+with TurnStore(path) as store:
+    host = compose_host(client, store=store, streaming=True,
+                        tools=registry, tool_observations=observations,
+                        governing=governing, evidence=archive)
+    previous = host.streams.recover("chat")  # existing session, no submission
+```
+
+Serialize turns and recovery on caller-owned stores. Streaming needs a journal
+and a client with `create` and `stream`. Omit tools and observations for chat.
+Each context store works alone; `host.memory` requires both. Pass `prepared_context`
+and current `authority` explicitly. The [example](../examples/embedded_composition.py)
+checks both chat lifetimes and two scripted streams across reopen. `replay=0`
+describes these requests, not remote exactly-once delivery.
+
+In `tests/test_provider_workflows.py`, `project_search_host` exposes only
+`search_text` via its Chat Completions view. A legacy edit gets `unapproved_tool`
+before launch or publication. Use `host.turns.reconcile` with refusal evidence
+for that prepared turn. After approval, `project_tools` pins the search target,
+identity, revision, edits, operation and bounded verifier. Both handlers recheck
+authority; serialize corrections with execution since checks and writes aren't atomic.
+
+The project observer reports ambiguous dispatch as failed, retaining the raw
+`registry_observation`. Both runners block on reopen. Use the original owner's
+`readback_edit` (expected revision) or `read_process` (exit, quiescence and
+output); SQLite cannot restore handles. Stop if inconclusive. Recover by runner:
+
+- Ordinary project turn: `store.record_observation(turn_id, effect_id, readback)`
+  on the original attempt, then `store.publish_turn(turn_id,
+  {"schema": "plaino.session.turn/1", "messages": [], "host_reconciliation": readback})`.
+  Without the tag, the next request sends the receipt as assistant text.
+- Stream: call `host.streams.reconcile(session_id, turn_id, evidence)` with a
+  JSON object containing tool readback, provider outcome and local nonpublication
+  facts. This resolves the separate publication attempt too. Never publish the
+  [stopped stream](streaming-store.md).
+
+Neither path resubmits work. Only a deliberate new turn continues the chat.
 
 ## Follow the ownership boundaries
 
@@ -96,11 +145,8 @@ It does **not** claim a provider natively consumed Chat Completions definitions
 or results. Tests inspect both projected exchanges and exact provider requests;
 there is no protocol autodetection or silent provider downgrade.
 
-This snapshot has public search and process tools but no dedicated editing tool
-module. The edit uses the public process tool with exact host-approved Python
-code and source preconditions. It is an executable edit workflow, not evidence
-of a dedicated or replaceable editing adapter. Such adapter conformance requires
-the separately owned editing contract and implementation. The process route is
+`provider_workflows.py` uses a process rather than the embedded project's
+structured patch. Even with host-approved code and source checks, this is
 trusted host execution, not a malicious-code sandbox or a filesystem transaction
 coupled atomically to SQLite.
 
