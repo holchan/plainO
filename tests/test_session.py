@@ -719,6 +719,225 @@ def test_direct_telemetry_sums_only_reported_usage_across_tool_continuations(mis
     assert result.telemetry["usage"]["output_tokens"] == 3
 
 
+@pytest.mark.parametrize("invalid", [None, 0, 1, 0.0, "true", []])
+def test_direct_usage_details_option_rejects_before_injected_boundary_access(invalid):
+    class Boundary:
+        def __getattribute__(self, name):
+            pytest.fail(f"injected boundary accessed: {name}")
+
+        def __call__(self):
+            pytest.fail("clock called")
+
+    boundary = Boundary()
+    with pytest.raises(TypeError, match="^include_usage_details must be a bool$"):
+        TurnRunner(boundary, boundary, boundary, clock=boundary, include_usage_details=invalid)
+
+
+@pytest.mark.parametrize("options", [{}, {"include_usage_details": False}])
+def test_default_direct_usage_ignores_detailed_fields_and_preserves_request(options):
+    raw = response("r1", message("Hello"))
+    raw["usage"].update(total_tokens=True, output_tokens_details="private-ignored-details")
+    client = Client(raw)
+    result = runner(client, **options).run("support", "Hi", model="requested-model")
+    assert client.requests == [{"model": "requested-model", "input": [{"role": "user", "content": "Hi"}]}]
+    assert result.telemetry["usage"] == {
+        "input_tokens": 17, "output_tokens": 5, "cached_tokens": None}
+    assert result.responses == (raw,)
+
+
+@pytest.fixture
+def order_session(tmp_path):
+    from plaino.store import TurnStore
+
+    open_store = partial(TurnStore, tmp_path / "orders.sqlite")
+    with open_store() as store:
+        store.create_session("support")
+    effects = []
+    return open_store, registry(lambda order: effects.append(order) or "shipped"), effects
+
+
+def test_detailed_direct_usage_survives_real_tool_continuation_and_sqlite_reopen(order_session):
+    from plaino.responses import ResponsesClient
+
+    open_store, tools, effects = order_session
+    first, second = response("r1", call()), response("r2", message("private-answer"))
+    first["usage"] = {"input_tokens": 6, "output_tokens": 4, "total_tokens": 12,
+                      "output_tokens_details": {"reasoning_tokens": 3, "private": "private-details"}}
+    second["model"] = "observed-model-v2"
+    second["usage"] = {"input_tokens": 7, "output_tokens": 1, "total_tokens": 8,
+                       "output_tokens_details": {"reasoning_tokens": 0}, "private": "private-usage"}
+    originals = deepcopy([first, second])
+    with direct_provider(first, second) as (base, requests), open_store() as store:
+        turns = runner(ResponsesClient(base, timeout=3), tools, store,
+                       clock=iter(range(5)).__next__, include_usage_details=True)
+        result = turns.run("support", "private-prompt", model="requested-model")
+    expected_telemetry = {
+        "model": "requested-model", "response_ids": ["r1", "r2"], "response_count": 2,
+        "tool_calls": 1, "status": "completed", "timing_error": None,
+        "time_to_first_response_seconds": 1.0, "total_latency_seconds": 4.0,
+        "usage": {"input_tokens": 13, "output_tokens": 5, "cached_tokens": None,
+                  "total_tokens": 20, "reasoning_tokens": 3},
+    }
+    assert result.telemetry == expected_telemetry
+    assert "private-" not in json.dumps(result.telemetry)
+    assert "observed-model" not in json.dumps(result.telemetry)
+    assert result.responses == tuple(originals)
+    assert requests == [
+        {"model": "requested-model", "input": [{"role": "user", "content": "private-prompt"}],
+         "tools": tools.specifications(), "stream": False},
+        {"model": "requested-model", "previous_response_id": "r1", "tools": tools.specifications(),
+         "input": [{"type": "function_call_output", "call_id": "lookup-42", "output": '"shipped"'}],
+         "stream": False},
+    ]
+    assert effects == [42]
+    result.telemetry["usage"]["total_tokens"] = 999
+    result.responses[0]["usage"]["output_tokens_details"]["reasoning_tokens"] = 999
+    first["usage"]["total_tokens"] = 999
+    with open_store() as reopened:
+        publication = json.loads(reopened.messages("support")[0]["content"])
+        assert publication["responses"] == originals
+        assert publication["telemetry"] == {**expected_telemetry, "total_latency_seconds": 3.0}
+        observed = [event["data"]["response"] for event in events(reopened)
+                    if event["type"] == "observation" and event["data"].get("type") == "model_response"]
+        assert observed == originals
+        assert len(attempts(reopened, "responses.create")) == 2
+        assert len(attempts(reopened, "lookup")) == 1
+        recovered, = reopened.recover("support")
+        assert recovered["response"] == publication
+        assert all(effect["status"] == "observed" for effect in recovered["effects"])
+
+
+@pytest.mark.parametrize("first_details,second_details,expected", [
+    ({}, {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 0}}, (None, None)),
+    ({"total_tokens": 12, "output_tokens_details": {"reasoning_tokens": 3}}, {}, (None, None)),
+    ({"total_tokens": 12}, {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 0}}, (20, None)),
+    ({"output_tokens_details": {"reasoning_tokens": 3}},
+     {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 0}}, (None, 3)),
+    ({"total_tokens": 12, "output_tokens_details": {"reasoning_tokens": 3}},
+     {"output_tokens_details": {"reasoning_tokens": 0}}, (None, 3)),
+    ({"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}},
+     {"total_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}}, (0, 0)),
+    ({"total_tokens": None, "output_tokens_details": None},
+     {"total_tokens": 8, "output_tokens_details": {"reasoning_tokens": 0}}, (None, None)),
+])
+def test_detailed_direct_usage_aggregates_only_reported_counters(first_details, second_details, expected):
+    first, second = response("r1", call()), response("r2", message("Reasoning tokens: 123"))
+    first["usage"].update(first_details)
+    second["usage"].update(second_details)
+    result = runner(Client(first, second), registry(), include_usage_details=True).run("support", "Hi")
+    assert result.telemetry["usage"] == {
+        "input_tokens": 34, "output_tokens": 10, "cached_tokens": None,
+        "total_tokens": expected[0], "reasoning_tokens": expected[1]}
+
+
+def test_missing_middle_total_stays_unknown_across_reopen_and_default_followup(order_session):
+    open_store, tools, effects = order_session
+    first = response("r1", call())
+    middle = response("r2", call("lookup-43", arguments='{"order":43}'))
+    last = response("r3", message("Both shipped."))
+    first["usage"].update(total_tokens=22, output_tokens_details={"reasoning_tokens": 3})
+    middle["usage"]["output_tokens_details"] = {"reasoning_tokens": 0}
+    last["usage"].update(total_tokens=22, output_tokens_details={"reasoning_tokens": 2})
+    client = Client(first, middle, last)
+    with open_store() as store:
+        result = runner(client, tools, store, include_usage_details=True).run("support", "Orders 42 and 43?")
+    expected = {"input_tokens": 51, "output_tokens": 15, "cached_tokens": None,
+                "total_tokens": None, "reasoning_tokens": 5}
+    assert result.telemetry["usage"] == expected
+    assert [request.get("previous_response_id") for request in client.requests] == [None, "r1", "r2"]
+    assert effects == [42, 43]
+
+    with open_store() as reopened:
+        published, = reopened.messages("support")
+        assert json.loads(published["content"])["telemetry"]["usage"] == expected
+        followup = Client(response("r4", message("Tomorrow.")))
+        answer = runner(followup, store=reopened).run("support", "When will they arrive?")
+        assert answer.telemetry["usage"] == {"input_tokens": 17, "output_tokens": 5, "cached_tokens": None}
+        assert followup.requests == [{"model": "gpt-4.1", "input": [
+            {"role": "user", "content": "Orders 42 and 43?"},
+            {"role": "assistant", "content": "Both shipped."},
+            {"role": "user", "content": "When will they arrive?"},
+        ]}]
+        assert reopened.messages("support")[0] == published
+
+
+@pytest.mark.parametrize("stage,malformed", [
+    ("first_tool", {"total_tokens": True}),
+    ("next_tool", {"total_tokens": -1}),
+    ("first_tool", {"total_tokens": 1.5}),
+    ("answer", {"total_tokens": "private-count"}),
+    ("next_tool", {"output_tokens_details": {"reasoning_tokens": False}}),
+    ("first_tool", {"output_tokens_details": {"reasoning_tokens": -1}}),
+    ("answer", {"output_tokens_details": {"reasoning_tokens": 1.5}}),
+    ("first_tool", {"output_tokens_details": {"reasoning_tokens": "private-count"}}),
+    ("first_tool", {"output_tokens_details": []}),
+    ("next_tool", {"output_tokens_details": "private-container"}),
+])
+def test_invalid_detailed_usage_retains_sqlite_evidence_before_further_effects(order_session, stage, malformed):
+    open_store, tools, effects = order_session
+    replies = [response("r1", call("first"))]
+    if stage != "first_tool":
+        replies.append(response("r2", call("never") if stage == "next_tool" else message("Unpublished")))
+    replies[-1]["usage"].update(malformed)
+    originals = deepcopy(replies)
+    expected_effects = [] if stage == "first_tool" else [42]
+    client = Client(*replies)
+    with open_store() as store, pytest.raises(TurnError) as caught:
+        runner(client, tools, store, include_usage_details=True).run("support", "Hi")
+    failure = caught.value
+    assert failure.code == failure.result.telemetry["status"] == "invalid_usage"
+    assert failure.result.responses == tuple(originals)
+    assert failure.result.messages == ()
+    assert failure.pending_observation is None
+    assert effects == expected_effects
+    assert len(client.requests) == len(originals)
+    assert "private-" not in str(failure) + json.dumps(failure.result.telemetry)
+    with open_store() as reopened:
+        assert reopened.messages("support") == []
+        assert events(reopened)[-1]["data"] == {"type": "model_response", "response": originals[-1]}
+        assert len(attempts(reopened, "lookup")) == len(expected_effects)
+        recovered, = reopened.recover("support")
+        assert recovered["response"] is None
+        assert all(effect["status"] == "observed" for effect in recovered["effects"])
+        followup = Client(response("next", message("Next")))
+        runner(followup, store=reopened).run("support", "New question")
+        assert followup.requests[0]["input"] == [{"role": "user", "content": "New question"}]
+        assert effects == expected_effects
+
+
+def test_detailed_direct_usage_keeps_unknown_continuation_fenced_after_sqlite_reopen(order_session):
+    from plaino.responses import ResponsesClient
+
+    open_store, tools, effects = order_session
+    first = response("r1", call())
+    first["usage"].update(total_tokens=12, output_tokens_details={"reasoning_tokens": 3})
+    with direct_provider(first, None) as (base, requests), open_store() as store:
+        turns = runner(ResponsesClient(base, timeout=3), tools, store, include_usage_details=True)
+        with pytest.raises(TurnError) as caught:
+            turns.run("support", "Hi")
+    assert len(requests) == 2
+    assert effects == [42]
+    assert caught.value.result.telemetry["status"] == "unknown"
+    assert caught.value.result.telemetry["usage"] == {
+        "input_tokens": 17, "output_tokens": 5, "cached_tokens": None,
+        "total_tokens": 12, "reasoning_tokens": 3}
+    with open_store() as reopened:
+        assert reopened.messages("support") == []
+        recovered, = reopened.recover("support")
+        assert recovered["status"] == "needs_reconciliation"
+        assert [effect["status"] for effect in recovered["effects"]] == ["observed", "observed", "unknown"]
+        retry = Client(response("retry", message("Never")))
+        with pytest.raises(TurnError) as retried:
+            runner(retry, registry(lambda order: effects.append(order)), reopened,
+                   include_usage_details=True).run("support", "Hi again")
+        assert retried.value.code == "needs_reconciliation"
+        assert retried.value.result.telemetry["usage"] == {
+            "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+            "total_tokens": None, "reasoning_tokens": None}
+        assert retry.requests == []
+        assert effects == [42]
+
+
 @pytest.mark.parametrize("usage", [None, {}, {"input_tokens": None, "input_tokens_details": None}])
 def test_missing_provider_usage_remains_unknown(usage):
     raw = response("r1", message("Hello"))

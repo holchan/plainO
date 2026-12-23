@@ -1,7 +1,7 @@
 # Direct conversational turns
 
 `plaino.session.TurnRunner(client, tools=None, store=None, *, tool_observations=None,
-clock=time.monotonic)`
+clock=time.monotonic, include_usage_details=False)`
 owns one synchronous model/tool continuation. `run(session_id, user_input, *, model="gpt-4.1",
 instructions=None, prepared_context=None, authority=None, max_context_chars=1000000,
 max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
@@ -492,7 +492,7 @@ or wall clock is used.
 | `tool_calls` | Dispatch invocations admitted after recording their attempts, including dispatches that fail |
 | `time_to_first_response_seconds` | Elapsed time when the first `create` returns a response or raises with a response dictionary; `None` if none is received |
 | `total_latency_seconds` | Elapsed time at local completion or failure, including tool continuations |
-| `usage` | Independently reported `input_tokens`, `output_tokens`, and `cached_tokens`; each is an integer or explicit unknown (`None`) |
+| `usage` | Reported `input_tokens`, `output_tokens` and `cached_tokens`, plus `total_tokens` and `reasoning_tokens` when enabled. Each is an integer or `None` |
 | `status` | Local terminal category described below |
 | `timing_error` | `None`, or the fixed category `invalid_clock` |
 
@@ -515,7 +515,13 @@ response, the response is retained and its provider terminal category is preserv
 alongside the timing error. If recording that observation fails, the store failure
 remains primary and the outcome stays `unknown` for reconciliation.
 
-Usage reads only `response.usage.input_tokens`, `output_tokens`, and
+`TurnRunner(client, include_usage_details=True)` maps `response.usage.total_tokens`
+to `telemetry.usage.total_tokens` and `response.usage.output_tokens_details.reasoning_tokens`
+to `telemetry.usage.reasoning_tokens` in both the result and the stored publication.
+Non-`bool` values raise `TypeError` before the runner accesses injected dependencies.
+The default ignores both fields without validation. Requests and raw evidence are unchanged.
+
+The default counters are `response.usage.input_tokens`, `output_tokens`, and
 `input_tokens_details.cached_tokens`. Missing/null containers or counters remain
 unknown. Zero stays zero. Booleans, strings, floats, negative integers and malformed
 containers stop the turn with `invalid_usage`, after the original JSON response is
