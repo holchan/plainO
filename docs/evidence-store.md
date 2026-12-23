@@ -97,6 +97,37 @@ Selection, current authority and provider submission remain caller decisions.
 provenance; it performs no provider request. Metadata, selected-text and final
 request byte allowances are separate boundaries.
 
+## Quote numbered lines after a file changes
+
+Keep the `Source` returned by `acquire_files` in your capture receipt, outside
+the archive you will check. File capture pins the complete UTF-8 file as
+`sha256:` followed by the digest. For other records, retain a digest of the
+complete original text encoded as strict UTF-8 at capture time; arbitrary
+revision labels have no digest semantics. Do not derive the expected digest
+from the archive being checked.
+
+For example, suppose the captured `notes.txt` started with two identical
+`Use Python 3.13` lines ending in CRLF. In a later session, use the retained
+file pin `saved_note` to select the second occurrence, even if the live file
+now says `Use Python 3.14` or has been deleted:
+
+```python
+from plaino.evidence_store import EvidenceStore
+
+reader = EvidenceStore("saved.sqlite", allowed_scopes=["old"])
+quote = reader.select_lines(
+    saved_note, start_line=2, end_line=2, max_selected_bytes=17,
+    expected_sha256=saved_note.revision.removeprefix("sha256:"),
+)
+assert (quote.start, quote.end, quote.text) == (17, 34, "Use Python 3.13\r\n")
+```
+
+The quote keeps the old revision and tool role. Pass it as `OptionalEvidence`
+to `prepare_conversation_context` separately from the current governing rules.
+Selection neither opens the live file nor builds an index, dispatches a tool,
+sends a request or adopts a rule. An equal archive copy works: matching content
+does **not** authenticate the source, the archive or the capture receipt.
+
 ## Rebuild a scoped retrieval index
 
 `records` enumerates every original in one explicitly allowed scope without
@@ -194,6 +225,23 @@ another canonical store. The derived index can be discarded and rebuilt.
   SQLite's native page cache, total scan I/O or time. Large originals still
   require a complete validation scan. With small metadata and allowance, tiny
   selection and oversized-range rejection avoid full-body Python allocation.
+- `select_lines(source, *, start_line, end_line, max_selected_bytes, expected_sha256) -> Passage`
+  uses **one-based inclusive** positive integer line numbers. CRLF, lone CR and
+  lone LF end physical lines and remain in the quote. A final unterminated line
+  counts; a trailing terminator does not create another line. Empty originals,
+  reversed windows and missing lines raise `ValueError`, never a clamped result.
+  The returned offsets are zero-based, half-open Python character indices.
+  The required nonnegative integer allowance counts strict UTF-8 bytes including
+  terminators. Booleans are not integers here. `expected_sha256` must contain
+  exactly 64 lowercase hexadecimal digits, without a prefix. One read snapshot
+  covers the pin, role, line boundaries and digest of the complete UTF-8 text,
+  including the unquoted suffix. A mismatch raises `StaleSourceError` without
+  a passage. Selection opens the existing archive read-only. If it moves after
+  store construction, selection fails without recreating it. Construction itself
+  can still create an archive. SQLite compares the role before returning it;
+  a conflicting role is validated in chunks, not copied into Python in full.
+  The body scan through EOF uses fixed decoding space plus admitted text, not
+  a list of lines or a copy of the original.
 - `revisions(scope, key) -> tuple[Source, ...]` lists all archived revision pins
   for that allowed source without loading original text. An unseen source
   returns `()`. Binary revision ordering provides deterministic output, not
@@ -277,7 +325,7 @@ payload-free archive diagnostics.
 | --- | --- |
 | `ScopeDeniedError` (`PermissionError`) | The explicit allowlist excludes the scope. Denial happens before existence lookup; choose scope policy deliberately. |
 | `MissingSourceError` (`LookupError`) | No archived record has this allowed scope and key. Archive an original explicitly or correct the reference. |
-| `StaleSourceError` (`LookupError`) | The source exists, but the requested revision is unavailable. Inspect `revisions` and deliberately select a pin; nothing automatically advances it. |
+| `StaleSourceError` (`LookupError`) | The revision is unavailable or the complete original differs from the retained digest. Check the archive and trusted receipt; nothing automatically advances the pin. |
 | `SourceConflictError` (`ValueError`) | A pinned identity has different original text or role, or lookup requests a mismatched role. Preserve the existing original and use the correct identity or a distinct revision. |
 | `ValueError` | Invalid labels, Unicode, ranges, limits, stored cells or unsupported schema version. An excess names `max_selected_bytes`, `max_sources`, `max_metadata_bytes`, `max_records` or `max_archive_bytes`; deliberately choose larger finite limits if appropriate. Correct inputs, restore a valid archive or use compatible software; unsupported versions are not migrated or overwritten. |
 | `sqlite3.Error` | SQLite rejected the operation, for example because of locking, storage failure or an incompatible schema. The batch rolls back; resolve the underlying cause before retrying. |
@@ -330,6 +378,9 @@ coexistence with the other SQLite owners, rebuilding context after cache loss,
 deleted external sources, pinned relative paths and import without storage
 access. These are deterministic persistence and API checks; they make no claims
 about real-model competence.
+An isolated wheel check captures a file, reopens its second line and compares it
+with a revision-checked live read through `TurnRunner` and a scripted loopback
+HTTP peer. Changing only the unquoted tail prevents submission and dispatch.
 UTF-8, UTF-16le and UTF-16be file regressions cover fresh-process originals,
 ranges and revision pins, idempotent duplicates and atomic conflict rollback.
 They also cover U+FFFE/U+FFFF in every stored field, whole-batch rejection for
