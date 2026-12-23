@@ -74,11 +74,48 @@ with TemporaryDirectory() as directory:
     # Inspect the revision recorded by an earlier conversation; do not restore it.
     historical = reopened.load_revision("catalogue", 1)
     assert historical == accepted
+    origin = reopened.instruction_origin("catalogue", revision=1, key="storage")
+    assert origin.adoption_revision == 1 and origin.decision == whole(approval)
+    assert origin.evidence.proposal_id == "suggestion-1"
+    assert origin.evidence.proposal.revision == 0
+    assert origin.evidence.original_record == suggestion
+    assert reopened.instruction_origin("catalogue", revision=2, key="storage") is None
     assert reopened.load("catalogue") == removed
     # Before preparing a later request, reload its current governing authority.
     current = reopened.load("catalogue")
     assert current.instructions == ()
 ```
+
+## Trace a saved prompt to its adoption
+
+For a governed durable CLI turn, use the project's rules file and the binding
+in that turn's saved `request_json`, not the latest session revision. Given
+the decoded request as `saved_request`, inspect an accepted instruction key
+such as `python` (not the source document key or the draft ID):
+
+```python
+from plaino.governing_state import GoverningStore
+
+rules = GoverningStore("rules.sqlite", read_only=True)
+binding = saved_request["context"]["binding"]
+scope = binding["project_scope"]
+revision = binding["authority_revision"]
+origin = rules.instruction_origin(scope, revision=revision, key="python")
+if origin is not None:
+    evidence = origin.evidence
+    print(origin.adoption_revision, evidence.proposal_id, origin.decision)
+    print(evidence.proposal.passage, evidence.original_record)
+```
+
+If you don't know the key, inspect the `key` values in
+`rules.load_revision(scope, revision).current`. The draft's `proposal.revision`
+is the authority it was proposed against. Adoption advances that revision by
+one. Later changes to other keys can advance the saved revision further.
+For example, if `draft-A` and `draft-B` were identical at revision 0 but the
+user adopted `draft-B` at 1, the lookup at 1 still identifies `draft-B` after
+a correction at 2. CLI `--instructions` apply only to that process; they are
+not project adoptions. Reload `rules.load(scope)` for the next prompt so a
+correction or revocation takes effect. Inspection never restores old rules.
 
 ## API
 
@@ -152,6 +189,16 @@ with TemporaryDirectory() as directory:
   at consequences. A historical snapshot cannot bypass mutation admission:
   passing its stale revision as `expected_revision` still raises
   `RevisionConflict`, even with a fresh proposal captured at the current head.
+- `instruction_origin(scope, *, revision, key) -> InstructionOrigin | None`
+  uses the same validated prefix and unavailable-revision `KeyError` as
+  `load_revision` on either store mode. Keys match by exact text, so `format`
+  and `Format` remain distinct. It returns `None` for an inactive
+  key, including revision zero and after revocation. Otherwise the immutable
+  result contains the latest adoption of that exact key in the prefix:
+  `adoption_revision`, the user's `decision` passage and `evidence` linked by
+  binary scope and proposal ID. This `ProposalEvidence` preserves the selected
+  range, source and full original. Missing or inconsistent referenced evidence
+  fails inspection; unaccepted bodies and later changes are not consulted.
 - `scopes(*, max_scopes, max_metadata_bytes) -> tuple[str, ...]` discovers the
   exact project identities retained in proposals or change history, including
   proposal-only and fully revoked projects. Merely loading an unseen scope
