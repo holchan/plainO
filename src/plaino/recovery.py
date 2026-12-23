@@ -796,7 +796,8 @@ def _dispatch_terminal(evidence: dict, call: dict) -> tuple[dict, dict]:
             or terminal["phase"] not in ("failed", "completed")
             or type(terminal["handler_started"]) is not bool
             or (terminal["phase"] == "completed" and not terminal["handler_started"])
-            or terminal["call"] != {key: call[key] for key in ("call_id", "name", "arguments")}):
+            or not isinstance(terminal["call"], dict)
+            or any(terminal["call"].get(key) != call[key] for key in ("call_id", "name", "arguments"))):
         raise ValueError("invalid or mismatched dispatch terminal")
     output = terminal["result"]
     if (not isinstance(output, dict) or output.get("type") != "function_call_output"
@@ -814,11 +815,13 @@ def inspect_pending_dispatch(
     _text(turn_id, name="turn_id")
     _text(effect_id, name="effect_id")
     _positive_int(max_effects, name="max_effects")
-    if not isinstance(turn, Mapping) or not isinstance(turn.get("effects"), list):
+    if not isinstance(turn, Mapping) or type(turn.get("effects")) is not list:
         raise TypeError("expected a recovery page row with an effects array")
     if len(turn["effects"]) > max_effects:
         raise ValueError("recovery row exceeds max_effects")
     row = _json_value(turn, path="turn")
+    if len(row["effects"]) > max_effects:
+        raise ValueError("recovery row exceeds max_effects")
     _positive_int(row.get("id"), name="turn position")
     if (row.get("session_id") != session_id or row.get("turn_id") != turn_id
             or row.get("status") != "needs_reconciliation" or "response" not in row or row["response"] is not None

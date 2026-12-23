@@ -26,8 +26,11 @@ with TurnStore("chat.sqlite", read_only=True) as store:
             upper_id=position, max_effects=16, max_bytes=65536,
         )
         row, = page["rows"]
-        effect, = [effect for effect in row["effects"] if effect["effect_id"] == locator["effect_id"]]
-        if effect["tool_call"]["type"] != "function_call":
+        matches = [effect for effect in row["effects"] if effect["effect_id"] == locator["effect_id"]]
+        effect, = matches
+        if effect["effect_id"] != locator["effect_id"] or effect["call_id"] != locator["call_id"]:
+            raise RuntimeError("stale locator; rediscover from a fresh metadata page")
+        if effect["tool_call"].get("type") != "function_call":
             continue
         report = inspect_pending_dispatch(
             row, session_id=locator["session_id"], turn_id=locator["turn_id"],

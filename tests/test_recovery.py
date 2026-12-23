@@ -223,6 +223,39 @@ def test_pending_dispatch_detaches_evidence_and_keeps_generic_alias_protection(p
         TurnRecord.from_mapping(row)
 
 
+def test_pending_dispatch_accepts_direct_terminal_metadata(pending_dispatch_row):
+    row = deepcopy(pending_dispatch_row)
+    diagnostic = row["effects"][1]
+    terminal = diagnostic["result"]["dispatch"]
+    terminal["call"].update(id="host-item", status="host-metadata", metadata={"host": True})
+    diagnostic["result"] = terminal
+    diagnostic["tool_call"]["arguments"]["observation"] = deepcopy(terminal)
+
+    report = inspect_pending_dispatch(row, session_id="chat", turn_id="turn", effect_id="edit", max_effects=2)
+
+    assert report.call_id == "write-1"
+    assert report.diagnostic["call"]["metadata"] == {"host": True}
+    assert report.output == terminal["result"]
+
+
+def test_pending_dispatch_enforces_effect_budget_on_snapshot(pending_dispatch_row):
+    row = deepcopy(pending_dispatch_row)
+    row["effects"].append({
+        "effect_id": "extra", "call_id": "extra", "status": "observed",
+        "tool_call": {"type": "model_request", "call_id": "extra", "name": "model", "arguments": "{}"},
+        "result": {},
+    })
+    with pytest.raises(ValueError, match="max_effects"):
+        inspect_pending_dispatch(row, session_id="chat", turn_id="turn", effect_id="edit", max_effects=2)
+
+    class MisreportingEffects(list):
+        def __len__(self):
+            return 2
+
+    rejected = dict(row, effects=MisreportingEffects(row["effects"]))
+    with pytest.raises(TypeError, match="effects array"):
+        inspect_pending_dispatch(rejected, session_id="chat", turn_id="turn", effect_id="edit", max_effects=2)
+
 @pytest.mark.parametrize("defect", ["wrong_link", "wrong_call_key", "conflicting_record", "changed_arguments",
                                     "changed_result_id", "stream_result_disagrees", "not_boolean",
                                     "impossible_terminal", "unsupported_shape", "duplicate"])
