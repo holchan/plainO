@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from plaino.context import Passage, Record, Source, assemble
 from plaino.context_cache import ContextCache, ContextKey
 from plaino.context_selection import MissingSourceError, StaleSourceError
 from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
+from test_cli import adopt_cli_rule, completed, installed_cli, provider
 
 
 def record(text="Original observation", *, scope="archive", key="note", revision="1", role="assistant"):
@@ -517,6 +519,368 @@ def test_records_count_unicode_across_streaming_boundaries(encoded_database):
     assert sqlite_snapshot(encoded_database) == before
 
 
+@pytest.fixture
+def installed_host(installed_cli, tmp_path):
+    _, target = installed_cli
+    bootstrap = f'''
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(target)!r})
+from plaino import evidence_store
+assert Path(evidence_store.__file__).resolve().is_relative_to(sys.path[0])
+from plaino.context import Passage, Source
+from plaino.evidence_store import EvidenceStore, StaleSourceError
+'''
+
+    def run(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout.strip()
+
+    return run
+
+
+@pytest.fixture
+def saved_notes(tmp_path, installed_host):
+    root = tmp_path / "project"
+    root.mkdir()
+    live = root / "notes.txt"
+    raw = b"Use Python 3.13\r\n" * 2 + b"private tail"
+    live.write_bytes(raw)
+    digest = sha256(raw).hexdigest()
+    rules = tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    receipt = installed_host('''
+from dataclasses import asdict
+from plaino.file_memory import FileSelection, acquire_files
+from plaino.file_tools import ScopedFiles
+
+files = ScopedFiles("project")
+selection = FileSelection("notes.txt", files.inspect_file("notes.txt")["source"]["revision"])
+archive = EvidenceStore("saved.sqlite", allowed_scopes=["old"])
+pin, = acquire_files(files, archive, scope="old", selections=(selection,), max_files=1, max_archive_bytes=512)
+print(json.dumps(asdict(pin)))
+''')
+    pin = Source(**json.loads(receipt))
+    assert pin == Source("old", "notes.txt", "sha256:" + digest, "tool")
+    assert live.read_bytes() == raw
+    with closing(sqlite3.connect(tmp_path / "saved.sqlite")) as db:
+        assert db.execute("SELECT CAST(original_text AS BLOB) FROM plaino_evidence_records").fetchall() == [(raw,)]
+    live.write_bytes(b"Use Python 3.14")
+    adopt_cli_rule(rules, "Use Python 3.14")
+    return pin, digest
+
+
+def compare_notes(tmp_path, installed_host, saved_notes, provider, archive, lane):
+    from plaino.governing_state import GoverningStore
+
+    pin, digest = saved_notes
+    rules = GoverningStore(tmp_path / "rules.sqlite", read_only=True)
+    before = rules.load("catalogue")
+    assert before.revision == 2
+    saved = (tmp_path / "saved.sqlite").read_bytes()
+    selected = archive.read_bytes()
+    endpoint = provider[0].removesuffix("/v1") + f"/{lane}/v1"
+    outcome = installed_host('''
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.file_tools import register_file_tools
+from plaino.governing_state import GoverningStore
+from plaino.responses import ResponsesClient
+from plaino.session import ToolObservations, TurnRunner
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
+
+archive, receipt, digest, state, endpoint = sys.argv[1:]
+pin = Source(**json.loads(receipt))
+reader = EvidenceStore(archive, allowed_scopes=["old"])
+authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
+observations = ToolObservations()
+tools = ToolRegistry(observe=observations)
+register_file_tools(tools, allowed_root="project", max_read_bytes=15)
+with TurnStore(state) as turns:
+    turns.create_session("review")
+    runner = TurnRunner(ResponsesClient(endpoint, timeout=5), tools, turns, tool_observations=observations)
+    try:
+        quote = reader.select_lines(pin, start_line=2, end_line=2, max_selected_bytes=17, expected_sha256=digest)
+    except StaleSourceError as error:
+        assert observations.events() == []
+        print(type(error).__name__, str(error))
+    else:
+        assert quote == Passage(pin, 17, 34, "Use Python 3.13\\r\\n")
+        prompt = "Compare versions."
+        prepared = prepare_conversation_context(
+            ConversationBinding("catalogue", "review", authority.revision), authority=authority,
+            current_input=Passage(Source("review", "question", "1", "user"), 0, len(prompt), prompt),
+            selected=(OptionalEvidence(quote),), model="comparison", max_items=3, max_bytes=100,
+            max_request_bytes=4096,
+        )
+        result = runner.run("review", prompt, model="comparison", prepared_context=prepared, authority=authority)
+        assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+        print(result.messages[-1]["content"])
+''', archive, json.dumps(asdict(pin)), digest, f"{lane}.sqlite", endpoint)
+    assert rules.load("catalogue") == before
+    assert (tmp_path / "project/notes.txt").read_bytes() == b"Use Python 3.14"
+    assert (tmp_path / "saved.sqlite").read_bytes() == saved
+    assert archive.read_bytes() == selected
+    print(outcome)
+    return outcome
+
+
+def test_installed_archived_line_comparison(tmp_path, installed_host, saved_notes, provider):
+    pin, digest = saved_notes
+    _, posts, replies = provider
+    rule = "Use Python 3.14"
+    prompt = "Compare versions."
+    answer = "Archived 3.13; current 3.14"
+    envelope = ('{"kind":"evidence","source":{"scope":"old","key":"notes.txt","revision":"sha256:'
+                + digest + '","role":"tool"},"start":17,"end":34,"text":"Use Python 3.13\\r\\n"}')
+    first = {"model": "comparison", "instructions": rule, "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+        {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
+    ]}
+    revision = "sha256:" + sha256(b"Use Python 3.14").hexdigest()
+    arguments = {"path": "notes.txt", "revision": revision, "start": 0, "end": 15, "max_bytes": 15}
+    call = {"type": "function_call", "id": "read-item", "call_id": "current-1",
+            "name": "read_file", "arguments": json.dumps(arguments)}
+    current = {"kind": "evidence", "source": {"path": "notes.txt", "revision": revision, "encoding": "utf-8",
+                                              "bytes": 15, "characters": 15},
+               "start": 0, "end": 15, "text": rule, "selected_bytes": 15}
+    result = {"type": "function_call_output", "call_id": "current-1",
+              "output": json.dumps(current, separators=(",", ":"))}
+    second = {"model": "comparison", "instructions": rule, "previous_response_id": "inspect", "input": [result]}
+
+    def checked_reply(expected, response):
+        def send(handler):
+            body = posts[-1]["body"]
+            if (handler.path != "/compare/v1/responses" or "private tail" in json.dumps(body)
+                    or body != {**expected, "tools": body.get("tools"), "stream": False}
+                    or "read_file" not in [tool["name"] for tool in body["tools"]]):
+                handler.send_error(400, "Unexpected comparison request")
+                return
+            payload = json.dumps(response).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+        return send
+
+    question = {"id": "inspect", "object": "response", "status": "completed", "output": [call]}
+    final = completed(answer, response_id="compared")
+    replies.extend([checked_reply(first, question), checked_reply(second, final)])
+    outcome = compare_notes(tmp_path, installed_host, saved_notes, provider, tmp_path / "saved.sqlite", "compare")
+    assert outcome == answer
+    assert [post["path"] for post in posts] == ["/compare/v1/responses"] * 2
+    assert posts[0]["body"]["tools"] == posts[1]["body"]["tools"]
+    with closing(sqlite3.connect(tmp_path / "compare.sqlite")) as db:
+        (session, request, publication), = db.execute("SELECT session_id, request_json, response_json FROM turns")
+        assert session == "review"
+        assert "private tail" not in request
+        assert db.execute("SELECT session_id, role, content FROM messages").fetchall() == [
+            ("review", "assistant", publication)]
+        assert db.execute("SELECT payload_json FROM events WHERE kind='published'").fetchall() == [(publication,)]
+        effects = [(key, json.loads(action), json.loads(outcome)) for key, action, outcome in db.execute(
+            "SELECT call_id, tool_call_json, result_json FROM effects ORDER BY rowid")]
+    assert [action["type"] for _, action, _ in effects] == ["model_request", "function_call", "model_request"]
+    assert effects[1] == ("current-1", call, result)
+    assert json.loads(publication)["responses"] == [question, final]
+    assert json.loads(publication)["messages"] == [
+        {"role": "user", "content": prompt}, {"role": "assistant", "content": answer},
+    ]
+    provenance = []
+    for index, (kind, source, start, end, path, text) in enumerate([
+        ("instruction", Source("catalogue", "storage", "2", "user"), 0, 15, ["instructions"], rule),
+        ("evidence", pin, 17, 34, ["input", 0, "content", 0, "text"], envelope),
+        ("message", Source("review", "question", "1", "user"), 0, len(prompt), ["input", 1, "content", 0, "text"], prompt),
+    ]):
+        provenance.append({"item_index": index, "kind": kind, "source": asdict(source), "start": start, "end": end,
+                           "request_path": path, "request_start": 0, "request_end": len(text)})
+    assert json.loads(request) == {
+        "schema": "plaino.session.proposal/1", "request": {**first, "tools": posts[0]["body"]["tools"]},
+        "context": {"schema": "plaino.conversation.submission/1", "request": first, "provenance": provenance,
+                    "binding": {"project_scope": "catalogue", "session_scope": "review", "authority_revision": 2},
+                    "origins": ["governing", "selected", "current_input"]},
+    }
+
+
+def test_archived_line_tail_changed_before_comparison(tmp_path, installed_host, saved_notes, provider):
+    pin, digest = saved_notes
+    changed = tmp_path / "changed.sqlite"
+    text = "Use Python 3.13\r\n" * 2 + "altered tail"
+    assert EvidenceStore(changed, allowed_scopes=["old"]).archive([Record(pin, text)]) == 1
+    outcome = compare_notes(tmp_path, installed_host, saved_notes, provider, changed, "rejected")
+    assert outcome == "StaleSourceError archived original does not match expected_sha256"
+    assert provider[1] == []
+    with closing(sqlite3.connect(tmp_path / "rejected.sqlite")) as db:
+        for table in ("turns", "effects", "messages"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+    (tmp_path / "project/notes.txt").unlink()
+    copy = tmp_path / "copy.sqlite"
+    copy.write_bytes((tmp_path / "saved.sqlite").read_bytes())
+    assert EvidenceStore(copy, allowed_scopes=["old"]).select_lines(
+        pin, start_line=2, end_line=2, max_selected_bytes=17, expected_sha256=digest,
+    ) == Passage(pin, 17, 34, "Use Python 3.13\r\n")
+
+
+def test_select_lines_physical_boundaries_and_utf8_allowance(encoded_database):
+    store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+    with closing(sqlite3.connect(encoded_database)) as db:
+        encoding = db.execute("PRAGMA encoding").fetchone()[0]
+    width = 4096 if encoding == "UTF-8" else 2048
+    prefix = "a" * (width - 1) + "\r\n"
+    window = "b" * (width - 2) + "\U0001f642e\u0301\r\x00\u2028\n\r\n"
+    original = record(prefix + window + "last\r")
+    store.archive([original])
+    before = sqlite_snapshot(encoded_database)
+    digest = sha256(original.text.encode()).hexdigest()
+    size = len(window.encode())
+
+    def quote(first, last, limit=size):
+        return store.select_lines(original.source, start_line=first, end_line=last,
+                                  max_selected_bytes=limit, expected_sha256=digest)
+
+    start = len(prefix)
+    end = start + len(window)
+    assert quote(2, 4) == Passage(original.source, start, end, window)
+    assert quote(4, 4, 2) == Passage(original.source, end - 2, end, "\r\n")
+    assert quote(5, 5, 5) == Passage(original.source, end, end + 5, "last\r")
+    with pytest.raises(StaleSourceError):
+        store.select_lines(original.source, start_line=1, end_line=1, max_selected_bytes=start,
+                           expected_sha256=sha256((original.text[:-1] + "\n").encode()).hexdigest())
+    with pytest.raises(ValueError, match="max_selected_bytes"):
+        quote(2, 4, size - 1)
+    for first, last in ((1, 6), (6, 6), (3, 2), (0, 1), (True, 1), (1, 1.0)):
+        with pytest.raises(ValueError):
+            quote(first, last, 50000)
+    assert sqlite_snapshot(encoded_database) == before
+
+
+def test_select_lines_requires_explicit_digest_and_exact_pin(tmp_path):
+    store = EvidenceStore(tmp_path / "records.sqlite", allowed_scopes=["archive"])
+    original = record("\nnew", revision="opaque")
+    empty = record("")
+    store.archive([original, empty])
+    digest = sha256(original.text.encode()).hexdigest()
+
+    def quote(source, expected=digest, limit=3):
+        return store.select_lines(source, start_line=2, end_line=2,
+                                  max_selected_bytes=limit, expected_sha256=expected)
+
+    assert quote(original.source) == Passage(original.source, 1, 4, "new")
+    for invalid in (None, digest.upper(), digest[:-1], "sha256:" + digest, "g" * 64, digest + "\n"):
+        with pytest.raises(ValueError, match="expected_sha256"):
+            quote(original.source, invalid)
+    for limit in (None, True, -1, 3.0, 0):
+        with pytest.raises(ValueError, match="max_selected_bytes"):
+            quote(original.source, limit=limit)
+    with pytest.raises(ValueError, match="line count"):
+        store.select_lines(empty.source, start_line=1, end_line=1, max_selected_bytes=0,
+                           expected_sha256=sha256(b"").hexdigest())
+    for field, error in (("scope", ScopeDeniedError), ("key", MissingSourceError),
+                         ("role", SourceConflictError), ("revision", StaleSourceError)):
+        with pytest.raises(error):
+            quote(replace(original.source, **{field: "other"}))
+
+
+def test_select_lines_does_not_recreate_moved_archive(tmp_path):
+    path = tmp_path / "saved #1%20.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record("first\r\nsecond\r\n")
+    store.archive([original])
+    before = path.read_bytes()
+
+    def quote():
+        return store.select_lines(original.source, start_line=2, end_line=2, max_selected_bytes=8,
+                                  expected_sha256=sha256(original.text.encode()).hexdigest())
+
+    assert quote() == Passage(original.source, 7, 15, "second\r\n")
+    preserved = path.rename(tmp_path / "preserved.sqlite")
+    with pytest.raises(sqlite3.OperationalError):
+        quote()
+    assert not path.exists()
+    assert preserved.read_bytes() == before
+
+
+@pytest.mark.parametrize("depth", [0, 3])
+def test_select_lines_supports_extended_length_archive_path(tmp_path, depth):
+    directory = tmp_path.joinpath(*(f"segment-{index}-" + "x" * 72 for index in range(depth)))
+    directory.mkdir(parents=True, exist_ok=True)
+    ordinary_path = directory / "saved #1%20.sqlite"
+    path = "\\\\?\\" + str(ordinary_path) if os.name == "nt" else str(ordinary_path)
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record("first\r\nsecond\r\n")
+    store.archive([original])
+    before = ordinary_path.read_bytes()
+
+    assert store.select_lines(
+        original.source, start_line=2, end_line=2, max_selected_bytes=8,
+        expected_sha256=sha256(original.text.encode()).hexdigest(),
+    ) == Passage(original.source, 7, 15, "second\r\n")
+
+    preserved = ordinary_path.with_name("preserved.sqlite")
+    ordinary_path.rename(preserved)
+    with pytest.raises(sqlite3.OperationalError):
+        store.select_lines(
+            original.source, start_line=2, end_line=2, max_selected_bytes=8,
+            expected_sha256=sha256(original.text.encode()).hexdigest(),
+        )
+    assert not ordinary_path.exists()
+    assert preserved.read_bytes() == before
+
+
+def test_select_lines_bounds_rejected_role_allocation(tmp_path):
+    store = EvidenceStore(tmp_path / "saved.sqlite", allowed_scopes=["archive"])
+    pin = record(role="tool").source
+    store.archive([Record(replace(pin, role="x" * 4_194_304), "ok\n")])
+    tracemalloc.start()
+    try:
+        with pytest.raises(SourceConflictError, match="pinned source role conflicts"):
+            store.select_lines(pin, start_line=1, end_line=1, max_selected_bytes=3,
+                               expected_sha256=sha256(b"ok\n").hexdigest())
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 512 * 1024, f"rejected role allocated {peak} Python bytes"
+
+
+@pytest.mark.parametrize("expression", ["X'746f6f6c'", "'  '", "CAST(X'FF' AS TEXT)"])
+def test_select_lines_distinguishes_invalid_stored_role_from_conflict(tmp_path, expression):
+    path = tmp_path / "saved.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record("ok\n", role="tool")
+    store.archive([original])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(f"UPDATE plaino_evidence_records SET role = {expression}")
+    with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+        store.select_lines(original.source, start_line=1, end_line=1, max_selected_bytes=3,
+                           expected_sha256=sha256(b"ok\n").hexdigest())
+
+
+def test_select_lines_bounds_omitted_and_rejected_large_lines(encoded_database):
+    store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+    prefix = "x" * 4_194_304 + "\n" * 100_000
+    original = record(prefix + "end")
+    store.archive([original])
+    digest = sha256(original.text.encode()).hexdigest()
+    tracemalloc.start()
+    try:
+        quote = store.select_lines(original.source, start_line=100001, end_line=100001,
+                                   max_selected_bytes=3, expected_sha256=digest)
+        with pytest.raises(ValueError, match="max_selected_bytes"):
+            store.select_lines(original.source, start_line=1, end_line=1,
+                               max_selected_bytes=3, expected_sha256=digest)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 512 * 1024, f"line selection allocated {peak} Python bytes"
+    assert quote == Passage(original.source, len(prefix), len(prefix) + 3, "end")
+
+
 def test_bounded_select_reopens_large_original_with_bounded_python_allocation(encoded_database):
     path = encoded_database
     quote_text = "\U0001f642e\u0301\x00"
@@ -573,7 +937,7 @@ def test_bounded_select_combining_sequences_across_chunks(encoded_database):
 
 def test_bounded_select_validates_outside_range_even_after_overflow(encoded_database):
     path = encoded_database
-    original = record("a" * 12288)
+    original = record("a\n" + "a" * 12286)
     store = EvidenceStore(path, allowed_scopes=["archive"])
     store.archive([original])
     with closing(sqlite3.connect(path)) as db, db:
@@ -589,6 +953,10 @@ def test_bounded_select_validates_outside_range_even_after_overflow(encoded_data
         with pytest.raises(ValueError, match="^invalid stored evidence record$") as caught:
             store.select(original.source, start=0, end=end, max_selected_bytes=1)
         assert "UnicodeDecodeError" not in "".join(traceback.format_exception(caught.value))
+    for limit in (1, 2):
+        with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+            store.select_lines(original.source, start_line=1, end_line=1, max_selected_bytes=limit,
+                               expected_sha256=sha256(original.text.encode()).hexdigest())
     assert sqlite_snapshot(path) == before
 
 
@@ -660,6 +1028,41 @@ def test_bounded_select_snapshot_survives_concurrent_identity_role_and_body_rewr
     changed = replace(original.source, revision="2", role="system")
     with pytest.raises(ValueError, match="^invalid stored evidence record$"):
         store.select(changed, start=0, end=0, max_selected_bytes=0)
+
+
+def test_select_lines_snapshot_survives_concurrent_identity_role_and_body_rewrite(tmp_path, monkeypatch):
+    import plaino.evidence_store as evidence_store
+
+    path = tmp_path / "evidence.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    original = record("prefix\nPinned quote\n" + "z" * 8192)
+    store.archive([original])
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    decode = evidence_store._record
+    committed = []
+
+    def decode_with_concurrent_commit(row):
+        value = decode(row)
+        if not committed:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("""UPDATE plaino_evidence_records SET revision = '2', role = 'system',
+                              original_text = CAST(X'FF' AS TEXT)""")
+            committed.append(True)
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_store, "_record", decode_with_concurrent_commit)
+        assert store.select_lines(
+            original.source, start_line=2, end_line=2, max_selected_bytes=13,
+            expected_sha256=sha256(original.text.encode()).hexdigest(),
+        ) == Passage(original.source, 7, 20, "Pinned quote\n")
+    assert committed == [True]
+    with pytest.raises(StaleSourceError):
+        store.select_lines(
+            original.source, start_line=2, end_line=2, max_selected_bytes=13,
+            expected_sha256=sha256(original.text.encode()).hexdigest(),
+        )
 
 
 def test_bounded_select_composes_literal_evidence_and_request_provenance(tmp_path):

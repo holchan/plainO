@@ -3,8 +3,10 @@
 from collections.abc import Iterable
 import codecs
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from os import PathLike, fspath
 from pathlib import Path
+import re
 import sqlite3
 
 from .context import Passage, Record, Source, select
@@ -78,6 +80,22 @@ def _stored_text_chunks(db: sqlite3.Connection, column: str, rowid: int, encodin
                     break
         except UnicodeError:
             raise ValueError("invalid stored evidence record") from None
+
+
+def _line_chunks(chunks: Iterable[str]):
+    """Keep a possible CRLF together without buffering a physical line."""
+    pending = ""
+    for chunk in chunks:
+        text = pending + chunk
+        if text.endswith("\r"):
+            pending = "\r"
+            text = text[:-1]
+        else:
+            pending = ""
+        if text:
+            yield text
+    if pending:
+        yield pending
 
 
 def _stored_fields_size(
@@ -161,8 +179,14 @@ class EvidenceStore:
             raise ScopeDeniedError("source scope is not allowed")
 
     @contextmanager
-    def _transaction(self, *, write: bool = False):
-        with closing(sqlite3.connect(self._db_path, isolation_level=None)) as db:
+    def _transaction(self, *, write: bool = False, read_only: bool = False):
+        if read_only:
+            from urllib.parse import quote
+
+            database = "file:" + quote(self._db_path, safe=":") + "?mode=ro"
+        else:
+            database = self._db_path
+        with closing(sqlite3.connect(database, uri=read_only, isolation_level=None)) as db:
             # TEXT arrives as UTF-8 regardless of the file's PRAGMA encoding.
             # CAST AS BLOB would instead expose the on-disk UTF-8/UTF-16 bytes.
             db.text_factory = bytes
@@ -244,6 +268,43 @@ class EvidenceStore:
                 raise SourceConflictError("pinned source role conflicts with original evidence")
             return value
 
+    @contextmanager
+    def _pinned_text(self, source: Source, *, read_only: bool = False):
+        """Yield the matching pin (None on role conflict) and body in one snapshot."""
+        _source(source)
+        self._allow(source.scope)
+        with self._transaction(read_only=read_only) as db:
+            _check_encoding(db, (source.scope, source.key, source.revision, source.role))
+            row = db.execute("""
+                SELECT rowid,
+                       CASE WHEN typeof(scope) = 'text' THEN scope END,
+                       CASE WHEN typeof(source_key) = 'text' THEN source_key END,
+                       CASE WHEN typeof(revision) = 'text' THEN revision END,
+                       CASE WHEN role = ? COLLATE BINARY THEN role END,
+                       typeof(role), typeof(original_text)
+                FROM plaino_evidence_records
+                WHERE scope = ? AND source_key = ? AND revision = ?
+            """, (source.role, source.scope, source.key, source.revision)).fetchone()
+            if row is None:
+                exists = db.execute("""
+                    SELECT 1 FROM plaino_evidence_records
+                    WHERE scope = ? AND source_key = ? LIMIT 1
+                """, (source.scope, source.key)).fetchone()
+                if exists is None:
+                    raise MissingSourceError("no archived source matches the requested scope and key")
+                raise StaleSourceError("requested pinned revision is unavailable")
+            if row[5:] != (b"text", b"text") or None in row[1:4]:
+                raise ValueError("invalid stored evidence record")
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[db.execute("PRAGMA encoding").fetchone()[0]]
+            if row[4] is None:
+                _stored_fields_size(db, row[0], encoding, ("role",))
+                stored_source = None
+            else:
+                stored_source = _record((*row[1:5], b"")).source
+            with closing(_stored_text_chunks(db, "original_text", row[0], encoding)) as chunks:
+                yield stored_source, chunks
+
     def select(
         self, source: Source, *, start: int, end: int, max_selected_bytes: int | None = None,
     ) -> Passage:
@@ -257,39 +318,12 @@ class EvidenceStore:
             return select(self.get(source), start=start, end=end)
         if type(max_selected_bytes) is not int or max_selected_bytes < 0:
             raise ValueError("max_selected_bytes must be a nonnegative integer")
-        _source(source)
-        self._allow(source.scope)
-        with self._transaction() as db:
-            _check_encoding(db, (source.scope, source.key, source.revision, source.role))
-            # Read provenance but never project the original body into Python.
-            row = db.execute("""
-                SELECT rowid,
-                       CASE WHEN typeof(scope) = 'text' THEN scope END,
-                       CASE WHEN typeof(source_key) = 'text' THEN source_key END,
-                       CASE WHEN typeof(revision) = 'text' THEN revision END,
-                       CASE WHEN typeof(role) = 'text' THEN role END,
-                       typeof(original_text)
-                FROM plaino_evidence_records
-                WHERE scope = ? AND source_key = ? AND revision = ?
-            """, (source.scope, source.key, source.revision)).fetchone()
-            if row is None:
-                exists = db.execute("""
-                    SELECT 1 FROM plaino_evidence_records
-                    WHERE scope = ? AND source_key = ? LIMIT 1
-                """, (source.scope, source.key)).fetchone()
-                if exists is None:
-                    raise MissingSourceError("no archived source matches the requested scope and key")
-                raise StaleSourceError("requested pinned revision is unavailable")
-            if row[5] != b"text":
-                raise ValueError("invalid stored evidence record")
-            stored_source = _record((*row[1:5], b"")).source
+        with self._pinned_text(source) as (stored_source, chunks):
             valid_bounds = (type(start) is int and type(end) is int
                             and 0 <= start <= end)
-            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
-                        b"UTF-16be": "utf-16-be"}[db.execute("PRAGMA encoding").fetchone()[0]]
             parts = []
             offset = size = 0
-            for text in _stored_text_chunks(db, "original_text", row[0], encoding):
+            for text in chunks:
                 next_offset = offset + len(text)
                 if (valid_bounds and start < next_offset and end > offset
                         and size <= max_selected_bytes):
@@ -311,6 +345,60 @@ class EvidenceStore:
             if size > max_selected_bytes:
                 raise ValueError("selection exceeds max_selected_bytes")
             return Passage(stored_source, start, end, "".join(parts))
+
+    def select_lines(
+        self, source: Source, *, start_line: int, end_line: int,
+        max_selected_bytes: int, expected_sha256: str,
+    ) -> Passage:
+        """Quote inclusive physical lines after verifying the complete UTF-8 original."""
+        if type(start_line) is not int or type(end_line) is not int or not 1 <= start_line <= end_line:
+            raise ValueError("selection must satisfy 1 <= start_line <= end_line")
+        if type(max_selected_bytes) is not int or max_selected_bytes < 0:
+            raise ValueError("max_selected_bytes must be a nonnegative integer")
+        if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise ValueError("expected_sha256 must be a lowercase SHA-256 digest")
+
+        digest = sha256()
+        line = 1
+        offset = line_start = 0
+        start = 0 if start_line == 1 else None
+        end = None
+        selected = bytearray()
+        overflow = False
+        with self._pinned_text(source, read_only=True) as (stored_source, chunks):
+            if stored_source != source:
+                raise SourceConflictError("pinned source role conflicts with original evidence")
+            for text in _line_chunks(chunks):
+                digest.update(text.encode("utf-8"))
+                if end is not None:
+                    continue
+                for terminator in re.finditer(r"\r\n?|\n", text):
+                    line_start = offset + terminator.end()
+                    if line == end_line:
+                        end = line_start
+                        break
+                    line += 1
+                    if line == start_line:
+                        start = line_start
+                if start is not None and not overflow:
+                    stop = len(text) if end is None else end - offset
+                    part = text[max(0, start - offset):stop].encode("utf-8")
+                    if len(selected) + len(part) > max_selected_bytes:
+                        overflow = True
+                        selected.clear()
+                    else:
+                        selected.extend(part)
+                offset += len(text)
+
+        if digest.hexdigest() != expected_sha256:
+            raise StaleSourceError("archived original does not match expected_sha256")
+        if end is None and line == end_line and line_start < offset:
+            end = offset
+        if start is None or end is None:
+            raise ValueError("selection exceeds stored line count")
+        if overflow:
+            raise ValueError("selection exceeds max_selected_bytes")
+        return Passage(stored_source, start, end, selected.decode("utf-8"))
 
     def records(
         self, scope: str, *, max_records: int, max_archive_bytes: int,
