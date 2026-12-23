@@ -24,6 +24,10 @@ class SSEFrameTooLargeError(ValueError):
     """Raised when an SSE frame exceeds :data:`MAX_FRAME_BYTES`."""
 
 
+class SSEStreamTooLargeError(ValueError):
+    """Raised when consumed SSE bytes exceed the caller's stream limit."""
+
+
 class IncompleteSSEFrameError(ValueError):
     """Raised when the stream ends before a pending SSE frame is delimited."""
 
@@ -116,11 +120,12 @@ def _checkpoint(cancellation: CancellationToken | None) -> None:
 
 def _iter_sse(
     chunks: Iterable[bytes], close_chunks: bool, cancellation: CancellationToken | None,
+    max_stream_bytes: int | None,
 ) -> Iterator[dict[str, Any]]:
     _checkpoint(cancellation)
     reader = iter(chunks)
     try:
-        for event in _parse_sse(reader, cancellation):
+        for event in _parse_sse(reader, cancellation, max_stream_bytes):
             _checkpoint(cancellation)
             yield event
             _checkpoint(cancellation)
@@ -143,6 +148,7 @@ def _iter_sse(
 def iter_sse(
     chunks: Iterable[bytes], *, close_chunks: bool = False,
     cancellation: CancellationToken | None = None,
+    max_stream_bytes: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from Responses API SSE ``data`` events.
 
@@ -163,6 +169,10 @@ def iter_sse(
     frame larger than :data:`MAX_FRAME_BYTES` raises ``ValueError`` (or its
     specific subclass).
     A complete final event must therefore include its SSE blank-line delimiter.
+    ``max_stream_bytes`` optionally limits cumulative raw input to a positive
+    integer number of bytes, including ignored frames, delimiters and partial
+    UTF-8 sequences. Excess input raises ``SSEStreamTooLargeError``. Bytes
+    after a delimited ``[DONE]`` are excluded. The default is unlimited.
     ``close_chunks`` must be a bool. By default the acquired chunk iterator is
     borrowed and never closed. With ownership enabled, its optional synchronous
     ``close()`` is called once on exhaustion, failure or started-parser closure.
@@ -182,11 +192,17 @@ def iter_sse(
         raise TypeError("close_chunks must be a bool")
     if cancellation is not None and not isinstance(cancellation, CancellationToken):
         raise TypeError("cancellation must be a CancellationToken or None")
-    return _iter_sse(chunks, close_chunks, cancellation)
+    if max_stream_bytes is not None:
+        if type(max_stream_bytes) is not int:
+            raise TypeError("max_stream_bytes must be an integer or None")
+        if max_stream_bytes < 1:
+            raise ValueError("max_stream_bytes must be positive")
+    return _iter_sse(chunks, close_chunks, cancellation, max_stream_bytes)
 
 
 def _parse_sse(
     chunks: Iterator[bytes], cancellation: CancellationToken | None,
+    remaining_bytes: int | None,
 ) -> Iterator[dict[str, Any]]:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     line: list[str] = []
@@ -300,6 +316,11 @@ def _parse_sse(
                     return
                 if result is not None:
                     yield result
+            overflow = remaining_bytes is not None and len(segment) > remaining_bytes
+            if remaining_bytes is not None:
+                if overflow:
+                    segment = segment[:remaining_bytes]
+                remaining_bytes -= len(segment)
             try:
                 decoded = decoder.decode(segment, final=False)
             except UnicodeDecodeError:
@@ -313,6 +334,8 @@ def _parse_sse(
                 raise SSEFrameTooLargeError(
                     f"SSE frame exceeds {MAX_FRAME_BYTES} bytes"
                 )
+            if overflow:
+                raise SSEStreamTooLargeError("SSE stream exceeds max_stream_bytes")
 
     try:
         tail = decoder.decode(b"", final=True)
