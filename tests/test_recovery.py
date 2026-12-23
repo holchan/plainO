@@ -1,9 +1,17 @@
 from collections import UserDict
 from collections.abc import Mapping
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import inspect
 import json
+from pathlib import Path
 import pickle
+import sqlite3
+import subprocess
+import sys
+from threading import Thread
 import traceback
 from unittest.mock import Mock
 
@@ -21,9 +29,347 @@ from plaino.recovery import (
     RecoveryPlan,
     TurnRecord,
     classify_effect,
+    inspect_pending_dispatch,
     plan_recovery,
     plan_turn_recovery,
 )
+from plaino.store import TurnStore
+
+
+def _run_writes(base):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    def append(path, line):
+        assert path == "writes.txt" and line == session
+        with Path(path).open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(line + "\n")
+        raise TimeoutError("lost acknowledgement")
+
+    definition = WorldTool("append", "Append a line", {
+        "type": "object", "properties": {"path": {"type": "string"}, "line": {"type": "string"}},
+        "required": ["path", "line"], "additionalProperties": False,
+    }, "write", "scratch-log-v1", lambda path, line: None, append)
+    grants = GrantStore("grants.sqlite")
+    with TurnStore("dispatch.sqlite") as store:
+        for session, call_id in (("direct", "write-d"), ("stream", "write-s")):
+            store.create_session(session)
+            observations = ToolObservations()
+            tools = WorldTools(session_id=session, store=store, grants=grants, tools=[definition],
+                               observations=observations, clock=lambda: 110,
+                               select_grant=lambda call: GrantSelection(call_id, 1) if call["call_id"] == call_id else None)
+            scope = tools.proposal("append", {"path": "writes.txt", "line": session})
+            grants.create(grant_permission(scope, source="user", user_event_id="approve-" + session,
+                                           grant_id=call_id, now=100, expires_at=200))
+            runner_type = TurnRunner if session == "direct" else DurableStreamingTurnRunner
+            runner = runner_type(ResponsesClient(base, timeout=5), store=store, tools=tools,
+                                 tool_observations=observations)
+            try:
+                with tools.bind_stream(runner) if session == "stream" else nullcontext():
+                    runner.run(session, "Append " + session, max_tool_rounds=1)
+            except (TurnError, DurableStreamingTurnError) as error:
+                assert error.code == "needs_reconciliation", error.code
+            else:
+                raise AssertionError("lost acknowledgement allowed publication")
+
+
+def _read_writes(base):
+    import json
+    from pathlib import Path
+    from plaino.grant_store import GrantStore
+    from plaino.recovery import inspect_pending_dispatch
+    from plaino.responses import ResponsesClient
+    from plaino.session import TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+    reports = {}
+    grants = GrantStore("grants.sqlite", read_only=True)
+    with TurnStore("dispatch.sqlite", read_only=True) as store:
+        pending = store.unobserved_page(limit=4, max_metadata_bytes=2048)
+        assert pending["exhausted"] and len(pending["rows"]) == 3
+        for locator in pending["rows"]:
+            session, position = locator["session_id"], locator["turn_position"]
+            row, = store.recovery_page(session, limit=1, after_id=position - 1, upper_id=position,
+                                       max_effects=5, max_bytes=65536)["rows"]
+            assert row["id"] == position and row["turn_id"] == locator["turn_id"]
+            assert row["response"] is None and store.messages(session) == []
+            effect, = [item for item in row["effects"] if item["effect_id"] == locator["effect_id"]]
+            assert effect["result"] is None and effect["status"] == "unknown"
+            if effect["tool_call"]["type"] == "stream_publication":
+                assert session == "stream" and locator["call_id"] == row["turn_id"] + ":publication"
+                try:
+                    inspect_pending_dispatch(row, session_id=session, turn_id=locator["turn_id"],
+                                             effect_id=locator["effect_id"], max_effects=5)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("publication was accepted as a function dispatch")
+                continue
+            report = inspect_pending_dispatch(row, session_id=session, turn_id=locator["turn_id"],
+                                              effect_id=locator["effect_id"], max_effects=len(row["effects"]))
+            assert report.session_id == session and report.turn_id == row["turn_id"]
+            assert report.effect_id == effect["effect_id"] and report.call_id == locator["call_id"]
+            assert report.tool_call == effect["tool_call"] and report.tool_call["name"] == "append"
+            assert report.tool_call["provider"] == {"trace": [session, 7]}
+            assert report.tool_call["arguments"] == '{ "path":"writes.txt", "line": "' + session + '" }'
+            assert report.action == "await_readback" and report.handler_started is True and report.phase == "failed"
+            assert report.output["type"] == "function_call_output" and report.output["call_id"] == report.call_id
+            error = json.loads(report.output["output"])["error"]
+            assert error["code"] == "handler_error" and error["exception_type"] == "TimeoutError"
+            diagnostic, = [item for item in row["effects"] if item["tool_call"]["type"] == "dispatch_observation"]
+            assert report.diagnostic_effect_id == diagnostic["effect_id"] and report.diagnostic == diagnostic["result"]
+            assert ("dispatch" in report.diagnostic) == (session == "stream")
+            assert grants.get_receipt(report.effect_id, report.call_id).grant.grant_id == report.call_id
+            reports[session] = report
+    assert set(reports) == {"direct", "stream"}
+    targets = [json.loads(report.tool_call["arguments"]) for report in reports.values()]
+    assert {target["path"] for target in targets} == {"writes.txt"}
+    lines = Path(targets[0]["path"]).read_text(encoding="utf-8").splitlines()
+    assert lines == [target["line"] for target in targets] == ["direct", "stream"]
+    with TurnStore("dispatch.sqlite") as store:
+        for session, runner in (("direct", TurnRunner), ("stream", DurableStreamingTurnRunner)):
+            before = store.events(session)
+            try:
+                runner(ResponsesClient(base, timeout=5), store=store).run(session, "New prompt")
+            except (TurnError, DurableStreamingTurnError) as error:
+                assert error.code == "needs_reconciliation"
+            else:
+                raise AssertionError("reentry was not blocked")
+            assert store.events(session) == before
+    print(json.dumps({"calls": {key: report.call_id for key, report in reports.items()}, "readbacks": len(lines)}))
+
+
+def test_inspect_pending_dispatch_crash_before_terminal_stays_unknown(tmp_path):
+    program = r"""
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from plaino.session import ToolObservations, TurnRunner
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
+
+class Provider:
+    def create(self, payload):
+        return {"id": "fixture", "status": "completed", "output": [
+            {"type": "function_call", "call_id": "crashed", "name": "write", "arguments": "{}"}]}
+
+def write():
+    Path("changed.txt").write_bytes(b"applied")
+    os._exit(43)
+
+observations = ToolObservations()
+registry = ToolRegistry(observe=observations)
+registry.register("write", "Write one file", {"type": "object", "properties": {}}, write)
+with TurnStore("crash.sqlite") as store:
+    store.create_session("chat")
+    TurnRunner(Provider(), tools=registry, store=store, tool_observations=observations).run("chat", "Write")
+"""
+    package_root = Path(sys.modules[TurnStore.__module__].__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-I", "-B", "-W", "error", "-", package_root], input=program,
+                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 43, result.stdout + result.stderr
+    with TurnStore(tmp_path / "crash.sqlite", read_only=True) as store:
+        locator, = store.unobserved_page(limit=2, max_metadata_bytes=1024)["rows"]
+        row, = store.recovery_page("chat", limit=1, max_effects=2, max_bytes=16384)["rows"]
+        report = inspect_pending_dispatch(row, session_id="chat", turn_id=locator["turn_id"],
+                                          effect_id=locator["effect_id"], max_effects=2)
+        assert report.call_id == locator["call_id"] == "crashed"
+        assert report.action == "await_readback"
+        assert report.handler_started is None and report.phase is None and report.output is None
+        assert report.diagnostic_effect_id is None and report.diagnostic is None
+    assert (tmp_path / "changed.txt").read_bytes() == b"applied"
+
+
+@pytest.fixture
+def pending_dispatch_row(tmp_path):
+    call = {"type": "function_call", "call_id": "write-1", "name": "append",
+            "arguments": '{ "line": "private-marker" }', "provider": {"trace": [7]}}
+    outcome = {"type": "function_call_output", "call_id": "write-1", "output": "{}"}
+    terminal = {"phase": "failed", "handler_started": True, "result": outcome,
+                "call": {key: call[key] for key in ("call_id", "name", "arguments")}}
+    diagnostic = {"result": outcome, "dispatch": terminal}
+    with TurnStore(tmp_path / "records.sqlite") as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn", {})
+        store.record_attempt("turn", "edit", call)
+        store.record_attempt("turn", "diagnostic", {
+            "type": "dispatch_observation", "call_id": "turn:dispatch:edit", "name": "tools.dispatch.observation",
+            "arguments": {"effect_id": "edit", "observation": diagnostic},
+        })
+        store.record_observation("turn", "diagnostic", diagnostic)
+        row, = store.recovery_page("chat", limit=1, max_effects=2, max_bytes=4096)["rows"]
+    return row
+
+
+def test_pending_dispatch_detaches_evidence_and_keeps_generic_alias_protection(pending_dispatch_row):
+    row = pending_dispatch_row
+    report = inspect_pending_dispatch(row, session_id="chat", turn_id="turn", effect_id="edit", max_effects=2)
+    expected = deepcopy(row)
+    report.tool_call["provider"]["trace"].append(8)
+    report.diagnostic["dispatch"]["call"]["arguments"] = "changed"
+    report.output["output"] = "changed"
+    assert row == expected
+    assert report.diagnostic["dispatch"]["result"]["output"] == "{}"
+    with pytest.raises(ValueError, match="ambiguous recovery fields"):
+        TurnRecord.from_mapping(row)
+
+
+@pytest.mark.parametrize("defect", ["wrong_link", "wrong_call_key", "conflicting_record", "changed_arguments",
+                                    "changed_result_id", "stream_result_disagrees", "not_boolean",
+                                    "impossible_terminal", "unsupported_shape", "duplicate"])
+def test_pending_dispatch_rejects_corrupted_diagnostics(pending_dispatch_row, defect):
+    row = pending_dispatch_row
+    effect, diagnostic = row["effects"]
+    arguments = diagnostic["tool_call"]["arguments"]
+    result = diagnostic["result"]
+    terminal = result["dispatch"]
+    if defect == "wrong_link":
+        arguments["effect_id"] = "other-effect"
+    elif defect == "wrong_call_key":
+        diagnostic["call_id"] = diagnostic["tool_call"]["call_id"] = "turn:dispatch:other-effect"
+    elif defect == "conflicting_record":
+        arguments["observation"]["dispatch"]["handler_started"] = False
+    elif defect == "changed_arguments":
+        terminal["call"]["arguments"] = json.dumps(json.loads(effect["tool_call"]["arguments"]))
+    elif defect == "changed_result_id":
+        result["result"]["call_id"] = terminal["result"]["call_id"] = "other-call"
+    elif defect == "stream_result_disagrees":
+        result["result"]["output"] = "null"
+    elif defect == "not_boolean":
+        terminal["handler_started"] = 1
+    elif defect == "impossible_terminal":
+        terminal.update(phase="completed", handler_started=False)
+    elif defect == "unsupported_shape":
+        result.pop("result")
+    else:
+        row["effects"].append(dict(diagnostic, effect_id="duplicate-diagnostic"))
+    if defect != "conflicting_record":
+        arguments["observation"] = deepcopy(result)
+    with pytest.raises(ValueError) as caught:
+        inspect_pending_dispatch(row, session_id="chat", turn_id="turn", effect_id="edit", max_effects=3)
+    assert "private-marker" not in "".join(traceback.format_exception(caught.value))
+    assert effect["result"] is None
+
+
+def test_pending_dispatch_rejects_stale_identity_and_inadmissible_rows(pending_dispatch_row):
+    row = pending_dispatch_row
+    selection = dict(session_id="chat", turn_id="turn", effect_id="edit", max_effects=2)
+    for changes in ({"session_id": "other"}, {"turn_id": "other"}, {"effect_id": "diagnostic"},
+                    {"effect_id": "  "}, {"effect_id": "\ud800"}, {"max_effects": 1}, {"max_effects": True}):
+        with pytest.raises(ValueError):
+            inspect_pending_dispatch(row, **(selection | changes))
+    with pytest.raises(ValueError, match="unpublished"):
+        inspect_pending_dispatch(dict(row, response={}), **selection)
+    row = dict(row, effects=row["effects"][:1])
+    for fields in ({"name": "responses.create"}, {"arguments": {}}, {"call_id": "other"}):
+        invalid = deepcopy(row)
+        invalid["effects"][0]["tool_call"].update(fields)
+        with pytest.raises(ValueError):
+            inspect_pending_dispatch(invalid, **selection)
+    for kind in ("model_request", "stream_publication", "world_admission"):
+        changed = deepcopy(row)
+        changed["effects"][0]["tool_call"]["type"] = kind
+        with pytest.raises(ValueError):
+            inspect_pending_dispatch(changed, **selection)
+    settled = deepcopy(row)
+    settled["effects"][0].update(status="observed", result={})
+    with pytest.raises(ValueError):
+        inspect_pending_dispatch(settled, **selection)
+    nested = None
+    for _ in range(65):
+        nested = [nested]
+    with pytest.raises(ValueError, match="JSON depth limit"):
+        inspect_pending_dispatch(dict(row, extra=nested), **selection)
+    with pytest.raises(ValueError, match="JSON node limit"):
+        inspect_pending_dispatch(dict(row, extra=[None] * 200_000), **selection)
+
+
+def test_installed_inspect_pending_dispatch_across_runner_shapes(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+    requests = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, request))
+            session, call_id = ("stream", "write-s") if request["stream"] else ("direct", "write-d")
+            call = {"type": "function_call", "name": "append", "call_id": call_id, "id": "item-" + session,
+                    "status": "completed", "provider": {"trace": [session, 7]},
+                    "arguments": '{ "path":"writes.txt", "line": "' + session + '" }'}
+            response = {"id": "resp-" + session, "status": "completed", "output": [call], "model": "local"}
+            if request["stream"]:
+                events = [{"type": "response.created", "response": {"id": response["id"], "status": "in_progress"}},
+                          {"type": "response.completed", "response": response}]
+                body = "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode()
+            else:
+                body = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if request["stream"] else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def run(*args, program=None):
+        result = subprocess.run([sys.executable, "-B", "-I", *args], cwd=tmp_path, input=program,
+                                capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run("-m", "pip", "wheel", "--no-index", "--no-cache-dir", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run("-m", "pip", "install", "--no-index", "--no-cache-dir", "--no-deps", "--target", target, wheel)
+    bootstrap = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.recovery
+assert Path(plaino.recovery.__file__).resolve().is_relative_to(sys.argv[1])
+assert not Path.cwd().resolve().is_relative_to(sys.argv[2])
+"""
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/v1"
+            def run_host(host):
+                program = bootstrap + inspect.getsource(host) + f"\n{host.__name__}(sys.argv[3])\n"
+                return run("-S", "-W", "error", "-", target, root, base, program=program)
+
+            run_host(_run_writes)
+            assert len(requests) == 2
+            before = (tmp_path / "writes.txt").read_bytes()
+            stdout = run_host(_read_writes)
+            assert len(requests) == 2
+        finally:
+            server.shutdown()
+            thread.join()
+    assert [(path, body["stream"]) for path, body in requests] == [("/v1/responses", False), ("/v1/responses", True)]
+    assert all("previous_response_id" not in body and body["tools"][0]["name"] == "append" for _, body in requests)
+    observed = json.loads(stdout)
+    assert observed["calls"] == {"direct": "write-d", "stream": "write-s"}
+    writes = (tmp_path / "writes.txt").read_bytes()
+    assert writes == before == b"direct\nstream\n"
+    with closing(sqlite3.connect((tmp_path / "dispatch.sqlite").as_uri() + "?mode=ro", uri=True)) as database:
+        assert database.execute("SELECT session_id, response_json FROM turns ORDER BY session_id").fetchall() == [
+            ("direct", None), ("stream", None)]
+        assert database.execute("SELECT call_id FROM effects WHERE result_json IS NULL AND "
+                                "json_extract(tool_call_json,'$.type')='function_call' ORDER BY call_id").fetchall() == [
+            ("write-d",), ("write-s",)]
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NOT NULL AND "
+                                "json_extract(tool_call_json,'$.type')='dispatch_observation'").fetchone() == (2,)
+    print(f"direct={observed['calls']['direct']} stream={observed['calls']['stream']} "
+          f"readbacks={observed['readbacks']} replays={len(writes.splitlines()) - len(before.splitlines())}")
 
 
 def turn(revision="turn-r4"):

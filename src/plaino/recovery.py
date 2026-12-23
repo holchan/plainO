@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
 from math import isfinite
+import re
 from typing import Any, Literal, TypeAlias
 
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
@@ -769,6 +770,107 @@ def plan_turn_recovery(
     return TurnRecoveryPlan(turn, tuple(plans))
 
 
+@dataclass(frozen=True, slots=True)
+class PendingDispatch:
+    """An unresolved native call, not a determination of its external outcome."""
+
+    session_id: str
+    turn_id: str
+    effect_id: str
+    call_id: str
+    tool_call: JSONMapping
+    diagnostic_effect_id: str | None = None
+    diagnostic: JSONMapping | None = None
+    phase: str | None = None
+    handler_started: bool | None = None
+    output: JSONMapping | None = None
+    action: RecoveryAction = RecoveryAction.AWAIT_READBACK
+
+
+def _dispatch_terminal(evidence: dict, call: dict) -> tuple[dict, dict]:
+    """Admit the direct terminal or a streamed outcome paired with its terminal."""
+    streamed = set(evidence) == {"result", "dispatch"}
+    terminal = evidence["dispatch"] if streamed else evidence
+    if (not isinstance(terminal, dict)
+            or set(terminal) != {"phase", "handler_started", "call", "result"}
+            or terminal["phase"] not in ("failed", "completed")
+            or type(terminal["handler_started"]) is not bool
+            or (terminal["phase"] == "completed" and not terminal["handler_started"])
+            or terminal["call"] != {key: call[key] for key in ("call_id", "name", "arguments")}):
+        raise ValueError("invalid or mismatched dispatch terminal")
+    output = terminal["result"]
+    if (not isinstance(output, dict) or output.get("type") != "function_call_output"
+            or output.get("call_id") != call["call_id"] or not isinstance(output.get("output"), str)
+            or (streamed and not _same_json(output, evidence["result"]))):
+        raise ValueError("invalid or mismatched dispatch output")
+    return terminal, output
+
+
+def inspect_pending_dispatch(
+    turn: Mapping[str, Any], *, session_id: str, turn_id: str, effect_id: str, max_effects: int,
+) -> PendingDispatch:
+    """Inspect one complete TurnStore.recovery_page row without performing readback."""
+    _text(session_id, name="session_id")
+    _text(turn_id, name="turn_id")
+    _text(effect_id, name="effect_id")
+    _positive_int(max_effects, name="max_effects")
+    if not isinstance(turn, Mapping) or not isinstance(turn.get("effects"), list):
+        raise TypeError("expected a recovery page row with an effects array")
+    if len(turn["effects"]) > max_effects:
+        raise ValueError("recovery row exceeds max_effects")
+    row = _json_value(turn, path="turn")
+    _positive_int(row.get("id"), name="turn position")
+    if (row.get("session_id") != session_id or row.get("turn_id") != turn_id
+            or row.get("status") != "needs_reconciliation" or "response" not in row or row["response"] is not None
+            or not isinstance(row.get("request"), dict)):
+        raise ValueError("expected the selected unpublished turn")
+
+    effect_ids: set[str] = set()
+    call_ids: set[str] = set()
+    selected = diagnostic = None
+    diagnostic_call_id = f"{turn_id}:dispatch:{effect_id}"
+    for effect in row["effects"]:
+        if not isinstance(effect, dict) or not isinstance(effect.get("tool_call"), dict):
+            raise ValueError("invalid recovery effect")
+        identity = _text(effect.get("effect_id"), name="effect_id")
+        call_id = _text(effect.get("call_id"), name="call_id")
+        call = effect["tool_call"]
+        if identity in effect_ids or call_id in call_ids or call_id != call.get("call_id"):
+            raise ValueError("duplicate or mismatched recovery identity")
+        effect_ids.add(identity)
+        call_ids.add(call_id)
+        status, result = effect.get("status"), effect.get("result")
+        unknown = status == "unknown" and "result" in effect and result is None
+        if not unknown and not (status == "observed" and isinstance(result, dict)):
+            raise ValueError("inconsistent recovery effect status")
+        kind = call.get("type")
+        if kind == "function_call" and unknown:
+            name = _text(call.get("name"), name="function name")
+            if (identity != effect_id or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None
+                    or not isinstance(call.get("arguments"), str)
+                    or call.get("status", "completed") != "completed"):
+                raise ValueError("expected one selected unknown function call")
+            selected = call
+        if (kind == "dispatch_observation" or call_id == diagnostic_call_id
+                or call.get("name") == "tools.dispatch.observation"):
+            arguments = call.get("arguments")
+            if (selected is None or diagnostic is not None or unknown
+                    or kind != "dispatch_observation" or call_id != diagnostic_call_id
+                    or call.get("name") != "tools.dispatch.observation" or not isinstance(arguments, dict)
+                    or arguments.get("effect_id") != effect_id
+                    or not _same_json(arguments.get("observation"), result)):
+                raise ValueError("invalid or mismatched dispatch observation")
+            diagnostic = effect
+    if selected is None:
+        raise ValueError("missing selected unknown function call")
+    report = PendingDispatch(session_id, turn_id, effect_id, selected["call_id"], selected)
+    if diagnostic is None:
+        return report
+    terminal, output = _dispatch_terminal(diagnostic["result"], selected)
+    return replace(report, diagnostic_effect_id=diagnostic["effect_id"], diagnostic=diagnostic["result"],
+                   phase=terminal["phase"], handler_started=terminal["handler_started"], output=deepcopy(output))
+
+
 # Concise names for callers that already use "classify"/"plan" terminology.
 classify = classify_effect
 plan = plan_recovery
@@ -777,6 +879,7 @@ plan = plan_recovery
 __all__ = [
     "EffectAttempt", "EffectClassification", "EffectObservation", "EffectRecord",
     "JSONMapping", "JSONValue", "Outcome", "PublishedOutcome", "ReadbackEvidence",
+    "PendingDispatch", "inspect_pending_dispatch",
     "RecoveryAction", "RecoveryDecision", "RecoveryPlan", "RecoveryState", "TurnRecord",
     "TurnRecoveryPlan", "classify", "classify_effect", "plan", "plan_recovery", "plan_turn_recovery",
 ]

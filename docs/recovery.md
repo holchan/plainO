@@ -6,6 +6,57 @@ a readback, dispatch an effect, or publish an outcome. A store can serialize
 `RecoveryPlan.to_mapping()` into its own recovery record and perform the returned
 actions at its durability boundary.
 
+## Inspect a pending function dispatch
+
+After restart, use `TurnStore.unobserved_page` to locate unresolved effects
+without loading turn payloads. Pass the complete row from one bounded
+`TurnStore.recovery_page` read to `inspect_pending_dispatch`. The turn's `id`
+is a page position, not its `turn_id`. For a locator chosen by the host:
+
+```python
+from plaino.recovery import inspect_pending_dispatch
+from plaino.store import TurnStore
+
+with TurnStore("chat.sqlite", read_only=True) as store:
+    pending = store.unobserved_page(limit=20, max_metadata_bytes=8192)
+    for locator in pending["rows"]:
+        position = locator["turn_position"]
+        page = store.recovery_page(
+            locator["session_id"], limit=1, after_id=position - 1,
+            upper_id=position, max_effects=16, max_bytes=65536,
+        )
+        row, = page["rows"]
+        effect, = [effect for effect in row["effects"] if effect["effect_id"] == locator["effect_id"]]
+        if effect["tool_call"]["type"] != "function_call":
+            continue
+        report = inspect_pending_dispatch(
+            row, session_id=locator["session_id"], turn_id=locator["turn_id"],
+            effect_id=locator["effect_id"], max_effects=16,
+        )
+        # Use report.tool_call to identify the original target; do not replay it.
+```
+
+Use `next_after_id` and `upper_id` to continue scanning metadata if necessary.
+Page reads do not freeze status across calls. A stale locator, an incomplete
+row, a budget overrun or inconsistent evidence must not authorize a readback
+target; refresh the read or investigate before proceeding.
+
+`PendingDispatch` holds the session, turn, effect and call IDs and a detached
+`tool_call` with the original argument string and provider fields intact.
+Its action is `await_readback`. When present, `diagnostic_effect_id` and
+`diagnostic` identify the separate recorded evidence, and `phase`,
+`handler_started` and `output` expose the correlated registry terminal reported
+by either runner. Without a recorded terminal, those fields are `None`. This
+does not mean the handler did not start. Even a terminal diagnostic is not
+proof of the external outcome, and an unknown stream publication is not a
+function dispatch.
+
+Obtain a fresh, independent observation of the exact external target, then
+explicitly reconcile with the owner before starting work that could duplicate
+the consequence. Inspection does not read the target, contact a provider,
+replay, write a reconciliation record or publish. Treat the returned call and
+diagnostic as potentially private evidence.
+
 ## Records and states
 
 Use `TurnRecord` for the turn ID and current revision, and `EffectRecord` for the
