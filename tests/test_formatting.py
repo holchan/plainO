@@ -15,6 +15,7 @@ import pytest
 # to the owned test file rather than changing shared package/test configuration.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from plaino.cancellation import CancellationRequested, CancellationToken  # noqa: E402
 from plaino.formatting import (  # noqa: E402
     EventMapping,
     FormatEvent,
@@ -138,6 +139,16 @@ def test_scalar_labels_and_surrogate_bodies_keep_exact_occurrence_mappings(label
     assert filtered.mappings == (EventMapping(0, ref, unknown, True, 0, 0, "filtered"),)
     assert filtered.input_exhausted is True
     json.dumps(asdict(filtered), ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+    token = CancellationToken(turn_id="active-preview")
+    before = token.snapshot()
+    active = format_events(
+        events, view=view, kinds=frozenset({"assistant", unknown, "tool", "user"}),
+        cancellation=token,
+    )
+    assert active == result
+    assert all(mapping.reference is ref for mapping in active.mappings)
+    assert token.snapshot() == before
 
 
 @pytest.mark.parametrize("field", ["origin", "source", "turn", "kind"])
@@ -555,6 +566,12 @@ def test_event_limit_does_not_pull_a_hidden_lookahead_or_claim_exhaustion():
     assert exact_batch.input_exhausted is False
     assert format_events([]).input_exhausted is True
 
+    continued = format_events(stream, limits=limits, cancellation=CancellationToken())
+    assert consumed == [0, 1, 2, 3, 4]
+    assert continued.text == "Assistant:\nX\n\nAssistant:\nX"
+    assert continued.input_exhausted is False
+    assert next(stream).reference.source == "5"
+
 
 def test_iterator_failure_is_visible_and_not_retried():
     def broken_events():
@@ -730,6 +747,276 @@ def test_managed_iterators_without_close_keep_view_selection_and_budgets(view, e
     )
     assert result.input_exhausted is True
     assert events[0].text == "<A" and events[0].raw == "{A"
+    for cancellation in (None, CancellationToken()):
+        assert format_events(
+            events, view=view, kinds=frozenset({"assistant"}),
+            limits=FormatLimits(max_event_chars=1), manage_iterator=True,
+            cancellation=cancellation,
+        ) == result
+        assert events[0].text == "<A" and events[0].raw == "{A"
+
+
+@pytest.mark.parametrize("cancellation", [False, 1, "stop", object()])
+def test_invalid_cancellation_does_not_acquire_or_close_events(cancellation):
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid cancellation must not acquire events")
+
+        def close(self):
+            pytest.fail("no reader was acquired")
+
+    with pytest.raises(TypeError, match="^cancellation must be a CancellationToken or None$"):
+        format_events(Unopened(), cancellation=cancellation, manage_iterator=True)
+
+
+def test_requested_cancellation_precedes_acquisition_even_with_zero_budget():
+    token = CancellationToken(turn_id="preview-7")
+    token.request("  Stop preview \U0001f6d1  ")
+    before = token.snapshot()
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("requested preview must not acquire events")
+
+        def close(self):
+            pytest.fail("no reader was acquired")
+
+    with pytest.raises(CancellationRequested) as caught:
+        format_events(
+            Unopened(), cancellation=token, manage_iterator=True,
+            limits=FormatLimits(max_chars=0, max_event_chars=0),
+        )
+    assert (caught.value.reason, caught.value.turn_id) == ("  Stop preview \U0001f6d1  ", "preview-7")
+    assert token.snapshot() == before
+
+
+@pytest.mark.parametrize("manage_iterator", [False, True])
+def test_cancelled_file_preview_preserves_original_and_explicit_reader_ownership(tmp_path, manage_iterator):
+    archive = tmp_path / "original.txt"
+    original = "Use Python 3.14\nKeep the next event: caf\u00e9\n".encode("utf-8")
+    archive.write_bytes(original)
+    refs = (
+        SourceRef("archive", "original.txt", "turn-7", 0),
+        SourceRef("archive", "original.txt", "turn-7", 1),
+    )
+    token = CancellationToken(turn_id="preview-7")
+    handles, pulls, closes = [], [], []
+
+    def read_events():
+        with archive.open(encoding="utf-8") as handle:
+            handles.append(handle)
+            for index, line in enumerate(handle):
+                pulls.append(index)
+                if index == 0:
+                    token.request("host stopped original preview")
+                yield FormatEvent(refs[index], "assistant", line.rstrip("\n"), True)
+
+    stream = read_events()  # Retain it so GC cannot release the file for the formatter.
+
+    class Reader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(stream)
+
+        def close(self):
+            closes.append("reader")
+            stream.close()
+
+    reader = Reader()
+
+    class Archive:
+        def __iter__(self):
+            return reader
+
+        def close(self):
+            pytest.fail("the distinct iterable is never owned")
+
+    try:
+        with pytest.raises(CancellationRequested) as caught:
+            format_events(Archive(), manage_iterator=manage_iterator, cancellation=token)
+        assert (caught.value.reason, caught.value.turn_id) == ("host stopped original preview", "preview-7")
+        assert pulls == [0]
+        assert closes == (["reader"] if manage_iterator else [])
+        assert len(handles) == 1 and handles[0].closed is manage_iterator
+        assert archive.read_bytes() == original
+        assert not token.snapshot().stopped and not token.snapshot().closed
+        assert not token.snapshot().external_outcome_unknown
+        if not manage_iterator:
+            resumed = format_events(reader, limits=FormatLimits(max_events=1))
+            assert resumed.text == "Assistant:\nKeep the next event: caf\u00e9"
+            assert resumed.mappings == (EventMapping(0, refs[1], "assistant", True, 0, 36),)
+            assert resumed.mappings[0].reference is refs[1]
+            assert resumed.input_exhausted is False
+            assert pulls == [0, 1] and closes == []
+    finally:
+        stream.close()
+    assert handles[0].closed
+    assert archive.read_bytes() == original
+
+
+@pytest.mark.parametrize("stage", ["acquire", "exhaustion", "close"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_cancellation_at_reader_boundaries_prevents_completed_preview(stage, cleanup_fails):
+    token = CancellationToken(turn_id="boundary-preview")
+    calls = []
+    cleanup = OSError("reader close failed")
+
+    class Reader:
+        def __next__(self):
+            calls.append("pull")
+            if stage == "exhaustion":
+                token.request(stage)
+            raise StopIteration
+
+        def close(self):
+            calls.append("close")
+            if stage == "close":
+                token.request(stage)
+            if cleanup_fails:
+                raise cleanup
+
+    reader = Reader()
+
+    class Archive:
+        def __iter__(self):
+            calls.append("acquire")
+            if stage == "acquire":
+                token.request(stage)
+            return reader
+
+        def close(self):
+            pytest.fail("only the acquired reader may be closed")
+
+    with pytest.raises(CancellationRequested) as caught:
+        format_events(Archive(), cancellation=token, manage_iterator=True)
+    assert (caught.value.reason, caught.value.turn_id) == (stage, "boundary-preview")
+    assert caught.value.__cause__ is (cleanup if cleanup_fails else None)
+    assert calls == (["acquire", "close"] if stage == "acquire" else ["acquire", "pull", "close"])
+    assert not token.snapshot().stopped and not token.snapshot().closed
+
+
+def test_failed_acquisition_preserves_failure_and_closes_no_unacquired_resource():
+    token = CancellationToken()
+    failure = RuntimeError("acquisition failed after request")
+
+    class Archive:
+        def __iter__(self):
+            token.request("stop acquisition")
+            raise failure
+
+        def close(self):
+            pytest.fail("failed acquisition transfers no ownership")
+
+    with pytest.raises(RuntimeError) as caught:
+        format_events(Archive(), cancellation=token, manage_iterator=True)
+    assert caught.value is failure
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize("view", ["messages", "raw", "asciidoc"])
+@pytest.mark.parametrize("request_index", [0, 4096])
+def test_body_cancellation_stops_within_4096_original_characters(view, request_index):
+    token = CancellationToken(turn_id="body-preview")
+    reads, calls = [], []
+
+    class Original(str):
+        def __getitem__(self, index):
+            reads.append(index)
+            if index == request_index:
+                token.request("stop escaping original")
+            return super().__getitem__(index)
+
+    body = Original("<\x1b" * 5000)
+    event = FormatEvent(SourceRef("archive", "long-event", "turn-1", 7), "assistant", body, True, raw=body)
+
+    class Reader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            calls.append("pull")
+            return event
+
+        def close(self):
+            calls.append("close")
+
+    with pytest.raises(CancellationRequested) as caught:
+        format_events(Reader(), view=view, cancellation=token, manage_iterator=True)
+    assert (caught.value.reason, caught.value.turn_id) == ("stop escaping original", "body-preview")
+    assert request_index < len(reads) <= request_index + 4096
+    assert reads == list(range(len(reads)))
+    assert calls == ["pull", "close"]
+    assert event.text is body and event.raw is body
+    assert not token.snapshot().stopped and not token.snapshot().closed
+
+
+def test_final_checkpoint_prevents_return_of_bounded_borrowed_preview():
+    reads = []
+
+    class StopAtCompletion(CancellationToken):
+        def checkpoint(self):
+            # The body-end checkpoint sees no request. Request immediately after
+            # it; only the final checkpoint can stop this max_events=1 preview.
+            super().checkpoint()
+            if reads and not self.requested:
+                self.request("stop before returning")
+
+    token = StopAtCompletion(turn_id="final-preview")
+
+    class Original(str):
+        def __getitem__(self, index):
+            reads.append(index)
+            return super().__getitem__(index)
+
+    event = FormatEvent(SourceRef("archive", "entry"), "assistant", Original("X"), True)
+    reader = iter([event, event])
+    with pytest.raises(CancellationRequested) as caught:
+        format_events(reader, cancellation=token, limits=FormatLimits(max_events=1))
+    assert (caught.value.reason, caught.value.turn_id) == ("stop before returning", "final-preview")
+    assert reads == [0]
+    assert next(reader) is event
+
+
+@pytest.mark.parametrize("fail_iteration", [False, True])
+@pytest.mark.parametrize("cancel_during_close", [False, True])
+def test_token_request_during_failing_close_respects_iteration_failure(fail_iteration, cancel_during_close):
+    primary = RuntimeError("iteration failed")
+    cleanup = OSError("close failed")
+    calls = []
+    token = CancellationToken(turn_id="closing-preview")
+
+    class Reader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            calls.append("pull")
+            if fail_iteration:
+                raise primary
+            return FormatEvent(SourceRef("archive", "entry"), "assistant", "X", True)
+
+        def close(self):
+            calls.append("close")
+            if cancel_during_close:
+                token.request("stop at failing close")
+            raise cleanup
+
+    expected_type = CancellationRequested if cancel_during_close else OSError
+    if fail_iteration:
+        expected_type = RuntimeError
+    with pytest.raises(expected_type) as caught:
+        format_events(Reader(), limits=FormatLimits(max_events=1), manage_iterator=True, cancellation=token)
+    if fail_iteration:
+        assert caught.value is primary
+    elif not cancel_during_close:
+        assert caught.value is cleanup
+    else:
+        assert caught.value.reason == "stop at failing close"
+        assert caught.value.turn_id == "closing-preview"
+    assert caught.value.__cause__ is (cleanup if fail_iteration or cancel_during_close else None)
+    assert calls == ["pull", "close"]
 
 
 @pytest.mark.parametrize("fail_iteration", [False, True])
@@ -785,10 +1072,11 @@ def test_deferred_close_is_rejected_without_running_or_scheduling(deferred_kind)
         def __next__(self):
             pytest.fail("deferred close must not be advanced")
 
-    deferred = {
+    make_deferred = {
         "coroutine": coroutine, "generator": generator, "awaitable": Awaitable,
         "iterator": DeferredIterator, "async_generator": async_generator,
-    }[deferred_kind]()
+    }[deferred_kind]
+    deferred = make_deferred()
 
     class Reader:
         def __iter__(self):
@@ -809,6 +1097,31 @@ def test_deferred_close_is_rejected_without_running_or_scheduling(deferred_kind)
         assert inspect.getcoroutinestate(deferred) == inspect.CORO_CLOSED
     elif deferred_kind == "generator":
         assert inspect.getgeneratorstate(deferred) == inspect.GEN_CLOSED
+
+    class CancellingReader(Reader):
+        def close(self):
+            token.request("stop at deferred close")
+            return super().close()
+
+    for cancel_during_close in (False, True):
+        calls = []
+        deferred = make_deferred()
+        token = CancellationToken(turn_id="deferred-preview")
+        reader = CancellingReader() if cancel_during_close else Reader()
+        with pytest.raises(CancellationRequested if cancel_during_close else TypeError) as caught:
+            format_events(reader, manage_iterator=True, cancellation=token)
+        if cancel_during_close:
+            assert caught.value.reason == "stop at deferred close"
+            assert caught.value.turn_id == "deferred-preview"
+            assert isinstance(caught.value.__cause__, TypeError)
+            assert str(caught.value.__cause__) == "iterator close must complete synchronously"
+        else:
+            assert str(caught.value) == "iterator close must complete synchronously"
+        assert calls == ["pull", "close"]
+        if deferred_kind == "coroutine":
+            assert inspect.getcoroutinestate(deferred) == inspect.CORO_CLOSED
+        elif deferred_kind == "generator":
+            assert inspect.getgeneratorstate(deferred) == inspect.GEN_CLOSED
 
 
 @pytest.mark.parametrize("kwargs, error", [

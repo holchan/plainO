@@ -154,8 +154,8 @@ event limit. With the default borrowed ownership, pass the same iterator again
 to consume another batch; input indices restart per call. Unconsumed tail
 references cannot be reported. Iterator errors
 propagate without retries or a success-shaped partial result. The caller owns
-blocking iterators, source access and cancellation; these budgets cannot bound
-time spent inside an arbitrary iterator.
+blocking iterators and source access; these budgets cannot bound time spent
+inside an arbitrary iterator. Optional cooperative cancellation is described below.
 
 ## Reader ownership
 
@@ -208,6 +208,55 @@ resources remain the host's responsibility; adapt them to a synchronous close
 before transferring ownership. Managed mode supplies no asynchronous cleanup,
 external cancellation or remote-quiescence guarantee.
 
+## Stop a local preview
+
+Pass keyword-only `cancellation=None` (the default) or an existing
+`plaino.cancellation.CancellationToken`. Other values raise `TypeError` before
+acquiring events. Omission, `None` and an active token preserve selection, literal
+output, mappings, limits and exhaustion semantics.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+
+cancel = CancellationToken(turn_id="archive-preview")
+# A host action may call cancel.request("preview dismissed") while formatting.
+try:
+    preview = format_events(
+        archive_events(path), manage_iterator=True, cancellation=cancel,
+    )
+except CancellationRequested as stopped:
+    assert stopped.turn_id == "archive-preview"
+    # No prefix or completed FormattedOutput was returned.
+```
+
+An already requested token raises `CancellationRequested` with its exact reason
+and `turn_id` before `iter(events)`, even with zero character budgets. Checkpoints
+run before and after acquisition, before and after each pull (including observed
+exhaustion), between body-rendering units of at most 4,096 original code points,
+at the end of body rendering, after owned cleanup and immediately before return.
+Control escapes and AsciiDoc entities remain indivisible. A request observed
+during acquisition, a pull, exhaustion or cleanup prevents a completed preview
+and any further pull. Cancellation is cooperative: it cannot interrupt a blocked
+reader call, and a request racing after the last checkpoint cannot be fenced by
+this local API.
+
+Reader ownership stays explicit. Managed calls synchronously close only their
+acquired reader once before raising; failed acquisition closes nothing. Borrowed
+calls neither close nor advance their reader after observing cancellation. The
+host may explicitly resume that reader, for example without passing the requested
+token. An event already yielded when cancellation arrives has been consumed even
+though no preview was returned. Original evidence and source references remain
+caller-owned and unchanged.
+
+A cleanup failure accompanying observed cancellation is retained as the explicit
+`__cause__` of `CancellationRequested`. If iteration or formatting already failed,
+that exact exception remains primary, with a cleanup failure as its cause; a later
+request during cleanup does not replace it. Deferred cleanup is still rejected
+without running it. The formatter never marks the token stopped or unknown,
+closes the token, contacts a provider or reconciles effects. The host owns token
+lifetime and any subsequent stop observations; this capability stops only local
+preview consumption and escaping.
+
 ## Traversal and validation
 
 Body traversal reads the original string one code point at a time, stopping at
@@ -252,6 +301,10 @@ closure before return, exact preview text/mappings, pull counts, borrowed
 resumability, observed exhaustion, acquisition/cleanup failures and rejection of
 deferred cleanup without running its body. Run these focused checks with
 `python -B -m pytest tests/test_formatting.py -q -o pythonpath=src`.
+Cancellation checks use real temporary UTF-8 evidence and deterministic reader,
+body and cleanup triggers, including explicit borrowed resumption and independent
+file-handle/byte readback. They establish local behavior, not live-provider
+compatibility or remote cancellation.
 
 Unicode checks cover constructor/filter admission, exact retained mappings and
 duplicate spans across all views, and strict UTF-8 serialization of derived
