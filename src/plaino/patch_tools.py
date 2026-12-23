@@ -4,17 +4,19 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import stat
 from threading import Lock
-from typing import Protocol, TYPE_CHECKING
+from typing import Callable, Protocol, TYPE_CHECKING
 from uuid import uuid4
 
 from plaino.cancellation import CancellationRequested, CancellationToken
 
 if TYPE_CHECKING:
+    from plaino.session import ToolObservations
     from plaino.tools import ToolRegistry
 
 
@@ -624,6 +626,148 @@ class LocalPatchProvider:
             except (_Rejected, OSError) as error:
                 code = error.code if isinstance(error, _Rejected) else "file_unavailable"
                 return _failure(code, status="unknown", operation_id=operation_id, requires_readback=True)
+
+
+def _unique_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return fields
+
+
+def _nonempty_text(value) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _ordered_edits(edits: list) -> list:
+    if type(edits) is not list or any(
+        type(edit) is not dict or set(edit) != {"start", "end", "expected", "replacement"}
+        or type(edit["start"]) is not int or type(edit["end"]) is not int
+        or type(edit["expected"]) is not str or type(edit["replacement"]) is not str
+        for edit in edits
+    ):
+        raise ValueError("invalid patch edits")
+    return sorted(edits, key=lambda edit: (edit["start"], edit["end"]))
+
+
+def _shifted_gap(unmatched: str, gap: int) -> tuple[str, int]:
+    """Equality forces the gap to repeat the unmatched prefix, rotating it past the gap."""
+    repeats, offset = divmod(gap, len(unmatched))
+    prefix = unmatched[:offset]
+    size = (repeats * _utf8_size(unmatched) if repeats else 0) + _utf8_size(prefix)
+    return unmatched[offset:] + prefix, size
+
+
+def _consistent_application(edits: list, observed: dict, *, same_revision: bool) -> bool:
+    """Check the known spans without assuming anything about the untouched suffix."""
+    if not edits:
+        return False
+    previous_start, cursor = -1, 0
+    original = edited = ""
+    known_chars = known_bytes = free_chars = 0
+    for edit in edits:
+        start, expected, replacement = edit["start"], edit["expected"], edit["replacement"]
+        gap = start - cursor
+        if gap < 0 or start == previous_start or edit["end"] - start != len(expected):
+            return False
+        if gap and (original or edited):
+            if original:
+                original, size = _shifted_gap(original, gap)
+            else:
+                edited, size = _shifted_gap(edited, gap)
+            known_chars += gap
+            known_bytes += size
+        else:
+            free_chars += gap
+        if same_revision:
+            original += expected
+            edited += replacement
+            overlap = min(len(original), len(edited))
+            if original[:overlap] != edited[:overlap]:
+                return False
+            original, edited = original[overlap:], edited[overlap:]
+        known_chars += len(replacement)
+        known_bytes += _utf8_size(replacement)
+        previous_start, cursor = start, edit["end"]
+
+    if original or edited:
+        return False
+    if "characters" in observed:
+        characters = observed["characters"]
+        if type(characters) is not int or characters < known_chars + free_chars:
+            return False
+        free_chars = characters - known_chars
+    if "bytes" in observed:
+        byte_count = observed["bytes"]
+        if type(byte_count) is not int or byte_count < known_bytes + free_chars:
+            return False
+        if "characters" in observed and byte_count > known_bytes + 4 * free_chars:
+            return False
+    return True
+
+
+def _patch_settled(call: dict, result: dict) -> bool:
+    try:
+        if (result["type"] != "function_call_output" or not _nonempty_text(call["call_id"])
+                or result["call_id"] != call["call_id"] or type(result["output"]) is not str
+                or type(call["arguments"]) is not str):
+            return False
+        request = json.loads(call["arguments"], object_pairs_hook=_unique_fields)
+        native = json.loads(result["output"], object_pairs_hook=_unique_fields)
+        if (type(request) is not dict or type(native) is not dict
+                or set(request) != {"operation_id", "path", "identity", "revision", "edits"}):
+            return False
+        operation_id, path, revision = request["operation_id"], request["path"], request["revision"]
+        if (not all(_nonempty_text(value) for value in (operation_id, path, revision, request["identity"]))
+                or native["operation_id"] != operation_id or native["requires_readback"] is not False
+                or native.get("path", path) != path or native.get("old_revision", revision) != revision
+                or native.get("identity", request["identity"]) != request["identity"]):
+            return False
+        edits = _ordered_edits(request["edits"])
+        if "edits" in native and _ordered_edits(native["edits"]) != edits:
+            return False
+        new_revision = native.get("new_revision")
+        if "new_revision" in native and not _nonempty_text(new_revision):
+            return False
+        error = native.get("error")
+        if native["status"] == "rejected":
+            return (type(error) is dict and _nonempty_text(error.get("code"))
+                    and type(error.get("message", "")) is str
+                    and error["code"] not in ("publication_unknown", "readback_required", "operation_unknown")
+                    and native["applied_edits"] == []
+                    and "observed_source" not in native and "observed_revision" not in native)
+        if (native["status"] != "applied" or error is not None or native["old_revision"] != revision
+                or not _nonempty_text(new_revision)
+                or _ordered_edits(native["applied_edits"]) != edits):
+            return False
+        observed = native.get("observed_source", {})
+        if "observed_source" in native:
+            if (type(observed) is not dict or observed["revision"] != new_revision
+                    or observed.get("path", path) != path
+                    or ("identity" in observed and not _nonempty_text(observed["identity"]))):
+                return False
+            encoding = observed.get("encoding", "utf-8")
+            if type(encoding) is not str or encoding.lower() not in ("utf-8", "utf8", "utf_8"):
+                return False
+        return (native.get("observed_revision", new_revision) == new_revision
+                and _consistent_application(edits, observed, same_revision=new_revision == revision))
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def patch_turn_observer(observations: "ToolObservations") -> Callable[[dict], None]:
+    """Forward native settlement to the same ToolObservations used by either runner.
+
+    A failed started terminal retains registry completion without settling the edit.
+    """
+    def observe(event: dict) -> None:
+        if (event.get("phase") == "completed" and event.get("handler_started") is True
+                and event["call"].get("name") == "apply_edit"
+                and not _patch_settled(event["call"], event.get("result"))):
+            event = {**event, "phase": "failed", "registry_observation": deepcopy(event)}
+        return observations(event)
+
+    return observe
 
 
 def register_patch_tools(registry: "ToolRegistry", provider: PatchProvider) -> None:

@@ -1,0 +1,455 @@
+"""Prove the registry-to-runner settlement boundary with real edits and journals."""
+
+from copy import deepcopy
+import inspect
+import json
+import subprocess
+import sys
+
+import pytest
+
+from plaino.patch_tools import LocalPatchProvider, patch_turn_observer, register_patch_tools
+from plaino.responses import ResponsesClient
+from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from plaino.tools import ToolRegistry
+from test_cli import installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
+
+
+def edit_call(source, edits=None):
+    return {
+        "type": "function_call", "id": "edit-item", "status": "completed",
+        "name": "apply_edit", "call_id": "edit-1", "arguments": json.dumps({
+            "operation_id": "change-1", "path": "note.txt", "identity": source["identity"],
+            "revision": source["revision"],
+            "edits": edits if edits is not None else [
+                {"start": 0, "end": 3, "expected": "red", "replacement": "blue"}],
+        }),
+    }
+
+
+def queue_edit(replies, call, *, stream):
+    created, terminal = stream_events()
+    terminal["response"]["output"] = [call]
+    replies.append(sse_reply(sse_wire([created, terminal])) if stream else terminal["response"])
+
+
+class SubstitutePatch:
+    def __init__(self):
+        self.calls = []
+        self.fault = None
+
+    def inspect_edit_file(self, path):
+        raise AssertionError("inspection was not requested")
+
+    def preview_edit(self, operation_id, path, identity, revision, edits):
+        self.calls.append("preview")
+        return {"status": "unknown"}
+
+    def apply_edit(self, operation_id, path, identity, revision, edits):
+        self.calls.append("apply")
+        native = {"status": "applied", "operation_id": operation_id, "old_revision": revision,
+                  "new_revision": "opaque:r2", "applied_edits": edits, "requires_readback": False,
+                  "audit": {"provider": "substitute"}}
+        if self.fault == "raise":
+            raise OSError("retained registry failure")
+        return self.fault(native) if self.fault else native
+
+    def readback_edit(self, operation_id):
+        raise AssertionError("readback was not requested")
+
+
+def test_observer_preserves_other_events_and_raw_dispatch():
+    observations = ToolObservations()
+    original = []
+    observe = patch_turn_observer(observations)
+
+    def capture(event):
+        original.append(deepcopy(event))
+        observe(event)
+        assert event == original[-1]
+
+    registry = ToolRegistry(observe=capture)
+    patch = SubstitutePatch()
+    register_patch_tools(registry, patch)
+    raw_registry = ToolRegistry()
+    register_patch_tools(raw_registry, patch)
+    assert registry.specifications() == raw_registry.specifications()
+    assert patch.calls == observations.events() == original == []
+
+    call = edit_call({"identity": "opaque:file", "revision": "opaque:r1"})
+    registry.dispatch(dict(call, call_id="invalid", arguments="{}"))
+    registry.dispatch(dict(call, call_id="preview", name="preview_edit"))
+    registry.dispatch(call)
+    patch.fault = "raise"
+    registry.dispatch(dict(call, call_id="exception"))
+    patch.fault = lambda native: dict(native, status="unknown", requires_readback=True, applied_edits=None)
+    unknown_call = dict(call, call_id="unknown")
+    outcome = registry.dispatch(unknown_call)
+    assert raw_registry.dispatch(unknown_call) == outcome
+    assert patch.calls == ["preview", "apply", "apply", "apply", "apply"]
+    events = observations.events()
+    assert events[:-1] == original[:-1]
+    assert [event["phase"] for event in events[::2]] == ["attempted"] * 5
+    assert [(event["phase"], event["handler_started"]) for event in events[1::2]] == [
+        ("failed", False), ("completed", True), ("completed", True), ("failed", True), ("failed", True),
+    ]
+    assert events[-1] == dict(original[-1], phase="failed", registry_observation=original[-1])
+    assert events[-1]["result"] == outcome
+
+
+@pytest.mark.parametrize("change", [
+    {"operation_id": "different"}, {"old_revision": "opaque:other"}, {"path": "other.txt"},
+    {"identity": "other"}, {"edits": []}, {"applied_edits": []},
+    {"applied_edits": [{"start": 0, "end": 3, "expected": "red", "replacement": "green"}]},
+    {"applied_edits": [{"start": False, "end": 3, "expected": "red", "replacement": "blue"}]},
+    {"observed_source": {"path": "other.txt", "revision": "opaque:r2"}},
+    {"observed_source": {"revision": "opaque:other"}}, {"observed_revision": "opaque:other"},
+    {"new_revision": "opaque:r1"},
+    {"observed_source": {"revision": "opaque:r2", "characters": 3}},
+    {"observed_source": {"revision": "opaque:r2", "bytes": 3}},
+    {"observed_source": {"revision": "opaque:r2", "characters": 5, "bytes": 4}},
+    {"observed_source": {"revision": "opaque:r2", "characters": 4, "bytes": 5}},
+    {"observed_source": {"revision": "opaque:r2", "characters": 4.0}},
+    {"observed_source": {"revision": "opaque:r2", "encoding": False}},
+    {"observed_source": {"revision": "opaque:r2", "identity": " "}},
+    {"new_revision": None}, {"error": {"code": "publication_unknown"}},
+    {"status": "unknown"}, {"requires_readback": 0},
+    {"status": "rejected", "applied_edits": [], "error": {"code": "stale_revision"},
+     "requires_readback": True},
+    {"status": "rejected", "error": {"code": "stale_revision"}},
+])
+def test_substitute_patch_mismatches_retain_exact_native_result(change):
+    patch, observations = SubstitutePatch(), ToolObservations()
+    patch.fault = lambda native: dict(native, **change)
+    registry = ToolRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(registry, patch)
+    result = registry.dispatch(edit_call({"identity": "opaque:file", "revision": "opaque:r1"}))
+    attempted, terminal = observations.events()
+    assert terminal == {"phase": "failed", "handler_started": True, "call": attempted["call"],
+                        "result": result, "registry_observation": {"phase": "completed",
+                            "handler_started": True, "call": attempted["call"], "result": result}}
+    native = json.loads(result["output"])
+    assert native["audit"] == {"provider": "substitute"}
+    assert {key: native[key] for key in change} == change
+
+
+@pytest.mark.parametrize("change", [{"call_id": "unrelated"}, {"output": "{"}, {"output": "null"}])
+def test_observer_rejects_uncorrelated_or_malformed_completed_event(change):
+    original = []
+    registry = ToolRegistry(observe=original.append)
+    register_patch_tools(registry, SubstitutePatch())
+    registry.dispatch(edit_call({"identity": "opaque:file", "revision": "opaque:r1"}))
+    event = dict(original[-1], result=dict(original[-1]["result"], **change))
+    observations = ToolObservations()
+    patch_turn_observer(observations)(event)
+    assert observations.events() == [dict(event, phase="failed", registry_observation=event)]
+
+
+@pytest.mark.parametrize("replacement, phase", [
+    ("\u00e9", "completed"), ("ee", "failed"), ("e", "failed"), ("\u00e4", "failed"),
+])
+def test_unchanged_opaque_revision_checks_net_change_across_edits(replacement, phase):
+    call = edit_call({"identity": "opaque:file", "revision": "opaque:r1"}, [
+        {"start": 0, "end": 1, "expected": "\u00e9", "replacement": ""},
+        {"start": 1, "end": 1, "expected": "", "replacement": replacement},
+    ])
+    patch, observations = SubstitutePatch(), ToolObservations()
+    patch.fault = lambda native: dict(native, new_revision="opaque:r1")
+    registry = ToolRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(registry, patch)
+    registry.dispatch(call)
+    assert observations.events()[-1]["phase"] == phase
+
+
+@pytest.mark.parametrize("characters, byte_count, phase", [
+    (5, 8, "completed"), (4, 8, "failed"), (5, 7, "failed"), (6, 12, "completed"),
+])
+def test_observed_sizes_include_untouched_gaps_and_utf8_replacements(characters, byte_count, phase):
+    call = edit_call({"identity": "opaque:file", "revision": "opaque:r1"}, [
+        {"start": 5, "end": 6, "expected": "z", "replacement": "\U0001f7e6"},
+        {"start": 1, "end": 3, "expected": "xy", "replacement": "a"},
+    ])
+    patch, observations = SubstitutePatch(), ToolObservations()
+    patch.fault = lambda native: dict(native, observed_source={
+        "revision": "opaque:r2", "characters": characters, "bytes": byte_count,
+        "identity": "opaque:new-file", "encoding": "UTF-8",
+    })
+    registry = ToolRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(registry, patch)
+    registry.dispatch(call)
+    assert observations.events()[-1]["phase"] == phase
+
+
+def installed_edit_probe():
+    from contextlib import closing
+    import json
+    from pathlib import Path
+    import sqlite3
+    import sys
+
+    target, base, mode, wire_call = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.patch_tools
+    from plaino.patch_tools import LocalPatchProvider, patch_turn_observer, register_patch_tools
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tools import ToolRegistry
+
+    assert Path(plaino.patch_tools.__file__).is_relative_to(target)
+    root = Path.cwd()
+    state, note = root / "edit.sqlite", root / "note.txt"
+    client = ResponsesClient(base, timeout=5)
+    replacements, admissions = [], []
+
+    class LostAcknowledgement(LocalPatchProvider):
+        def _replace(self, directory, stage, target):
+            assert target == "note.txt" and admissions == ["edit-1"] and not replacements
+            super()._replace(directory, stage, target)
+            replacements.append(target)
+            raise OSError("lost acknowledgement after real replacement")
+
+    patch = LostAcknowledgement(root)
+    source = patch.inspect_edit_file("note.txt")["source"]
+    approved = {"operation_id": "change-1", "path": "note.txt", "identity": source["identity"],
+                "revision": source["revision"],
+                "edits": [{"start": 0, "end": 3, "expected": "red", "replacement": "blue"}]}
+    preview = patch.preview_edit(**approved)
+    assert preview["text"] == "blue\n" and note.read_bytes() == b"red\n"
+
+    class ApprovedRegistry(ToolRegistry):
+        def dispatch(self, call):
+            assert (call["name"], call["call_id"]) == ("apply_edit", "edit-1") and not admissions
+            assert call["arguments"] == json.dumps(approved)
+            assert patch.inspect_edit_file(approved["path"])["source"] == source
+            admissions.append(call["call_id"])
+            outcome = super().dispatch(call)
+            returned.append(outcome)
+            return outcome
+
+    def runner(kind, store, registry, observations):
+        return kind(client, store=store, tools=registry, tool_observations=observations)
+
+    def blocked(active, prompt):
+        try:
+            active.run("chat", prompt, max_tool_rounds=1)
+        except (TurnError, DurableStreamingTurnError) as error:
+            assert error.code == "needs_reconciliation", error
+        else:
+            raise AssertionError("unsettled edit allowed a turn")
+
+    returned = []
+    observations = ToolObservations()
+    registry = ApprovedRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(registry, patch)
+    assert len(registry.specifications()) == 4 and not observations.events()
+    assert not replacements and not admissions and note.read_bytes() == b"red\n"
+    kind = DurableStreamingTurnRunner if mode == "stream" else TurnRunner
+    with TurnStore(state) as store:
+        store.create_session("chat")
+        blocked(runner(kind, store, registry, observations), "Change red to blue once")
+    outcome, = returned
+    native = json.loads(outcome["output"])
+    assert native["status"] == "unknown" and native["error"]["code"] == "publication_unknown"
+    assert native["operation_id"] == approved["operation_id"] and native["applied_edits"] is None
+    assert native["requires_readback"] is True and note.read_bytes() == b"blue\n"
+    attempted, failed = observations.events()
+    assert attempted["phase"] == "attempted" and failed["call"] == attempted["call"]
+    assert failed["phase"] == "failed" and failed["handler_started"] is True and failed["result"] == outcome
+    assert failed["registry_observation"] == {
+        "phase": "completed", "handler_started": True, "call": attempted["call"], "result": outcome,
+    }
+
+    with TurnStore(state) as store:
+        saved, = store.recover("chat")
+        assert saved["status"] == "needs_reconciliation" and saved["response"] is None
+        assert store.messages("chat") == []
+        unknown = {effect["call_id"] for effect in saved["effects"] if effect["status"] == "unknown"}
+        assert unknown == ({"edit-1", saved["turn_id"] + ":publication"} if mode == "stream" else {"edit-1"})
+        if mode == "stream":
+            publication, = [item for item in saved["effects"] if item["tool_call"]["type"] == "stream_publication"]
+            assert publication["result"] is None and publication["status"] == "unknown"
+        edit, = [effect for effect in saved["effects"] if effect["call_id"] == "edit-1"]
+        assert edit["tool_call"] == json.loads(wire_call) and edit["result"] is None
+        diagnosis, = [effect for effect in saved["effects"] if effect["tool_call"]["type"] == "dispatch_observation"]
+        assert diagnosis["tool_call"]["arguments"]["effect_id"] == edit["effect_id"]
+        fact = diagnosis["result"]
+        assert (fact["dispatch"] if mode == "stream" else fact) == failed
+        if mode == "stream":
+            assert fact["result"] == outcome
+
+        fresh = LocalPatchProvider(root)
+        bridge = ToolObservations()
+        registry = ToolRegistry(observe=patch_turn_observer(bridge))
+        register_patch_tools(registry, fresh)
+        direct = runner(TurnRunner, store, registry, bridge)
+        streamed = runner(DurableStreamingTurnRunner, store, registry, bridge)
+        blocked(direct, "Try a new direct turn")
+        blocked(streamed, "Try a new streamed turn")
+        comparison = fresh.compare_edit(json.loads(edit["tool_call"]["arguments"]), preview)
+        assert comparison["observed_state"] == "expected" and comparison["operation_id"] == native["operation_id"]
+        assert comparison["source"]["revision"] == preview["new_revision"]
+        blocked(direct, "Direct turn after comparison")
+        blocked(streamed, "Streamed turn after comparison")
+        assert bridge.events() == [] and store.recover("chat") == [saved]
+
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT response_json FROM turns").fetchall() == [(None,)]
+        assert database.execute("SELECT * FROM messages").fetchall() == []
+        assert database.execute(
+            "SELECT count(*) FROM effects WHERE call_id='edit-1' AND result_json IS NULL").fetchone() == (1,)
+        assert not database.execute("SELECT 1 FROM events WHERE kind='published'").fetchall()
+    assert replacements == ["note.txt"] and admissions == ["edit-1"] and note.read_bytes() == b"blue\n"
+    print(json.dumps({"outcome": native["status"], "replacements": len(replacements)}))
+
+
+def exercise_installed_edit(tmp_path, installed_cli, responses_server, mode):
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    base = base.removesuffix("/v1") + "/edit/v1"
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"red\n")
+    source = LocalPatchProvider(tmp_path).inspect_edit_file("note.txt")["source"]
+    call = edit_call(source)
+    queue_edit(replies, call, stream=mode == "stream")
+    probe = inspect.getsource(installed_edit_probe) + "\ninstalled_edit_probe()"
+    run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                          str(target), base, mode, json.dumps(call)], cwd=tmp_path,
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0 and not run.stderr, (run.stdout, run.stderr)
+    result = json.loads(run.stdout)
+    assert result == {"outcome": "unknown", "replacements": 1}
+    assert note.read_bytes() == b"blue\n"
+    request, = requests
+    assert request["path"] == "/edit/v1/responses"
+    assert request["body"]["input"] == [{"role": "user", "content": "Change red to blue once"}]
+    assert request["body"].get("stream", False) is (mode == "stream")
+    assert "previous_response_id" not in request["body"]
+    print(f"edit-1 outcome={result['outcome']} replacements={result['replacements']} continuations={len(requests) - 1}")
+
+
+def test_returned_patch_unknown_stops_stream_after_reopen(tmp_path, installed_cli, responses_server):
+    exercise_installed_edit(tmp_path, installed_cli, responses_server, "stream")
+
+
+def test_returned_patch_unknown_stops_direct_turn_after_reopen(tmp_path, installed_cli, responses_server):
+    exercise_installed_edit(tmp_path, installed_cli, responses_server, "direct")
+
+
+def edit_turn(responses_server, stream, call, patch, store):
+    base, requests, replies = responses_server
+    queue_edit(replies, call, stream=stream)
+    successor = stream_events("Edit result received")
+    successor[0]["response"]["id"] = successor[-1]["response"]["id"] = "edit-result"
+    replies.append(sse_reply(sse_wire(successor)) if stream else successor[-1]["response"])
+    observations = ToolObservations()
+    registry = ToolRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(registry, patch)
+    kind = DurableStreamingTurnRunner if stream else TurnRunner
+    store.create_session("chat")
+    runner = kind(ResponsesClient(base, timeout=5), store=store, tools=registry, tool_observations=observations)
+    return runner, observations, requests
+
+
+def move_across_gap(removed, inserted, start=0):
+    end = start + len(removed)
+    return [{"start": start, "end": end, "expected": removed, "replacement": ""},
+            {"start": end + 1, "end": end + 1, "expected": "", "replacement": inserted}]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["direct", "stream"])
+@pytest.mark.parametrize("original, edits, corruption", [
+    ("red\n", None, None), ("red\n", None, {"bytes": 0, "characters": 0}),
+    ("ax\n", move_across_gap("a", "b"), None),
+    ("ax-by\n", move_across_gap("a", "b") + move_across_gap("b", "a", 3), None),
+    ("\u00e9x", move_across_gap("\u00e9", "\u00e9"), None),
+    ("red\n", None, {"encoding": "utf-16"}), ("red\n", None, {"identity": []}),
+])
+def test_impossible_application_stays_unknown_after_reopen(
+        tmp_path, responses_server, stream, original, edits, corruption):
+    note, state = tmp_path / "note.txt", tmp_path / "edit.sqlite"
+    note.write_bytes(original.encode())
+    local = LocalPatchProvider(tmp_path)
+    source = local.inspect_edit_file("note.txt")["source"]
+    call = edit_call(source, edits)
+    request = json.loads(call["arguments"])
+    preview = local.preview_edit(**request)
+    patch = SubstitutePatch()
+    replace = corruption is not None
+    receipt = {}
+
+    def contradict(native):
+        if replace:
+            receipt.update(local.apply_edit(**request))
+            receipt["observed_source"].update(corruption)
+        else:
+            receipt.update(native, new_revision=source["revision"], observed_source=source)
+        return receipt
+
+    patch.fault = contradict
+    with TurnStore(state) as store:
+        runner, observations, requests = edit_turn(responses_server, stream, call, patch, store)
+        with pytest.raises(DurableStreamingTurnError if stream else TurnError) as error:
+            runner.run("chat", "Apply the inspected edit", max_tool_rounds=1)
+        assert error.value.code == "needs_reconciliation"
+    with TurnStore(state) as store:
+        saved, = store.recover("chat")
+        assert saved["status"] == "needs_reconciliation" and saved["response"] is None
+        assert store.messages("chat") == []
+        edit, = [item for item in saved["effects"] if item["call_id"] == "edit-1"]
+        assert edit["status"] == "unknown" and edit["result"] is None
+        diagnosis, = [item for item in saved["effects"] if item["tool_call"]["type"] == "dispatch_observation"]
+        assert diagnosis["tool_call"]["arguments"]["effect_id"] == edit["effect_id"]
+        terminal = diagnosis["result"]["dispatch"] if stream else diagnosis["result"]
+        assert terminal == observations.events()[-1] and terminal["phase"] == "failed"
+        assert terminal["registry_observation"]["phase"] == "completed"
+        assert json.loads(terminal["result"]["output"]) == receipt and receipt["status"] == "applied"
+        comparison = LocalPatchProvider(tmp_path).compare_edit(request, preview)
+        assert comparison["observed_state"] == ("expected" if replace else "original")
+        assert store.recover("chat") == [saved]
+    assert note.read_bytes() == (b"blue\n" if replace else original.encode())
+    assert len(requests) == 1 and patch.calls == ["apply"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["direct", "stream"])
+@pytest.mark.parametrize("case, original, edits", [
+    ("applied", b"red\n", None), ("stale", b"red\n", None),
+    ("noop", b"red\n", [{"start": 0, "end": 3, "expected": "red", "replacement": "red"}]),
+    ("noop", b"aa\n", move_across_gap("a", "a")), ("noop", b"aba\n", move_across_gap("ab", "ba")),
+])
+def test_settled_local_patch_continues_once(tmp_path, responses_server, stream, case, original, edits):
+    note = tmp_path / "note.txt"
+    note.write_bytes(original)
+    patch = LocalPatchProvider(tmp_path)
+    call = edit_call(patch.inspect_edit_file("note.txt")["source"], edits)
+    stale = case == "stale"
+    if stale:
+        note.write_bytes(b"tan\n")
+    before = note.stat()
+    with TurnStore(tmp_path / "control.sqlite") as store:
+        runner, observations, requests = edit_turn(responses_server, stream, call, patch, store)
+        runner.run("chat", "Apply the inspected edit", max_tool_rounds=1)
+        saved, = store.recover("chat")
+        assert saved["status"] == "published" and saved["response"] is not None
+        effect, = [effect for effect in saved["effects"] if effect["call_id"] == "edit-1"]
+        assert effect["status"] == "observed"
+    first, second = requests
+    attempted, terminal = observations.events()
+    assert attempted["phase"] == "attempted" and terminal["phase"] == "completed"
+    assert second["body"]["input"] == [terminal["result"]]
+    assert second["body"]["previous_response_id"] == "resp_fixture"
+    assert "previous_response_id" not in first["body"]
+    native = json.loads(terminal["result"]["output"])
+    assert note.read_bytes() == {"stale": b"tan\n", "applied": b"blue\n", "noop": original}[case]
+    if stale:
+        assert native["status"] == "rejected" and native["error"]["code"] == "stale_revision"
+        assert native["applied_edits"] == [] and native["requires_readback"] is False
+        assert note.stat().st_ino == before.st_ino and note.stat().st_mtime_ns == before.st_mtime_ns
+        assert {file.name for file in tmp_path.iterdir()} == {"note.txt", "control.sqlite"}
+    else:
+        assert native["status"] == "applied" and native["applied_edits"] == json.loads(call["arguments"])["edits"]
+        assert native["observed_source"]["revision"] == native["new_revision"]
+        assert (native["old_revision"] == native["new_revision"]) is (case == "noop")
