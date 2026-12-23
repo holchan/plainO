@@ -22,7 +22,7 @@ from plaino.responses import ResponsesClient
 from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
 from plaino.store import TurnStore
 from plaino.tools import ToolRegistry
-from plaino.transcript import Limits, TranscriptError
+from plaino.transcript import Limits, TranscriptError, browse_jsonl
 from plaino.transcript_memory import (
     TranscriptAcquisition, TranscriptMemoryError, import_messages,
 )
@@ -218,6 +218,61 @@ def test_body_allowance_counts_utf8_and_repeated_imports_in_full(saved):
     with pytest.raises(TranscriptMemoryError, match="max_selected_body_bytes"):
         acquire(archive, path, max_selected_body_bytes=6)
     assert acquire(archive, path, max_selected_body_bytes=7).inserted_count == 0
+
+
+def test_pinned_import_rejects_replacement_then_archives_browsed_export(saved):
+    archive, path = saved
+    revision = browse_jsonl(
+        path, limits=LIMITS, page_count=10, max_metadata_bytes=10_000,
+    ).revision
+    replacement = OLD_LINE.replace(b"Use Python 3.13", b"Use Python 3.15")
+    path.write_bytes(HEADER + replacement + PRIVATE_LINE)
+    calls = []
+    real_archive = archive.archive
+    archive.archive = lambda records: (calls.append(tuple(records)), real_archive(records))[1]
+    before = snapshot(path.parent / "archive.sqlite")
+    with pytest.raises(TranscriptError, match="transcript revision changed"):
+        acquire(
+            archive,
+            path,
+            expected_revision=revision,
+            max_selected_record_bytes=1_000,
+        )
+    assert calls == []
+    assert snapshot(path.parent / "archive.sqlite") == before
+
+    path.write_bytes(HEADER + OLD_LINE + PRIVATE_LINE)
+    result = acquire(
+        archive,
+        path,
+        selected_identities=("message:2", "message:1"),
+        expected_revision=revision,
+        max_selected_record_bytes=1_000,
+    )
+    assert result.sources == (
+        Source("old-chat", "message:2", hashlib.sha256(b"PRIVATE").hexdigest(), "user"),
+        OLD_PIN,
+    )
+    assert archive.get(result.sources[0]).text == "PRIVATE"
+    assert archive.get(result.sources[1]).text == "Use Python 3.13"
+    assert acquire(
+        archive,
+        path,
+        selected_identities=("message:2", "message:1"),
+        expected_revision=revision,
+        max_selected_record_bytes=1_000,
+    ) == TranscriptAcquisition(result.sources, 0)
+
+
+def test_pinned_arguments_are_a_pair_before_file_or_archive_access(saved, monkeypatch):
+    archive, path = saved
+    archive_calls = []
+    monkeypatch.setattr(archive, "archive", lambda records: archive_calls.append(records))
+    with pytest.raises(TranscriptMemoryError, match="supplied together"):
+        acquire(archive, path.with_name("missing.jsonl"), expected_revision="0" * 64)
+    with pytest.raises(TranscriptMemoryError, match="supplied together"):
+        acquire(archive, path.with_name("missing.jsonl"), max_selected_record_bytes=100)
+    assert archive_calls == []
 
 
 def test_later_archive_conflict_rolls_back_new_original_and_scope_denial_is_inert(saved):

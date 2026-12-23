@@ -7,7 +7,7 @@ import re
 
 from .context import Record, Source
 from .evidence_store import EvidenceStore
-from .transcript import Evidence, Limits, import_jsonl
+from .transcript import Evidence, Limits, import_jsonl, select_jsonl
 
 
 class TranscriptMemoryError(ValueError):
@@ -55,6 +55,8 @@ def import_messages(
     limits: Limits,
     max_selected_count: int,
     max_selected_body_bytes: int,
+    expected_revision: str | None = None,
+    max_selected_record_bytes: int | None = None,
 ) -> TranscriptAcquisition:
     """Validate one entire named transcript, then archive one selected batch.
 
@@ -64,7 +66,27 @@ def import_messages(
     transcript limits. Empty selection still validates the file but writes nothing.
     No context preparation, index rebuild, instruction adoption or work submission
     occurs. Filesystem, transcript and archive errors propagate without retries.
+
+    Passing both expected_revision and max_selected_record_bytes pins this import
+    to the exact browsed export revision via select_jsonl, including its full-file
+    validation and independent selected-envelope byte bound. They must be supplied
+    as a pair; omitting both keeps the deliberate unpinned import behavior.
     """
+    pinned = expected_revision is not None or max_selected_record_bytes is not None
+    if pinned and (expected_revision is None or max_selected_record_bytes is None):
+        raise TranscriptMemoryError(
+            "expected_revision and max_selected_record_bytes must be supplied together"
+        )
+    if pinned:
+        if (type(expected_revision) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None):
+            raise TranscriptMemoryError(
+                "expected_revision must contain 64 lowercase hexadecimal digits"
+            )
+        if type(max_selected_record_bytes) is not int or max_selected_record_bytes < 0:
+            raise TranscriptMemoryError(
+                "max_selected_record_bytes must be a nonnegative integer"
+            )
     if not isinstance(archive, EvidenceStore):
         raise TypeError("archive must be an EvidenceStore")
     if not isinstance(limits, Limits):
@@ -91,14 +113,25 @@ def import_messages(
     if not _name(named_path):
         raise TranscriptMemoryError("path must name a Unicode transcript file")
 
-    envelopes = import_jsonl(named_path, limits=limits)
-    chosen = {item.identity: item for item in envelopes if item.identity in selected}
-    if len(chosen) != len(selected):
-        raise TranscriptMemoryError("selected message is missing")
+    if pinned:
+        chosen = select_jsonl(
+            named_path,
+            limits=limits,
+            identities=selected_identities,
+            expected_revision=expected_revision,
+            max_selected_count=max_selected_count,
+            max_selected_bytes=max_selected_record_bytes,
+        )
+    else:
+        envelopes = import_jsonl(named_path, limits=limits)
+        chosen = {item.identity: item for item in envelopes if item.identity in selected}
+        if len(chosen) != len(selected):
+            raise TranscriptMemoryError("selected message is missing")
     records = []
     body_bytes = 0
     for identity in selected_identities:
-        envelope = chosen[identity]
+        envelope = (chosen[selected_identities.index(identity)] if pinned
+                    else chosen[identity])
         text = _message(envelope, expected_session_id)
         encoded = text.encode("utf-8", errors="strict")
         body_bytes += len(encoded)

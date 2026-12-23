@@ -29,6 +29,38 @@ for source in result.sources:
 print(result.inserted_count)
 ```
 
+For a browsed export, pass the page's `revision` together with a finite
+`max_selected_record_bytes` allowance:
+
+```python
+from plaino.transcript import browse_jsonl
+
+page = browse_jsonl(
+    "conversation.jsonl",
+    limits=Limits(max_records=100, max_bytes=1_000_000, max_record_bytes=100_000),
+    page_count=100,
+    max_metadata_bytes=100_000,
+)
+result = import_messages(
+    archive,
+    "conversation.jsonl",
+    expected_session_id="old-chat",
+    selected_identities=("message:3", "message:1"),
+    limits=Limits(max_records=100, max_bytes=1_000_000, max_record_bytes=100_000),
+    max_selected_count=2,
+    max_selected_body_bytes=100_000,
+    expected_revision=page.revision,
+    max_selected_record_bytes=200_000,
+)
+```
+
+The two pinning arguments are an all-or-nothing pair. With both present,
+`import_messages` uses `select_jsonl` to validate the complete export against
+the browsed revision before selecting records, and bounds the selected
+envelopes independently from their decoded message-body allowance. A changed
+or replaced export fails before the archive call. Omitting both arguments
+retains the deliberate unpinned import behavior.
+
 The result is a frozen `TranscriptAcquisition(sources, inserted_count)`. `sources`
 is an immutable tuple in caller selection order, even if file order differs.
 `inserted_count` counts new originals; repeating the same import returns the same
