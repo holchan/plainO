@@ -246,6 +246,200 @@ def _evidence_envelope(
         return output.getvalue()
 
 
+def _same_json(left: object, right: object) -> bool:
+    """Compare retained values without treating booleans as numbers."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _same_json(value, other) for value, other in zip(left, right)
+        )
+    return left == right
+
+
+def _validate_stream_publication(row: dict) -> None:
+    """Bind the publication attempt and first snapshot to model round zero."""
+    effect, marker = row["effects"][0], row["effects"][1]
+    effect_id = effect["effect_id"]
+    _name("publication effect_id", marker["effect_id"])
+    if (marker["status"] != "observed" or marker["effect_id"] == effect_id
+            or marker["call_id"] != f'{row["turn_id"]}:publication'
+            or marker["tool_call"] != {
+                "type": "stream_publication", "name": "stream.publish",
+                "call_id": marker["call_id"], "arguments": {"model_effect_id": effect_id},
+            } or marker["result"] != {"type": "stream_publication_recorded"}):
+        raise ValueError("missing or conflicting stream publication marker")
+
+    proposal, publication = row["request"], row["response"]
+    responses = publication["responses"]
+    observation = effect["result"]
+    raw = observation["raw_evidence"]
+    terminals = ("response.completed", "response.incomplete", "response.failed", "response.cancelled", "error")
+    if (type(raw) is not list or raw[-1]["type"] != "response.completed"
+            or any(raw[index]["type"] in terminals for index in range(len(raw) - 1))
+            or not _same_json(raw[-1]["response"], responses[0])):
+        raise ValueError("stream terminal response differs from publication")
+    if "tools" in proposal["request"]:
+        rounds = publication["rounds"]
+        if (type(rounds) is not list or len(rounds) != len(responses)
+                or not _same_json(rounds[0]["round"], 0)
+                or not _same_json(rounds[0]["request"], proposal["request"])):
+            raise ValueError("invalid initial stream round")
+        initial = rounds[0]
+    else:
+        if "rounds" in publication or len(responses) != 1:
+            raise ValueError("unexpected stream rounds")
+        initial = publication
+    if initial["effect_id"] != effect_id or not _same_json(initial["stream"], observation):
+        raise ValueError("published stream differs from initial observation")
+
+
+def _submitted_context(row: dict, session_id: str, turn_id: str, max_items: int) -> dict:
+    if (type(row["id"]) is not int or row["id"] < 1 or row["status"] != "published"
+            or row["session_id"] != session_id or row["turn_id"] != turn_id
+            or row["response"]["schema"] != "plaino.session.turn/1"
+            or type(row["response"]["responses"]) is not list or type(row["effects"]) is not list):
+        raise ValueError("expected a published recovery page row")
+    proposal = row["request"]
+    context = proposal["context"]
+    binding = context["binding"]
+    _name("project_scope", binding["project_scope"])
+    _bound("authority_revision", binding["authority_revision"])
+    if (context["schema"] != "plaino.conversation.submission/1"
+            or binding["session_scope"] != session_id):
+        raise ValueError("invalid conversation binding")
+    origins, provenance = context["origins"], context["provenance"]
+    prepared = context["request"]
+    if (type(origins) is not list or type(provenance) is not list
+            or not 0 < len(origins) == len(provenance) <= max_items
+            or type(prepared["input"]) is not list or len(prepared["input"]) > len(origins)
+            or set(prepared) != {"model", "instructions", "input"}
+            or type(prepared["instructions"]) is not str):
+        raise ValueError("invalid or excessive submission items")
+    _name("model", prepared["model"])
+
+    first_response = row["response"]["responses"][0]
+    _name("response id", first_response["id"])
+    effect = row["effects"][0]
+    _name("effect_id", effect["effect_id"])
+    call, result = effect["tool_call"], effect["result"]
+    request = proposal["request"]
+    if type(request) is not dict or request.keys() - prepared.keys() - {"stream", "tools"}:
+        raise ValueError("invalid initial request")
+    if proposal["schema"] == "plaino.streaming.proposal/1":
+        operation = "responses.stream"
+        if (type(proposal["limits"]) is not dict or request["stream"] is not True
+                or call["arguments"]["stream"] is not True
+                or result["schema"] != "plaino.streaming.observation/1"
+                or result["response_id"] != first_response["id"]
+                or result["status"] != "completed" or result["terminal_status"] != "completed"):
+            raise ValueError("invalid stream submission")
+        _validate_stream_publication(row)
+    elif proposal["schema"] == "plaino.session.proposal/1":
+        operation = "responses.create"
+        if ("stream" in request or result["type"] != "model_response"
+                or type(result["response"]) is not dict or not _same_json(result["response"], first_response)):
+            raise ValueError("invalid direct submission")
+    else:
+        raise ValueError("unknown submission schema")
+    if (effect["status"] != "observed" or call["type"] != "model_request"
+            or effect["call_id"] != f"{turn_id}:model:0" or call["call_id"] != effect["call_id"]
+            or call["name"] != operation or not _same_json(call["arguments"], request)
+            or any(not _same_json(request[key], value) for key, value in prepared.items())):
+        raise ValueError("initial request does not match submission")
+    return context
+
+
+def _selected_envelope(context: dict, item_index: int) -> str:
+    origins = context["origins"]
+    if origins[item_index] != "selected" or origins[-1] != "current_input":
+        raise ValueError("not a selected occurrence")
+    groups = ("governing", "selected", "required_effect", "recent", "current_input")
+    kinds = ("instruction", "evidence", "evidence", "message", "message")
+    inputs = context["request"]["input"]
+    project = context["binding"]["project_scope"]
+    session = context["binding"]["session_scope"]
+    group = input_index = 0
+    for index, origin in enumerate(origins):
+        group = groups.index(origin, group)
+        entry = context["provenance"][index]
+        path = entry["request_path"]
+        if (type(entry["item_index"]) is not int or entry["item_index"] != index
+                or entry["kind"] != kinds[group] or type(path) is not list
+                or len(path) not in (1, 5) or not _valid_path(tuple(path))):
+            raise ValueError("misaligned submission provenance")
+        source = Source(**entry["source"])
+        if origin == "governing":
+            if path != ["instructions"] or source.scope != project:
+                raise ValueError("invalid governing provenance")
+            continue
+        if (path != ["input", input_index, "content", 0, "text"]
+                or (origin == "current_input" and index != len(origins) - 1)):
+            raise ValueError("invalid input path")
+        if origin == "required_effect" and source.scope not in (project, session):
+            raise ValueError("invalid required effect scope")
+        if origin in ("recent", "current_input"):
+            roles = ("user",) if origin == "current_input" else ("user", "assistant")
+            if (source.scope != session or source.role not in roles
+                    or inputs[input_index]["role"] != source.role):
+                raise ValueError("invalid session message provenance")
+        input_index += 1
+    if input_index != len(inputs):
+        raise ValueError("misaligned submission input")
+    entry = context["provenance"][item_index]
+    message = inputs[entry["request_path"][1]]
+    envelope = message["content"][0]["text"]
+    if (type(envelope) is not str
+            or message != {"role": "user", "content": [{"type": "input_text", "text": envelope}]}
+            or type(entry["request_start"]) is not int or entry["request_start"] != 0
+            or type(entry["request_end"]) is not int or entry["request_end"] != len(envelope)):
+        raise ValueError("expected a complete evidence text part")
+    return envelope
+
+
+def read_submitted_passage(
+    row: dict, *, session_id: str, turn_id: str, item_index: int, max_items: int,
+    max_envelope_bytes: int, max_selected_bytes: int,
+) -> Passage:
+    """Read one historical selection from a published recovery page row."""
+    _name("session_id", session_id)
+    _name("turn_id", turn_id)
+    _bound("item_index", item_index)
+    _bound("max_items", max_items)
+    _bound("max_envelope_bytes", max_envelope_bytes)
+    _bound("max_selected_bytes", max_selected_bytes)
+    try:
+        context = _submitted_context(row, session_id, turn_id, max_items)
+        envelope = _selected_envelope(context, item_index)
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        raise ValueError("invalid or missing selected submission occurrence") from None
+    if len(envelope) > max_envelope_bytes:
+        raise ValueError("evidence exceeds max_envelope_bytes")
+    _scalar_text("evidence envelope", envelope)
+    if _utf8_size(envelope) > max_envelope_bytes:
+        raise ValueError("evidence exceeds max_envelope_bytes")
+    entry = context["provenance"][item_index]
+    try:
+        decoded = json.loads(envelope)
+        text = decoded["text"]
+        source = Source(**decoded["source"])
+        if decoded["source"] != entry["source"]:
+            raise ValueError("source differs from provenance")
+        passage = Passage(source, entry["start"], entry["end"], text)
+        _scalar_text("passage text", text)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError("invalid selected evidence") from None
+    if _utf8_size(text) > max_selected_bytes:
+        raise ValueError("passage exceeds max_selected_bytes")
+    if _evidence_envelope(source, passage) != envelope:
+        raise ValueError("evidence does not match submitted provenance")
+    return passage
+
+
 def _text_message_size(
     role: str, text_json_size: int, cancellation: CancellationToken | None = None,
 ) -> int:
