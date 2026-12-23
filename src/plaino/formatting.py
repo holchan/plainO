@@ -9,6 +9,8 @@ from collections.abc import AsyncIterator, Iterable, Iterator
 import inspect
 import unicodedata
 
+from .cancellation import CancellationRequested, CancellationToken
+
 
 _LABELS = {
     "assistant": "Assistant",
@@ -121,10 +123,19 @@ class FormattedOutput:
     input_exhausted: bool
 
 
-def _characters(text: str, limit: int) -> Iterator[tuple[str, bool]]:
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
+def _characters(
+    text: str, limit: int, cancellation: CancellationToken | None,
+) -> Iterator[tuple[str, bool]]:
     # Index the original lazily: a tiny output budget must not copy a large
     # source prefix. Clamp to the string length before using arbitrary limits.
     for index in range(min(len(text), limit)):
+        if index % 4096 == 0:
+            _checkpoint(cancellation)
         char = text[index]
         unsafe = (
             char != "\n" and unicodedata.category(char) in ("Cc", "Cs")
@@ -144,13 +155,16 @@ def _asciidoc_text(text: str) -> str:
     )
 
 
-def _body(text: str, budget: int, limit: int, asciidoc: bool) -> tuple[str, tuple[str, ...]]:
+def _body(
+    text: str, budget: int, limit: int, asciidoc: bool,
+    cancellation: CancellationToken | None,
+) -> tuple[str, tuple[str, ...]]:
     parts: list[str] = []
     changes: list[str] = []
     if asciidoc:
         changes.append("asciidoc_escaped")
     truncated = len(text) > limit
-    for token, escaped in _characters(text, limit):
+    for token, escaped in _characters(text, limit, cancellation):
         rendered = _asciidoc_text(token) if asciidoc else token
         if len(rendered) > budget:
             truncated = True
@@ -159,6 +173,7 @@ def _body(text: str, budget: int, limit: int, asciidoc: bool) -> tuple[str, tupl
         budget -= len(rendered)
         if escaped and "controls_escaped" not in changes:
             changes.append("controls_escaped")
+    _checkpoint(cancellation)
     if truncated:
         changes.append("truncated")
     return "".join(parts), tuple(changes)
@@ -171,6 +186,7 @@ def format_events(
     kinds: frozenset[str] | None = None,
     limits: FormatLimits = FormatLimits(),
     manage_iterator: bool = False,
+    cancellation: CancellationToken | None = None,
 ) -> FormattedOutput:
     """Select and format occurrences in supplied order without merging/deduping.
 
@@ -185,7 +201,13 @@ def format_events(
     By default the iterator is borrowed and remains resumable. manage_iterator
     transfers ownership of the acquired iterator for this call: its synchronous
     close, if present, runs before return or propagation of a formatting failure.
+    Optional cancellation stops local reading/rendering without returning a prefix
+    or recording stop on the caller-owned token. Blocking reader calls must return
+    before a checkpoint can observe cancellation.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
     if type(manage_iterator) is not bool:
         raise TypeError("manage_iterator must be a bool")
     if view not in ("messages", "raw", "asciidoc"):
@@ -202,18 +224,35 @@ def format_events(
     ):
         raise ValueError("kinds must be a frozenset of at most 32 nonempty kind names")
 
+    _checkpoint(cancellation)
     iterator = iter(events)
     try:
-        result = _format_iterator(iterator, view=view, kinds=kinds, limits=limits)
+        _checkpoint(cancellation)
+        result = _format_iterator(
+            iterator, view=view, kinds=kinds, limits=limits, cancellation=cancellation,
+        )
     except BaseException as primary:
         if manage_iterator:
             try:
                 _close_iterator(iterator)
             except BaseException as cleanup:
                 raise primary from cleanup
+            try:
+                _checkpoint(cancellation)
+            except CancellationRequested:
+                # Observing a later request must not replace a caller's failure.
+                pass
         raise
     if manage_iterator:
-        _close_iterator(iterator)
+        try:
+            _close_iterator(iterator)
+        except BaseException as cleanup:
+            try:
+                _checkpoint(cancellation)
+            except CancellationRequested as cancelled:
+                raise cancelled from cleanup
+            raise
+    _checkpoint(cancellation)
     return result
 
 
@@ -238,16 +277,20 @@ def _format_iterator(
     view: str,
     kinds: frozenset[str] | None,
     limits: FormatLimits,
+    cancellation: CancellationToken | None,
 ) -> FormattedOutput:
     parts: list[str] = []
     mappings: list[EventMapping] = []
     size = 0
     exhausted = False
     for index in range(limits.max_events):
+        _checkpoint(cancellation)
         try:
             event = next(iterator)
         except StopIteration:
             exhausted = True
+        _checkpoint(cancellation)
+        if exhausted:
             break
         if not isinstance(event, FormatEvent):
             raise TypeError(f"event at input index {index} must be a FormatEvent")
@@ -285,7 +328,7 @@ def _format_iterator(
                 omission = "output_limit"
             else:
                 body, body_changes = _body(
-                    content, available, limits.max_event_chars, view == "asciidoc"
+                    content, available, limits.max_event_chars, view == "asciidoc", cancellation,
                 )
                 changes += body_changes
                 start = size + len(separator)
