@@ -1,6 +1,9 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
+import hashlib
+import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,9 +15,14 @@ import plaino.context_request as context_request
 from plaino.authority import Authority, adopt, propose
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
-from plaino.context_request import RequestProvenance, prepare_context_request
+from plaino.context_request import (
+    RequestProvenance, prepare_context_request, read_submitted_passage,
+)
 from plaino.context_selection import RecordSelection, select_records
 from plaino.messages import MAX_INPUT_BYTES, MAX_MESSAGES, MAX_TEXT_BYTES
+from test_cli import (
+    adopt_cli_rule, completed, installed_cli, provider as quotes_peer, sse_reply, sse_wire, stream_events,
+)
 
 
 def record(text, *, scope="chat", key="note", revision="1", role="user"):
@@ -873,6 +881,256 @@ def test_duplicate_and_empty_ranges_remain_distinct_occurrences():
     assert targets[:4] == ["\U0001f642", "\U0001f642", "", ""]
     assert [json.loads(text)["text"] for text in targets[4:8]] == targets[:4]
     assert targets[8:] == targets[:4]
+
+
+@pytest.fixture
+def submitted_quote():
+    from plaino.context_budget import OptionalEvidence
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.session import TurnRunner
+    from plaino.store import TurnStore
+
+    original = record('old "A\\B"\n\U0001f642e\u0301 private', key='note".txt', role="tool")
+    quote = select(original, start=4, end=len(original.text) - len(" private"))
+    envelope = json.dumps({"kind": "evidence", **asdict(quote)}, ensure_ascii=False, separators=(",", ":"))
+    rule = record(envelope, scope="project")
+    empty = Authority("project")
+    authority = adopt(empty, propose(empty, "rule", whole(rule)), current_record=rule,
+                      decision=whole(record("Approved", scope="project", key="decision")))
+    prepared = prepare_conversation_context(
+        ConversationBinding("project", "chat", authority.revision), authority=authority,
+        model="sample", current_input=whole(record(envelope, key="prompt")),
+        selected=(OptionalEvidence(quote), OptionalEvidence(quote),
+                  OptionalEvidence(whole(record("omitted")))),
+        required_effects=(quote,), recent=(whole(record(envelope, key="prior")),),
+        max_items=6, max_bytes=10_000, max_request_bytes=20_000,
+    )
+    assert prepared.origins == ("governing", "selected", "selected", "required_effect", "recent", "current_input")
+
+    class Client:
+        def create(self, request):
+            assert request["instructions"] == envelope
+            assert [part["content"][0]["text"] for part in request["input"]] == [envelope] * 5
+            return completed()
+
+    with TurnStore(":memory:") as store:
+        store.create_session("chat")
+        result = TurnRunner(Client(), store=store).run(
+            "chat", envelope, model="sample", prepared_context=prepared, authority=authority,
+        )
+        row, = store.recovery_page("chat", limit=1, max_effects=1, max_bytes=100_000)["rows"]
+    options = dict(session_id="chat", turn_id=result.turn_id, item_index=1, max_items=6,
+                   max_envelope_bytes=len(envelope.encode()), max_selected_bytes=len(quote.text.encode()))
+    return row, options, quote
+
+
+def test_submitted_quote_occurrences_are_not_authority_effects_or_messages(submitted_quote):
+    row, options, quote = submitted_quote
+    snapshot = deepcopy(row)
+    first = read_submitted_passage(row, **options)
+    second = read_submitted_passage(row, **{**options, "item_index": 2})
+    assert first == second == quote and first is not second
+    assert row == snapshot
+    for index in (0, 3, 4, 5, 6, -1, True, 1.0):
+        with pytest.raises(ValueError):
+            read_submitted_passage(row, **{**options, "item_index": index})
+    for name in ("session_id", "turn_id"):
+        with pytest.raises(ValueError):
+            read_submitted_passage(row, **{**options, name: "another"})
+    row["request"]["context"]["provenance"][1]["source"]["key"] = "changed"
+    assert first.source.key == 'note".txt' and first.text == '"A\\B"\n\U0001f642e\u0301'
+
+
+def test_submitted_quote_limits_are_exact_and_precede_decoding(submitted_quote, monkeypatch):
+    row, options, quote = submitted_quote
+    assert read_submitted_passage(row, **options) == quote
+    for name in ("max_items", "max_envelope_bytes", "max_selected_bytes"):
+        for invalid in (options[name] - 1, -1, True, 10_000.0, float("inf")):
+            with pytest.raises(ValueError):
+                read_submitted_passage(row, **{**options, name: invalid})
+    monkeypatch.setattr(json, "loads", lambda *_: pytest.fail("decoded over-budget envelope"))
+    with pytest.raises(ValueError, match="max_envelope_bytes"):
+        read_submitted_passage(row, **{**options, "max_envelope_bytes": options["max_envelope_bytes"] - 1})
+
+
+def _submission_copies(row):
+    proposal = row["request"]
+    return (proposal["context"]["request"], proposal["request"], row["effects"][0]["tool_call"]["arguments"])
+
+
+def test_submitted_quote_requires_observed_initial_request_and_all_three_copies(submitted_quote):
+    row, options, _ = submitted_quote
+    for index in range(3):
+        changed = deepcopy(row)
+        _submission_copies(changed)[index]["input"][0]["content"][0]["text"] = "not sent"
+        with pytest.raises(ValueError):
+            read_submitted_passage(changed, **options)
+    for path, value in (
+        (("status",), "proposed"), (("response",), None), (("effects",), []),
+        (("response", "responses", 0, "id"), "unrelated"),
+        (("effects", 0, "result"), None), (("effects", 0, "status"), "unknown"),
+        (("effects", 0, "tool_call", "name"), "responses.stream"),
+        (("request", "schema"), "unknown"), (("request", "context", "schema"), "unknown"),
+        (("request", "context", "binding", "session_scope"), "another"),
+        (("request", "context", "origins"), ["selected"]),
+    ):
+        changed = deepcopy(row)
+        target = changed
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+        with pytest.raises(ValueError):
+            read_submitted_passage(changed, **options)
+    row["effects"].append(deepcopy(row["effects"][0]))
+    effect = row["effects"][0]
+    effect["tool_call"]["call_id"] = effect["call_id"] = options["turn_id"] + ":model:1"
+    with pytest.raises(ValueError):
+        read_submitted_passage(row, **options)
+
+
+def test_submitted_quote_rejects_misdirection_and_malformed_framing(submitted_quote):
+    row, options, _ = submitted_quote
+    entry = row["request"]["context"]["provenance"][1]
+    for change in (
+        {"item_index": True}, {"kind": "message"}, {"request_start": False},
+        {"request_end": entry["request_end"] - 1}, {"start": 4.0}, {"end": entry["end"] + 1},
+        {"request_path": ["input", 1, "content", 0, "text"]},
+        {"request_path": ["input", False, "content", 0, "text"]},
+        *({"source": {**entry["source"], field: "other"}} for field in ("scope", "key", "revision", "role")),
+    ):
+        changed = deepcopy(row)
+        changed["request"]["context"]["provenance"][1].update(change)
+        with pytest.raises(ValueError):
+            read_submitted_passage(changed, **options)
+    for field in ("role", "type"):
+        changed = deepcopy(row)
+        for request in _submission_copies(changed):
+            message = request["input"][0]
+            if field == "role":
+                message["role"] = "assistant"
+            else:
+                message["content"][0]["type"] = "output_text"
+        with pytest.raises(ValueError):
+            read_submitted_passage(changed, **options)
+    text = row["request"]["request"]["input"][0]["content"][0]["text"]
+    for malformed in (text + " ", text[:-1], text.replace('"start":4', '"start":5'),
+                      text.replace('"text":', '"text":"duplicate","text":')):
+        changed = deepcopy(row)
+        for request in _submission_copies(changed):
+            request["input"][0]["content"][0]["text"] = malformed
+        changed["request"]["context"]["provenance"][1]["request_end"] = len(malformed)
+        with pytest.raises(ValueError):
+            read_submitted_passage(changed, **{**options, "max_envelope_bytes": 1000})
+
+
+def _reuse_quote_in_fresh_host(base_url):
+    from hashlib import sha256
+    from pathlib import Path
+
+    from plaino.context import Passage, Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.context_request import read_submitted_passage
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.governing_state import GoverningStore
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+
+    def published(store, session):
+        page = store.recovery_page(session, limit=2, max_effects=4, max_bytes=100_000)
+        row, = page["rows"]
+        assert page["exhausted"] and row["status"] == "published"
+        return row
+
+    with TurnStore("quotes.sqlite", read_only=True) as journal:
+        original = published(journal, "original")
+    passage = read_submitted_passage(
+        original, session_id="original", turn_id=original["turn_id"], item_index=1,
+        max_items=3, max_envelope_bytes=4096, max_selected_bytes=15,
+    )
+    revision = "sha256:" + sha256(b"old Use Python 3.13 private").hexdigest()
+    assert passage.source == Source(Path.cwd().as_uri(), "note.txt", revision, "tool")
+    assert (passage.start, passage.end, passage.text) == (4, 19, "Use Python 3.13")
+    authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
+    prompt = "What changed?"
+    prepared = prepare_conversation_context(
+        ConversationBinding("catalogue", "later", authority.revision), authority=authority,
+        current_input=Passage(Source("later", "question", "1", "user"), 0, len(prompt), prompt),
+        selected=[OptionalEvidence(passage)], model="quote-model",
+        max_items=3, max_bytes=1000, max_request_bytes=10_000,
+    )
+    with TurnStore("quotes.sqlite") as journal:
+        journal.create_session("later")
+        runner = DurableStreamingTurnRunner(ResponsesClient(base_url, timeout=5), journal)
+        runner.run("later", prompt, model="quote-model", prepared_context=prepared, authority=authority)
+    with TurnStore("quotes.sqlite", read_only=True) as journal:
+        assert published(journal, "original") == original
+        later = published(journal, "later")
+        assert read_submitted_passage(
+            later, session_id="later", turn_id=later["turn_id"], item_index=1,
+            max_items=3, max_envelope_bytes=4096, max_selected_bytes=15,
+        ) == passage
+        assert later["request"]["context"]["origins"] == ["governing", "selected", "current_input"]
+        assert later["response"]["messages"][-1] == {"role": "assistant", "content": "Compared."}
+        rule = later["request"]["request"]["instructions"]
+    print(f"quote={passage.text} range={passage.start}:{passage.end} rule={rule}")
+
+
+def test_installed_reuse_of_selected_cli_submission_after_source_change(tmp_path, installed_cli, quotes_peer):
+    _, target = installed_cli
+    endpoint, posts, replies = quotes_peer
+    base_url = endpoint.removesuffix("/v1") + "/quotes/v1"
+    replies.extend(sse_reply(sse_wire(stream_events(text))) for text in ("Noted.", "Compared."))
+    bootstrap = f"import sys; sys.path.insert(0, {str(target)!r})\n"
+
+    def run(program, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + program, *args],
+            cwd=tmp_path, env={**os.environ, "QUOTE_KEY": "fixture-quote-key"},
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not result.stderr
+        return result.stdout.strip()
+
+    adopt_rule = inspect.getsource(adopt_cli_rule) + "\nadopt_cli_rule('rules.sqlite', sys.argv[1])"
+    note = tmp_path / "note.txt"
+    initial = b"old Use Python 3.13 private"
+    note.write_bytes(initial)
+    run(adopt_rule, "Use Python 3.13")
+    answer = run(
+        "import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+        "--durable-stream", "--state", "quotes.sqlite", "--session-id", "original",
+        "--governing-state", "rules.sqlite", "--project-scope", "catalogue",
+        "--evidence-root", str(tmp_path), "--evidence", "note.txt:4:19",
+        "--model", "quote-model", "--api-key-env", "QUOTE_KEY", "--base-url", base_url, "Which?",
+    )
+    assert answer == "Noted." and len(posts) == 1
+    note.write_bytes(b"Changed live file\n")
+    run(adopt_rule, "Use Python 3.14")
+    outcome = run(inspect.getsource(_reuse_quote_in_fresh_host) + "\n_reuse_quote_in_fresh_host(sys.argv[1])",
+                  base_url)
+    assert [post["path"] for post in posts] == ["/quotes/v1/responses"] * 2
+    expected = {
+        "kind": "evidence", "source": {
+            "scope": tmp_path.as_uri(), "key": "note.txt", "role": "tool",
+            "revision": "sha256:" + hashlib.sha256(initial).hexdigest(),
+        }, "start": 4, "end": 19, "text": "Use Python 3.13",
+    }
+    for post, rule, prompt in zip(posts, ("Use Python 3.13", "Use Python 3.14"),
+                                  ("Which?", "What changed?"), strict=True):
+        body = post["body"]
+        assert body["stream"] is True and body["instructions"] == rule
+        evidence, question = body["input"]
+        assert evidence["role"] == "user"
+        part, = evidence["content"]
+        assert part["type"] == "input_text" and json.loads(part["text"]) == expected
+        assert question == {"role": "user", "content": [{"type": "input_text", "text": prompt}]}
+        assert "private" not in json.dumps(body) and "Changed live file" not in json.dumps(body)
+    assert json.dumps(posts[1]["body"]).count("Use Python 3.13") == 1
+    assert note.read_bytes() == b"Changed live file\n"
+    assert outcome == "quote=Use Python 3.13 range=4:19 rule=Use Python 3.14"
+    print(outcome)
 
 
 def test_trace_prepared_request_text_to_original():

@@ -246,6 +246,137 @@ def _evidence_envelope(
         return output.getvalue()
 
 
+def _submitted_context(row: dict, session_id: str, turn_id: str, max_items: int) -> dict:
+    if (type(row["id"]) is not int or row["id"] < 1 or row["status"] != "published"
+            or row["session_id"] != session_id or row["turn_id"] != turn_id
+            or row["response"]["schema"] != "plaino.session.turn/1"
+            or type(row["response"]["responses"]) is not list or type(row["effects"]) is not list):
+        raise ValueError("expected a published recovery page row")
+    proposal = row["request"]
+    context = proposal["context"]
+    binding = context["binding"]
+    _name("project_scope", binding["project_scope"])
+    _bound("authority_revision", binding["authority_revision"])
+    if (context["schema"] != "plaino.conversation.submission/1"
+            or binding["session_scope"] != session_id):
+        raise ValueError("invalid conversation binding")
+    origins, provenance = context["origins"], context["provenance"]
+    prepared = context["request"]
+    if (type(origins) is not list or type(provenance) is not list
+            or not 0 < len(origins) == len(provenance) <= max_items
+            or type(prepared["input"]) is not list or len(prepared["input"]) > len(origins)
+            or set(prepared) != {"model", "instructions", "input"}
+            or type(prepared["instructions"]) is not str):
+        raise ValueError("invalid or excessive submission items")
+    _name("model", prepared["model"])
+
+    first_response = row["response"]["responses"][0]
+    _name("response id", first_response["id"])
+    effect = row["effects"][0]
+    _name("effect_id", effect["effect_id"])
+    call, result = effect["tool_call"], effect["result"]
+    request = proposal["request"]
+    if type(request) is not dict or request.keys() - prepared.keys() - {"stream", "tools"}:
+        raise ValueError("invalid initial request")
+    if proposal["schema"] == "plaino.streaming.proposal/1":
+        operation = "responses.stream"
+        if (type(proposal["limits"]) is not dict or request["stream"] is not True
+                or call["arguments"]["stream"] is not True
+                or result["schema"] != "plaino.streaming.observation/1"
+                or result["response_id"] != first_response["id"]
+                or result["status"] != "completed" or result["terminal_status"] != "completed"):
+            raise ValueError("invalid stream submission")
+    elif proposal["schema"] == "plaino.session.proposal/1":
+        operation = "responses.create"
+        if ("stream" in request or result["type"] != "model_response"
+                or type(result["response"]) is not dict or result["response"] != first_response):
+            raise ValueError("invalid direct submission")
+    else:
+        raise ValueError("unknown submission schema")
+    if (effect["status"] != "observed" or call["type"] != "model_request"
+            or effect["call_id"] != f"{turn_id}:model:0" or call["call_id"] != effect["call_id"]
+            or call["name"] != operation or call["arguments"] != request
+            or any(request[key] != value for key, value in prepared.items())):
+        raise ValueError("initial request does not match submission")
+    return context
+
+
+def _selected_envelope(context: dict, item_index: int) -> str:
+    origins = context["origins"]
+    if origins[item_index] != "selected" or origins[-1] != "current_input":
+        raise ValueError("not a selected occurrence")
+    groups = ("governing", "selected", "required_effect", "recent", "current_input")
+    kinds = ("instruction", "evidence", "evidence", "message", "message")
+    inputs = context["request"]["input"]
+    group = input_index = 0
+    for index, origin in enumerate(origins):
+        group = groups.index(origin, group)
+        entry = context["provenance"][index]
+        path = entry["request_path"]
+        if (type(entry["item_index"]) is not int or entry["item_index"] != index
+                or entry["kind"] != kinds[group] or type(path) is not list
+                or len(path) not in (1, 5) or not _valid_path(tuple(path))):
+            raise ValueError("misaligned submission provenance")
+        if origin == "governing":
+            if path != ["instructions"]:
+                raise ValueError("invalid instruction path")
+            continue
+        if (path != ["input", input_index, "content", 0, "text"]
+                or (origin == "current_input" and index != len(origins) - 1)):
+            raise ValueError("invalid input path")
+        input_index += 1
+    if input_index != len(inputs):
+        raise ValueError("misaligned submission input")
+    entry = context["provenance"][item_index]
+    message = inputs[entry["request_path"][1]]
+    envelope = message["content"][0]["text"]
+    if (type(envelope) is not str
+            or message != {"role": "user", "content": [{"type": "input_text", "text": envelope}]}
+            or type(entry["request_start"]) is not int or entry["request_start"] != 0
+            or type(entry["request_end"]) is not int or entry["request_end"] != len(envelope)):
+        raise ValueError("expected a complete evidence text part")
+    return envelope
+
+
+def read_submitted_passage(
+    row: dict, *, session_id: str, turn_id: str, item_index: int, max_items: int,
+    max_envelope_bytes: int, max_selected_bytes: int,
+) -> Passage:
+    """Read one historical selection from a published recovery page row."""
+    _name("session_id", session_id)
+    _name("turn_id", turn_id)
+    _bound("item_index", item_index)
+    _bound("max_items", max_items)
+    _bound("max_envelope_bytes", max_envelope_bytes)
+    _bound("max_selected_bytes", max_selected_bytes)
+    try:
+        context = _submitted_context(row, session_id, turn_id, max_items)
+        envelope = _selected_envelope(context, item_index)
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        raise ValueError("invalid or missing selected submission occurrence") from None
+    if len(envelope) > max_envelope_bytes:
+        raise ValueError("evidence exceeds max_envelope_bytes")
+    _scalar_text("evidence envelope", envelope)
+    if _utf8_size(envelope) > max_envelope_bytes:
+        raise ValueError("evidence exceeds max_envelope_bytes")
+    entry = context["provenance"][item_index]
+    try:
+        decoded = json.loads(envelope)
+        text = decoded["text"]
+        source = Source(**decoded["source"])
+        if decoded["source"] != entry["source"]:
+            raise ValueError("source differs from provenance")
+        passage = Passage(source, entry["start"], entry["end"], text)
+        _scalar_text("passage text", text)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError("invalid selected evidence") from None
+    if _utf8_size(text) > max_selected_bytes:
+        raise ValueError("passage exceeds max_selected_bytes")
+    if _evidence_envelope(source, passage) != envelope:
+        raise ValueError("evidence does not match submitted provenance")
+    return passage
+
+
 def _text_message_size(
     role: str, text_json_size: int, cancellation: CancellationToken | None = None,
 ) -> int:

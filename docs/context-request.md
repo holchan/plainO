@@ -110,6 +110,52 @@ is local metadata and is excluded from the provider payload. It describes the
 payload at preparation time; callers that edit the payload must prepare again
 before relying on its locations.
 
+## Recover a sent passage
+
+`read_submitted_passage` recovers one explicitly selected evidence occurrence
+from one complete, published `TurnStore.recovery_page` row. It takes the saved
+`session_id`, `turn_id`, zero-based `item_index`, and explicit `max_items`,
+`max_envelope_bytes`, and `max_selected_bytes` allowances:
+
+```python
+from plaino.context_budget import OptionalEvidence
+from plaino.context_request import read_submitted_passage
+from plaino.store import TurnStore
+
+with TurnStore("quotes.sqlite", read_only=True) as store:
+    page = store.recovery_page("original", limit=1, max_effects=16, max_bytes=500_000)
+    row, = page["rows"]
+passage = read_submitted_passage(
+    row, session_id="original", turn_id=row["turn_id"], item_index=1,
+    max_items=32, max_envelope_bytes=4096, max_selected_bytes=512,
+)
+selected = [OptionalEvidence(passage)]
+```
+
+Here the first turn has one governing item followed by the quote. Count all
+retained occurrences, including instructions, not just `input` messages.
+Pass `selected=selected` to `prepare_conversation_context` with the later
+session's binding and current authority. This does not submit a turn.
+
+The reader accepts the shipped direct and durable-stream proposal shapes only.
+It checks the saved session binding, `plaino.conversation.submission/1`, aligned
+origins and provenance, the exact initial model request in the proposal and
+attempt, all four source fields, evidence framing, and half-open offsets. It
+charges the compact envelope's strict UTF-8 bytes before decoding and charges
+the decoded passage before returning a detached `Passage`. Duplicate selected
+occurrences remain separately addressable by `item_index`. All limits are
+nonnegative integers (not booleans). A missing, omitted, mismatched, malformed
+or over-budget selection raises `ValueError` without returning partial text.
+
+This is historical evidence from the sent request. It does not read or refresh
+the source file, authenticate the original file, adopt a rule, access a store,
+call a model, or execute an effect. A governing item, required effect, recent
+message, current input, or matching JSON in a later continuation is not a
+selection. Unlike live file selection, this returns the old text and original
+character range even if the file changed. The file revision identifies the
+whole original; the passage is not a whole-record archive. Unlike
+`trace_position`, this reader needs no in-memory preparation or original items.
+
 ## Trace a selected character
 
 Call `prepared.trace_position` with the original assembled items, scope and
