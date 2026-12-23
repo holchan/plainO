@@ -434,7 +434,18 @@ Inspect without a model, credential or stdin:
 python -m plaino.cli --state-status --durable-stream --state chat.sqlite3 --session-id notes
 ```
 
-After independently checking the provider's actual terminal outcome and that
+If a Python host submitted a prepared direct turn on this journal, a recorded
+model answer without local publication still blocks chat. Serialize the host
+and CLI, including inspection and reconciliation. Check the actual provider
+outcome and local publication independently, then have the host call
+`TurnRunner.reconcile(session_id, turn_id, evidence)` with those facts. The
+receipt records caller evidence, not provider authentication. Only a completed
+receipt for that turn with every effect observed changes durable status to
+`reconciled`. Ordinary `--state-status` still reports `proposed`. A fresh prompt
+uses published history and current project rules, not the unpublished exchange.
+
+`--reconcile-turn` is for supported **streamed** turns only. For those turns,
+after independently checking the provider's actual terminal outcome and that
 the local answer is unpublished, prepare a UTF-8 JSON file (at most 64 KiB).
 Copy the exact turn ID and **all unknown effect IDs in inspection order**:
 
