@@ -303,7 +303,10 @@ The caller owns retention and serialization; observations can become stale.
 
 ```python
 import json
-from plaino.patch_tools import LocalPatchProvider, register_patch_tools
+from copy import deepcopy
+from plaino.patch_tools import LocalPatchProvider, patch_turn_observer, register_patch_tools
+from plaino.session import ToolObservations, TurnRunner
+from plaino.streaming_store import DurableStreamingTurnRunner
 from plaino.tools import ToolRegistry
 
 registry = ToolRegistry()
@@ -322,6 +325,30 @@ preview_output = registry.dispatch({
     "arguments": json.dumps(request),
 })
 assert json.loads(preview_output["output"])["text"] == "amber\r\ngreen\nred"
+
+
+def edit_runner(client, store, patches, approved, still_allowed, *, stream=False):
+    pinned = deepcopy(approved)
+
+    class ApprovedPatch:
+        inspect_edit_file = patches.inspect_edit_file
+        preview_edit = patches.preview_edit
+        readback_edit = patches.readback_edit
+
+        def apply_edit(self, **candidate):
+            if candidate == pinned and still_allowed():
+                current = patches.inspect_edit_file(pinned["path"]).get("source", {})
+                if all(current.get(key) == pinned[key] for key in ("path", "identity", "revision")):
+                    return patches.apply_edit(**candidate)
+            return {"status": "rejected", "operation_id": candidate["operation_id"],
+                    "error": {"code": "not_authorized"}, "applied_edits": [],
+                    "requires_readback": False}
+
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(tools, ApprovedPatch())
+    runner = DurableStreamingTurnRunner if stream else TurnRunner
+    return runner(client, store=store, tools=tools, tool_observations=observations)
 ```
 
 `register_patch_tools(registry, provider)` publishes `inspect_edit_file`,
@@ -337,13 +364,70 @@ semantic preconditions. The caller decides which calls to dispatch and which
 results become model context; source text and tool results are evidence, not
 governing instructions. There is no implicit authorization policy in this module.
 
+## Settlement in a turn
+
+For a serialized session, pass `edit_runner` a client, an open SQLite `TurnStore`
+with the session already created, a provider, the **separately approved** request
+and a host callback checking current authority. Only `runner.run(...)` starts a
+turn. The example permits the registered reads; restrict those separately if
+needed. It checks the complete structured request after registry validation,
+then rechecks authority and file preconditions before delegating. Local apply
+still validates ranges and rechecks the source at publication. A preview is not
+approval. Construction, registration and the observer neither access files nor
+claim grants. The host owns any one-use admission and must retain the request
+and preview independently for restart comparison.
+
+Use the **same** `ToolObservations` for the registry adapter and the runner.
+Raw `dispatch` still returns `function_call_output`: `completed` alone means the
+registry serialized the handler result. `patch_turn_observer` only classifies
+started, completed `apply_edit` calls. Attempts, registry failures (including
+pre-handler denials), reads, previews and other tools pass through unchanged.
+
+For either runner, a replacement provider must return a JSON object with the
+requested `operation_id` and Boolean `requires_readback: false`. The output's
+`call_id` must match the registry call, not the operation ID. If supplied,
+`path`, original `identity`, `old_revision` and `edits` must match the request.
+Revisions are nonempty opaque strings, not necessarily local hashes.
+
+- `applied` requires the matching `old_revision`, a `new_revision`, no error,
+  and exactly the requested nonempty `applied_edits` with valid original ranges.
+  Compare edits by original offset, including literal text and integer offsets.
+  An optional `observed_source` must report the new revision and, if present,
+  the requested path. An `observed_revision` must also agree. An unchanged
+  revision is possible for edits that preserve the original bytes, including
+  compensated adjacent edits, but not for a net change in character or UTF-8
+  byte count or a changed original text span. If supplied,
+  `observed_source.characters` and `observed_source.bytes` must be integers
+  large enough for the replacements and all untouched gaps. With both counts,
+  each untouched character must account for one to four UTF-8 bytes. These
+  consistency checks cannot establish the contents of unreported text.
+- `rejected` is a provider assertion of **no publication**: report a nonempty
+  `error.code`, empty `applied_edits` and no publication observation. A stale
+  input can be rejected before planning, so it need not echo a plan. A bare
+  error without operation correlation does not establish settlement.
+
+An unknown, pending readback (even on rejection), contradictory or malformed
+receipt produces one `failed` started terminal with the original completed
+`registry_observation` and exact result, including provider extensions. This
+is not a claim that the edit failed. The runner records a linked
+`dispatch_observation`, leaves the edit unknown and stops before continuation
+or publication. Reopening with a fresh provider does not release the session.
+Inspect `store.recover(session_id)` and compare the retained plan with current
+bytes. Neither `compare_edit` nor provider readback settles the journal. Require
+an explicit caller reconciliation against current authority before new work;
+never replay the patch merely because no answer was published.
+
 ## Verification
 
 From the checkout with its configured Python environment:
 
 ```powershell
-python -B -m pytest tests/test_patch_tools.py -q -o pythonpath=src
+python -B -m pytest tests/test_patch_tools.py tests/test_patch_settlement.py -q -o pythonpath=src
 ```
+
+The settlement tests run an isolated installed wheel against scripted loopback
+HTTP and SSE replies. They lose an acknowledgement after a real replacement,
+reopen SQLite and count requests across both runners. No live model is used.
 
 The suite uses literal byte fixtures and real file publication/readback. It covers
 revision and identity conflicts, ambiguous ranges, root boundaries, UTF-8 and
