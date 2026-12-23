@@ -142,19 +142,20 @@ the CLI does not select the quote again.
 The literal provider treats the complete nonblank query as a case-sensitive
 sequence of Unicode scalar values. It performs no normalization, case folding,
 punctuation removal or regular-expression interpretation. It offers each
-matching unit once, even for repeated occurrences, and gives each claim score
+matching range once and gives each claim score
 `1`. Scope, revision policy and original-role filters are applied before
 `max_candidates`; deterministic tie order is the same source/range order used
 by the built-in ranking. Empty or whitespace-only literal queries raise
 `ValueError`.
 
-### Choose a paragraph or a physical line
+### Choose a paragraph, physical line or occurrence
 
 `LiteralIndex()` defaults to `unit="paragraph"`: a phrase can span lines in
 one paragraph, but not cross a blank-line separator. A paragraph that exceeds
 the context budget is omitted, never shortened. Choose `unit="line"` explicitly
 when the line stands on its own. This loses neighboring context, including any
-qualifications on the preceding or following line. Other units raise `ValueError`.
+qualifications on the preceding or following line. Both modes offer a matching
+unit only once even if the phrase occurs several times inside it.
 
 Line mode searches only the body, not the terminator. Matches cannot consume or
 cross CRLF, LF or lone CR. The returned range **includes** the original terminator
@@ -178,6 +179,34 @@ assert (quote.source, quote.start, quote.end, quote.text) == (pin, 6, 23, "Use P
 
 At 16 bytes the entire line is omitted. Its digest still covers the complete
 original, so changing even the unselected tail invalidates a same-revision claim.
+
+Choose `unit="occurrence"` to quote just the exact phrase. Each start in the
+full original gives a distinct range, including overlaps (`ana` in `banana`
+at `[1, 4)` and `[3, 6)`). Literal line breaks can cross paragraph boundaries
+but matches never cross records. No spaces are trimmed or neighbors added.
+An exact quote can exclude qualifiers: inspect the surrounding text before
+choosing a range. The quote is historical evidence, not an instruction.
+
+```python
+from dataclasses import asdict
+import json
+from plaino.context import Record, Source
+from plaino.retrieval import LiteralIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+source = Source("old", "note", "r1", "user")
+originals = (Record(source, "private left | Python 3.13 | Python 3.13 | private right"),)
+limits = RetrievalLimits(1, 500, 2, 2, 22)
+query = RetrievalQuery("Python 3.13", ("old",), "pinned", limits, (source,), allowed_roles=("user",))
+index = LiteralIndex(unit="occurrence")
+index.rebuild(originals, limits=limits)
+first, second = retrieve(originals, query, index).passages
+assert (first.start, first.end, second.start, second.end) == (15, 26, 29, 40)
+pin = json.dumps({**asdict(second.source), "start": second.start, "end": second.end})
+```
+
+Both phrases fit in 22 UTF-8 bytes. At 10 bytes both are omitted, not shortened.
+If this original is archived, pass only `pin` to `--archive-evidence` to send
+the second occurrence. Retrieval itself sends neither.
 
 ### Iterator ownership and index storage
 
@@ -249,7 +278,8 @@ paragraph matches both words.
 that differs from the original is stale. Retrieval never pulls extra candidates
 to replace rejected claims.
 
-`LiteralIndex` retains paragraph text or line bodies alongside ranges and digests in memory
+`LiteralIndex` retains paragraph text, line bodies or (for occurrences) full
+original strings alongside ranges and digests in memory
 until successful replacement or disposal. The archive limits bound the input;
 no search text is persisted by the index. A punctuation-only match has score
 `1` even though its lexical term coverage is zero.
@@ -302,7 +332,11 @@ pull, after yielded items, between local scan/ranking steps and before returning
 results or publishing replacement rows. Unicode validation, strict UTF-8
 accounting/hashing, word extraction and paragraph or line recognition check in chunks of
 at most 4096 Python characters. Words, CRLF and blank-line separators crossing chunk
-boundaries keep their original semantics and offsets. This is cooperative local
+boundaries keep their original semantics and offsets. Literal search checks
+between finds in windows of `max(4096, len(query.text))` possible starts, with
+enough lookahead to finish a match. Within a record, later occurrences cannot
+outrank earlier ones, so at most `max_candidates` matches per record enter
+the bounded ranking step. This is cooperative local
 stopping: a checkpoint cannot interrupt arbitrary injected provider code, a
 single blocking iterator pull, synchronous cleanup or an individual Python
 operation already in progress. It makes no remote-quiescence claim.
@@ -429,8 +463,9 @@ deliberate rebuild discovering `Use Python 3.14`. These are local cooperative
 checks, not evidence that arbitrary provider calls can be forcibly interrupted.
 
 The installed CLI tests capture loopback requests with scripted replies and
-check SQLite and exported JSONL for the selected historical paragraph or file
-line and its absence as a selection on the next prompt. This does not
+check SQLite for the selected historical paragraph, file line or occurrence
+and its absence as a selection on the next prompt. The paragraph and line
+cases also check exported JSONL. This does not
 measure model behavior. No real model, embedding service, FTS, relation or
 dense/hybrid provider has been measured here. Those remain alternatives requiring
 their own implementation and representative comparative evidence. These lexical
