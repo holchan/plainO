@@ -140,7 +140,15 @@ session's binding and current authority. This does not submit a turn.
 The reader accepts the shipped direct and durable-stream proposal shapes only.
 It checks the saved session binding, `plaino.conversation.submission/1`, aligned
 origins and provenance, the exact initial model request in the proposal and
-attempt, all four source fields, evidence framing, and half-open offsets. It
+attempt (including JSON types in tool definitions), all four source fields,
+evidence framing, and half-open offsets. Governing sources must belong to the
+project, required effects to the project or session, and messages to the session
+with matching roles. Only selected evidence can come from outside both scopes.
+
+For streams, the observed publication marker must name the initial model effect.
+The reader matches its terminal response to the first published response and
+its observation to the published stream. With tools enabled it checks the
+effect, request and stream in round zero, not the final continuation. It
 charges the compact envelope's strict UTF-8 bytes before decoding and charges
 the decoded passage before returning a detached `Passage`. Duplicate selected
 occurrences remain separately addressable by `item_index`. All limits are

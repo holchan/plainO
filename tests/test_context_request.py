@@ -958,6 +958,84 @@ def _submission_copies(row):
     return (proposal["context"]["request"], proposal["request"], row["effects"][0]["tool_call"]["arguments"])
 
 
+def _changed_copy(row, path, value):
+    changed = deepcopy(row)
+    target = changed
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return changed
+
+
+def test_submitted_quote_requires_bound_sources_and_message_roles(submitted_quote):
+    row, options, _ = submitted_quote
+    for index, change in (
+        (0, {"scope": "chat"}), (3, {"scope": "outside"}),
+        (4, {"scope": "outside"}), (4, {"role": "assistant"}),
+        (5, {"scope": "outside"}), (5, {"role": "assistant"}), (5, None),
+    ):
+        changed = deepcopy(row)
+        entry = changed["request"]["context"]["provenance"][index]
+        if change is None:
+            del entry["source"]
+        else:
+            entry["source"].update(change)
+        with pytest.raises(ValueError):
+            read_submitted_passage(changed, **options)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_submitted_quote_is_bound_to_first_tool_round(streamed):
+    from plaino.store import TurnStore
+    from test_session import Client, call, message, prepared_drafts, registry, response, runner
+    from test_streaming_store import events, round_provider, runner as stream_runner, tool_stream
+
+    prepared, authority = prepared_drafts()
+    tools = registry()
+    with TurnStore(":memory:") as store:
+        store.create_session("support")
+        arguments = dict(model="example-model", prepared_context=prepared, authority=authority)
+        if streamed:
+            first = tool_stream({**call(), "status": "completed"})
+            with round_provider(first, events("final", "Done")) as (base, requests):
+                durable = stream_runner(store, base, tools=tools, tool_observations=tools.observations)
+                durable.run("support", "Where do drafts go?", **arguments)
+                assert len(requests) == 2
+        else:
+            client = Client(response("initial", call()), response("final", message("Done")))
+            runner(client, tools, store).run("support", "Where do drafts go?", **arguments)
+        row, = store.recovery_page("support", limit=1, max_effects=4, max_bytes=100_000)["rows"]
+    options = dict(session_id="support", turn_id=row["turn_id"], item_index=1, max_items=6,
+                   max_envelope_bytes=1000, max_selected_bytes=15)
+    assert len(row["response"]["responses"]) == 2
+    assert read_submitted_passage(row, **options) == Passage(
+        Source("archive", "artifact", "r1", "assistant"), 7, 22, "Publish drafts.",
+    )
+    changed = deepcopy(row)
+    definition = changed["effects"][0]["tool_call"]["arguments"]["tools"][0]
+    assert definition["strict"] is False
+    definition["strict"] = 0
+    with pytest.raises(ValueError):
+        read_submitted_passage(changed, **options)
+    if streamed:
+        conflicting = deepcopy(row)
+        for stream in (conflicting["effects"][0]["result"], conflicting["response"]["rounds"][0]["stream"]):
+            stream["raw_evidence"].insert(0, {"type": "response.completed", "response": {"id": "other"}})
+        with pytest.raises(ValueError):
+            read_submitted_passage(conflicting, **options)
+        for path, value in (
+            (("effects", 1, "tool_call", "arguments", "model_effect_id"), "other"),
+            (("effects", 1, "result"), None), (("effects", 1, "status"), "unknown"),
+            (("response", "responses", 0, "output"), []),
+            (("response", "rounds", 0, "request", "input", 0, "content", 0, "text"), "other"),
+            (("response", "rounds", 0, "effect_id"), row["response"]["effect_id"]),
+            (("response", "rounds", 0, "stream"), row["response"]["stream"]),
+            (("response", "rounds"), []),
+        ):
+            with pytest.raises(ValueError):
+                read_submitted_passage(_changed_copy(row, path, value), **options)
+
+
 def test_submitted_quote_requires_observed_initial_request_and_all_three_copies(submitted_quote):
     row, options, _ = submitted_quote
     for index in range(3):
@@ -974,13 +1052,8 @@ def test_submitted_quote_requires_observed_initial_request_and_all_three_copies(
         (("request", "context", "binding", "session_scope"), "another"),
         (("request", "context", "origins"), ["selected"]),
     ):
-        changed = deepcopy(row)
-        target = changed
-        for key in path[:-1]:
-            target = target[key]
-        target[path[-1]] = value
         with pytest.raises(ValueError):
-            read_submitted_passage(changed, **options)
+            read_submitted_passage(_changed_copy(row, path, value), **options)
     row["effects"].append(deepcopy(row["effects"][0]))
     effect = row["effects"][0]
     effect["tool_call"]["call_id"] = effect["call_id"] = options["turn_id"] + ":model:1"
@@ -1077,6 +1150,8 @@ def _reuse_quote_in_fresh_host(base_url):
 
 
 def test_installed_reuse_of_selected_cli_submission_after_source_change(tmp_path, installed_cli, quotes_peer):
+    from plaino.store import TurnStore
+
     _, target = installed_cli
     endpoint, posts, replies = quotes_peer
     base_url = endpoint.removesuffix("/v1") + "/quotes/v1"
@@ -1130,6 +1205,19 @@ def test_installed_reuse_of_selected_cli_submission_after_source_change(tmp_path
     assert json.dumps(posts[1]["body"]).count("Use Python 3.13") == 1
     assert note.read_bytes() == b"Changed live file\n"
     assert outcome == "quote=Use Python 3.13 range=4:19 rule=Use Python 3.14"
+    with TurnStore(tmp_path / "quotes.sqlite", read_only=True) as journal:
+        limits = dict(limit=1, max_effects=2, max_bytes=100_000)
+        original, = journal.recovery_page("original", **limits)["rows"]
+        later, = journal.recovery_page("later", **limits)["rows"]
+    assert original["response"]["responses"][0]["id"] == later["response"]["responses"][0]["id"]
+    assert original["response"]["effect_id"] != later["response"]["effect_id"]
+    for publication in (later["response"], {**original["response"], "stream": later["response"]["stream"]},
+                        {**original["response"], "effect_id": later["response"]["effect_id"]}):
+        with pytest.raises(ValueError):
+            read_submitted_passage(
+                {**original, "response": publication}, session_id="original", turn_id=original["turn_id"],
+                item_index=1, max_items=3, max_envelope_bytes=4096, max_selected_bytes=15,
+            )
     print(outcome)
 
 
