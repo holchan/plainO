@@ -554,16 +554,21 @@ def test_stop_during_local_accounting_prevents_more_accounting_or_return(cancell
     assert provider.queries == []
 
 
-@pytest.mark.parametrize("method", ["acquire", "acquire_pinned"])
-def test_stop_in_synchronous_provider_rejects_receipt_without_replaying_effect(cancellation_saved, method):
-    path, originals, owner = cancellation_saved
-    token = CancellationToken(turn_id="memory-stop")
+def save_unknown_effect(path):
     with TurnStore(path) as store:
         store.create_session("chat-2")
         store.begin_turn("chat-2", "unsettled", {"model": "fixture-model", "input": []})
         store.record_attempt("unsettled", "effect-1", {
             "name": "publish", "call_id": "publish-1", "arguments": "{}"})
-        before = store.events("chat-2")
+        assert store.recover("chat-2")[0]["effects"][0]["status"] == "unknown"
+        return store.events("chat-2")
+
+
+@pytest.mark.parametrize("method", ["acquire", "acquire_pinned"])
+def test_stop_in_synchronous_provider_rejects_receipt_without_replaying_effect(cancellation_saved, method):
+    path, originals, owner = cancellation_saved
+    token = CancellationToken(turn_id="memory-stop")
+    before = save_unknown_effect(path)
     consequence = path.parent / "provider-observation.txt"
 
     class StoppingProvider(ClaimProvider):
@@ -597,6 +602,108 @@ def test_stop_in_synchronous_provider_rejects_receipt_without_replaying_effect(c
         assert store.recover("chat-2")[0]["effects"][0]["status"] == "unknown"
     assert consequence.read_text(encoding="utf-8") == "searched\n"
     assert_originals_and_rules(path, originals)
+
+
+@pytest.mark.parametrize("method", ["acquire", "acquire_pinned"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_stop_on_first_candidate_closes_reader_and_preserves_history(
+    cancellation_saved, method, cleanup_fails,
+):
+    path, originals, owner = cancellation_saved
+    before = save_unknown_effect(path)
+    initial = prepare(owner)
+    payload = json.dumps(initial.context.request.payload)
+    source = Source("chat-1", "discussion", "r1", "assistant")
+    request = query("pinned", (source,))
+    token = CancellationToken(turn_id="memory-stop")
+    cleanup = OSError("candidate close failed")
+    rows = path.parent / "candidates.txt"
+    rows.write_text("Use Python 3.13\n" * 3, encoding="utf-8")
+
+    class Reader:
+        pulls = closes = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.pulls += 1
+            candidate = claim(Record(source, next(handle).rstrip("\n")))
+            token.request("Stop history acquisition")
+            return candidate
+
+        def close(self):
+            self.closes += 1
+            handle.close()
+            if cleanup_fails:
+                raise cleanup
+
+    class Provider:
+        def search(self, query):
+            searches.append(query)
+            return reader
+
+    reader = Reader()
+    searches = []
+    receipts = []
+    with rows.open(encoding="utf-8") as handle:
+        with pytest.raises(CancellationRequested) as error:
+            receipts.append(getattr(owner, method)(request, Provider(), cancellation=token))
+        assert handle.closed
+        assert (reader.pulls, reader.closes) == (1, 1)
+    assert_memory_stop(error)
+    assert error.value.__cause__ is (cleanup if cleanup_fails else None)
+    assert receipts == [] and searches == [request]
+    expected_read = ("get", source) if method == "acquire_pinned" else ("records", "chat-1")
+    assert owner.archive.calls == [expected_read]
+    assert_originals_and_rules(path, originals)
+    reopened = memory(path)
+    assert prepare(reopened) == initial
+    assert json.dumps(initial.context.request.payload) == payload
+    fresh = ClaimProvider(claim(originals[0]))
+    acquired = getattr(reopened, method)(request, fresh, cancellation=CancellationToken())
+    assert fresh.queries == [request]
+    passage, = acquired.result.passages
+    assert (passage.source, passage.start, passage.end, passage.text) == (
+        source, 0, 15, "Use Python 3.13")
+    prepared = prepare(reopened, acquisitions=(acquired,))
+    assert prepared.context.request.payload["instructions"] == "Use Python 3.14"
+    with TurnStore(path) as store:
+        assert store.events("chat-2") == before
+        assert store.recover("chat-2")[0]["effects"][0]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("method", ["acquire", "acquire_pinned"])
+def test_stop_during_original_validation_prevents_search(cancellation_saved, method):
+    path, originals, owner = cancellation_saved
+    token = CancellationToken(turn_id="memory-stop")
+    chunks = []
+
+    class ObservedText(str):
+        def __getitem__(self, key):
+            chunk = super().__getitem__(key)
+            chunks.append(chunk)
+            token.request("Stop history acquisition")
+            return chunk
+
+    class Archive(ObservedArchive):
+        def get(self, source):
+            original = super().get(source)
+            return replace(original, text=ObservedText(original.text))
+
+        def records(self, scope, **limits):
+            return tuple(replace(original, text=ObservedText(original.text))
+                         for original in super().records(scope, **limits))
+
+    owner = MemoryContext(owner.governing, Archive(path, allowed_scopes=("chat-1",)))
+    request = query("pinned", (originals[0].source,))
+    provider = ClaimProvider()
+    receipts = []
+    with pytest.raises(CancellationRequested) as error:
+        receipts.append(getattr(owner, method)(request, provider, cancellation=token))
+    assert_memory_stop(error)
+    assert chunks == ["Use Python 3.13"]
+    assert provider.queries == [] and receipts == []
 
 
 @pytest.fixture
@@ -916,6 +1023,30 @@ with TemporaryDirectory() as directory:
     else:
         raise AssertionError("Pre-cancelled installed acquisition returned a receipt")
     assert calls == []
+    token = CancellationToken(turn_id="reader-stop")
+    trace = []
+    def candidates():
+        try:
+            candidate, = index.search(query)
+            trace.append("first")
+            token.request("Stop reading")
+            yield candidate
+            raise AssertionError("Cancelled installed reader was advanced")
+        finally:
+            trace.append("closed")
+    reader = candidates()
+    class Provider:
+        def search(self, request):
+            assert request == query
+            return reader
+    try:
+        memory.acquire_pinned(query, Provider(), cancellation=token)
+    except CancellationRequested as error:
+        assert (error.reason, error.turn_id) == ("Stop reading", "reader-stop")
+    else:
+        raise AssertionError("Cancelled installed reader returned a receipt")
+    assert trace == ["first", "closed"] and calls == [old.source]
+    calls.clear()
     acquired = memory.acquire_pinned(query, index, cancellation=CancellationToken())
     assert calls == [Source("chat-1", "discussion", "r1", "assistant")]
     question = whole(Record(Source("chat-2", "question", "r1", "user"), "What applies?"))
