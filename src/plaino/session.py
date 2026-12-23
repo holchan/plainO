@@ -353,7 +353,7 @@ def _check_cancellation(probe, checkpoint):
 _TURN_SCHEMA = "plaino.session.turn/1"
 
 
-def _reported_usage(response):
+def _reported_usage(response, *, include_usage_details: bool) -> dict[str, int | None]:
     """Copy only provider counters, without coercion or arbitrary metadata."""
     usage = response.get("usage") if isinstance(response, dict) else None
     if usage is None:
@@ -368,6 +368,12 @@ def _reported_usage(response):
     counters = {"input_tokens": usage.get("input_tokens"),
                 "output_tokens": usage.get("output_tokens"),
                 "cached_tokens": details.get("cached_tokens")}
+    if include_usage_details:
+        output_details = usage.get("output_tokens_details")
+        if output_details is not None and type(output_details) is not dict:
+            raise TurnError("output_tokens_details must be an object or null", code="invalid_usage")
+        counters["total_tokens"] = usage.get("total_tokens")
+        counters["reasoning_tokens"] = (output_details or {}).get("reasoning_tokens")
     if any(value is not None and (type(value) is not int or value < 0)
            for value in counters.values()):
         raise TurnError("token counts must be nonnegative integers or null", code="invalid_usage")
@@ -486,7 +492,10 @@ class TurnRunner:
     def __init__(self, client: ResponsesClient, tools: ToolRegistry | None = None,
                  store: TurnStore | None = None, *,
                  tool_observations: ToolObservations | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 include_usage_details: bool = False):
+        if type(include_usage_details) is not bool:
+            raise TypeError("include_usage_details must be a bool")
         if not callable(getattr(client, "create", None)):
             raise TypeError("client must provide create(payload)")
         if tools is not None and any(not callable(getattr(tools, name, None))
@@ -499,6 +508,7 @@ class TurnRunner:
         self.store = store if store is not None else MemoryTurnStore()
         self.tool_observations = tool_observations
         self.clock = clock
+        self._include_usage_details = include_usage_details
 
     def reconcile(self, session_id: str, turn_id: str, evidence: dict) -> None:
         """Record caller-established facts for an unpublished prepared turn.
@@ -562,7 +572,7 @@ class TurnRunner:
         telemetry = {"model": model, "tool_calls": 0, "response_count": 0, "status": "running",
                      "response_ids": [], "time_to_first_response_seconds": None,
                      "total_latency_seconds": None, "timing_error": None,
-                     "usage": {"input_tokens": None, "output_tokens": None, "cached_tokens": None}}
+                     "usage": _reported_usage(None, include_usage_details=self._include_usage_details)}
         pending = None
         started = last_time = None
         failure_status = "unknown"
@@ -626,7 +636,7 @@ class TurnRunner:
             pending = None
             # Validate usage after preserving original evidence. Unknowns stay
             # unknown in sums.
-            usage = _reported_usage(response)
+            usage = _reported_usage(response, include_usage_details=self._include_usage_details)
             telemetry["usage"] = {
                 key: value if len(responses) == 1 else
                 None if value is None or telemetry["usage"][key] is None else
