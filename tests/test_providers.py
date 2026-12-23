@@ -1915,6 +1915,120 @@ def test_provider_usage_preserves_unknown_partial_and_real_zero_counts(tokens, e
     assert result.telemetry["usage"] == expected
 
 
+def test_translate_detailed_fixture_token_reports():
+    reply = {"turn": "t7", "state": "done",
+             "segments": [{"kind": "text", "key": "answer-7", "value": "Shipped."}],
+             "tokens": {"read": 8, "written": 5, "reused": 2, "total": 13, "reasoning": 0}}
+    events = [{"event": "opened", "turn": "t7"}, {"event": "ended", "result": deepcopy(reply)}]
+    records = {"t7": deepcopy(reply), "t8": {"turn": "t8", "state": "done", "segments": [],
+                                            "tokens": {"total": 17}}}
+    originals = deepcopy((reply, events, records))
+    submissions, streams, inspections = [], [], []
+
+    class Protocol:
+        def submit(self, request):
+            submissions.append(request)
+            return reply
+
+        def events(self, request):
+            streams.append(request)
+            yield from events
+
+        def inspect(self, turn):
+            inspections.append(turn)
+            return records[turn]
+
+    provider = FixtureProvider(Protocol(), capabilities=replace(CAPABILITIES, outcome_inspection=True),
+                               include_usage_details=True)
+    payload = {"model": "fixture", "input": "Where is my order?"}
+    direct = provider.create(payload)
+    streamed = StreamingTurn(provider, payload, include_usage_details=True).run()
+    inspected = provider.inspect_response("t7")
+    expected = {"input_tokens": 8, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 2},
+                "total_tokens": 13, "output_tokens_details": {"reasoning_tokens": 0}}
+    assert streamed.status == streamed.terminal_status == "completed"
+    assert streamed.response_id == "t7"
+    assert streamed.usage == {"input_tokens": 8, "output_tokens": 5, "cached_tokens": 2,
+                              "total_tokens": 13, "reasoning_tokens": 0}
+    terminal = streamed.raw_evidence[-1]
+    assert terminal["provider_evidence"] == events[-1]
+    for response in (direct, terminal["response"], inspected):
+        assert response["id"] == "t7" and response["status"] == "completed"
+        assert response["output"][0]["id"] == "answer-7"
+        assert response["output"][0]["content"][0]["text"] == "Shipped."
+        assert response["usage"] == expected
+        assert response["provider_evidence"] == originals[0]
+        response["provider_evidence"]["tokens"]["read"] = 99
+    partial = provider.inspect_response("t8")
+    assert partial["usage"]["total_tokens"] == 17
+    assert partial["usage"]["output_tokens_details"]["reasoning_tokens"] is None
+    assert (reply, events, records) == originals
+    assert inspections == ["t7", "t8"]
+    assert len(submissions) == len(streams) == 1
+    print(f"fixture={streamed.response_id} total={streamed.usage['total_tokens']} "
+          f"reasoning={streamed.usage['reasoning_tokens']} submissions={len(submissions)}")
+
+
+@pytest.mark.parametrize("reasoning", [0, None])
+def test_stream_usage_preserves_zero_and_unknown_across_provider_shapes(reasoning):
+    native = fixture_reply()
+    response = responses_reply()
+    if reasoning is not None:
+        native["tokens"]["reasoning"] = reasoning
+        response["usage"]["output_tokens_details"] = {"reasoning_tokens": reasoning}
+    service = FixtureService(events=[{"event": "ended", "result": native}])
+    fixture = FixtureProvider(service, capabilities=CAPABILITIES, include_usage_details=True)
+    payload = {"model": "m", "input": "Where is my order?"}
+    with http_service(events=[{"type": "response.completed", "response": response}]) as (http, requests):
+        for provider in (http, fixture):
+            result = StreamingTurn(provider, payload, include_usage_details=True).run()
+            assert result.status == "completed" and result.response_id == "turn-2"
+            assert result.usage == {"input_tokens": 11, "output_tokens": 4, "cached_tokens": 3,
+                                    "total_tokens": None, "reasoning_tokens": reasoning}
+    assert len(requests) == len(service.requests) == 1
+
+
+@pytest.mark.parametrize("invalid", [1, None, "true"])
+def test_fixture_usage_details_requires_bool_before_submission(invalid):
+    service = FixtureService()
+    with pytest.raises(TypeError, match="include_usage_details must be a bool"):
+        FixtureProvider(service, capabilities=CAPABILITIES, include_usage_details=invalid)
+    assert service.requests == []
+
+
+@pytest.mark.parametrize("options,tokens", [
+    ({}, {"total": 13}), ({}, {"reasoning": 0}),
+    ({"include_usage_details": True}, {"total": -1}),
+    ({"include_usage_details": True}, {"reasoning": False}),
+    ({"include_usage_details": True}, {"other": 3}),
+])
+def test_fixture_rejects_invalid_token_reports_without_resubmitting(options, tokens):
+    service = FixtureService([{**fixture_reply(), "tokens": tokens}])
+    provider = FixtureProvider(service, capabilities=CAPABILITIES, **options)
+    with pytest.raises(ResponsesProtocolError, match="Invalid fixture usage counters"):
+        provider.create({"model": "fixture", "input": "Question"})
+    assert len(service.requests) == 1 and service.operations == []
+
+
+def test_detailed_fixture_usage_cannot_settle_unknown_or_override_inspection_identity():
+    raw = {**fixture_reply("t7", state="unknown"), "tokens": {"total": None, "reasoning": 3}}
+    service = FixtureService([raw, raw, raw])
+    provider = FixtureProvider(service, capabilities=replace(CAPABILITIES, outcome_inspection=True),
+                               include_usage_details=True)
+    with pytest.raises(ProviderOutcomeUnknown) as caught:
+        provider.create({"model": "fixture", "input": "Question"})
+    assert caught.value.response_id == "t7" and caught.value.provider_evidence == raw
+    assert not hasattr(caught.value, "response")
+    observed = provider.inspect_response("t7")
+    assert observed["status"] == "unknown"
+    assert observed["usage"]["total_tokens"] is None
+    assert observed["usage"]["output_tokens_details"]["reasoning_tokens"] == 3
+    with pytest.raises(ResponsesProtocolError, match="Inspection response identity mismatch"):
+        provider.inspect_response("t8")
+    assert service.operations == [("inspect", "t7"), ("inspect", "t8")]
+    assert len(service.requests) == 1
+
+
 @pytest.mark.parametrize("bad", [{"instructions": "\ud800"}, {"extra": {1: "value"}},
                                   {"extra": float("nan")}])
 def test_invalid_request_json_fails_without_submission_or_payload_in_error(bad):

@@ -352,8 +352,11 @@ class FixtureProvider(_CapabilityBoundary):
     """
 
     def __init__(self, protocol: FixtureProtocol, *, capabilities: ProviderCapabilities,
-                 snapshot_limits: SnapshotLimits = SnapshotLimits()):
+                 snapshot_limits: SnapshotLimits = SnapshotLimits(), include_usage_details: bool = False):
         super().__init__(capabilities, snapshot_limits)
+        if type(include_usage_details) is not bool:
+            raise TypeError("include_usage_details must be a bool")
+        self._include_usage_details = include_usage_details
         for needed, method in ((True, "submit"), (capabilities.streaming, "events"),
                                (capabilities.cancellation, "cancel"),
                                (capabilities.outcome_inspection, "inspect")):
@@ -444,13 +447,19 @@ class FixtureProvider(_CapabilityBoundary):
                   "output": output, "provider_evidence": raw}
         if "tokens" in raw:
             tokens = raw["tokens"]
-            if type(tokens) is not dict or tokens.keys() - {"read", "written", "reused"} or any(
+            allowed = {"read", "written", "reused"}
+            if self._include_usage_details:
+                allowed.update({"total", "reasoning"})
+            if type(tokens) is not dict or tokens.keys() - allowed or any(
                 value is not None and (type(value) is not int or value < 0)
                 for value in tokens.values()
             ):
                 raise ResponsesProtocolError("Invalid fixture usage counters")
             result["usage"] = {"input_tokens": tokens.get("read"), "output_tokens": tokens.get("written"),
                                "input_tokens_details": {"cached_tokens": tokens.get("reused")}}
+            if self._include_usage_details:
+                result["usage"]["total_tokens"] = tokens.get("total")
+                result["usage"]["output_tokens_details"] = {"reasoning_tokens": tokens.get("reasoning")}
         return result
 
     def create(self, payload: dict) -> dict:

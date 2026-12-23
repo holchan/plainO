@@ -306,10 +306,24 @@ does each text message or function call acquire `status: "completed"`; other
 native states give each item `status: "incomplete"`. This item status is added
 only to the normalized output. Native evidence, item/call identities, function
 names and argument strings (including Unicode and whitespace) remain unchanged.
-Unrecognized state strings are protocol errors. Usage
-maps `read`/`written`/`reused` to input/output/cached tokens. Missing token fields
-remain unknown. Failed/cancelled creates raise the existing
+Unrecognized state strings are protocol errors. Failed/cancelled creates raise the existing
 `ResponsesProviderError` with normalized response and original native evidence.
+
+By default, `FixtureProvider` accepts only `read`, `written` and `reused` in
+`tokens` and maps them to input, output and cached counts. Set the strict boolean
+keyword `include_usage_details=True` on `FixtureProvider` to also accept `total`
+and `reasoning`. Direct replies, terminal stream responses and matching
+`inspect_response` results then map these fields to `usage.total_tokens` and
+`usage.output_tokens_details.reasoning_tokens`. To see both counts in the
+stream's flat `usage` summary, also pass `include_usage_details=True` to
+`StreamingTurn`.
+
+For example, `"tokens": {"total": 13, "reasoning": 0}` reports zero reasoning
+tokens. Omitted or null counters remain unknown (`None`), and no `tokens` object
+means no normalized `usage` field. Counts are never inferred. Unknown keys and
+values other than nonnegative integers or null (including booleans) raise
+`ResponsesProtocolError` without a retry. Native evidence stays detached and
+unchanged. Usage alone cannot settle an `unknown` outcome.
 
 Stream events are `{"event":"opened","turn":"ID"}`, then optional
 `{"event":"text","turn":"ID","key":"ITEM_ID","value":"DELTA","output_index":1}`,
