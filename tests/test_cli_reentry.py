@@ -1,0 +1,284 @@
+"""Serialized Python host and installed terminal chat on the same journal."""
+
+from contextlib import closing
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from plaino.context import Record, Source, select
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.governing_state import GoverningStore
+from plaino.responses import ResponsesClient
+from plaino.session import TurnError, TurnRunner, prepare_conversation_history
+from plaino.store import TurnStore
+from test_cli import (
+    KEY, adopt_cli_rule, completed, installed_cli, provider, saved_state_snapshot,
+    sse_reply, sse_wire, stream_events,
+)
+
+
+@pytest.fixture
+def terminal(installed_cli, provider):
+    destination, target = installed_cli
+    bootstrap = (
+        f"import sys,runpy;sys.path.insert(0,{str(target)!r});"
+        "runpy.run_module('plaino.cli',run_name='__main__')"
+    )
+
+    def run(state, *args, prompt=None, rules=None):
+        options = ["--state", state, *args]
+        if prompt is not None:
+            base = provider[0].removesuffix("/v1") + f"/{state.stem}/v1"
+            options.extend(["--durable-stream", "--base-url", base, "--api-key-env", "CHAT_KEY",
+                            "--model", "fixture-model", prompt])
+        if rules is not None:
+            options.extend(["--governing-state", rules, "--project-scope", "catalogue"])
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap, *options],
+            cwd=destination, env={**os.environ, "CHAT_KEY": KEY}, input="", capture_output=True,
+            encoding="utf-8", timeout=15,
+        )
+        assert KEY not in result.stdout + result.stderr
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+        return result
+
+    return run
+
+
+def inspect_status(terminal, state, *, durable=True):
+    before = saved_state_snapshot(state)
+    result = terminal(state, "--state-status", *(["--durable-stream"] if durable else []))
+    assert (result.returncode, result.stderr) == (0, "")
+    assert saved_state_snapshot(state) == before
+    status = json.loads(result.stdout)
+    assert status.keys() == {"session_id", "turns"} and status["session_id"] == "chat"
+    for turn in status["turns"]:
+        assert turn.keys() == {"turn_id", "effects", "status"}
+        assert all(effect.keys() == {"effect_id", "call_id", "status"} for effect in turn["effects"])
+    return status["turns"]
+
+
+def assert_fenced(terminal, state, rules=None):
+    before = saved_state_snapshot(state)
+    turns = inspect_status(terminal, state)
+    result = terminal(state, prompt="Do not send", rules=rules)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "retained outcomes require inspection" in result.stderr
+    assert json.loads(result.stderr.splitlines()[-1]) == {"session_id": "chat", "turns": turns}
+    assert saved_state_snapshot(state) == before
+    return turns
+
+
+def failed_publication(state, rules, client):
+    def passage(key, role, text):
+        record = Record(Source("chat", key, "1", role), text)
+        return select(record, start=0, end=len(text))
+
+    authority = GoverningStore(rules, read_only=True).load("catalogue")
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("""CREATE TRIGGER reject_publication BEFORE INSERT ON events
+            WHEN NEW.kind = 'published' BEGIN SELECT RAISE(ABORT, 'publication fault'); END""")
+    with TurnStore(state) as store:
+        recent = prepare_conversation_history(store.messages("chat"))
+        prepared = prepare_conversation_context(
+            ConversationBinding("catalogue", "chat", authority.revision), authority=authority,
+            current_input=passage("direct", "user", "Unpublished question?"),
+            recent=tuple(passage(str(index), message["role"], message["content"])
+                         for index, message in enumerate(recent)),
+            model="fixture-model", max_items=32, max_bytes=10_000, max_request_bytes=20_000,
+        )
+        with pytest.raises(TurnError) as failure:
+            TurnRunner(client, store=store).run("chat", "Unpublished question?", model="fixture-model",
+                                               prepared_context=prepared, authority=authority)
+        assert isinstance(failure.value.__cause__, sqlite3.IntegrityError)
+        assert str(failure.value.__cause__) == "publication fault"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("DROP TRIGGER reject_publication")
+
+
+def read_direct(state):
+    with closing(sqlite3.connect(state)) as db:
+        (turn_id, proposal, publication), = db.execute(
+            "SELECT turn_id, request_json, response_json FROM turns "
+            "WHERE json_extract(request_json, '$.schema') = 'plaino.session.proposal/1'"
+        )
+        assert publication is None
+        assert not db.execute("SELECT 1 FROM events WHERE turn_id=? AND kind='published'", (turn_id,)).fetchall()
+        (response,), = db.execute(
+            "SELECT result_json FROM effects WHERE turn_id=? AND json_extract(tool_call_json, '$.type')='model_request'",
+            (turn_id,),
+        )
+        assert json.loads(response) == {"type": "model_response", "response": completed(
+            "Unpublished answer.", response_id="resp_direct",
+        )}
+        return turn_id, proposal, response
+
+
+def test_installed_cli_after_direct_reconciliation(terminal, provider, tmp_path):
+    state, rules = tmp_path / "handoff.sqlite", tmp_path / "rules.sqlite"
+    base, posts, replies = provider
+    replies.extend([sse_reply(sse_wire(stream_events("Published answer."))),
+                    completed("Unpublished answer.", response_id="resp_direct"),
+                    sse_reply(sse_wire(stream_events("Current rule: 3.14")))])
+    adopt_cli_rule(rules, "Use Python 3.13")
+    first = terminal(state, prompt="First question?", rules=rules)
+    assert (first.returncode, first.stdout, first.stderr) == (0, "Published answer.\n", "")
+    assert posts[0]["body"]["instructions"] == "Use Python 3.13"
+    adopt_cli_rule(rules, "Use Python 3.13", source_key="confirmed-version")
+    client = ResponsesClient(base.removesuffix("/v1") + "/handoff/v1", api_key=KEY, timeout=5)
+    failed_publication(state, rules, client)
+    assert [turn["status"] for turn in assert_fenced(terminal, state, rules)] == ["published", "proposed"]
+    original = read_direct(state)
+    turn_id, proposal, response = original
+    assert {**json.loads(proposal)["request"], "stream": False} == posts[1]["body"]
+    assert posts[1]["body"]["input"][-1]["content"][0]["text"] == "Unpublished question?"
+    observed = json.loads(response)["response"]
+    evidence = {"provider": {key: observed[key] for key in ("id", "status")}, "publication": "not_published"}
+    with TurnStore(state) as store:
+        TurnRunner(client, store=store).reconcile("chat", turn_id, evidence)
+        assert store.recover("chat")[-1]["status"] == "proposed"
+    assert inspect_status(terminal, state, durable=False)[-1]["status"] == "proposed"
+    turns = inspect_status(terminal, state)
+    assert [turn["status"] for turn in turns] == ["published", "reconciled"]
+    assert turns[1]["turn_id"] == turn_id
+    assert [effect["status"] for effect in turns[1]["effects"]] == ["observed", "observed"]
+    assert len(posts) == 2
+
+    replacement = tmp_path / "replacement.sqlite"
+    adopt_cli_rule(replacement, "Use Python 3.13")
+    adopt_cli_rule(replacement, "Use Python 3.12", source_key="confirmed-version")
+    original_rules = rules.read_bytes()
+    rules.write_bytes(replacement.read_bytes())
+    before = saved_state_snapshot(state)
+    rejected = terminal(state, prompt="Changed history?", rules=rules)
+    assert (rejected.returncode, rejected.stdout) == (1, "")
+    assert "governing history mismatch" in rejected.stderr
+    assert saved_state_snapshot(state) == before and len(posts) == 2
+    rules.write_bytes(original_rules)
+    adopt_cli_rule(rules, "Use Python 3.14")
+    resumed = terminal(state, prompt="Which version now?", rules=rules)
+    assert (resumed.returncode, resumed.stdout, resumed.stderr) == (0, "Current rule: 3.14\n", "")
+    assert [post["path"] for post in posts] == ["/handoff/v1/responses"] * 3
+    assert posts[-1]["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": role, "content": [{"type": "input_text", "text": text}]} for role, text in (
+            ("user", "First question?"), ("assistant", "Published answer."), ("user", "Which version now?"),
+        )],
+    }
+    assert read_direct(state) == original
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (2,)
+        (marker, call_id, call, result), = db.execute(
+            "SELECT effect_id, call_id, tool_call_json, result_json FROM effects "
+            "WHERE turn_id=? AND json_extract(tool_call_json, '$.type')='context_reconciliation'", (turn_id,),
+        )
+        assert call_id == f"{turn_id}:reconcile:{marker}"
+        assert json.loads(call) == {"type": "context_reconciliation", "name": "session.reconcile",
+                                    "call_id": call_id, "arguments": {}}
+        assert json.loads(result) == {"schema": "plaino.session.reconciliation/1", "complete": True,
+                                      "evidence": evidence}
+        assert json.loads(result)["complete"] is True
+        assert db.execute("SELECT kind, payload_json FROM events WHERE turn_id=? AND effect_id=? ORDER BY event_id",
+                          (turn_id, marker)).fetchall() == [("attempt", call), ("observation", result)]
+
+
+def test_incomplete_direct_marker_keeps_cli_fenced(terminal, provider, tmp_path):
+    class LocalModel:
+        def create(self, payload):
+            return completed("Unpublished answer.", response_id="resp_direct")
+
+    state, rules = tmp_path / "blocked.sqlite", tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    with TurnStore(state) as store:
+        store.create_session("chat")
+    failed_publication(state, rules, LocalModel())
+    original = read_direct(state)
+    turn_id = original[0]
+    evidence = {"provider": "resp_direct completed", "publication": "not_published"}
+    with TurnStore(state) as store:
+        store.record_attempt(turn_id, "other", {"call_id": "other", "name": "quote", "arguments": {}})
+        store.record_observation(turn_id, "other", {
+            "schema": "plaino.session.reconciliation/1", "complete": True, "evidence": evidence,
+        })
+    assert assert_fenced(terminal, state)[0]["status"] == "proposed"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("""CREATE TRIGGER interrupt_marker BEFORE INSERT ON events
+            WHEN NEW.kind='observation' AND json_extract(NEW.payload_json, '$.complete')=1
+            BEGIN SELECT RAISE(ABORT, 'marker fault'); END""")
+    with TurnStore(state) as store:
+        with pytest.raises(sqlite3.IntegrityError, match="marker fault"):
+            TurnRunner(LocalModel(), store=store).reconcile("chat", turn_id, evidence)
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("DROP TRIGGER interrupt_marker")
+        (marker,), = db.execute("SELECT effect_id FROM effects WHERE result_json IS NULL "
+                                "AND json_extract(tool_call_json, '$.type')='context_reconciliation'")
+    turn, = assert_fenced(terminal, state)
+    assert turn["status"] == "needs_reconciliation"
+    assert turn["effects"][-1] == {"effect_id": marker, "status": "unknown",
+                                  "call_id": f"{turn_id}:reconcile:{marker}"}
+    assert read_direct(state) == original and provider[1] == []
+
+
+def test_durable_inspection_requires_the_marker_on_its_own_turn(terminal, provider, tmp_path):
+    state = tmp_path / "mismatched.sqlite"
+    direct = {"schema": "plaino.session.proposal/1"}
+    receipt = {"schema": "plaino.session.reconciliation/1", "complete": True,
+               "evidence": {"readback": "confirmed"}}
+    with TurnStore(state) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "empty", direct)
+        for turn_id in ("unprepared", "numeric", "no-evidence", "wrong-call", "wrong-name", "detached"):
+            store.begin_turn("chat", turn_id, {"input": "ordinary"} if turn_id == "unprepared" else direct)
+            marker = f"marker-{turn_id}"
+            call_id = f"{turn_id}:reconcile:{marker}"
+            store.record_attempt(turn_id, marker, {
+                "type": "context_reconciliation", "arguments": {},
+                "name": "other" if turn_id == "wrong-name" else "session.reconcile",
+                "call_id": "empty:reconcile:marker-wrong-call" if turn_id == "wrong-call" else call_id,
+            })
+            result = dict(receipt)
+            if turn_id == "numeric":
+                result["complete"] = 1
+            if turn_id == "no-evidence":
+                result["evidence"] = {}
+            store.record_observation(turn_id, marker, result)
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("UPDATE events SET turn_id='empty' WHERE turn_id='detached' AND kind='observation'")
+    turns = assert_fenced(terminal, state)
+    assert [turn["status"] for turn in turns] == ["proposed"] * 7
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("UPDATE events SET payload_json='broken-private-data' WHERE effect_id='marker-detached'")
+    before = saved_state_snapshot(state)
+    failed = terminal(state, "--state-status", "--durable-stream")
+    assert (failed.returncode, failed.stdout) == (1, "")
+    assert "could not inspect saved state" in failed.stderr and "broken-private-data" not in failed.stderr
+    assert saved_state_snapshot(state) == before and provider[1] == []
+
+
+def test_cli_cannot_reconcile_unknown_direct_request(terminal, provider, tmp_path):
+    state = tmp_path / "unknown.sqlite"
+    with TurnStore(state) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "direct", {"schema": "plaino.session.proposal/1"})
+        store.record_attempt("direct", "model", {
+            "type": "model_request", "name": "responses.create", "call_id": "direct:model:0", "arguments": {},
+        })
+    evidence = tmp_path / "readback.json"
+    evidence.write_text(json.dumps({
+        "session_id": "chat", "turn_id": "direct", "effect_ids": ["model"],
+        "provider": {"status": "completed", "response_id": "resp_direct", "readback_id": "check"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "operator", "decision": "allow_new_turn"},
+    }), encoding="utf-8")
+    before = saved_state_snapshot(state)
+    rejected = terminal(state, "--reconcile-turn", "direct", "--reconciliation", evidence)
+    assert (rejected.returncode, rejected.stdout) == (1, "")
+    assert "reconciliation rejected" in rejected.stderr
+    assert assert_fenced(terminal, state)[0]["status"] == "needs_reconciliation"
+    assert saved_state_snapshot(state) == before and provider[1] == []

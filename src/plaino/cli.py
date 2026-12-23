@@ -828,6 +828,57 @@ def _recovery_status(turns, session_id):
     }
 
 
+def _direct_receipt(turn_id, effect):
+    call_id = f"{turn_id}:reconcile:{effect['effect_id']}"
+    marker = {
+        "type": "context_reconciliation", "name": "session.reconcile",
+        "call_id": call_id, "arguments": {},
+    }
+    result = effect["result"]
+    return (effect["call_id"] == call_id and effect["tool_call"] == marker
+            and result.get("schema") == "plaino.session.reconciliation/1"
+            and result.get("complete") is True
+            and isinstance(result.get("evidence"), dict) and bool(result["evidence"]))
+
+
+def _direct_reconciled(turn, events):
+    if (not events or events[0]["type"] != "proposal" or events[0]["effect_id"] is not None
+            or events[0]["data"] != turn["request"]):
+        return False
+    journal = {}
+    for event in events[1:]:
+        journal.setdefault(event["effect_id"], []).append((event["type"], event["data"]))
+    if len(journal) != len(turn["effects"]):
+        return False
+    confirmed = False
+    for effect in turn["effects"]:
+        entries = journal.get(effect["effect_id"])
+        if (effect["status"] != "observed" or effect["call_id"] != effect["tool_call"].get("call_id")
+                or entries != [("attempt", effect["tool_call"]), ("observation", effect["result"])]):
+            return False
+        if _direct_receipt(turn["turn_id"], effect) and entries[1][1].get("complete") is True:
+            confirmed = True
+    return confirmed
+
+
+def _durable_recovery(runner, session_id):
+    """Recognize host receipts without changing generic recovery or turn order."""
+    turns = runner.recover(session_id)
+    journals = {
+        turn["turn_id"]: [] for turn in turns
+        if turn["status"] == "proposed" and turn["request"].get("schema") == "plaino.session.proposal/1"
+        and any(effect["tool_call"].get("type") == "context_reconciliation" for effect in turn["effects"])
+    }
+    if journals:
+        for event in runner.store.events(session_id):
+            if event["turn_id"] in journals:
+                journals[event["turn_id"]].append(event)
+        for turn in turns:
+            if turn["turn_id"] in journals and _direct_reconciled(turn, journals[turn["turn_id"]]):
+                turn["status"] = "reconciled"
+    return turns
+
+
 class _NoProvider:
     def stream(self, payload):
         raise RuntimeError("inspection and reconciliation cannot send work")
@@ -868,6 +919,7 @@ def _reconcile(args):
             if (evidence["session_id"] != args.session_id
                     or evidence["turn_id"] != args.reconcile_turn
                     or evidence["effect_ids"] != unknown
+                    or turn["request"].get("schema") != "plaino.streaming.proposal/1"
                     or turn["status"] != "needs_reconciliation"
                     or provider["status"] not in ("completed", "failed", "cancelled")
                     or evidence["publication"] != {"status": "not_published"}
@@ -894,7 +946,7 @@ def _reconcile(args):
             if [e["effect_id"] for e in current["effects"] if e["status"] == "unknown"] != unknown:
                 raise ValueError("recovery changed; inspect again")
             runner.reconcile(args.session_id, args.reconcile_turn, evidence)
-            status = _recovery_status(runner.recover(args.session_id), args.session_id)
+            status = _recovery_status(_durable_recovery(runner, args.session_id), args.session_id)
             print(json.dumps(status, ensure_ascii=False, allow_nan=False))
         return 0
     except Exception:
@@ -912,7 +964,7 @@ def _state_status(path: str, session_id: str, *, durable=False) -> int:
         with TurnStore(path, read_only=True) as store:
             if durable:
                 from plaino.streaming_store import DurableStreamingTurnRunner
-                turns = DurableStreamingTurnRunner(_NoProvider(), store).recover(session_id)
+                turns = _durable_recovery(DurableStreamingTurnRunner(_NoProvider(), store), session_id)
             else:
                 turns = store.recover(session_id)
         status = _recovery_status(turns, session_id)
@@ -1095,7 +1147,7 @@ def main(argv=None, *, components=None) -> int:
                 stage = "turn"
                 client.response = None
                 if args.durable_stream:
-                    recovered = runner.recover(args.session_id)
+                    recovered = _durable_recovery(runner, args.session_id)
                     if any(turn["status"] not in ("published", "reconciled") for turn in recovered):
                         status = _recovery_status(recovered, args.session_id)
                         print("plaino: retained outcomes require inspection; no work sent. "
