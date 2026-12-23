@@ -236,7 +236,9 @@ exhaustion), between body-rendering units of at most 4,096 original code points,
 at the end of body rendering, after owned cleanup and immediately before return.
 Control escapes and AsciiDoc entities remain indivisible. A request observed
 during acquisition, a pull, exhaustion or cleanup prevents a completed preview
-and any further pull. Cancellation is cooperative: it cannot interrupt a blocked
+and any further pull. On normal exhaustion, a generator's return value is not
+attached to the cancellation exception or printed in its traceback.
+Cancellation is cooperative: it cannot interrupt a blocked
 reader call, and a request racing after the last checkpoint cannot be fenced by
 this local API.
 

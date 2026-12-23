@@ -897,6 +897,27 @@ def test_cancellation_at_reader_boundaries_prevents_completed_preview(stage, cle
     assert not token.snapshot().stopped and not token.snapshot().closed
 
 
+@pytest.mark.parametrize("manage_iterator", [False, True])
+def test_exhaustion_cancellation_keeps_reader_return_out_of_traceback(manage_iterator):
+    token = CancellationToken(turn_id="saved-preview")
+    metadata = "archive-only footer"
+
+    def saved_events():
+        yield FormatEvent(SourceRef("archive", "item"), "assistant", "Saved answer", True)
+        token.request("dismiss preview")
+        return metadata
+
+    with pytest.raises(CancellationRequested) as caught:
+        format_events(
+            saved_events(), kinds=frozenset(), limits=FormatLimits(max_chars=0),
+            manage_iterator=manage_iterator, cancellation=token,
+        )
+    assert (caught.value.reason, caught.value.turn_id) == ("dismiss preview", "saved-preview")
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert metadata not in "".join(traceback.format_exception(caught.value))
+
+
 def test_failed_acquisition_preserves_failure_and_closes_no_unacquired_resource():
     token = CancellationToken()
     failure = RuntimeError("acquisition failed after request")

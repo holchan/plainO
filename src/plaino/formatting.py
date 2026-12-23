@@ -288,10 +288,10 @@ def _format_iterator(
         try:
             event = next(iterator)
         except StopIteration:
-            _checkpoint(cancellation)
             exhausted = True
-            break
         _checkpoint(cancellation)
+        if exhausted:
+            break
         if not isinstance(event, FormatEvent):
             raise TypeError(f"event at input index {index} must be a FormatEvent")
 
