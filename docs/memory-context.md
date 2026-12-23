@@ -14,6 +14,73 @@ Similar names, shared database files and text mentioning another project confer
 no binding or access. Ordinary direct chat can continue using `TurnRunner`
 without this composition or an archive/index.
 
+## Quote a speaker from a saved CLI turn
+
+One assistant-labelled `message:1` in a CLI export can contain both the user's
+prompt and the answer. If you saved the turn in `chat.sqlite` under session
+`old`, export it from that same database:
+
+```sh
+python -B -m plaino.cli --state chat.sqlite --session-id old --export-transcript old-session.jsonl
+```
+
+Import the unchanged outer record and select just the first logical message
+(the prompt in an ordinary CLI turn):
+
+```python
+from plaino.evidence_store import EvidenceStore
+from plaino.memory_context import select_published_messages
+from plaino.transcript import Limits
+from plaino.transcript_memory import import_messages
+
+raw_archive = EvidenceStore("raw.sqlite", allowed_scopes=("old",))
+imported = import_messages(
+    raw_archive, "old-session.jsonl", expected_session_id="old",
+    selected_identities=("message:1",), limits=Limits(1000, 1_000_000, 100_000),
+    max_selected_count=1, max_selected_body_bytes=100_000,
+)
+receipt = raw_archive.get(imported.sources[0])
+quote, = select_published_messages(
+    receipt, indexes=(0,), max_messages=1, max_receipt_bytes=100_000,
+    max_selected_bytes=100_000,
+)
+```
+
+The selector accepts only an assistant `message:<positive decimal>` whose
+lowercase SHA-256 revision matches the entire receipt text. It uses the public
+session history parser to admit the complete `plaino.session.turn/1` publication.
+Pass a tuple of unique zero-based integer indexes in the desired order. All
+limits are nonnegative integers, not booleans. `max_messages` bounds the number
+selected. The receipt byte limit applies before parsing; the selected byte limit
+counts decoded bodies together, both in UTF-8. An empty tuple still validates
+the parent. Ordinary assistant text, malformed or unrelated receipts, duplicate
+members, invalid indexes and over-budget selections fail as a whole.
+
+Each projected record retains the receipt's scope and the selected message's
+decoded role and content. Its key is
+`published/1:<parent-key>:<parent-revision>:<index>` and its revision is the
+lowercase SHA-256 of the exact selected UTF-8 body. This pin links the quote to
+its parent publication and position; it does not authenticate who supplied or
+spoke the quoted text. The original assistant receipt stays unchanged in the
+raw archive. Selection writes nothing, adopts no authority and sends no work.
+
+To retain only that quote in a second archive, make a separate write. Build a
+CLI pin using half-open character offsets in the **decoded message**, not the
+receipt JSON:
+
+```python
+from dataclasses import asdict
+import json
+
+quotes = EvidenceStore("quotes.sqlite", allowed_scopes=("old",))
+quotes.archive((quote,))
+pin = json.dumps({**asdict(quote.source), "start": 0, "end": len(quote.text)})
+```
+
+For a later governed `--durable-stream` prompt, explicitly pass
+`--evidence-archive quotes.sqlite --evidence-scope old` and `--archive-evidence`
+with `pin` as one argument. The quote is optional evidence, not a current rule.
+
 ## Prepare, acquire, prepare again
 
 After explicitly adopting rules through `GoverningStore`, prepare a new session:

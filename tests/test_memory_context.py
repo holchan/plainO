@@ -1,12 +1,13 @@
 """Public memory composition, real SQLite/restart and fixture wire evidence."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,12 +23,13 @@ from plaino.context_selection import MissingSourceError, StaleSourceError
 from plaino.conversation_context import ConversationBinding
 from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
 from plaino.governing_state import GoverningStore, RevisionConflict
-from plaino.memory_context import MemoryContext
+from plaino.memory_context import MemoryContext, select_published_messages
 from plaino.responses import ResponsesClient
 from plaino.retrieval import Candidate, LexicalIndex, RetrievalLimits, RetrievalQuery
 from plaino.session import TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_turn import compose_streamed_turn
+from test_cli import KEY, installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
 LIMITS = RetrievalLimits(20, 5000, 10, 4, 1000)
@@ -40,6 +42,82 @@ def record(scope, key, revision, text, role="user"):
 
 def whole(value):
     return select(value, start=0, end=len(value.text))
+
+
+def archived_receipt(text):
+    return record("old", "message:12", hashlib.sha256(text.encode()).hexdigest(), text, "assistant")
+
+
+@pytest.fixture
+def publication():
+    return archived_receipt(json.dumps({
+        "schema": "plaino.session.turn/1",
+        "messages": [{"role": "user", "content": " e\u0301\r\n"},
+                     {"role": "assistant", "content": "\U0001f680\n"},
+                     {"role": "assistant", "content": "\U0001f680\n"}],
+        "responses": [{"output_text": "not a message"}], "stream": {"preview": "ignore"},
+    }, ensure_ascii=False))
+
+
+def project(receipt, **options):
+    limits = dict(indexes=(0,), max_messages=3, max_receipt_bytes=4096, max_selected_bytes=100)
+    return select_published_messages(receipt, **{**limits, **options})
+
+
+def test_published_pins_preserve_decoded_speakers_positions_and_parent(publication):
+    size = len(publication.text.encode())
+    answer, prompt, repeated = project(publication, indexes=(2, 0, 1), max_receipt_bytes=size,
+                                       max_selected_bytes=16)
+    prefix = f"published/1:message:12:{publication.source.revision}:"
+    assert prompt == record("old", prefix + "0", hashlib.sha256(b" e\xcc\x81\r\n").hexdigest(),
+                            " e\u0301\r\n")
+    assert answer == record("old", prefix + "2", hashlib.sha256(b"\xf0\x9f\x9a\x80\n").hexdigest(),
+                            "\U0001f680\n", "assistant")
+    assert repeated == replace(answer, source=replace(answer.source, key=prefix + "1"))
+    assert project(publication, indexes=(), max_messages=0, max_selected_bytes=0) == ()
+    revised, = project(archived_receipt(publication.text + " "))
+    assert revised.source.revision == prompt.source.revision and revised.source.key != prompt.source.key
+    with pytest.raises(ValueError, match="max_receipt_bytes"):
+        project(publication, max_receipt_bytes=size - 1)
+    with pytest.raises(ValueError, match="max_selected_bytes"):
+        project(publication, indexes=(2, 0, 1), max_selected_bytes=15)
+
+
+def test_selection_rejects_bad_pins_indexes_and_allowances(publication):
+    source = publication.source
+    for change in ({"role": "user"}, {"revision": source.revision.upper()},
+                   {"key": "message:0"}, {"key": "message:01"}, {"key": "message:1\u0661"}):
+        with pytest.raises(ValueError):
+            project(replace(publication, source=replace(source, **change)))
+    with pytest.raises(TypeError):
+        project(publication, indexes=[0])
+    for indexes in ((0, 0), (-1,), (True,), (0.0,), (0, 3), (0, 1, 2, 3)):
+        with pytest.raises(ValueError):
+            project(publication, indexes=indexes)
+    with pytest.raises(ValueError, match="max_messages"):
+        project(publication, indexes=(1, 0), max_messages=1)
+    for option in ("max_messages", "max_receipt_bytes", "max_selected_bytes"):
+        for invalid in (True, -1, 4096.0, float("inf")):
+            with pytest.raises(ValueError, match=option):
+                project(publication, **{option: invalid})
+
+
+@pytest.mark.parametrize("text", [
+    "ordinary text", '{"schema":"plaino.session.turn/1",',
+    '{"schema":"other","messages":[{"role":"user","content":"no"}]}',
+    '{"schema":"plaino.session.turn/1","messages":[{"role":"user","content":"ok"}],'
+    '"schema":"plaino.session.turn/1"}',
+    '{"schema":"plaino.session.turn/1","messages":[{"role":"user","content":"ok"},'
+    '{"role":"tool","content":"no"}]}',
+    '{"schema":"plaino.session.turn/1","messages":[{"role":"user","content":"ok"}],'
+    '"stream":{"items":[{"a":1,"\\u0061":2}]}}',
+    '{"schema":"plaino.session.turn/1","messages":[{"role":"user","content":"ok"}],'
+    '"extra":[1e999]}',
+])
+def test_no_text_fallback_or_partial_selection_from_invalid_publication(text):
+    for indexes in ((0,), ()):
+        with pytest.raises(ValueError):
+            project(archived_receipt(text), indexes=indexes)
 
 
 def accept(store, version, revision):
@@ -933,6 +1011,157 @@ os._exit(23)
         assert store.events("chat-2") == before
         assert store.messages("chat-2") == []
     assert consequence.read_text(encoding="utf-8") == "published\n"
+
+
+def test_installed_cli_quotes_archived_inner_user_message(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    base_url, posts, replies = provider
+    bootstrap = f"import runpy, sys; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", bootstrap + script, *args], cwd=tmp_path,
+            env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    cli = "runpy.run_module('plaino.cli', run_name='__main__')"
+    state = tmp_path / "chat.sqlite"
+    chat = ["--durable-stream", "--state", state, "--model", "fixture", "--base-url", base_url,
+            "--api-key-env", "CHAT_KEY"]
+    prompt = "Use Python 3.13"
+    replies.append(sse_reply(sse_wire(stream_events("Old answer only."))))
+    assert installed(cli, *chat, "--session-id", "old", prompt) == "Old answer only.\n"
+    assert posts[0]["body"]["input"] == [{"role": "user", "content": prompt}]
+    exported = installed(cli, "--state", "chat.sqlite", "--session-id", "old",
+                         "--export-transcript", "old-session.jsonl")
+    assert json.loads(exported)["session_id"] == "old"
+    with closing(sqlite3.connect(state)) as database:
+        (message_id, role, original), = database.execute(
+            "SELECT message_id, role, content FROM messages WHERE session_id='old'")
+    assert (message_id, role) == (1, "assistant")
+    assert json.loads(original)["messages"] == [
+        {"role": "user", "content": prompt}, {"role": "assistant", "content": "Old answer only."},
+    ]
+    digest = hashlib.sha256(original.encode()).hexdigest()
+    parent = {"scope": "old", "key": "message:1", "revision": digest, "role": "assistant"}
+    source = {"scope": "old", "key": f"published/1:message:1:{digest}:0",
+              "revision": hashlib.sha256(b"Use Python 3.13").hexdigest(), "role": "user"}
+    selection = '''
+from dataclasses import asdict, replace
+from pathlib import Path
+import json
+from plaino import memory_context
+from plaino.context import select
+from plaino.evidence_store import EvidenceStore
+from plaino.transcript import Limits
+from plaino.transcript_memory import import_messages
+
+assert "select_published_messages" in memory_context.__all__
+
+def archive(path):
+    return EvidenceStore(path, allowed_scopes=("old",))
+
+def project(receipt):
+    return memory_context.select_published_messages(
+        receipt, indexes=(0,), max_messages=1, max_receipt_bytes=1000000, max_selected_bytes=15,
+    )
+
+raw = archive("raw.sqlite")
+'''
+    result = json.loads(installed(selection + '''
+imported = import_messages(raw, "old-session.jsonl", expected_session_id="old", selected_identities=("message:1",),
+                           limits=Limits(100, 2000000, 1000000), max_selected_count=1,
+                           max_selected_body_bytes=1000000)
+assert imported.inserted_count == 1
+parent, = imported.sources
+receipt = archive("raw.sqlite").get(parent)
+quote, = project(receipt)
+assert raw.records("old", max_records=1, max_archive_bytes=2000000) == (receipt,)
+assert not Path("quotes.sqlite").exists()
+assert archive("quotes.sqlite").archive((quote,)) == 1
+assert archive("quotes.sqlite").archive((quote,)) == 0
+assert archive("quotes.sqlite").records("old", max_records=1, max_archive_bytes=1024) == (quote,)
+print(json.dumps([asdict(receipt), asdict(select(quote, start=0, end=len(quote.text)))]))
+'''))
+    receipt, passage = result
+    assert receipt["source"] == parent and receipt["text"].encode() == original.encode()
+    assert passage == {"source": source, "start": 0, "end": 15, "text": prompt}
+    pin = {**passage["source"], "start": passage["start"], "end": passage["end"]}
+    installed('''
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+store = GoverningStore("rules.sqlite")
+for revision, text in enumerate(("Use Python 3.13", "Use Python 3.14")):
+    rule = Record(Source("project", "python", str(revision), "user"), text)
+    decision = Record(Source("project", "approval", str(revision), "user"), "Adopt")
+    proposal = propose(store.load("project"), "python", select(rule, start=0, end=len(text)))
+    store.record_proposal(str(revision), proposal, original_record=rule)
+    store.adopt("project", str(revision), expected_revision=revision, current_record=rule,
+                decision=select(decision, start=0, end=5))
+''')
+    assert len(posts) == 1
+    question = "What is the current target?"
+    envelope = json.dumps({"kind": "evidence", "source": source, "start": 0, "end": 15,
+                           "text": prompt}, separators=(",", ":"))
+    expected = {
+        "model": "fixture", "instructions": "Use Python 3.14", "stream": True,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}
+                  for text in (envelope, question)],
+    }
+    answer = "Current target: Python 3.14."
+
+    def checked_reply(handler):
+        if handler.path != "/v1/responses" or posts[-1]["body"] != expected:
+            handler.send_error(400, "Unexpected governed input")
+            return
+        sse_reply(sse_wire(stream_events(answer)))(handler)
+
+    replies.append(checked_reply)
+    reply = installed(cli, *chat, "--session-id", "new", "--governing-state", "rules.sqlite",
+                      "--project-scope", "project", "--evidence-archive", "quotes.sqlite",
+                      "--evidence-scope", "old", "--archive-evidence", json.dumps(pin), question)
+    assert posts[1]["body"] == expected and reply == answer + "\n"
+    print(reply, end="")
+    installed(selection + '''
+receipt, = raw.records("old", max_records=1, max_archive_bytes=2000000)
+changed = replace(receipt, text=receipt.text.replace("Old answer only.", "Different answer."))
+assert changed.text != receipt.text
+try:
+    project(changed)
+except ValueError as error:
+    assert str(error) == "receipt revision mismatch"
+else:
+    raise AssertionError("Stale parent passed admission")
+''')
+    assert len(posts) == 2
+    evidence = Path(__file__).resolve().parents[1] / ".state" / "atdd-speaker.sqlite"
+    evidence.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state)) as database, closing(sqlite3.connect(evidence)) as snapshot:
+        database.backup(snapshot)
+    with closing(sqlite3.connect(evidence)) as database:
+        (request, publication), = database.execute(
+            "SELECT request_json, response_json FROM turns WHERE session_id='new'")
+        assert database.execute("SELECT role, content FROM messages WHERE session_id='new'").fetchall() == [
+            ("assistant", publication)]
+        assert database.execute("SELECT count(*) FROM events WHERE session_id='new' AND kind='published'"
+                                ).fetchone() == (1,)
+    assert json.loads(publication)["messages"] == [
+        {"role": "user", "content": question}, {"role": "assistant", "content": answer},
+    ]
+    proposal = json.loads(request)
+    assert proposal["request"] == expected
+    context = proposal["context"]
+    assert context["binding"] == {"project_scope": "project", "session_scope": "new", "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", "current_input"]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 0, "end": 15,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
 
 
 def test_installed_example_uses_public_modules_outside_checkout(tmp_path):

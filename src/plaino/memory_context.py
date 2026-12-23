@@ -2,9 +2,12 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import hashlib
+import json
+import re
 
 from .cancellation import CancellationToken
-from .context import Passage, Record
+from .context import Passage, Record, Source
 from .context_budget import OptionalEvidence
 from .conversation_context import (
     ConversationBinding, PreparedConversationContext, prepare_conversation_context,
@@ -12,6 +15,72 @@ from .conversation_context import (
 from .evidence_store import EvidenceStore, ScopeDeniedError
 from .governing_state import GoverningStore, RevisionConflict
 from .retrieval import RetrievalProvider, RetrievalQuery, RetrievalResult, retrieve
+from .session import prepare_conversation_history
+
+
+def _require_publication(text: str) -> None:
+    """Exclude the ordinary assistant text fallback of conversation history."""
+    try:
+        root = json.loads(text)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid published conversation receipt") from None
+    if not isinstance(root, dict) or root.get("schema") != "plaino.session.turn/1":
+        raise ValueError("expected a plaino.session.turn/1 receipt")
+
+
+def select_published_messages(
+    receipt: Record, *, indexes: tuple[int, ...], max_messages: int,
+    max_receipt_bytes: int, max_selected_bytes: int,
+) -> tuple[Record, ...]:
+    """Project explicit speaker records without archiving, adopting or sending.
+
+    The receipt pin covers the entire original string. Each selected pin binds
+    that parent and the zero-based message position to the decoded text, not to
+    an authenticated speaker. Byte allowances count strict UTF-8 bodies only.
+    """
+    if not isinstance(receipt, Record):
+        raise TypeError("receipt must be a Record")
+    for name, limit in (("max_messages", max_messages), ("max_receipt_bytes", max_receipt_bytes),
+                        ("max_selected_bytes", max_selected_bytes)):
+        if type(limit) is not int or limit < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    if type(indexes) is not tuple:
+        raise TypeError("indexes must be a tuple")
+    if len(indexes) > max_messages:
+        raise ValueError("selection exceeds max_messages")
+    if (any(type(index) is not int or index < 0 for index in indexes)
+            or len(set(indexes)) != len(indexes)):
+        raise ValueError("indexes must be unique nonnegative integers")
+
+    parent = receipt.source
+    if parent.role != "assistant" or not re.fullmatch(r"message:[1-9][0-9]*", parent.key):
+        raise ValueError("expected an archived assistant message")
+    parent.scope.encode("utf-8")
+    if len(receipt.text) > max_receipt_bytes:
+        raise ValueError("receipt exceeds max_receipt_bytes")
+    encoded = receipt.text.encode("utf-8")
+    if len(encoded) > max_receipt_bytes:
+        raise ValueError("receipt exceeds max_receipt_bytes")
+    if hashlib.sha256(encoded).hexdigest() != parent.revision:
+        raise ValueError("receipt revision mismatch")
+    _require_publication(receipt.text)
+    messages = prepare_conversation_history(({"role": parent.role, "content": receipt.text},))
+
+    selected = []
+    selected_bytes = 0
+    for index in indexes:
+        if index >= len(messages):
+            raise ValueError("published message index out of range")
+        message = messages[index]
+        text = message["content"]
+        body = text.encode("utf-8")
+        selected_bytes += len(body)
+        if selected_bytes > max_selected_bytes:
+            raise ValueError("selection exceeds max_selected_bytes")
+        key = f"published/1:{parent.key}:{parent.revision}:{index}"
+        source = Source(parent.scope, key, hashlib.sha256(body).hexdigest(), message["role"])
+        selected.append(Record(source, text))
+    return tuple(selected)
 
 
 def _checkpoint(cancellation: CancellationToken | None) -> None:
@@ -208,4 +277,4 @@ class MemoryContext:
         return PreparedMemoryContext(context, acquisitions)
 
 
-__all__ = ["EvidenceAcquisition", "MemoryContext", "PreparedMemoryContext"]
+__all__ = ["EvidenceAcquisition", "MemoryContext", "PreparedMemoryContext", "select_published_messages"]
