@@ -196,6 +196,21 @@ terminal type does not select assistant content. These correlations check item
 kinds, not answer correctness, tool effects or authority; preview text is not
 compared with the provider's terminal answer.
 
+For each `function_call`, the first explicit nonblank `name` binds the operation.
+The adapter checks typed `response.output_item.added` and `.done` items, the
+top-level fields of `response.function_call_arguments.done`, and typed items in
+the first accepted terminal snapshot. It binds an `arguments` string only on
+`response.function_call_arguments.done` or a function item with `status` set to
+`completed` in `response.output_item.done` or that terminal snapshot. Later
+declarations must match exactly: `{"start":1}` and `{"start": 1}` differ.
+An empty completed string counts; added placeholders, argument deltas and
+unfinished item arguments are previews, not complete declarations. Extensions
+do not declare operations. Missing fields neither erase earlier declarations
+nor get filled in. A mismatch raises `ValueError` with `function name changed`
+or `function arguments changed`, without payload data. The adapter never
+authorizes or dispatches a proposal. The runner can only extract calls from an
+accepted terminal; world grants and current preconditions still apply.
+
 Recognized `response.output_text.delta` / `.done`, `response.refusal.delta` /
 `.done` and `response.content_part.added` / `.done` events also establish a
 content kind (`output_text` or `refusal`) for
@@ -217,12 +232,12 @@ earlier evidence and the other items in that snapshot, including items without
 assistant content.
 Duplicate IDs within its output list are rejected even when their contents
 match. Distinct items sharing a call ID reject the entire snapshot even when
-their output positions are otherwise valid. Item, index, call ownership and
-semantic type and content-kind correlations are staged together and committed
+their output positions are otherwise valid. Item, index, call ownership,
+function declarations, semantic type and content-kind correlations are staged together and committed
 only after the whole event validates.
-An identity, semantic-type or content-kind conflict raises `ValueError` before
+Any correlation conflict raises `ValueError` before
 returning any source or derived occurrence; it consumes no occurrence number,
-character budget, item identity, output index, call ownership, semantic type,
+character budget, item identity, output index, call ownership, function declaration, semantic type,
 content kind or terminal status.
 This includes a conflict after valid items and assistant content in the same
 terminal array: no prefix escapes. Valid subsequent events may reuse the rejected event's staged
