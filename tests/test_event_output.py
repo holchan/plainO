@@ -2,11 +2,13 @@
 
 from copy import deepcopy
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 from io import StringIO
 import inspect
 import json
 import logging
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import traceback
@@ -640,8 +642,10 @@ def test_payload_families_cannot_change_each_others_implied_type(
     first_type, first_field, first_kind, last_type, last_field, last_kind,
 ):
     adapter = ResponsesEventAdapter("resp_1")
+    repeated_declaration = first_type == last_type == "response.function_call_arguments.done"
+    first_text = "Later evidence" if repeated_declaration else "Earlier preview"
     adapter.feed({"type": first_type, "item_id": "msg_1", "output_index": 0,
-                  "content_index": 0, first_field: "Earlier preview"})
+                  "content_index": 0, first_field: first_text})
     last = {"type": last_type, "item_id": "msg_1", "content_index": 0,
             last_field: "Later evidence"}  # carry forward the output index
     if first_kind != last_kind:
@@ -1159,6 +1163,111 @@ def test_surrogate_rejection_preserves_occurrences_correlations_and_exact_budget
     assert adapter.response_status == "completed"
     assert sum(o.event.complete for o in outputs) == 1
     assert readable(outputs).text == "Assistant:\n" + ("Earlier answer" if terminated else "Later answer")
+
+
+def test_completed_arguments_cannot_be_replaced_when_output_index_is_inherited():
+    adapter = ResponsesEventAdapter("resp_1")
+    first = {"type": "response.function_call_arguments.done", "item_id": "msg_1",
+             "content_index": 0, "arguments": "Earlier preview"}
+    adapter.feed({**first, "output_index": 0})
+    with pytest.raises(ValueError, match="^function arguments changed$"):
+        adapter.feed({**first, "arguments": "Later evidence"})
+    output, = adapter.feed(first)
+    assert output.event.text == "Earlier preview"
+    assert output.event.reference.source == "events/1"
+    assert output.output_index == 0
+    assert not output.event.complete
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({"name": "read"}, "function name changed"),
+    ({"arguments": '{"start":1}'}, "function arguments changed"),
+])
+def test_changed_function_rolls_back_whole_terminal_and_exact_budget(change, reason):
+    operation = {"name": "inspect", "arguments": '{"start": 1}'}
+    first = {"type": "response.function_call_arguments.done", "item_id": "known",
+             "output_index": 2, **operation}
+    final = terminal()
+    final["response"]["output"] = [
+        {"id": "first", "call_id": "left", "type": "function_call", "status": "completed",
+         "name": "select", "arguments": "{}"},
+        {"id": "second", "call_id": "right", "type": "function_call", "status": "completed",
+         "name": "search", "arguments": "[]"},
+        {"id": "known", "call_id": "last", "type": "function_call", "status": "completed", **operation},
+    ]
+    rejected = deepcopy(final)
+    left, right, last = rejected["response"]["output"]
+    left["id"], right["id"] = right["id"], left["id"]
+    last.update(change)
+    budget = sum(len(json.dumps(event, separators=(",", ":"))) for event in (first, final))
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(max_events=2, max_total_chars=budget))
+    preview, = adapter.feed(first)
+    with pytest.raises(ValueError) as failure:
+        adapter.feed(rejected)
+    assert failure.value.args == (reason,)
+    assert failure.value.__suppress_context__
+    assert adapter.response_status == "in_progress"
+    assert json.loads(preview.event.raw) == first
+    source, *items = adapter.feed(final)
+    assert source.event.reference.source == "events/1"
+    assert json.loads(source.event.raw) == final
+    assert [(item.item_id, item.call_id, item.output_index) for item in items] == [
+        ("first", "left", 0), ("second", "right", 1), ("known", "last", 2),
+    ]
+    assert adapter.response_status == "completed"
+
+
+def test_function_previews_extensions_and_omissions_do_not_supply_complete_arguments():
+    adapter = ResponsesEventAdapter("resp_1")
+    added = item_evidence("function_call", call_id="call")
+    added["item"].update(name="  ", arguments="placeholder")
+    preview = {"type": "response.function_call_arguments.delta", "item_id": "msg_1",
+               "output_index": 0, "delta": "partial", "name": "extension", "arguments": "other"}
+    extension = {**added, "type": "future.tool", "item": {
+        **added["item"], "name": "extension", "status": "completed", "arguments": "other"}}
+    named = {**added, "item": {**added["item"], "name": "read"}}
+    done = {**named, "type": "response.output_item.done"}
+    with_name = {**done["item"], "status": "incomplete", "arguments": "preview"}
+    for event in (added, preview, extension, named, {**done, "item": with_name}):
+        output, = adapter.feed(event)
+        assert not output.event.complete and json.loads(output.event.raw) == event
+    with pytest.raises(ValueError, match="^function name changed$"):
+        adapter.feed({**done, "item": {**with_name, "name": "read "}})
+    adapter.feed({"type": "response.function_call_arguments.done", "item_id": "msg_1",
+                  "output_index": 0, "arguments": ""})
+    with pytest.raises(ValueError, match="^function arguments changed$"):
+        adapter.feed({**done, "item": {**with_name, "status": "completed"}})
+    final = terminal()
+    final["response"]["output"] = [{"id": "msg_1", "type": "function_call", "status": "completed"}]
+    source, proposal = adapter.feed(final)
+    assert json.loads(source.event.raw) == final
+    assert proposal.event.kind == "tool_proposal" and not proposal.event.complete
+    assert readable([source, proposal]).text == ""
+
+
+def test_terminal_only_function_binds_late_declarations_but_not_later_snapshots():
+    final = terminal()
+    item = {"id": "file", "type": "function_call", "status": "completed", "call_id": "call",
+            "name": "read", "arguments": "{}"}
+    final["response"]["output"] = [item]
+    adapter = ResponsesEventAdapter("resp_1")
+    assert len(adapter.feed(final)) == 2
+    duplicate, = adapter.feed({**final, "sequence_number": 9})
+    assert duplicate.disposition == "duplicate"
+    other = deepcopy(final)
+    other["response"]["output"][0].update(name="inspect", arguments="[]")
+    late, = adapter.feed(other)
+    assert late.disposition == "late" and json.loads(late.event.raw) == other
+    done = {"type": "response.function_call_arguments.done", "item_id": "file",
+            "output_index": 0, "name": "inspect", "arguments": "[]"}
+    with pytest.raises(ValueError, match="^function name changed$"):
+        adapter.feed({**done, "arguments": "{}"})
+    with pytest.raises(ValueError, match="^function arguments changed$"):
+        adapter.feed({**done, "name": "read"})
+    assert adapter.feed({**done, "name": "read", "arguments": "{}"})[0].disposition == "late"
+    independent = ResponsesEventAdapter("resp_1")
+    independent.feed(other)
+    assert independent.feed(done)[0].disposition == "late"
 
 
 def test_tool_arguments_and_reasoning_never_become_effect_observations():
@@ -2868,3 +2977,199 @@ print('installed adapter and formatter passed')
 """
     assert run(sys.executable, "-I", "-c", probe, target,
                json.dumps(terminal(text="Installed output"))) == "installed adapter and formatter passed\n"
+
+
+def _run_installed_world_stream():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, base, case = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.event_output
+    from plaino.file_tools import ScopedFiles
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    assert Path(plaino.event_output.__file__).resolve().is_relative_to(Path(target).resolve())
+    workspace = Path.cwd() / case
+    workspace.mkdir()
+    (workspace / "note.txt").write_bytes("prefix caf\u00e9 suffix".encode())
+    files = ScopedFiles(workspace)
+    revision = files.inspect_file("note.txt")["source"]["revision"]
+    selection = dict(path="note.txt", revision=revision, start=7, end=11, max_bytes=5)
+    entered = []
+
+    def read(**values):
+        entered.append(values)
+        return files.read_file(**values)
+
+    properties = {key: {"type": "integer" if isinstance(value, int) else "string"}
+                  for key, value in selection.items()}
+    schema = {"type": "object", "properties": properties, "required": list(selection),
+              "additionalProperties": False}
+    tool = WorldTool("read_file", "Read a pinned range", schema, "read", str(workspace),
+                     lambda **values: None, read)
+    journal = workspace / "turns.sqlite"
+    grant_path = workspace / "grants.sqlite"
+
+    def compose(store, grants):
+        observations = ToolObservations()
+        tools = WorldTools(session_id="chat", store=store, grants=grants, tools=[tool],
+                           select_grant=lambda call: GrantSelection("selected", 1),
+                           observations=observations, clock=lambda: 110)
+        runner = DurableStreamingTurnRunner(ResponsesClient(base, timeout=5), store,
+                                           tools=tools, tool_observations=observations)
+        return tools, runner
+
+    with TurnStore(journal) as store:
+        store.create_session("chat")
+        grants = GrantStore(grant_path)
+        tools, runner = compose(store, grants)
+        permission = grant_permission(tools.proposal("read_file", selection), source="user",
+                                      user_event_id="approval", grant_id="selected", now=100,
+                                      expires_at=200, one_use=True)
+        original = grants.create(permission)
+        with tools.bind_stream(runner):
+            try:
+                runner.run("chat", "Select the pinned word", model="fixture")
+            except DurableStreamingTurnError as error:
+                assert case != "ok" and error.code == "stream_unknown"
+                assert error.stream_result.error == "malformed_event" and not error.evidence_write_failed
+            else:
+                assert case == "ok", (case, entered)
+
+    with TurnStore(journal) as reopened:
+        grants = GrantStore(grant_path)
+        tools, runner = compose(reopened, grants)
+        turn, = runner.recover("chat")
+        events = reopened.events("chat")
+        publications = [event for event in events if event["type"] == "published"]
+        receipts = grants.list_receipts("chat", max_receipts=2, max_bytes=65536)
+
+        def effects(kind):
+            return [effect for effect in turn["effects"] if effect["tool_call"]["type"] == kind]
+
+        if case != "ok":
+            assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+            assert not publications and reopened.messages("chat") == []
+            assert not effects("function_call") and not effects("world_admission")
+            assert not receipts and grants.get("selected") == original and not entered
+            model, = effects("model_request")
+            assert model["status"] == "unknown"
+            diagnostic, = effects("stream_evidence")
+            observation = diagnostic["tool_call"]["arguments"]["observation"]
+            assert observation["status"] == "failed" and observation["error"] == "malformed_event"
+            assert observation["terminal_status"] is None
+            assert [json.loads(output["event"]["raw"]) for output in observation["output_events"]] == (
+                observation["raw_evidence"]
+            )
+            with tools.bind_stream(runner):
+                try:
+                    runner.run("chat", "Try again", model="fixture")
+                except DurableStreamingTurnError as error:
+                    assert error.code == "needs_reconciliation"
+                else:
+                    raise AssertionError("unreconciled stream was replayed")
+            assert reopened.events("chat") == events
+        else:
+            assert entered == [selection] and turn["status"] == "published" and len(publications) == 1
+            record, = reopened.messages("chat")
+            assert record["role"] == "assistant"
+            assert json.loads(record["content"])["messages"] == [
+                {"role": "user", "content": "Select the pinned word"},
+                {"role": "assistant", "content": "Selected caf\u00e9."},
+            ]
+            attempt, = effects("function_call")
+            admission, = effects("world_admission")
+            assert admission["result"]["evidence"]["arguments"] == selection
+            receipt, = receipts
+            assert (receipt.attempt_id, receipt.call_id) == (attempt["effect_id"], "call")
+            assert (receipt.grant.grant_id, receipt.grant.consumed_at, receipt.revision) == ("selected", 110, 2)
+            model, followup = effects("model_request")
+            assert followup["status"] == "observed"
+            observation = model["result"]
+        print(json.dumps({"entered": entered, "publications": len(publications),
+                          "evidence": observation["raw_evidence"]}))
+
+
+def test_installed_world_stream_rejects_changed_operation_before_grant(tmp_path):
+    from test_streaming_store import events, provider, tool_stream, wire
+
+    root = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(root)
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([sys.executable, *args], cwd=tmp_path, capture_output=True,
+                                text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run("-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run("-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target, wheel)
+    probe = inspect.getsource(_run_installed_world_stream) + "\n_run_installed_world_stream()"
+    revision = "sha256:" + hashlib.sha256(b"prefix caf\xc3\xa9 suffix").hexdigest()
+    selection = dict(path="note.txt", revision=revision, start=7, end=11, max_bytes=5)
+    item = {"type": "function_call", "id": "item", "call_id": "call", "name": "read_file",
+            "status": "completed", "arguments": json.dumps(selection, separators=(",", ":"))}
+    created, final = tool_stream(item, identity="first")
+    done = {"type": "response.output_item.done", "output_index": 0, "item": item}
+    prefixes = {
+        "name": [created, {**done, "item": {**item, "name": "inspect_file"}}],
+        "args": [created, {**done, "item": {**item, "arguments": json.dumps(
+            {**selection, "start": 8}, separators=(",", ":"))}}],
+        "ok": [created, {"type": "response.output_item.added", "output_index": 0,
+                         "item": {**item, "status": "in_progress", "arguments": ""}},
+               {"type": "response.function_call_arguments.delta", "item_id": "item",
+                "output_index": 0, "delta": '{"path":"other.txt"}'},
+               {"type": "response.function_call_arguments.done", "item_id": "item",
+                "output_index": 0, "name": "read_file", "arguments": item["arguments"]}, done],
+    }
+    reports = {}
+    for case, prefix in prefixes.items():
+        paths = []
+        rounds = iter([wire([*prefix, final]), wire(events("last", "Selected caf\u00e9."))])
+
+        def respond(handler, request):
+            paths.append(handler.path)
+            body = next(rounds)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        with provider(respond=respond) as (base, requests):
+            report = json.loads(run("-I", "-B", "-W", "error", "-c", probe,
+                                    target, f"{base}/{case}/v1", case))
+        reports[case] = report
+        expected_count = 2 if case == "ok" else 1
+        assert paths == [f"/{case}/v1/responses"] * expected_count
+        assert len(requests) == expected_count and all(request["stream"] is True for request in requests)
+        assert requests[0]["input"] == [{"role": "user", "content": "Select the pinned word"}]
+        if case != "ok":
+            assert report == {"entered": [], "publications": 0, "evidence": prefix}
+            continue
+        assert report == {"entered": [selection], "publications": 1, "evidence": [*prefix, final]}
+        assert requests[1]["previous_response_id"] == "first"
+        result, = requests[1]["input"]
+        assert result["type"] == "function_call_output" and result["call_id"] == "call"
+        assert json.loads(result["output"]) == {
+            "kind": "evidence", "source": {"path": "note.txt", "revision": revision,
+                                          "encoding": "utf-8", "bytes": 19, "characters": 18},
+            "start": 7, "end": 11, "text": "caf\u00e9", "selected_bytes": 5,
+        }
+    journal = root / ".state" / "atdd-name-conflict.sqlite"
+    journal.parent.mkdir(exist_ok=True)
+    shutil.copyfile(tmp_path / "name" / "turns.sqlite", journal)
+    conflicting_reads = sum(len(reports[case]["entered"]) for case in ("name", "args"))
+    print(f"conflicting_reads={conflicting_reads} matched_reads={len(reports['ok']['entered'])} "
+          f"matched_publications={reports['ok']['publications']}")

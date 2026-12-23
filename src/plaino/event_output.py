@@ -165,6 +165,7 @@ class ResponsesEventAdapter:
         self._output_items: dict[int, str] = {}
         self._call_items: dict[str, str] = {}
         self._item_types: dict[str, str] = {}
+        self._functions: dict[str, tuple[str | None, str | None]] = {}
         self._content_kinds: dict[tuple[str, int], str] = {}
 
     @property
@@ -226,6 +227,7 @@ class ResponsesEventAdapter:
         pending_output_items: dict[int, str] = {}
         pending_call_items: dict[str, str] = {}
         pending_item_types: dict[str, str] = {}
+        pending_functions: dict[str, tuple[str | None, str | None]] = {}
         pending_content_kinds: dict[tuple[str, int], str] = {}
 
         def correlate_type(identity: str, item_type: object) -> None:
@@ -236,6 +238,22 @@ class ResponsesEventAdapter:
                 if previous is not None and previous != item_type:
                     raise ValueError("item type changed") from None
                 pending_item_types[identity] = item_type
+
+        def correlate_function(identity: str, declaration: dict, *, complete: bool) -> None:
+            name, arguments = pending_functions.get(
+                identity, self._functions.get(identity, (None, None)),
+            )
+            supplied_name = declaration.get("name")
+            if isinstance(supplied_name, str) and supplied_name.strip():
+                if name is not None and name != supplied_name:
+                    raise ValueError("function name changed") from None
+                name = supplied_name
+            supplied_arguments = declaration.get("arguments")
+            if complete and isinstance(supplied_arguments, str):
+                if arguments is not None and arguments != supplied_arguments:
+                    raise ValueError("function arguments changed") from None
+                arguments = supplied_arguments
+            pending_functions[identity] = (name, arguments)
 
         def correlate_content(identity: str, index: int, content_kind: str) -> None:
             position = (identity, index)
@@ -300,6 +318,8 @@ class ResponsesEventAdapter:
                 correlate_content(item_id, content_index, event_type.split(".")[1])
             elif event_type.startswith("response.function_call_arguments."):
                 implied_type = "function_call"
+                if event_type == "response.function_call_arguments.done":
+                    correlate_function(item_id, data, complete=True)
             else:
                 implied_type = "custom_tool_call"
             correlate_type(item_id, implied_type)
@@ -313,6 +333,10 @@ class ResponsesEventAdapter:
             if item.get("type") in ("function_call", "custom_tool_call"):
                 kind = "tool_proposal"
             status = _status(item.get("status"))
+            if item.get("type") == "function_call":
+                correlate_function(item_id, item, complete=(
+                    event_type == "response.output_item.done" and status == "completed"
+                ))
         elif event_type.startswith(("response.reasoning.", "response.reasoning_text.",
                                     "response.reasoning_summary_")):
             if item_id is not None:
@@ -371,6 +395,8 @@ class ResponsesEventAdapter:
                 pending_output_items[oi] = message_id
                 correlate_type(message_id, message.get("type"))
                 message_status = _status(message.get("status"))
+                if message.get("type") == "function_call":
+                    correlate_function(message_id, message, complete=message_status == "completed")
                 item_kind = {"function_call": "tool_proposal", "custom_tool_call": "tool_proposal",
                              "reasoning": "reasoning"}.get(message.get("type"), "metadata")
                 result.append(occurrence(
@@ -407,6 +433,7 @@ class ResponsesEventAdapter:
         self._output_items.update(pending_output_items)
         self._call_items.update(pending_call_items)
         self._item_types.update(pending_item_types)
+        self._functions.update(pending_functions)
         self._content_kinds.update(pending_content_kinds)
         if terminal and self._terminal is None:
             self._terminal = event_type
