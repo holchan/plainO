@@ -650,59 +650,58 @@ def _ordered_edits(edits: list) -> list:
     return sorted(edits, key=lambda edit: (edit["start"], edit["end"]))
 
 
-def _matches_original_spans(edits: list) -> bool:
-    """Compare replacement positions with known original text, including adjacent edits."""
-    originals = iter(edits)
-    original = next(originals, None)
-    shift = 0
-    for edit in edits:
-        start = edit["start"] + shift
-        end = start + len(edit["replacement"])
-        shift = end - edit["end"]
-        while original is not None and original["start"] < end:
-            left, right = max(start, original["start"]), min(end, original["end"])
-            if left < right:
-                expected = original["expected"][left - original["start"]:right - original["start"]]
-                if edit["replacement"][left - start:right - start] != expected:
-                    return False
-            if original["end"] > end:
-                break
-            original = next(originals, None)
-    return True
+def _shifted_gap(unmatched: str, gap: int) -> tuple[str, int]:
+    """Equality forces the gap to repeat the unmatched prefix, rotating it past the gap."""
+    repeats, offset = divmod(gap, len(unmatched))
+    prefix = unmatched[:offset]
+    size = (repeats * _utf8_size(unmatched) if repeats else 0) + _utf8_size(prefix)
+    return unmatched[offset:] + prefix, size
 
 
 def _consistent_application(edits: list, observed: dict, *, same_revision: bool) -> bool:
     """Check the known spans without assuming anything about the untouched suffix."""
     if not edits:
         return False
-    previous = None
-    removed = inserted = removed_bytes = inserted_bytes = 0
+    previous_start, cursor = -1, 0
+    original = edited = ""
+    known_chars = known_bytes = free_chars = 0
     for edit in edits:
         start, expected, replacement = edit["start"], edit["expected"], edit["replacement"]
-        if start < 0 or edit["end"] - start != len(expected):
+        gap = start - cursor
+        if gap < 0 or start == previous_start or edit["end"] - start != len(expected):
             return False
-        if previous is not None and (start < previous["end"] or start == previous["start"]):
-            return False
+        if gap and (original or edited):
+            if original:
+                original, size = _shifted_gap(original, gap)
+            else:
+                edited, size = _shifted_gap(edited, gap)
+            known_chars += gap
+            known_bytes += size
+        else:
+            free_chars += gap
         if same_revision:
-            removed_bytes += _utf8_size(expected)
-        removed += len(expected)
-        inserted += len(replacement)
-        inserted_bytes += _utf8_size(replacement)
-        previous = edit
-    if same_revision and (removed != inserted or removed_bytes != inserted_bytes or not _matches_original_spans(edits)):
-        return False
+            original += expected
+            edited += replacement
+            overlap = min(len(original), len(edited))
+            if original[:overlap] != edited[:overlap]:
+                return False
+            original, edited = original[overlap:], edited[overlap:]
+        known_chars += len(replacement)
+        known_bytes += _utf8_size(replacement)
+        previous_start, cursor = start, edit["end"]
 
-    untouched = edits[-1]["end"] - removed
+    if original or edited:
+        return False
     if "characters" in observed:
         characters = observed["characters"]
-        if type(characters) is not int or characters < untouched + inserted:
+        if type(characters) is not int or characters < known_chars + free_chars:
             return False
-        untouched = characters - inserted
+        free_chars = characters - known_chars
     if "bytes" in observed:
         byte_count = observed["bytes"]
-        if type(byte_count) is not int or byte_count < inserted_bytes + untouched:
+        if type(byte_count) is not int or byte_count < known_bytes + free_chars:
             return False
-        if "characters" in observed and byte_count > inserted_bytes + 4 * untouched:
+        if "characters" in observed and byte_count > known_bytes + 4 * free_chars:
             return False
     return True
 
@@ -744,7 +743,11 @@ def _patch_settled(call: dict, result: dict) -> bool:
         observed = native.get("observed_source", {})
         if "observed_source" in native:
             if (type(observed) is not dict or observed["revision"] != new_revision
-                    or observed.get("path", path) != path):
+                    or observed.get("path", path) != path
+                    or ("identity" in observed and not _nonempty_text(observed["identity"]))):
+                return False
+            encoding = observed.get("encoding", "utf-8")
+            if type(encoding) is not str or encoding.lower() not in ("utf-8", "utf8", "utf_8"):
                 return False
         return (native.get("observed_revision", new_revision) == new_revision
                 and _consistent_application(edits, observed, same_revision=new_revision == revision))

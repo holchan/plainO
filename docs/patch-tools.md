@@ -366,14 +366,12 @@ governing instructions. There is no implicit authorization policy in this module
 
 ## Settlement in a turn
 
-For a serialized session, pass `edit_runner` a client, an open SQLite `TurnStore`
-with the session already created, a provider, the **separately approved** request
-and a host callback checking current authority. Only `runner.run(...)` starts a
-turn. The example permits the registered reads; restrict those separately if
-needed. It checks the complete structured request after registry validation,
-then rechecks authority and file preconditions before delegating. Local apply
-still validates ranges and rechecks the source at publication. A preview is not
-approval. Construction, registration and the observer neither access files nor
+Pass `edit_runner` a client, an open `TurnStore` with a serialized session,
+a provider, the **separately approved** request and a current authority check.
+Only `runner.run(...)` starts a turn. The example permits reads but checks the
+whole request, authority and file preconditions before apply. Local apply also
+checks ranges and revalidates the source at publication. Preview is not approval.
+Construction, registration and the observer neither access files nor
 claim grants. The host owns any one-use admission and must retain the request
 and preview independently for restart comparison.
 
@@ -392,15 +390,14 @@ Revisions are nonempty opaque strings, not necessarily local hashes.
 - `applied` requires the matching `old_revision`, a `new_revision`, no error,
   and exactly the requested nonempty `applied_edits` with valid original ranges.
   Compare edits by original offset, including literal text and integer offsets.
-  An optional `observed_source` must report the new revision and, if present,
-  the requested path. An `observed_revision` must also agree. An unchanged
-  revision is possible for edits that preserve the original bytes, including
-  compensated adjacent edits, but not for a net change in character or UTF-8
-  byte count or a changed original text span. If supplied,
-  `observed_source.characters` and `observed_source.bytes` must be integers
-  large enough for the replacements and all untouched gaps. With both counts,
-  each untouched character must account for one to four UTF-8 bytes. These
-  consistency checks cannot establish the contents of unreported text.
+  `observed_source`, if supplied, must report the new revision. Its optional
+  path must match, identity must be nonblank text (it can change), and encoding
+  must be UTF-8. Any `observed_revision` must agree. An unchanged revision must
+  allow byte-identical content: deleting `a` across a gap and reinserting `a`
+  can preserve `aa`, but reinserting `b` cannot. The gap must repeat the
+  unmatched text while offsets differ. Optional integer `characters` and `bytes`
+  must accommodate replacements, these forced gaps and one to four UTF-8 bytes
+  per remaining character. Consistency is not independent readback.
 - `rejected` is a provider assertion of **no publication**: report a nonempty
   `error.code`, empty `applied_edits` and no publication observation. A stale
   input can be rejected before planning, so it need not echo a plan. A bare
