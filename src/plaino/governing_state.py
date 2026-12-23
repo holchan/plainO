@@ -58,6 +58,15 @@ class ProposalPage:
     exhausted: bool
 
 
+@dataclass(frozen=True, slots=True)
+class InstructionOrigin:
+    """The exact archived adoption that governed one key at a saved revision."""
+
+    adoption_revision: int
+    decision: Passage
+    evidence: ProposalEvidence
+
+
 def _unicode(value: str) -> None:
     # Check scalars directly so an encoding exception cannot retain or display
     # caller text in a formatted exception chain.
@@ -364,10 +373,11 @@ class GoverningStore:
         return _evidence(scope, proposal_id, revision, key, passage, original)
 
     @staticmethod
-    def _load(
+    def _snapshot(
         connection: sqlite3.Connection, scope: str, *, revision: int | None = None,
-    ) -> Authority:
-        _check_encoding(connection, (scope,))
+        origin_key: str | None = None,
+    ) -> tuple[Authority, InstructionOrigin | None]:
+        _check_encoding(connection, (scope,) if origin_key is None else (scope, origin_key))
         prefix = "" if revision is None else "AND c.revision <= ?"
         parameters = (scope,) if revision is None else (scope, revision)
         rows = connection.execute(f"""
@@ -404,21 +414,25 @@ class GoverningStore:
             _name("key", key)
             if proposal_id is not None:
                 _name("proposal_id", proposal_id)
-        history = tuple(
-            Change(revision, key, _decision(decision),
-                   None if proposal_id is None else
-                   _evidence(scope, proposal_id, proposal_revision, proposal_key,
-                             passage, original).proposal)
-            for revision, key, decision, proposal_id, proposal_revision, proposal_key,
-                passage, original in admitted
-        )
-        return Authority(scope, history)
+        history = []
+        origin = None
+        for (revision, key, decision, proposal_id, proposal_revision, proposal_key,
+             passage, original) in admitted:
+            approval = _decision(decision)
+            evidence = None if proposal_id is None else _evidence(
+                scope, proposal_id, proposal_revision, proposal_key, passage, original,
+            )
+            history.append(Change(revision, key, approval, evidence.proposal if evidence else None))
+            if key == origin_key:
+                origin = InstructionOrigin(revision, approval, evidence) if evidence else None
+        return Authority(scope, tuple(history)), origin
 
     def load(self, scope: str) -> Authority:
         """Read a consistent authority snapshot; an unseen scope is revision zero."""
         _name("scope", scope)
         with self._transaction() as connection:
-            return self._load(connection, scope)
+            authority, _ = self._snapshot(connection, scope)
+            return authority
 
     def load_revision(self, scope: str, revision: int) -> Authority:
         """Inspect an exact accepted prefix without restoring current authority.
@@ -427,17 +441,34 @@ class GoverningStore:
         one read snapshot. Unavailable revisions raise KeyError. Reload current
         authority with load(scope) before preparing later work.
         """
+        authority, _ = self._read_revision(scope, revision)
+        return authority
+
+    def instruction_origin(
+        self, scope: str, *, revision: int, key: str,
+    ) -> InstructionOrigin | None:
+        """Resolve the exact adoption that governed one key at a saved revision.
+
+        An inactive key returns None; unavailable history raises KeyError.
+        This is evidence only. Reload current authority before preparing work.
+        """
+        _name("key", key)
+        _, origin = self._read_revision(scope, revision, origin_key=str.__str__(key))
+        return origin
+
+    def _read_revision(
+        self, scope: str, revision: int, *, origin_key: str | None = None,
+    ) -> tuple[Authority, InstructionOrigin | None]:
         _name("scope", scope)
         if type(revision) is not int or revision < 0:
             raise ValueError("revision must be a nonnegative integer")
-        # No accepted SQLite INTEGER revision can exceed this bound.
         if revision > 2**63 - 1:
             raise KeyError((scope, revision))
         with self._transaction() as connection:
-            authority = self._load(connection, scope, revision=revision)
+            authority, origin = self._snapshot(connection, scope, revision=revision, origin_key=origin_key)
             if authority.revision != revision:
                 raise KeyError((scope, revision))
-            return authority
+            return authority, origin
 
     def scopes(self, *, max_scopes: int, max_metadata_bytes: int) -> tuple[str, ...]:
         """Discover retained projects without reading bodies or changing authority.
@@ -654,7 +685,7 @@ class GoverningStore:
         _retained(decision)
         with self._transaction(write=True) as connection:
             _check_encoding(connection, (scope, proposal_id))
-            authority = self._load(connection, scope)
+            authority, _ = self._snapshot(connection, scope)
             self._check_revision(authority, expected_revision)
             proposal = self._proposal(connection, scope, proposal_id).proposal
             updated = adopt(authority, proposal, decision=decision, current_record=current_record)
@@ -676,7 +707,7 @@ class GoverningStore:
         _retained(decision)
         with self._transaction(write=True) as connection:
             _check_encoding(connection, (scope, key))
-            authority = self._load(connection, scope)
+            authority, _ = self._snapshot(connection, scope)
             self._check_revision(authority, expected_revision)
             updated = revoke(authority, key, decision=decision, expected_revision=expected_revision)
             connection.execute("""

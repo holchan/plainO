@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import FrozenInstanceError, asdict, replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
 import json
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, Thread
 import traceback
 import venv
 
@@ -3029,6 +3030,95 @@ def test_load_revision_reopens_exact_prefixes_without_restoring_authority(tmp_pa
     assert prepared.origins == ("current_input",)
 
 
+def test_instruction_origin_tracks_adoption_across_other_changes_and_readoption(tmp_path):
+    path = tmp_path / "rules.sqlite"
+    writer = GoverningStore(path)
+    first = record("Keep local.")
+    approval = decision("Accept the middle draft.")
+    proposal = propose(writer.load("catalogue"), "storage", whole(first))
+    for proposal_id in ("draft-A", "draft-B", "draft-b"):
+        writer.record_proposal(proposal_id, proposal, original_record=first)
+    writer.adopt("catalogue", "draft-B", expected_revision=0, decision=approval, current_record=first)
+    other = record("Use remote storage.", scope="Catalogue")
+    archive(writer, other, proposal_id="draft-B")
+    writer.adopt("Catalogue", "draft-B", expected_revision=0,
+                 decision=decision(scope="Catalogue"), current_record=other)
+    unrelated = record("Use Python 3.14.")
+    archive(writer, unrelated, key="python", proposal_id="language")
+    writer.adopt("catalogue", "language", expected_revision=1,
+                 decision=decision(), current_record=unrelated)
+    writer.revoke("catalogue", "storage", expected_revision=2, decision=decision("Remove it."))
+    again = archive(writer, first, proposal_id="again")
+    renewed = decision("Adopt again.")
+    writer.adopt("catalogue", "again", expected_revision=3, decision=renewed, current_record=first)
+
+    before = path.read_bytes()
+    for store in (writer, GoverningStore(path, read_only=True)):
+        lookup = store.instruction_origin
+        origin = lookup("catalogue", revision=2, key="storage")
+        assert origin == lookup("catalogue", revision=1, key="storage")
+        assert (origin.adoption_revision, origin.decision) == (1, approval)
+        assert origin.evidence == ProposalEvidence("draft-B", proposal, first)
+        with pytest.raises(FrozenInstanceError):
+            origin.adoption_revision = 2
+        assert lookup("Catalogue", revision=1, key="storage").evidence.original_record == other
+        assert lookup("catalogue", revision=2, key="Storage") is None
+        assert lookup("catalogue", revision=0, key="storage") is None
+        assert lookup("catalogue", revision=3, key="storage") is None
+        assert lookup("unseen", revision=0, key="storage") is None
+        latest = lookup("catalogue", revision=4, key="storage")
+        assert (latest.adoption_revision, latest.decision) == (4, renewed)
+        assert latest.evidence == ProposalEvidence("again", again, first)
+        for scope, revision in (("catalogue", 5), ("catalogue", 2**80), ("unseen", 1)):
+            with pytest.raises(KeyError) as error:
+                lookup(scope, revision=revision, key="storage")
+            assert error.value.args == ((scope, revision),)
+    assert path.read_bytes() == before
+
+
+def test_instruction_origin_matches_exact_text_despite_caller_equality(tmp_path):
+    class FoldedKey(str):
+        def __eq__(self, other):
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+    path = tmp_path / "rules.sqlite"
+    writer = GoverningStore(path)
+    for key, proposal_id in (("format", "first"), ("Format", "other")):
+        original = record(f"Use {key}.", revision=proposal_id)
+        draft = archive(writer, original, key=key, proposal_id=proposal_id)
+        writer.adopt("catalogue", proposal_id, expected_revision=draft.revision,
+                     decision=decision(f"Accept {proposal_id}."), current_record=original)
+    writer.revoke("catalogue", "format", expected_revision=2, decision=decision("Remove format."))
+
+    for store in (writer, GoverningStore(path, read_only=True)):
+        lookup = store.instruction_origin
+        first = lookup("catalogue", revision=2, key=FoldedKey("format"))
+        assert (first.adoption_revision, first.evidence.proposal_id) == (1, "first")
+        assert lookup("catalogue", revision=2, key=FoldedKey("FORMAT")) is None
+        other = lookup("catalogue", revision=3, key=FoldedKey("Format"))
+        assert (other.adoption_revision, other.evidence.proposal_id) == (2, "other")
+        assert lookup("catalogue", revision=3, key=FoldedKey("format")) is None
+
+
+@pytest.mark.parametrize("damage", ["missing", "mismatch", "gap"])
+def test_instruction_origin_rejects_broken_prefix_even_when_latest_adoption_is_intact(tmp_path, damage):
+    path = tmp_path / "broken.sqlite"
+    saved_python_history(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        if damage == "missing":
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("DELETE FROM plaino_governing_proposals WHERE proposal_id='python-0'")
+        elif damage == "mismatch":
+            corrupt_evidence(path, "original_record", "revision", proposal_id="python-0")
+        else:
+            connection.execute("DELETE FROM plaino_governing_changes WHERE revision=1")
+    before = path.read_bytes()
+    reader = GoverningStore(path, read_only=True)
+    with pytest.raises(ValueError):
+        reader.instruction_origin("catalogue", revision=2, key="python")
+    assert path.read_bytes() == before
+
+
 def test_load_revision_rejects_invalid_arguments_before_database_access(tmp_path, monkeypatch):
     path = tmp_path / "history.sqlite"
     writer = GoverningStore(path)
@@ -3042,9 +3132,15 @@ def test_load_revision_rejects_invalid_arguments_before_database_access(tmp_path
         for invalid in (True, False, -1, 1.0, "1", None):
             with pytest.raises(ValueError, match="^revision must be a nonnegative integer$"):
                 target.load_revision("catalogue", invalid)
+            with pytest.raises(ValueError, match="^revision must be a nonnegative integer$"):
+                target.instruction_origin("catalogue", revision=invalid, key="python")
         for scope in (None, " \t", "private-unicode-marker\ud800"):
             with pytest.raises(ValueError):
                 target.load_revision(scope, 0)
+            with pytest.raises(ValueError):
+                target.instruction_origin(scope, revision=0, key="python")
+            with pytest.raises(ValueError):
+                target.instruction_origin("catalogue", revision=0, key=scope)
 
 
 @pytest.mark.parametrize("column, malformed, diagnostic", [
@@ -3084,6 +3180,14 @@ def test_load_revision_validates_only_selected_prefix_and_referenced_evidence(
         lambda: reader.load("catalogue"),
     ):
         assert_private_stored_failure(operation, diagnostic)
+    origin = reader.instruction_origin("catalogue", revision=1, key="python")
+    assert origin.evidence.original_record == originals[0]
+    assert_private_stored_failure(
+        lambda: reader.instruction_origin("catalogue", revision=2, key="unrelated"), diagnostic,
+    )
+    assert_private_stored_failure(
+        lambda: reader.instruction_origin("catalogue", revision=3, key="python"), diagnostic,
+    )
     assert (stored_text_snapshot(path), path.read_bytes()) == before
 
 
@@ -3152,6 +3256,55 @@ def test_load_revision_keeps_one_snapshot_during_concurrent_append(
     assert latest.revision == 3
     assert reader.load("catalogue") == reader.load_revision("catalogue", 3) == latest
     assert reader.load_revision("catalogue", 2).instructions[0].text == "Use Python 3.14"
+
+
+@pytest.mark.parametrize("requested_revision", [2, 3])
+def test_instruction_origin_keeps_one_snapshot_during_concurrent_append(
+    tmp_path, monkeypatch, requested_revision,
+):
+    path = tmp_path / "snapshot.sqlite"
+    originals, decisions = saved_python_history(path)
+    writer = GoverningStore(path)
+    reader = GoverningStore(path, read_only=True)
+    connect = sqlite3.connect
+    with closing(connect(path)) as connection:
+        assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    observed = []
+
+    class InterleavingConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if "FROM plaino_governing_changes AS c" in sql:
+                assert self.in_transaction
+                writer.revoke("catalogue", "python", expected_revision=2,
+                              decision=decision("Remove the Python rule."))
+            return cursor
+
+    def read_connection(*args, **kwargs):
+        if kwargs.get("uri"):
+            connection = connect(*args, **kwargs, factory=InterleavingConnection)
+            connection.set_trace_callback(observed.append)
+            return connection
+        return connect(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", read_connection)
+        if requested_revision == 2:
+            origin = reader.instruction_origin("catalogue", revision=2, key="python")
+            assert (origin.adoption_revision, origin.decision) == (2, decisions[1])
+            assert origin.evidence.proposal_id == "python-1"
+            assert origin.evidence.original_record == originals[1]
+        else:
+            with pytest.raises(KeyError) as error:
+                reader.instruction_origin("catalogue", revision=3, key="python")
+            assert error.value.args == (("catalogue", 3),)
+
+    assert observed.count("BEGIN") == 1
+    assert observed.count("COMMIT" if requested_revision == 2 else "ROLLBACK") == 1
+    assert not any(sql.startswith(("INSERT", "UPDATE", "DELETE", "BEGIN IMMEDIATE"))
+                   for sql in observed)
+    assert reader.load("catalogue").revision == 3
+    assert reader.instruction_origin("catalogue", revision=3, key="python") is None
 
 
 def inspect_python_history(path, originals, decisions):
@@ -3597,3 +3750,160 @@ print(json.dumps({
     assert result["revision"] == 2
     assert result["instructions"] == ["Use Python 3.14"]
     assert result["page_sizes"] == [2, 2, 1]
+
+
+def test_installed_chat_recovers_adopted_proposal_identity(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, environment = tmp_path / "wheels", tmp_path / "environment"
+
+    def run(executable, *arguments, env=None):
+        result = subprocess.run(
+            [str(executable), *map(str, arguments)], cwd=tmp_path, env=env,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    venv.EnvBuilder(with_pip=False).create(environment)
+    executable = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    run(sys.executable, "-B", "-m", "pip", "--python", executable, "install",
+        "--no-index", "--no-deps", wheel)
+    rules, chat = tmp_path / "rules.sqlite", tmp_path / "chat.sqlite"
+    requests = []
+    answers = ("Python 3.13", "Python 3.14")
+    prompts = ("Which Python?", "And after the correction?")
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, json.loads(body)))
+            if len(requests) > len(answers):
+                self.send_error(409)
+                return
+            answer = answers[len(requests) - 1]
+            response_id = f"resp_{len(requests)}"
+            events = [
+                {"type": "response.created", "response": {"id": response_id, "status": "in_progress"}},
+                {"type": "response.output_text.delta", "item_id": "msg", "output_index": 0,
+                 "content_index": 0, "delta": answer},
+                {"type": "response.completed", "response": {
+                    "id": response_id, "object": "response", "status": "completed", "output": [{
+                        "id": "msg", "type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": answer, "annotations": []}],
+                    }],
+                }},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for event in events:
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+
+    adopt_rule = """
+import sys
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+revision = int(sys.argv[1])
+version = ('3.13', '3.14')[revision]
+ids = ('draft-A', 'draft-B') if revision == 0 else ('corrected',)
+rules = GoverningStore('rules.sqlite')
+original = Record(Source('catalogue', 'guide', version, 'assistant'),
+                  f'Notes|Use Python {version}|End of guide')
+draft = propose(rules.load('catalogue'), 'python', select(original, start=6, end=21))
+for proposal_id in ids:
+    rules.record_proposal(proposal_id, draft, original_record=original)
+approval = Record(Source('catalogue', 'review', version, 'user'), f'OK: adopt {ids[-1]}!')
+rules.adopt('catalogue', ids[-1], expected_revision=revision, current_record=original,
+            decision=select(approval, start=4, end=len(approval.text) - 1))
+"""
+    inspect_saved = """
+from contextlib import closing
+from dataclasses import asdict
+import json, sqlite3
+from pathlib import Path
+import plaino.governing_state as governing
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+
+rules = governing.GoverningStore('rules.sqlite', read_only=True)
+with closing(sqlite3.connect('file:chat.sqlite?mode=ro', uri=True)) as chat:
+    bindings = [json.loads(row[0])['context']['binding'] for row in chat.execute(
+        "SELECT request_json FROM turns WHERE session_id='notes' ORDER BY rowid")]
+origins = [rules.instruction_origin(binding['project_scope'],
+           revision=binding['authority_revision'], key='python') for binding in bindings]
+with TurnStore('chat.sqlite', read_only=True) as turns:
+    history = prepare_conversation_history(turns.messages('notes'))
+print(json.dumps({'module': str(Path(governing.__file__).resolve()), 'bindings': bindings,
+                  'origins': [asdict(origin) for origin in origins], 'history': history,
+                  'current': [item.text for item in rules.load('catalogue').instructions]}))
+"""
+    python = (executable, "-I", "-B", "-W", "error", "-X", "utf8")
+    replies = []
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            for revision, prompt in enumerate(prompts):
+                run(*python, "-c", adopt_rule, revision)
+                replies.append(run(
+                    *python, "-m", "plaino.cli", "--model", "fixture-model",
+                    "--base-url", f"http://127.0.0.1:{server.server_port}/rules/v1",
+                    "--durable-stream", "--state", "chat.sqlite", "--session-id", "notes",
+                    "--governing-state", "rules.sqlite", "--project-scope", "catalogue", prompt,
+                    env={**os.environ, "OPENAI_API_KEY": "offline-rules-fixture", "NO_PROXY": "127.0.0.1"},
+                ))
+            assert replies == ["Python 3.13\n", "Python 3.14\n"]
+            assert len(requests) == 2
+            before = rules.read_bytes(), chat.read_bytes()
+            saved = json.loads(run(*python, "-c", inspect_saved))
+            assert (rules.read_bytes(), chat.read_bytes()) == before
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+    assert Path(saved["module"]).is_relative_to(tmp_path / "environment")
+    history = [{"role": role, "content": text} for prompt, answer in zip(prompts, answers, strict=True)
+               for role, text in (("user", prompt), ("assistant", answer))]
+    assert saved["history"] == history
+    assert saved["current"] == ["Use Python 3.14"]
+    assert requests == [("/rules/v1/responses", {
+        "model": "fixture-model", "stream": True, "instructions": rule,
+        "input": [{"role": item["role"], "content": [{"type": "input_text", "text": item["content"]}]}
+                  for item in history[:count]],
+    }) for count, rule in ((1, "Use Python 3.13"), (3, "Use Python 3.14"))]
+    with closing(sqlite3.connect(rules.as_uri() + "?mode=ro", uri=True)) as connection:
+        changes = connection.execute("""
+            SELECT revision, proposal_id, decision FROM plaino_governing_changes
+            WHERE scope='catalogue' AND instruction_key='python' ORDER BY revision
+        """).fetchall()
+        drafts = connection.execute("""
+            SELECT authority_revision, instruction_key, passage, original_record
+            FROM plaino_governing_proposals WHERE scope='catalogue' AND proposal_id IN ('draft-A','draft-B')
+        """).fetchall()
+    assert len(drafts) == 2 and drafts[0] == drafts[1]
+    assert [row[:2] for row in changes] == [(1, "draft-B"), (2, "corrected")]
+    for binding, origin, change, version in zip(
+        saved["bindings"], saved["origins"], changes, ("3.13", "3.14"), strict=True,
+    ):
+        revision, proposal_id, approval = change
+        assert binding == {"project_scope": "catalogue", "session_scope": "notes", "authority_revision": revision}
+        assert origin["adoption_revision"] == revision
+        assert origin["decision"] == json.loads(approval) == {
+            "source": {"scope": "catalogue", "key": "review", "revision": version, "role": "user"},
+            "start": 4, "end": 10 + len(proposal_id), "text": f"adopt {proposal_id}",
+        }
+        source = {"scope": "catalogue", "key": "guide", "revision": version, "role": "assistant"}
+        assert origin["evidence"] == {
+            "proposal_id": proposal_id,
+            "proposal": {"scope": "catalogue", "revision": revision - 1, "key": "python",
+                         "passage": {"source": source, "start": 6, "end": 21, "text": f"Use Python {version}"}},
+            "original_record": {"source": source, "text": f"Notes|Use Python {version}|End of guide"},
+        }
+    old, current = (origin["evidence"]["proposal_id"] for origin in saved["origins"])
+    print(f"saved={old} current={current} answer={replies[-1].strip()}")
