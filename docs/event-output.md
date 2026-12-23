@@ -211,6 +211,17 @@ or `function arguments changed`, without payload data. The adapter never
 authorizes or dispatches a proposal. The runner can only extract calls from an
 accepted terminal; world grants and current preconditions still apply.
 
+A `response.output_item.done` with type `function_call`, status `completed`,
+concrete item/call identities and output position, a nonblank name, and a full
+argument string finalizes that proposal. The first `response.completed` must
+contain each finalized proposal at its established output position with explicit
+matching type, completed status, identities, name and argument text. Missing or
+inconsistent proposals reject the entire terminal before any state or budget is
+committed. The adapter does not fill in the terminal fields or dispatch a subset.
+Added items, argument deltas and argument boundaries alone do not require terminal
+membership. Terminal-only calls, unsuccessful-terminal evidence and the
+first-terminal policy remain supported.
+
 Recognized `response.output_text.delta` / `.done`, `response.refusal.delta` /
 `.done` and `response.content_part.added` / `.done` events also establish a
 content kind (`output_text` or `refusal`) for
@@ -480,8 +491,16 @@ attempts, no assistant publication, one stream close and both continuation fence
 Direct storage rejection and actual SQLite write-failure coverage remain separate
 from early adapter rejection.
 
+The installed-world regression sends two finalized scoped reads over scripted
+loopback SSE. Omitting one from the terminal leaves the admitted prefix and an
+unresolved `malformed_event` attempt, with no handler entry, grant receipt,
+continuation or publication. Reopening the session preserves the replay fence.
+The complete control reads both pinned ranges, consumes two exact grants and
+sends both correlated outputs in one continuation before publishing the answer.
+This exercises the installed HTTP, file and SQLite boundaries, not a live model.
+
 An offline wheel build and temporary target installation exercise adapter
 imports and formatting with
 isolated Python outside the checkout. These establish local dictionary and
-installed-package behavior, not live provider/SSE conformance or external tool
-execution. No provider SDK, browser renderer or network connection is needed.
+installed-package formatting behavior, not live provider conformance. No
+provider SDK, browser renderer or external network connection is needed.

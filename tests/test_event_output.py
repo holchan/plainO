@@ -1,7 +1,7 @@
 """Hand-authored Responses dictionaries, real formatter, and installed boundary."""
 
 from copy import deepcopy
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 import inspect
@@ -9,6 +9,7 @@ import json
 import logging
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import traceback
@@ -1215,6 +1216,61 @@ def test_changed_function_rolls_back_whole_terminal_and_exact_budget(change, rea
         ("first", "left", 0), ("second", "right", 1), ("known", "last", 2),
     ]
     assert adapter.response_status == "completed"
+
+
+@pytest.mark.parametrize("missing", ["item", "type", "status", "call_id", "name", "arguments"])
+def test_first_completed_terminal_requires_explicit_finalized_call(missing):
+    call = {"type": "function_call", "status": "completed", "id": "private-item",
+            "call_id": "private-call", "name": "private-name", "arguments": ""}
+    done = {"type": "response.output_item.done", "output_index": 1, "item": call}
+    final = terminal(text="Final answer")
+    final["response"]["output"].append(call)
+    rejected = deepcopy(final)
+    rejected["response"]["output"][0]["id"] = "unused"
+    if missing == "item":
+        rejected["response"]["output"].pop()
+    else:
+        del rejected["response"]["output"][1][missing]
+    budget = sum(len(json.dumps(event, separators=(",", ":"))) for event in (done, final))
+    adapter = ResponsesEventAdapter("resp_1", limits=EventOutputLimits(max_events=2, max_total_chars=budget))
+    proposal, = adapter.feed(done)
+    assert proposal.event.kind == "tool_proposal" and not proposal.event.complete
+    with pytest.raises(ValueError, match="^completed response does not preserve finalized function call$"):
+        adapter.feed(rejected)
+    assert adapter.response_status == "in_progress"
+    outputs = adapter.feed(final)
+    assert outputs[0].event.reference.source == "events/1"
+    assert json.loads(outputs[0].event.raw) == final
+    assert readable(outputs).text == "Assistant:\nFinal answer"
+
+
+def test_function_boundaries_do_not_require_membership_in_terminal():
+    adapter = ResponsesEventAdapter("resp_1")
+    call = {"type": "function_call", "status": "completed", "id": "preview",
+            "call_id": "call", "name": "read", "arguments": "{}"}
+    for event in (
+        {"type": "response.output_item.added", "output_index": 1, "item": call},
+        {"type": "response.function_call_arguments.delta", "item_id": "preview", "delta": "{"},
+        {"type": "response.function_call_arguments.done", "item_id": "preview", "arguments": "{}"},
+        {"type": "response.output_item.done", "output_index": 1,
+         "item": {**call, "status": "incomplete"}},
+    ):
+        proposal, = adapter.feed(event)
+        assert not proposal.event.complete
+    assert adapter.feed(terminal())[0].response_status == "completed"
+
+
+def test_unsuccessful_terminal_may_omit_finalized_call_and_remains_first():
+    adapter = ResponsesEventAdapter("resp_1")
+    adapter.feed({"type": "response.output_item.done", "output_index": 1,
+                  "item": {"type": "function_call", "status": "completed", "id": "item",
+                           "call_id": "call", "name": "read", "arguments": "{}"}})
+    incomplete = terminal("incomplete")
+    outputs = adapter.feed(incomplete)
+    assert json.loads(outputs[0].event.raw) == incomplete
+    assert not any(output.event.complete for output in outputs)
+    late, = adapter.feed(terminal())
+    assert late.disposition == "late" and late.response_status == "incomplete"
 
 
 def test_function_previews_extensions_and_omissions_do_not_supply_complete_arguments():
@@ -3098,6 +3154,122 @@ def _run_installed_world_stream():
                           "evidence": observation["raw_evidence"]}))
 
 
+def _run_installed_missing_call_stream():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, base, case = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.event_output
+    from plaino.file_tools import ScopedFiles
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    assert Path(plaino.event_output.__file__).resolve().is_relative_to(Path(target).resolve())
+    root = Path.cwd() / case
+    root.mkdir()
+    (root / "note.txt").write_bytes("prefix caf\u00e9 suffix".encode())
+    files = ScopedFiles(root)
+    revision = files.inspect_file("note.txt")["source"]["revision"]
+    selections = [dict(path="note.txt", revision=revision, start=7, end=11, max_bytes=5),
+                  dict(path="note.txt", revision=revision, start=0, end=6, max_bytes=6)]
+    entered = []
+
+    def read(**values):
+        entered.append(values)
+        return files.read_file(**values)
+
+    properties = {
+        key: {"type": "integer" if isinstance(value, int) else "string"}
+        for key, value in selections[0].items()}
+    schema = {"type": "object", "properties": properties, "required": list(properties),
+              "additionalProperties": False}
+    tool = WorldTool("read_file", "Read a pinned range", schema, "read", str(root),
+                     lambda **values: None, read)
+    journal = root / "turns.sqlite"
+    grant_path = root / "grants.sqlite"
+
+    def compose(store, grants):
+        observations = ToolObservations()
+        grants_by_call = {f"call-{index}": GrantSelection(f"g{index}", 1)
+                          for index in range(len(selections))}
+        tools = WorldTools(session_id="chat", store=store, grants=grants, tools=[tool],
+                           select_grant=lambda call: grants_by_call.get(call["call_id"]),
+                           observations=observations, clock=lambda: 110)
+        return tools, DurableStreamingTurnRunner(
+            ResponsesClient(base, timeout=5), store, tools=tools, tool_observations=observations)
+
+    missing = case == "missing-call"
+    originals = {}
+    with TurnStore(journal) as store:
+        store.create_session("chat")
+        grants = GrantStore(grant_path)
+        tools, runner = compose(store, grants)
+        for index, selection in enumerate(selections):
+            grant_id = f"g{index}"
+            permission = grant_permission(tools.proposal("read_file", selection), source="user",
+                                          user_event_id=f"approval-{index}", grant_id=grant_id,
+                                          now=100, expires_at=200, one_use=True)
+            originals[grant_id] = grants.create(permission)
+        with tools.bind_stream(runner):
+            try:
+                result = runner.run("chat", "Select both ranges", model="fixture")
+            except DurableStreamingTurnError as error:
+                assert missing and error.code == "stream_unknown"
+                assert error.stream_result.error == "malformed_event" and not error.evidence_write_failed
+            else:
+                assert not missing, entered
+
+    with TurnStore(journal) as reopened:
+        grants = GrantStore(grant_path, read_only=True)
+        tools, runner = compose(reopened, grants)
+        turn, = runner.recover("chat")
+        events = reopened.events("chat")
+        effects = turn["effects"]
+        receipts = grants.list_receipts("chat", max_receipts=2, max_bytes=65536)
+        if missing:
+            assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+            assert not entered and not receipts and reopened.messages("chat") == []
+            assert all(grants.get(grant_id) == original for grant_id, original in originals.items())
+            model, = [effect for effect in effects if effect["tool_call"]["type"] == "model_request"]
+            assert model["status"] == "unknown"
+            assert not {"function_call", "world_admission"} & {effect["tool_call"]["type"] for effect in effects}
+            evidence, = [effect for effect in effects if effect["tool_call"]["type"] == "stream_evidence"]
+            observation = evidence["tool_call"]["arguments"]["observation"]
+            assert observation["error"] == "malformed_event" and observation["terminal_status"] is None
+            with tools.bind_stream(runner):
+                try:
+                    runner.run("chat", "Try again", model="fixture")
+                except DurableStreamingTurnError as error:
+                    assert error.code == "needs_reconciliation"
+                else:
+                    raise AssertionError("unreconciled stream was replayed")
+            assert reopened.events("chat") == events
+            report = {"evidence": observation["raw_evidence"]}
+        else:
+            assert turn["status"] == "published" and entered == selections
+            record, = reopened.messages("chat")
+            messages = json.loads(record["content"])["messages"]
+            assert messages == result.publication["messages"] == [
+                {"role": "user", "content": "Select both ranges"},
+                {"role": "assistant", "content": "Selected both ranges."},
+            ]
+            attempts = {effect["tool_call"]["call_id"]: effect["effect_id"] for effect in effects
+                        if effect["tool_call"]["type"] == "function_call"}
+            assert len(attempts) == len(receipts) == 2
+            for receipt in receipts:
+                assert receipt.attempt_id == attempts[receipt.call_id]
+                assert (receipt.revision, receipt.grant.consumed_at) == (2, 110)
+            report = {"answer": messages[-1]["content"]}
+    print(json.dumps({**report, "entered": entered}))
+
+
 def test_installed_world_stream_rejects_changed_operation_before_grant(tmp_path):
     from test_streaming_store import events, provider, tool_stream, wire
 
@@ -3173,3 +3345,79 @@ def test_installed_world_stream_rejects_changed_operation_before_grant(tmp_path)
     conflicting_reads = sum(len(reports[case]["entered"]) for case in ("name", "args"))
     print(f"conflicting_reads={conflicting_reads} matched_reads={len(reports['ok']['entered'])} "
           f"matched_publications={reports['ok']['publications']}")
+
+
+def test_installed_world_stream_fences_omitted_finalized_call(tmp_path):
+    from test_streaming_store import events, provider, tool_stream, wire
+
+    root = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(root)
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([sys.executable, *args], cwd=tmp_path, capture_output=True,
+                                text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run("-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+        "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run("-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target, wheel)
+    probe = inspect.getsource(_run_installed_missing_call_stream) + "\n_run_installed_missing_call_stream()"
+    revision = "sha256:" + hashlib.sha256(b"prefix caf\xc3\xa9 suffix").hexdigest()
+    selections = [dict(path="note.txt", revision=revision, start=7, end=11, max_bytes=5),
+                  dict(path="note.txt", revision=revision, start=0, end=6, max_bytes=6)]
+    calls = [{"type": "function_call", "id": f"item-{index}", "call_id": f"call-{index}",
+              "name": "read_file", "status": "completed",
+              "arguments": json.dumps(selection, separators=(",", ":"))}
+             for index, selection in enumerate(selections)]
+    for case, terminal_calls in (("missing-call", calls[:1]), ("complete-batch", calls)):
+        missing = case == "missing-call"
+        paths = []
+        prefix = [tool_stream(calls[0], identity="first")[0]]
+        prefix.extend({"type": "response.output_item.done", "output_index": index, "item": call}
+                      for index, call in enumerate(calls))
+        final = tool_stream(*terminal_calls, identity="first")[1]
+        rounds = iter([wire([*prefix, final]), wire(events("last", "Selected both ranges."))])
+
+        def respond(handler, request):
+            paths.append(handler.path)
+            body = next(rounds)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        with provider(respond=respond) as (base, requests):
+            report = json.loads(run("-I", "-B", "-W", "error", "-c", probe,
+                                    target, f"{base}/{case}/v1", case))
+        expected_requests = 1 if missing else 2
+        assert paths == [f"/{case}/v1/responses"] * expected_requests
+        assert len(requests) == expected_requests and all(request["stream"] is True for request in requests)
+        assert requests[0]["input"] == [{"role": "user", "content": "Select both ranges"}]
+        with closing(sqlite3.connect(((tmp_path / case / "turns.sqlite").as_uri()) + "?mode=ro",
+                                     uri=True)) as db:
+            publications, = db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone()
+            messages, = db.execute("SELECT count(*) FROM messages").fetchone()
+        with closing(sqlite3.connect(((tmp_path / case / "grants.sqlite").as_uri()) + "?mode=ro",
+                                     uri=True)) as db:
+            receipts = db.execute("SELECT call_id, grant_id, revision FROM plaino_grant_receipts "
+                                  "ORDER BY call_id").fetchall()
+        if missing:
+            assert report == {"entered": [], "evidence": prefix}
+            assert not receipts and publications == messages == 0
+        else:
+            assert report == {"entered": selections, "answer": "Selected both ranges."}
+            assert publications == messages == 1
+            assert receipts == [("call-0", "g0", 2), ("call-1", "g1", 2)]
+            assert requests[1]["previous_response_id"] == "first"
+            outputs = requests[1]["input"]
+            assert [(item["type"], item["call_id"]) for item in outputs] == [
+                ("function_call_output", "call-0"), ("function_call_output", "call-1")]
+            assert [json.loads(item["output"])["text"] for item in outputs] == ["caf\u00e9", "prefix"]
+        print(f"{case}: POSTs={len(paths)} handler_entries={len(report['entered'])} "
+              f"receipts={len(receipts)} publications={publications}")
+        if not missing:
+            print(report["answer"])
