@@ -916,12 +916,13 @@ def _reconcile(args):
                         if t["turn_id"] == args.reconcile_turn)
             unknown = [e["effect_id"] for e in turn["effects"] if e["status"] == "unknown"]
             provider, authority = evidence["provider"], evidence["authority"]
+            incomplete = provider.get("status") == "incomplete"
             if (evidence["session_id"] != args.session_id
                     or evidence["turn_id"] != args.reconcile_turn
                     or evidence["effect_ids"] != unknown
                     or turn["request"].get("schema") != "plaino.streaming.proposal/1"
                     or turn["status"] != "needs_reconciliation"
-                    or provider["status"] not in ("completed", "failed", "cancelled")
+                    or provider["status"] not in ("completed", "failed", "cancelled", "incomplete")
                     or evidence["publication"] != {"status": "not_published"}
                     or authority["decision"] != "allow_new_turn"
                     or any(not isinstance(value, str) or not value.strip() for value in (
@@ -931,6 +932,44 @@ def _reconcile(args):
                         "model_request", "stream_publication", "stream_evidence", "stream_reconciliation",
                     ) for e in turn["effects"])):
                 raise ValueError("insufficient or mismatched readback")
+            retained_incomplete = any(
+                isinstance(effect["tool_call"].get("arguments", {}).get("observation"), dict)
+                and effect["tool_call"]["arguments"]["observation"].get("terminal_status") == "incomplete"
+                for effect in turn["effects"] if effect["tool_call"].get("type") == "stream_evidence"
+            )
+            if retained_incomplete != incomplete:
+                raise ValueError("readback status does not match retained terminal")
+            model_effects = [e for e in turn["effects"] if e["tool_call"].get("type") == "model_request"]
+            publication_effects = [e for e in turn["effects"] if e["tool_call"].get("type") == "stream_publication"]
+            diagnostic_effects = [e for e in turn["effects"] if e["tool_call"].get("type") == "stream_evidence"]
+            prior_reconciliations = [e for e in turn["effects"] if e["tool_call"].get("type") == "stream_reconciliation"]
+            if incomplete:
+                if (turn["response"] is not None or len(model_effects) != 1
+                        or len(publication_effects) != 1 or len(diagnostic_effects) != 1
+                        or prior_reconciliations or len(turn["effects"]) != 3
+                        or len(unknown) != 2 or unknown != [model_effects[0]["effect_id"],
+                                                             publication_effects[0]["effect_id"]]):
+                    raise ValueError("incomplete reply is not the exact unpublished no-tool case")
+                diagnostic = diagnostic_effects[0]
+                model = model_effects[0]
+                observation = diagnostic["tool_call"].get("arguments", {}).get("observation")
+                raw = observation.get("raw_evidence") if isinstance(observation, dict) else None
+                terminal = raw[-1] if isinstance(raw, list) and raw else None
+                terminal_response = terminal.get("response") if isinstance(terminal, dict) else None
+                observed_identity = terminal_response.get("id") if isinstance(terminal_response, dict) else None
+                if (diagnostic["status"] != "observed"
+                        or diagnostic["tool_call"].get("arguments", {}).get("model_effect_id") != model["effect_id"]
+                        or diagnostic["call_id"] != diagnostic["tool_call"].get("call_id")
+                        or not diagnostic["call_id"].startswith(args.reconcile_turn + ":evidence:")
+                        or observation.get("schema") != "plaino.streaming.observation/1"
+                        or observation.get("status") != "incomplete"
+                        or observation.get("terminal_status") != "incomplete"
+                        or observation.get("response_id") != provider["response_id"]
+                        or not isinstance(terminal, dict) or terminal.get("type") != "response.incomplete"
+                        or not isinstance(terminal_response, dict)
+                        or terminal_response.get("status") != "incomplete"
+                        or observed_identity != provider["response_id"]):
+                    raise ValueError("retained incomplete terminal does not match readback")
             for effect in turn["effects"]:
                 observation = (effect["tool_call"].get("arguments", {}).get("observation")
                                if effect["tool_call"].get("type") == "stream_evidence"
@@ -941,9 +980,11 @@ def _reconcile(args):
                     raise ValueError("readback identifies another response")
         with TurnStore(args.state) as store:
             runner = DurableStreamingTurnRunner(_NoProvider(), store)
-            # Recheck the exact unknown IDs at the write boundary.
+            # Recheck all settlement facts at the serialized write boundary.
             current = next(t for t in runner.recover(args.session_id) if t["turn_id"] == args.reconcile_turn)
-            if [e["effect_id"] for e in current["effects"] if e["status"] == "unknown"] != unknown:
+            if ([e["effect_id"] for e in current["effects"] if e["status"] == "unknown"] != unknown
+                    or current["request"] != turn["request"] or current["response"] != turn["response"]
+                    or current["effects"] != turn["effects"]):
                 raise ValueError("recovery changed; inspect again")
             runner.reconcile(args.session_id, args.reconcile_turn, evidence)
             status = _recovery_status(_durable_recovery(runner, args.session_id), args.session_id)

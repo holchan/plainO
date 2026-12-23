@@ -282,3 +282,121 @@ def test_cli_cannot_reconcile_unknown_direct_request(terminal, provider, tmp_pat
     assert "reconciliation rejected" in rejected.stderr
     assert assert_fenced(terminal, state)[0]["status"] == "needs_reconciliation"
     assert saved_state_snapshot(state) == before and provider[1] == []
+
+
+def test_installed_cli_reconciles_exact_retained_incomplete_reply(terminal, provider, tmp_path):
+    state = tmp_path / "incomplete.sqlite"
+    provider[2].append(sse_reply(sse_wire(stream_events("Preview", status="incomplete"))))
+
+    stopped = terminal(state, prompt="State my cost?")
+    assert (stopped.returncode, stopped.stdout) == (1, "Preview")
+    assert "displayed text is partial" in stopped.stderr and "No automatic retry" in stopped.stderr
+    assert len(provider[1]) == 1
+
+    before = saved_state_snapshot(state)
+    with closing(sqlite3.connect(state)) as db:
+        turn_id, request_json = db.execute(
+            "SELECT turn_id, request_json FROM turns WHERE json_extract(request_json, '$.schema')"
+            "='plaino.streaming.proposal/1'"
+        ).fetchone()
+        effects = db.execute("SELECT effect_id, tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
+        published = db.execute("SELECT payload_json FROM events WHERE kind='published'").fetchall()
+    assert len(effects) == 3 and published == []
+    model, publication, diagnostic = effects
+    proposal = json.loads(request_json)
+    assert proposal["request"]["model"] == "fixture-model" and proposal["request"]["stream"] is True
+    assert proposal["request"]["input"] == [{"role": "user", "content": "State my cost?"}]
+    assert model[2] is None and publication[2] is None and diagnostic[2] is not None
+    arguments = json.loads(diagnostic[1])["arguments"]
+    observation = arguments["observation"]
+    response_id = "resp_fixture"
+    assert observation["schema"] == "plaino.streaming.observation/1"
+    assert observation["status"] == observation["terminal_status"] == "incomplete"
+    assert observation["response_id"] == response_id
+    raw = observation["raw_evidence"]
+    assert isinstance(raw, list) and raw[-1]["type"] == "response.incomplete"
+    assert isinstance(raw[-1].get("response"), dict)
+    assert raw[-1]["response"]["status"] == "incomplete"
+    assert raw[-1]["response"]["id"] == observation["response_id"]
+    assert arguments["model_effect_id"] == model[0]
+
+    turns = inspect_status(terminal, state)
+    turn, = turns
+    assert turn["turn_id"] == turn_id
+    assert [e["effect_id"] for e in turn["effects"]] == [model[0], publication[0], diagnostic[0]]
+    assert [e["status"] for e in turn["effects"]] == ["unknown", "unknown", "observed"]
+    assert turn["status"] == "needs_reconciliation"
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+    transcript = tmp_path / "incomplete.jsonl"
+    exported = terminal(state, "--export-transcript", transcript)
+    assert (exported.returncode, exported.stderr) == (0, "")
+    assert transcript.read_text(encoding="utf-8").count("response.incomplete") >= 1
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+    evidence = {
+        "session_id": "chat", "turn_id": turn_id,
+        "effect_ids": [model[0], publication[0]],
+        "provider": {"status": "incomplete", "response_id": response_id, "readback_id": "retained-terminal"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "local-operator", "decision": "allow_new_turn"},
+    }
+    receipt = tmp_path / "readback.json"
+    receipt.write_text(json.dumps(evidence), encoding="utf-8")
+
+    blocked = terminal(state, prompt="Do not send")
+    assert (blocked.returncode, blocked.stdout) == (1, "")
+    assert "retained outcomes require inspection" in blocked.stderr
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+    for change in (
+        {"effect_ids": [model[0]]},
+        {"effect_ids": [publication[0], model[0]]},
+        {"provider": {"status": "incomplete", "response_id": "other", "readback_id": "r"}},
+        {"provider": {"status": "cancelled", "response_id": response_id, "readback_id": "r"}},
+        {"publication": {"status": "published"}},
+        {"authority": {"actor": "local-operator", "decision": "ignore"}},
+    ):
+        receipt.write_text(json.dumps({**evidence, **change}), encoding="utf-8")
+        rejected = terminal(state, "--reconcile-turn", turn_id, "--reconciliation", receipt)
+        assert rejected.returncode == 1 and rejected.stdout == ""
+        assert "reconciliation rejected" in rejected.stderr
+        assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+
+    receipt.write_text(json.dumps(evidence), encoding="utf-8")
+    reconciled = terminal(state, "--reconcile-turn", turn_id, "--reconciliation", receipt)
+    assert (reconciled.returncode, reconciled.stderr) == (0, "")
+    report = json.loads(reconciled.stdout)
+    assert report["turns"][0]["status"] == "reconciled"
+    assert all(effect["status"] == "observed" for effect in report["turns"][0]["effects"])
+    assert '\"status\": \"reconciled\"' in reconciled.stdout
+    assert len(provider[1]) == 1
+
+    with closing(sqlite3.connect(state)) as db, db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM effects WHERE json_extract(tool_call_json, '$.type')"
+            "='stream_reconciliation' AND result_json IS NOT NULL"
+        ).fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        assert db.execute("SELECT json_extract(tool_call_json, '$.arguments.observation.terminal_status') "
+                          "FROM effects WHERE json_extract(tool_call_json, '$.type')='stream_evidence'"
+                          ).fetchone() == ("incomplete",)
+        marker_row = db.execute("SELECT result_json FROM effects WHERE "
+                                "json_extract(tool_call_json, '$.type')='stream_reconciliation'").fetchone()
+        marker = json.loads(marker_row[0])
+        assert marker["schema"] == "plaino.streaming.reconciliation/1"
+        assert marker["evidence"] == evidence
+
+    provider[2].append(sse_reply(sse_wire(stream_events("New answer."))))
+    corrected = terminal(state, prompt="Re-send under the corrected rule")
+    assert (corrected.returncode, corrected.stdout, corrected.stderr) == (0, "New answer.\n", "")
+    assert [post["path"] for post in provider[1]] == ["/" + state.stem + "/v1/responses"] * 2
+    assert provider[1][1]["body"] == {
+        "model": "fixture-model", "stream": True,
+        "input": [{"role": "user", "content": "Re-send under the corrected rule"}],
+    }
+    with closing(sqlite3.connect(state)) as db, db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (1,)
