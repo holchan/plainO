@@ -389,13 +389,29 @@ class LexicalIndex:
         return result
 
 
-class LiteralIndex:
-    """Match a nonblank literal in original paragraphs or physical line bodies."""
+def _literal_starts(body: str, phrase: str, cancellation: CancellationToken | None) -> Iterator[int]:
+    """Partition possible starts, looking ahead just enough to finish each match."""
+    width = len(phrase)
+    step = max(4096, width)
+    for start in range(0, len(body) - width + 1, step):
+        stop = start + step + width - 1
+        cursor = start
+        while True:
+            _checkpoint(cancellation)
+            found = body.find(phrase, cursor, stop)
+            if found == -1:
+                break
+            yield found
+            cursor = found + 1
 
-    def __init__(self, *, unit: Literal["paragraph", "line"] = "paragraph",
+
+class LiteralIndex:
+    """Offer matching paragraphs, physical lines or individual literal occurrences."""
+
+    def __init__(self, *, unit: Literal["paragraph", "line", "occurrence"] = "paragraph",
                  cancellation: CancellationToken | None = None) -> None:
-        if unit not in ("paragraph", "line"):
-            raise ValueError("unit must be 'paragraph' or 'line'")
+        if unit not in ("paragraph", "line", "occurrence"):
+            raise ValueError("unit must be 'paragraph', 'line' or 'occurrence'")
         _validate_cancellation(cancellation)
         _checkpoint(cancellation)
         self._unit = unit
@@ -420,6 +436,11 @@ class LiteralIndex:
         rows = []
         ranges = _lines if self._unit == "line" else _paragraphs
         for record, digest in originals.values():
+            if self._unit == "occurrence":
+                _checkpoint(cancellation)
+                if record.text:
+                    rows.append((Candidate(record.source, 0, len(record.text), digest, 1), record.text))
+                continue
             for start, end in ranges(record.text, cancellation):
                 _checkpoint(cancellation)
                 body = record.text[start:end]
@@ -441,18 +462,19 @@ class LiteralIndex:
                cancellation: CancellationToken | None | _DefaultCancellation = _DEFAULT_CANCELLATION) -> Iterable[Candidate]:
         cancellation = self._operation_cancellation(cancellation)
         self._validate_query(query)
-        width = len(query.text)
-        step = max(4096, width)
 
         def matches() -> Iterator[Candidate]:
             for row, body in self._rows:
                 _checkpoint(cancellation)
                 if not _allowed(row.source, query):
                     continue
-                for start in range(0, len(body) - width + 1, step):
-                    _checkpoint(cancellation)
-                    if body.find(query.text, start, start + step + width - 1) != -1:
+                starts = _literal_starts(body, query.text, cancellation)
+                for count, start in enumerate(starts, 1):
+                    if self._unit != "occurrence":
                         yield row
+                        break
+                    yield Candidate(row.source, start, start + len(query.text), row.sha256, 1)
+                    if count == query.limits.max_candidates:
                         break
 
         result = heapq.nsmallest(query.limits.max_candidates, matches(), key=_rank)

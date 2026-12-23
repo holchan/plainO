@@ -1316,6 +1316,195 @@ print(json.dumps([asdict(retrieve(originals, search, index)) for search, index i
     assert len(posts) == 2
 
 
+def test_literal_occurrences_overlap_across_windows_and_keep_original_offsets():
+    banana = record("b", "banana")
+    boundary = record("a", "x" * 4093 + "\U0001f642anana")
+    originals = (banana, boundary, record("empty", ""))
+    index = LiteralIndex(unit="occurrence")
+    index.rebuild(originals, limits=LIMITS)
+    search = query(text="ana")
+    expected = (
+        claim(boundary, start=4094, end=4097), claim(boundary, start=4096, end=4099),
+        claim(banana, start=1, end=4), claim(banana, start=3, end=6),
+    )
+    assert tuple(index.search(search)) == expected
+    limited = replace(search, limits=replace(LIMITS, max_candidates=3, max_context_bytes=6))
+    result = retrieve(originals, limited, index)
+    assert result.passages == (Passage(boundary.source, 4094, 4097, "ana"),
+                               Passage(boundary.source, 4096, 4099, "ana"))
+    assert result.metrics.candidates_examined == 3 and result.metrics.context_omissions == 1
+    assert result.metrics.context_bytes == 6 and result.metrics.duplicate_candidates == 0
+    changed = replace(banana, text="Banana")
+    stale = retrieve((changed, boundary), search, index)
+    assert stale.metrics.stale_candidates == 2 and stale.passages == result.passages
+
+
+def test_literal_occurrences_preserve_spaces_and_breaks_but_never_join_records():
+    phrase = " \r\n\r\nright "
+    target = record("target", "\U0001f680 left" + phrase)
+    originals = (record("a", " \r\n"), record("b", "\r\nright "), target)
+    index = LiteralIndex(unit="occurrence")
+    index.rebuild(originals, limits=LIMITS)
+    assert tuple(index.search(query(text=phrase))) == (claim(target, start=6, end=17),)
+    for absent in (" \n\nright ", "RIGHT", "  right "):
+        assert not tuple(index.search(query(text=absent)))
+    with pytest.raises(ValueError, match="nonblank"):
+        index.search(query(text=" \r\n"))
+    whole, = retrieve(originals, query(text=target.text), index).hits
+    assert whole.whole_record and not whole.whole_paragraph
+
+
+def test_literal_occurrence_filters_precede_cutoff_and_cancelled_rebuild_preserves_index():
+    target = record("note", "banana", "2")
+    originals = (record("a", "anana", scope="foreign"), record("b", "anana", role="assistant"),
+                 record("note", "anana", "1"), target)
+    index = LiteralIndex(unit="occurrence")
+    index.rebuild(originals, limits=LIMITS)
+    search = query(text="ana", policy="pinned", pins=(originals[1].source, target.source),
+                   limits=replace(LIMITS, max_candidates=1))
+    selected = replace(search, allowed_roles=("document",))
+    assert tuple(index.search(selected)) == (claim(target, start=1, end=4),)
+    assert tuple(index.search(query(text="ana", limits=search.limits))) == (claim(originals[1], end=3),)
+    token = CancellationToken()
+
+    def replacement():
+        yield record("replacement", "ana")
+        token.request("stop replacement")
+
+    with pytest.raises(CancellationRequested, match="stop replacement"):
+        index.rebuild(replacement(), limits=LIMITS, cancellation=token)
+    assert retrieve(originals, selected, index).passages == (Passage(target.source, 1, 4, "ana"),)
+
+
+def test_literal_occurrence_dense_search_stops_between_overlapping_matches(monkeypatch):
+    import plaino.retrieval as retrieval
+
+    original = record("dense", "a" * 80_000)
+    index = LiteralIndex(unit="occurrence")
+    index.rebuild((original,), limits=LIMITS)
+    token = CancellationToken()
+    ranked = []
+    rank = retrieval._rank
+
+    def interrupt(candidate):
+        ranked.append(candidate)
+        token.request("stop dense scan")
+        return rank(candidate)
+
+    monkeypatch.setattr(retrieval, "_rank", interrupt)
+    with pytest.raises(CancellationRequested, match="stop dense scan"):
+        index.search(query(text="aa"), cancellation=token)
+    assert ranked == [claim(original, end=2)]
+
+
+def test_installed_cli_submits_only_selected_literal_occurrence(tmp_path, installed_cli, provider):
+    destination, target = installed_cli
+    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", bootstrap + script, *args], cwd=destination,
+            env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    archive = tmp_path / "originals.sqlite"
+    state = tmp_path / "chat.sqlite"
+    governing = tmp_path / "rules.sqlite"
+    adopt_cli_rule(governing, "Use Python 3.14")
+    text = "private left | Python 3.13 | Python 3.13 | private right"
+    original = Record(Source("old", "note", "r1", "user"), text)
+    assert EvidenceStore(archive, allowed_scopes=("old",)).archive((
+        Record(Source("old", "earlier", "r1", "assistant"), "Python 3.13"),
+        Record(Source("old", "note", "r0", "user"), "Python 3.13"),
+        original,
+    )) == 3
+    lookup = installed('''
+from dataclasses import asdict, replace
+import json
+from plaino.context import Source
+from plaino.evidence_store import EvidenceStore
+from plaino.retrieval import LiteralIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+store = EvidenceStore(sys.argv[1], allowed_scopes=("old",))
+originals = store.records("old", max_records=3, max_archive_bytes=500)
+limits = RetrievalLimits(3, 500, 2, 2, 22)
+pin = Source("old", "note", "r1", "user")
+query = RetrievalQuery("Python 3.13", ("old",), "pinned", limits, (pin,), allowed_roles=("user",))
+results = {}
+for unit in ("paragraph", "line", "occurrence"):
+    index = LiteralIndex(unit=unit)
+    index.rebuild(originals, limits=limits)
+    results[unit] = asdict(retrieve(originals, query, index))
+short = replace(query, limits=replace(limits, max_context_bytes=10))
+results["short"] = asdict(retrieve(originals, short, index))
+print(json.dumps(results))
+''', archive)
+    results = json.loads(lookup)
+    for unit, omissions in (("paragraph", 1), ("line", 1), ("short", 2)):
+        assert results[unit]["hits"] == []
+        metrics = results[unit]["metrics"]
+        assert metrics["candidates_examined"] == metrics["context_omissions"] == omissions
+        assert metrics["context_bytes"] == 0
+    matches = results["occurrence"]
+    assert matches["metrics"]["context_bytes"] == 22
+    assert matches["metrics"]["candidates_examined"] == 2
+    source = {"scope": "old", "key": "note", "revision": "r1", "role": "user"}
+    for hit, (start, end) in zip(matches["hits"], ((15, 26), (29, 40)), strict=True):
+        assert hit["passage"] == {"source": source, "start": start, "end": end, "text": "Python 3.13"}
+        assert hit["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+        assert hit["score"] == 1 and not hit["whole_record"] and not hit["whole_paragraph"]
+
+    chosen = matches["hits"][1]["passage"]
+    selection = {**chosen["source"], "start": chosen["start"], "end": chosen["end"]}
+    base_url, posts, replies = provider
+    answer = "Selected second occurrence."
+    replies.extend(sse_reply(sse_wire(stream_events(reply))) for reply in (answer, "Current: Python 3.14."))
+    cli = "runpy.run_module('plaino.cli', run_name='__main__')"
+    chat = ["--state", state, "--session-id", "returning", "--durable-stream", "--governing-state", governing,
+            "--project-scope", "catalogue", "--base-url", base_url.removesuffix("/v1") + "/quote/v1",
+            "--model", "fixture", "--api-key-env", "CHAT_KEY"]
+    first = installed(cli, *chat, "--evidence-archive", archive, "--evidence-scope", "old",
+                      "--archive-evidence", json.dumps(selection), "Which occurrence?")
+    assert first == answer + "\n"
+    print(first, end="")
+    assert installed(cli, *chat, "Current target?") == "Current: Python 3.14.\n"
+    assert [post["path"] for post in posts] == ["/quote/v1/responses"] * 2
+    initial, reopened = (post["body"] for post in posts)
+    assert initial["stream"] is reopened["stream"] is True
+    assert initial["instructions"] == reopened["instructions"] == "Use Python 3.14"
+    assert "private" not in json.dumps(posts) and "Python 3.13" not in json.dumps(reopened)
+
+    def message(role, content):
+        return {"role": role, "content": [{"type": "input_text", "text": content}]}
+
+    quote, question = initial["input"]
+    envelope = quote["content"][0]["text"]
+    assert quote == message("user", envelope)
+    assert json.loads(envelope) == {"kind": "evidence", **chosen}
+    assert question == message("user", "Which occurrence?")
+    assert reopened["input"] == [question, message("assistant", answer), message("user", "Current target?")]
+
+    evidence = Path(__file__).resolve().parents[1] / ".state" / "atdd-occurrence.sqlite"
+    evidence.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state)) as session, closing(sqlite3.connect(evidence)) as destination:
+        session.backup(destination)
+    with closing(sqlite3.connect(evidence)) as database:
+        initial_context, later_context = (json.loads(row[0])["context"] for row in database.execute(
+            "SELECT request_json FROM turns WHERE session_id = 'returning' ORDER BY rowid"))
+        assert database.execute(
+            "SELECT count(*), count(DISTINCT turn_id) FROM events WHERE kind = 'published'"
+        ).fetchone() == (2, 2)
+    assert initial_context["origins"] == ["governing", "selected", "current_input"]
+    assert initial_context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 29, "end": 40,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    assert later_context["origins"] == ["governing", "recent", "recent", "current_input"]
+
+
 def test_literal_lines_match_bodies_once_and_retain_physical_terminators():
     with pytest.raises(ValueError, match="unit"):
         LiteralIndex(unit="sentence")
