@@ -145,22 +145,26 @@ All three operations check at entry. `records` also checks before and after
 each scope's public archive read, between records during local aggregate byte
 accounting, and before returning the tuple. `acquire_pinned` checks before and
 after each exact `get`, and when its lazy original iterator is exhausted before
-provider search. Both acquisition methods check immediately before entering
-`retrieve` and after it returns. An observed request raises `CancellationRequested`
-with the token's original reason and turn identity; no completed prefix or
-acquisition receipt is returned. Exact pins, original bodies, current rules and
+provider search. Both acquisition methods check before and after `retrieve` and
+pass it the same token. [Retrieval](retrieval.md) checks during original
+validation and hashing, around candidate pulls, and while ranking and admitting
+passages. If a reader requests cancellation while yielding a candidate, retrieval
+closes the acquired iterator synchronously when it supports `close`, without
+pulling another candidate. An observed request raises `CancellationRequested`
+with the token's original reason and turn identity. If cleanup also fails, its
+error is the explicit cause. No completed prefix or acquisition receipt is
+returned. Exact pins, original bodies, current rules and
 previous preparations are preserved. Omitting the token preserves existing
 results, accounting and ordering.
 
-These are local checkpoints, not interruption inside SQLite or retrieval.
-One synchronous scope read, pin read or complete retrieval/provider call can
-delay observation until it returns; local accounting checks occur between
-records, not within one field's encoding. A concurrent request just after a
-checkpoint can race the next operation. A provider that requests cancellation
-while returning valid candidates has already run; the post-retrieval check
-rejects the receipt but does not undo provider effects, retry, replay or establish
-remote stop. These methods do not mark the token stopped, unknown or closed,
-clear existing observations, or reconcile unresolved durable effects.
+SQLite reads and arbitrary blocking provider calls remain synchronous. Injected
+providers still implement `search(query)`; a blocked search, iterator pull or
+close must return control before acquisition can exit. Local archive accounting
+checks occur between records, not within one field's encoding. A concurrent
+request just after a checkpoint can race the next operation. Cancellation does
+not undo provider effects, retry, replay or establish remote stop. These methods
+do not mark the token stopped, unknown or closed, clear existing observations,
+or reconcile unresolved durable effects.
 
 ## Limits and currentness
 
@@ -260,10 +264,11 @@ A commit between two exact reads demonstrates the absence of a multi-pin
 snapshot while preserving the first immutable original.
 Cancellation regressions use reopened SQLite stores and delegated public reads
 to stop after one scope or exact pin, reject pre-cancelled calls before reads,
-and reject a synchronous provider's otherwise valid result after cancellation.
+stop during original validation or the first candidate pull, and reject a
+synchronous provider's otherwise valid result after cancellation.
 They retain originals, current authority, earlier preparation and unknown-effect
-evidence. The isolated installed-wheel probe also rejects one pre-cancelled
-acquisition and then succeeds with a fresh explicit token in its own environment.
+evidence. The isolated installed-wheel probe rejects a pre-cancelled acquisition,
+closes a cancelled candidate reader and succeeds with a fresh explicit token.
 These fixtures establish protocol, persistence and composition behavior. They
 do not establish real-model competence, semantic recall, model obedience to
 quoted instructions or remote effect outcomes, and do not replace configured

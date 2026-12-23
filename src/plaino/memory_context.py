@@ -101,12 +101,13 @@ class MemoryContext:
 
         Search/index failures propagate. No retry, wider scope, index rebuild or
         instruction adoption follows a failure or cache/index miss.
-        Cancellation is checked around retrieval, not inside a provider call.
+        Retrieval shares the caller's token for local work and candidate reads.
+        Blocking calls to injected providers are not interrupted.
         """
         _checkpoint(cancellation)
         originals = self.records(query, cancellation=cancellation)
         _checkpoint(cancellation)
-        result = retrieve(originals, query, provider)
+        result = retrieve(originals, query, provider, cancellation=cancellation)
         _checkpoint(cancellation)
         return EvidenceAcquisition(query, result)
 
@@ -121,8 +122,8 @@ class MemoryContext:
         budget before provider search. A get may materialize one whole selected
         original before byte rejection; this is not a bounded-scratch read API.
         Immutable originals are read in pin order, without a multi-pin snapshot.
-        Cancellation checks bracket each get and retrieval; they do not undo
-        provider effects or record local/remote stop observations.
+        Cancellation checks bracket each get and continue through retrieval.
+        They do not undo provider effects or record stop observations.
         """
         _checkpoint(cancellation)
         if not isinstance(query, RetrievalQuery):
@@ -144,7 +145,7 @@ class MemoryContext:
             _checkpoint(cancellation)
 
         _checkpoint(cancellation)
-        result = retrieve(originals(), query, provider)
+        result = retrieve(originals(), query, provider, cancellation=cancellation)
         _checkpoint(cancellation)
         return EvidenceAcquisition(query, result)
 
