@@ -425,6 +425,11 @@ publication. A partial stream,
 including a provider `incomplete` terminal, exits 1 and fences the session.
 Reopening inspects outcomes before a proposal or request: unresolved turn and
 effect IDs/statuses appear on stderr. A new rule cannot bypass the fence.
+An explicitly retained `response.incomplete` may be reconciled only when the
+readback identifies the same response, exact unknown model/publication effects,
+one observed linked `stream_evidence` diagnostic, an unpublished turn, and the
+operator's `allow_new_turn` decision. This receipt settles only the local fence;
+it does not resume, fetch, authenticate or publish the old reply.
 There is no boot retry, tool dispatch, effect settlement or answer replay.
 The older `--stream` behavior described earlier remains available independently.
 
@@ -460,9 +465,13 @@ Copy the exact turn ID and **all unknown effect IDs in inspection order**:
 }
 ```
 
-`provider.status` must be `completed`, `failed` or `cancelled`; a local disconnect
-alone establishes none of these. The response ID must match retained stream
-identity when available. Missing, stale or mismatched evidence is rejected.
+`provider.status` must be `completed`, `failed`, `cancelled` or `incomplete`.
+For `incomplete`, the retained evidence must end in the same observed
+`response.incomplete` terminal and contain exactly one linked model request,
+publication attempt and observed stream diagnostic; tool-bearing, published,
+dropped or mismatched work is rejected. A local disconnect alone establishes
+none of these. The response ID must match retained stream identity when
+available. Missing, stale or mismatched evidence is rejected.
 These fields are operator attestations: the CLI cannot authenticate provider
 readback or the operator. Supply them only with sufficient evidence and authority.
 Reconciliation supports durable streamed turns without tool effects; other
