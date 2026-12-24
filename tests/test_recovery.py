@@ -405,6 +405,220 @@ assert not Path.cwd().resolve().is_relative_to(sys.argv[2])
           f"readbacks={observed['readbacks']} replays={len(writes.splitlines()) - len(before.splitlines())}")
 
 
+@pytest.mark.parametrize("sibling_first", [False, True])
+def test_selected_dispatch_ignores_sibling_diagnostic_in_either_order(pending_dispatch_row, sibling_first):
+    row = deepcopy(pending_dispatch_row)
+    sibling = {
+        "effect_id": "sibling", "call_id": "sibling-call", "status": "unknown", "result": None,
+        "tool_call": {"type": "function_call", "call_id": "sibling-call", "name": "read",
+                      "arguments": '{ "path":"sibling.txt" }', "status": "completed"},
+    }
+    terminal = {
+        "phase": "failed", "handler_started": True,
+        "call": {key: sibling["tool_call"][key] for key in ("call_id", "name", "arguments")},
+        "result": {"type": "function_call_output", "call_id": "sibling-call", "output": "lost acknowledgement"},
+    }
+    diagnostic = {
+        "effect_id": "sibling-diagnostic", "call_id": "turn:dispatch:sibling",
+        "status": "observed", "result": terminal,
+        "tool_call": {"type": "dispatch_observation", "call_id": "turn:dispatch:sibling",
+                      "name": "tools.dispatch.observation",
+                      "arguments": {"effect_id": "sibling", "observation": terminal}},
+    }
+    selected, selected_diagnostic = row["effects"]
+    row["effects"] = ([sibling, diagnostic, selected, selected_diagnostic] if sibling_first
+                      else [selected, selected_diagnostic, sibling, diagnostic])
+
+    report = inspect_pending_dispatch(row, session_id="chat", turn_id="turn", effect_id="edit", max_effects=4)
+
+    assert report.call_id == "write-1"
+    assert report.diagnostic_effect_id == "diagnostic"
+    assert report.phase == "failed" and report.handler_started is True
+
+
+def test_selected_dispatch_allows_settled_sibling_and_missing_selected_terminal(pending_dispatch_row):
+    row = deepcopy(pending_dispatch_row)
+    selected, diagnostic = row["effects"]
+    sibling = {
+        "effect_id": "settled-sibling", "call_id": "sibling-call", "status": "observed", "result": {},
+        "tool_call": {"type": "function_call", "call_id": "sibling-call", "name": "read",
+                      "arguments": '{ "path":"sibling.txt" }', "status": "completed"},
+    }
+    row["effects"] = [sibling, selected]
+    report = inspect_pending_dispatch(row, session_id="chat", turn_id="turn", effect_id="edit", max_effects=3)
+    assert report.phase is None and report.handler_started is None and report.output is None
+    assert report.diagnostic is None
+    assert selected["status"] == "unknown" and diagnostic["status"] == "observed"
+
+
+def test_installed_select_pending_dispatch_from_host_batch(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+    wheels.mkdir()
+    files = {".state/atdd-selected-dispatch-first.txt": b"3.13", ".state/atdd-selected-dispatch-second.txt": b"3.14"}
+    (tmp_path / ".state").mkdir()
+    for name, contents in files.items():
+        (tmp_path / name).write_bytes(contents)
+    requests = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, payload))
+            body = json.dumps({"id": "ordinary-reply", "status": "completed", "model": "local",
+                               "output": [{"type": "message", "role": "assistant", "content": [
+                                   {"type": "output_text", "text": "ordinary chat reply"}]}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def run(program, *arguments, expected=0):
+        environment = dict(__import__("os").environ, OPENAI_API_KEY="loopback-test-key")
+        result = subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-", *map(str, arguments)],
+                                cwd=tmp_path, input=program, capture_output=True, text=True,
+                                encoding="utf-8", timeout=90, env=environment)
+        assert result.returncode == expected, result.stdout + result.stderr
+        return result.stdout, result.stderr
+
+    subprocess.run([sys.executable, "-B", "-I", "-m", "pip", "wheel", "--no-index", "--no-cache-dir",
+                    "--no-deps", "--no-build-isolation", "--wheel-dir", str(wheels), str(root)],
+                   cwd=tmp_path, check=True, capture_output=True, text=True, timeout=90)
+    wheel, = wheels.glob("*.whl")
+    subprocess.run([sys.executable, "-B", "-I", "-m", "pip", "install", "--no-index", "--no-cache-dir",
+                    "--no-deps", "--target", str(target), str(wheel)],
+                   cwd=tmp_path, check=True, capture_output=True, text=True, timeout=90)
+    bootstrap = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino
+assert Path(plaino.__file__).resolve().is_relative_to(sys.argv[1])
+assert not Path.cwd().resolve().is_relative_to(sys.argv[2])
+'''
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/v1"
+            cli = bootstrap + '''
+from plaino.cli import main
+raise SystemExit(main(["--model", "loopback-model", "--base-url", sys.argv[3], "--state", ".state/atdd-selected-dispatch.sqlite",
+                       "--session-id", "batch", "--api-key-env", "OPENAI_API_KEY", "hello"]))
+'''
+            stdout, _ = run(cli, target, root, base)
+            assert "ordinary chat reply" in stdout
+            assert len(requests) == 1
+
+            dispatch = bootstrap + '''
+from pathlib import Path
+from plaino.session import ToolObservations
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
+
+root = Path.cwd()
+handler_entries = []
+call_effects = {"read-1": "effect-1", "read-2": "effect-2"}
+providers = {"read-1": {"ordinal": 1}, "read-2": {"ordinal": 2}}
+turn_id = "host-batch"
+with TurnStore(".state/atdd-selected-dispatch.sqlite") as store:
+    store.begin_turn("batch", turn_id, {"host": "explicit batch"})
+    observations = ToolObservations()
+    def persist(event):
+        observations(event)
+        call = event["call"]
+        effect_id = call_effects[call["call_id"]]
+        if event["phase"] == "attempted":
+            store.record_attempt(turn_id, effect_id, {"type": "function_call", **call,
+                                                      "status": "completed", "provider": providers[call["call_id"]]})
+        else:
+            terminal = {"phase": "failed", "handler_started": event["handler_started"],
+                        "call": call, "result": event["result"]}
+            diagnostic = {"dispatch": terminal, "result": event["result"]}
+            diagnostic_id = effect_id + "-diagnostic"
+            store.record_attempt(turn_id, diagnostic_id, {
+                "type": "dispatch_observation", "call_id": turn_id + ":dispatch:" + effect_id,
+                "name": "tools.dispatch.observation",
+                "arguments": {"effect_id": effect_id, "observation": diagnostic}})
+            store.record_observation(turn_id, diagnostic_id, diagnostic)
+    registry = ToolRegistry(observe=persist)
+    def read(path):
+        value = (root / path).read_text(encoding="utf-8")
+        handler_entries.append(path + ":" + value)
+        raise TimeoutError("injected lost acknowledgement after read " + value)
+    registry.register("read", "Read one local file", {
+        "type": "object", "properties": {"path": {"type": "string"}},
+        "required": ["path"], "additionalProperties": False}, read)
+    calls = [
+        {"type": "function_call", "call_id": "read-1", "name": "read",
+         "arguments": '{ "path":".state/atdd-selected-dispatch-first.txt" }', "id": "provider-1", "status": "completed",
+         "provider": {"ordinal": 1}},
+        {"type": "function_call", "call_id": "read-2", "name": "read",
+         "arguments": '{ "path":".state/atdd-selected-dispatch-second.txt" }', "id": "provider-2", "status": "completed",
+         "provider": {"ordinal": 2}},
+    ]
+    for call in calls:
+        registry.dispatch(call)
+    assert [event["phase"] for event in observations.events()] == ["attempted", "failed", "attempted", "failed"]
+    assert handler_entries == [".state/atdd-selected-dispatch-first.txt:3.13", ".state/atdd-selected-dispatch-second.txt:3.14"]
+'''
+            run(dispatch, target, root)
+            before_rows = _journal_snapshot(tmp_path / ".state" / "atdd-selected-dispatch.sqlite")
+            inspect = bootstrap + '''
+from plaino.recovery import inspect_pending_dispatch
+from plaino.store import TurnStore
+with TurnStore(".state/atdd-selected-dispatch.sqlite", read_only=True) as store:
+    page = store.recovery_page("batch", limit=4, max_effects=8, max_bytes=65536)
+    row, = [item for item in page["rows"] if item["turn_id"] == "host-batch"]
+    reports = []
+    for effect_id, call_id, target in (("effect-1", "read-1", ".state/atdd-selected-dispatch-first.txt"),
+                                       ("effect-2", "read-2", ".state/atdd-selected-dispatch-second.txt")):
+        report = inspect_pending_dispatch(row, session_id="batch", turn_id="host-batch",
+                                          effect_id=effect_id, max_effects=8)
+        assert report.call_id == call_id and report.action.value == "await_readback"
+        assert report.tool_call["arguments"] == '{ "path":"' + target + '" }'
+        assert report.tool_call["provider"] == {"ordinal": int(call_id[-1])}
+        assert report.phase == "failed" and report.handler_started is True
+        assert report.diagnostic_effect_id == effect_id + "-diagnostic"
+        reports.append(report.call_id)
+    print(",".join(reports))
+'''
+            selected, _ = run(inspect, target, root)
+            assert selected.strip() == "read-1,read-2"
+            fenced = bootstrap + '''
+from plaino.cli import main
+raise SystemExit(main(["--model", "loopback-model", "--base-url", sys.argv[3], "--state", ".state/atdd-selected-dispatch.sqlite",
+                       "--session-id", "batch", "--api-key-env", "OPENAI_API_KEY", "blocked reentry"]))
+'''
+            _, error = run(fenced, target, root, base, expected=1)
+            assert "No automatic retry" in error
+            assert len(requests) == 1
+        finally:
+            server.shutdown()
+            thread.join()
+    assert [path for path, _ in requests] == ["/v1/responses"]
+    assert all(body["model"] == "loopback-model" for _, body in requests)
+    assert {name: (tmp_path / name).read_bytes() for name in files} == files
+    assert _journal_snapshot(tmp_path / ".state" / "atdd-selected-dispatch.sqlite") == before_rows
+    with closing(sqlite3.connect((tmp_path / ".state" / "atdd-selected-dispatch.sqlite").as_uri() + "?mode=ro", uri=True)) as database:
+        assert database.execute("SELECT count(*) FROM turns WHERE session_id='batch' AND response_json IS NULL").fetchone() == (1,)
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL AND "
+                                "json_extract(tool_call_json,'$.type')='function_call'").fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NOT NULL AND "
+                                "json_extract(tool_call_json,'$.type')='dispatch_observation'").fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')='stream_publication'").fetchone() == (0,)
+    print("selected=read-1,read-2 unresolved=2 replays=0")
+
+
+def _journal_snapshot(path):
+    with closing(sqlite3.connect((path).as_uri() + "?mode=ro", uri=True)) as database:
+        return tuple(database.execute("SELECT 'turns', turn_id, session_id, request_json, response_json FROM turns "
+                                      "UNION ALL SELECT 'effects', effect_id, turn_id, tool_call_json, result_json FROM effects "
+                                      "UNION ALL SELECT 'events', CAST(event_id AS TEXT), session_id, kind, payload_json FROM events "
+                                      "ORDER BY 1, 2").fetchall())
+
+
 def turn(revision="turn-r4"):
     return {"turn_id": "turn-17", "revision": revision}
 

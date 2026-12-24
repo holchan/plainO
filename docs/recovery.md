@@ -10,7 +10,9 @@ actions at its durability boundary.
 
 After restart, use `TurnStore.unobserved_page` to locate unresolved effects
 without loading turn payloads. Pass the complete row from one bounded
-`TurnStore.recovery_page` read to `inspect_pending_dispatch`. The turn's `id`
+`TurnStore.recovery_page` read to `inspect_pending_dispatch`. A complete row may
+contain several independently attempted calls; `effect_id` selects exactly one
+of them and the other calls remain evidence in the admitted row. The turn's `id`
 is a page position, not its `turn_id`. For a locator chosen by the host:
 
 ```python
@@ -46,8 +48,11 @@ target; refresh the read or investigate before proceeding.
 
 `PendingDispatch` holds the session, turn, effect and call IDs and a detached
 `tool_call` with the original argument string and provider fields intact.
-Its action is `await_readback`. When present, `diagnostic_effect_id` and
-`diagnostic` identify the separate recorded evidence, and `phase`,
+Its action is `await_readback`. A dispatch diagnostic is correlated only when
+its exact `turn_id:dispatch:<effect_id>` call ID and linked effect match the
+selected call; diagnostics for sibling calls do not affect selection. When
+present, `diagnostic_effect_id` and `diagnostic` identify the separate recorded
+evidence, and `phase`,
 `handler_started` and `output` expose the correlated registry terminal reported
 by either runner. Without a recorded terminal, those fields are `None`. This
 does not mean the handler did not start. Even a terminal diagnostic is not
@@ -57,8 +62,9 @@ function dispatch.
 Obtain a fresh, independent observation of the exact external target, then
 explicitly reconcile with the owner before starting work that could duplicate
 the consequence. Inspection does not read the target, contact a provider,
-replay, write a reconciliation record or publish. Treat the returned call and
-diagnostic as potentially private evidence.
+replay, write a reconciliation record or publish, and it does not clear the
+unknown-effect reentry fence. Reconciliation remains a caller-owned boundary.
+Treat the returned call and diagnostic as potentially private evidence.
 
 ## Records and states
 

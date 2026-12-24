@@ -849,15 +849,19 @@ def inspect_pending_dispatch(
         kind = call.get("type")
         if kind == "function_call" and unknown:
             name = _text(call.get("name"), name="function name")
-            if (identity != effect_id or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None
+            if (re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None
                     or not isinstance(call.get("arguments"), str)
                     or call.get("status", "completed") != "completed"):
-                raise ValueError("expected one selected unknown function call")
-            selected = call
-        if (kind == "dispatch_observation" or call_id == diagnostic_call_id
-                or call.get("name") == "tools.dispatch.observation"):
-            arguments = call.get("arguments")
-            if (selected is None or diagnostic is not None or unknown
+                raise ValueError("invalid unknown function call")
+            if identity == effect_id:
+                selected = call
+        arguments = call.get("arguments")
+        linked_effect_id = arguments.get("effect_id") if isinstance(arguments, dict) else None
+        is_dispatch_observation = (
+            kind == "dispatch_observation" or call.get("name") == "tools.dispatch.observation"
+        )
+        if call_id == diagnostic_call_id or (is_dispatch_observation and linked_effect_id == effect_id):
+            if (diagnostic is not None or unknown
                     or kind != "dispatch_observation" or call_id != diagnostic_call_id
                     or call.get("name") != "tools.dispatch.observation" or not isinstance(arguments, dict)
                     or arguments.get("effect_id") != effect_id
