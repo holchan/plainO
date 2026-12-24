@@ -166,6 +166,7 @@ class ResponsesEventAdapter:
         self._call_items: dict[str, str] = {}
         self._item_types: dict[str, str] = {}
         self._functions: dict[str, tuple[str | None, str | None]] = {}
+        self._finalized_functions: dict[str, tuple[str, int, str, str]] = {}
         self._content_kinds: dict[tuple[str, int], str] = {}
 
     @property
@@ -228,6 +229,7 @@ class ResponsesEventAdapter:
         pending_call_items: dict[str, str] = {}
         pending_item_types: dict[str, str] = {}
         pending_functions: dict[str, tuple[str | None, str | None]] = {}
+        pending_finalized_functions: dict[str, tuple[str, int, str, str]] = {}
         pending_content_kinds: dict[tuple[str, int], str] = {}
 
         def correlate_type(identity: str, item_type: object) -> None:
@@ -334,9 +336,13 @@ class ResponsesEventAdapter:
                 kind = "tool_proposal"
             status = _status(item.get("status"))
             if item.get("type") == "function_call":
-                correlate_function(item_id, item, complete=(
-                    event_type == "response.output_item.done" and status == "completed"
-                ))
+                complete = event_type == "response.output_item.done" and status == "completed"
+                correlate_function(item_id, item, complete=complete)
+                name = item.get("name")
+                arguments = item.get("arguments")
+                if (complete and call_id is not None and isinstance(name, str) and name.strip()
+                        and isinstance(arguments, str)):
+                    pending_finalized_functions[item_id] = (call_id, output_index, name, arguments)
         elif event_type.startswith(("response.reasoning.", "response.reasoning_text.",
                                     "response.reasoning_summary_")):
             if item_id is not None:
@@ -423,6 +429,15 @@ class ResponsesEventAdapter:
                         part[field], status == message_status == "completed", item_id=message_id,
                         call_id=None, output_index=oi, content_index=ci, status=message_status,
                     ))
+            if event_type == "response.completed":
+                for identity, (call, index, name, arguments) in (
+                        self._finalized_functions | pending_finalized_functions).items():
+                    message = output[index] if index < len(output) else {}
+                    if (message.get("type") != "function_call"
+                            or message.get("status") != "completed" or message.get("id") != identity
+                            or message.get("call_id") != call or message.get("name") != name
+                            or message.get("arguments") != arguments):
+                        raise ValueError("completed response does not preserve finalized function call") from None
 
         # Commit observed correlations even for late source occurrences, without
         # changing the first terminal or deriving another completed snapshot.
@@ -434,6 +449,7 @@ class ResponsesEventAdapter:
         self._call_items.update(pending_call_items)
         self._item_types.update(pending_item_types)
         self._functions.update(pending_functions)
+        self._finalized_functions.update(pending_finalized_functions)
         self._content_kinds.update(pending_content_kinds)
         if terminal and self._terminal is None:
             self._terminal = event_type
