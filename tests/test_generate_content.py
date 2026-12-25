@@ -1,0 +1,474 @@
+"""Native generateContent text mapping and continuation behavior."""
+
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import inspect
+import json
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+from types import MethodType, SimpleNamespace
+
+import pytest
+
+from plaino.generate_content import GenerateContentProvider
+from plaino.providers import ProviderCapabilities, SnapshotLimits, UnsupportedCapability
+from plaino.responses import ResponsesProtocolError, ResponsesTransportError
+from plaino.session import TurnError, TurnRunner
+from plaino.store import TurnStore
+
+
+CAPABILITIES = ProviderCapabilities(message_roles={"user", "assistant"}, instructions=True, usage=True)
+
+
+class Client:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def generate_content(self, model, body):
+        self.calls.append((model, deepcopy(body)))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return deepcopy(reply)
+
+
+def reply(response_id, text="Answer.", **extra):
+    return {"responseId": response_id, "modelVersion": "gemini-test-2", **extra,
+            "candidates": [{"index": 0, "finishReason": "STOP",
+                            "content": {"role": "model", "parts": [{"text": text}]}}]}
+
+
+def provider(client, **kwargs):
+    return GenerateContentProvider(client, capabilities=CAPABILITIES, **kwargs)
+
+
+def test_native_mapping_preserves_roles_instruction_omission_and_usage():
+    client = Client([reply("gc-1", "literal", usageMetadata={
+        "promptTokenCount": 0, "candidatesTokenCount": 2, "cachedContentTokenCount": 0})])
+    adapter = provider(client)
+    request = {"model": "alt", "instructions": "", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "a"},
+                                       {"type": "input_text", "text": "b"}]},
+        {"role": "assistant", "content": "prior"},
+        {"role": "user", "content": [{"type": "input_text", "text": "envelope"}]},
+    ]}
+    original = deepcopy(request)
+    model, body = adapter.native_request(request)
+    assert (model, body) == ("alt", {"contents": [
+        {"role": "user", "parts": [{"text": "a"}, {"text": "b"}]},
+        {"role": "model", "parts": [{"text": "prior"}]},
+        {"role": "user", "parts": [{"text": "envelope"}]},
+    ], "systemInstruction": {"parts": [{"text": ""}]}})
+    assert client.calls == [] and request == original
+    detached = adapter.validate_request(request)
+    detached["input"][0]["content"].clear()
+    assert request == original and client.calls == []
+    result = adapter.create(request)
+    assert client.calls == [("alt", body)]
+    assert result["id"] == "gc-1" and result["provider_evidence"]["modelVersion"] == "gemini-test-2"
+    assert result["usage"] == {"input_tokens": 0, "output_tokens": 2,
+                               "input_tokens_details": {"cached_tokens": 0}}
+    no_instruction = adapter.native_request({"model": "alt", "input": "hello"})
+    assert "systemInstruction" not in no_instruction[1]
+
+
+def test_unsupported_inputs_and_capabilities_never_enter_client():
+    client = Client([])
+    adapter = provider(client)
+    for request in (
+        {"model": "alt", "input": "x", "previous_response_id": "parent"},
+        {"model": "alt", "input": [{"role": "system", "content": "x"}]},
+        {"model": "alt", "input": [{"role": "user", "content": [{"type": "image", "url": "x"}]}]},
+        {"model": "alt", "input": "x", "tools": [{"type": "function"}]},
+        {"model": "alt", "input": "x", "stream": True},
+        {"model": "alt", "input": [{"type": "function_call_output", "output": "x"}]},
+        {"model": "alt", "input": "x", "private payload": "x"},
+    ):
+        with pytest.raises(UnsupportedCapability) as rejected:
+            adapter.create(request)
+        assert "private payload" not in str(rejected.value)
+    limited = GenerateContentProvider(client, capabilities=ProviderCapabilities(message_roles={"user"}))
+    with pytest.raises(UnsupportedCapability, match="instructions"):
+        limited.create({"model": "alt", "input": "x", "instructions": ""})
+    with pytest.raises(UnsupportedCapability, match="message_roles"):
+        limited.require(CAPABILITIES)
+    with pytest.raises(UnsupportedCapability, match="streaming"):
+        adapter.validate_request({"model": "alt", "input": "x"}, streaming=True)
+    with pytest.raises(UnsupportedCapability):
+        GenerateContentProvider(client, capabilities=ProviderCapabilities(
+            message_roles={"user"}, cancellation=True))
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("parts, visible", [
+    (None, []), ([{"text": "partial"}], ["partial"]),
+    ([{"thought": True, "text": "internal"}], []),
+    ([{"thought": True, "text": "internal"}, {"text": "draft"}], ["draft"]),
+])
+def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, visible):
+    raw = reply("gc-truncated")
+    candidate, = raw["candidates"]
+    candidate["finishReason"] = "MAX_TOKENS"
+    if parts is None:
+        del candidate["content"]
+    else:
+        candidate["content"]["parts"] = parts
+    client = Client([raw])
+    with TurnStore(tmp_path / "partial.sqlite") as store:
+        store.create_session("s")
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(provider(client), store=store).run("s", "question", model="alt")
+        assert caught.value.result.telemetry["status"] == "incomplete"
+    with TurnStore(tmp_path / "partial.sqlite") as store:
+        assert store.messages("s") == []
+        turn, = store.recover("s")
+        observed = turn["effects"][0]["result"]["response"]
+        assert observed["id"] == "gc-truncated" and observed["status"] == "incomplete"
+        assert [part["text"] for item in observed["output"] for part in item["content"]] == visible
+        assert observed["provider_evidence"] == raw
+        assert observed["incomplete_details"] == {"reason": "MAX_TOKENS"}
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("raw", [
+    reply(" "),
+    reply("gc", promptFeedback={"blockReason": "SAFETY"}),
+    reply("gc", promptFeedback={"blockReasonMessage": False}),
+    reply("gc", promptFeedback={"safetyRatings": [{"blocked": True}]}),
+    reply("gc", usageMetadata={"promptTokenCount": True}),
+    reply("gc", usageMetadata={"candidatesTokenCount": -1}),
+    reply("gc", usageMetadata={"cachedContentTokenCount": 1.5}),
+    reply("gc", extra=float("nan")),
+    reply("gc", extra={1: "private payload"}),
+    {"responseId": "gc", "candidates": reply("gc")["candidates"] * 2},
+    {"responseId": "gc", "candidates": []},
+    {"responseId": "gc", "candidates": [{"index": 1, "finishReason": "STOP",
+      "content": {"role": "model", "parts": [{"text": "x"}]}}]},
+    {"responseId": "gc", "candidates": [{"index": 0, "finishReason": "STOP",
+      "content": {"role": "model", "parts": [{"text": "x", "thought": True}]}}]},
+    {"responseId": "gc", "candidates": [{"index": 0, "finishReason": "STOP",
+      "content": {"role": "model", "parts": [{"functionCall": {"name": "x"}}]}}]},
+])
+def test_ambiguous_reply_is_rejected(raw):
+    client = Client([raw])
+    with pytest.raises(ResponsesProtocolError, match="^Invalid generateContent response$"):
+        provider(client).create({"model": "alt", "input": "hello"})
+    assert len(client.calls) == 1
+
+
+def test_usage_and_text_parts_stay_detached_from_native_evidence():
+    raw = reply("gc", usageMetadata={"candidatesTokenCount": 0, "totalTokenCount": 17},
+                extension={"source": ["native"]})
+    raw["candidates"][0]["content"]["parts"] = [{"text": "one "}, {"text": "two"}]
+    original = deepcopy(raw)
+
+    class Borrowed:
+        def generate_content(self, model, body):
+            return raw
+
+    result = provider(Borrowed()).create({"model": "alt", "input": "x"})
+    assert result["usage"] == {"output_tokens": 0}
+    assert result["output"][0]["content"] == [
+        {"type": "output_text", "text": "one "}, {"type": "output_text", "text": "two"}]
+    raw["extension"]["source"].clear()
+    result["usage"]["output_tokens"] = 4
+    result["output"][0]["content"].clear()
+    assert result["provider_evidence"] == original
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_lazy_callable_is_idle_until_create(bound):
+    events = []
+
+    class Lazy:
+        def __getattr__(self, name):
+            events.append((name, Path(__file__).stat().st_size))
+            raise AttributeError(name)
+
+        def __call__(self, *args):
+            events.append(args[-2:])
+            return reply("sent")
+
+    method = MethodType(Lazy(), object()) if bound else Lazy()
+    adapter = provider(SimpleNamespace(generate_content=method))
+    request = {"model": "alt", "input": "preview"}
+    preview = adapter.native_request(adapter.validate_request(request))
+    assert events == []
+    assert adapter.create(request)["id"] == "sent" and events == [preview]
+
+
+def test_deferred_client_and_reply_do_not_run():
+    entered = []
+
+    class Deferred:
+        async def generate_content(self, model, body):
+            entered.append(model)
+
+    class Wrapped:
+        def generate_content(self, model, body):
+            return Deferred().generate_content(model, body)
+
+    with pytest.raises(TypeError, match="synchronous"):
+        provider(Deferred())
+    with pytest.raises(ResponsesProtocolError):
+        provider(Wrapped()).create({"model": "alt", "input": "x"})
+    assert entered == []
+
+
+def test_snapshot_limit_rejects_request_before_client_entry():
+    client = Client([])
+    adapter = provider(client, request_limits=SnapshotLimits(max_bytes=40))
+    with pytest.raises(ValueError, match="Invalid generateContent request"):
+        adapter.validate_request({"model": "alt", "input": "x" * 100})
+    assert client.calls == []
+
+
+def test_snapshot_bounds_cover_aliases_native_expansion_and_result():
+    repeated = ["x"]
+    for _ in range(35):
+        repeated = [repeated, repeated]
+    client = Client([reply("gc", extra=repeated)])
+    limits = SnapshotLimits(max_occurrences=100)
+    adapter = provider(client, request_limits=limits, result_limits=limits)
+    with pytest.raises(ValueError, match="^Invalid generateContent request$"):
+        adapter.create({"model": "alt", "input": repeated})
+    with pytest.raises(ValueError, match="^Invalid generateContent request$"):
+        provider(client, request_limits=SnapshotLimits(max_depth=1)).create({"model": "alt", "input": "x"})
+    assert client.calls == []
+    with pytest.raises(ResponsesProtocolError):
+        adapter.create({"model": "alt", "input": "x"})
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("outcome, cause", [
+    (TimeoutError("secret native body"), ResponsesTransportError),
+    (reply("blocked", promptFeedback={"blockReasonMessage": "Prompt blocked."}), ResponsesProtocolError),
+])
+def test_unknown_or_blocked_reply_fences_reopened_runner(tmp_path, outcome, cause):
+    client = Client([outcome])
+    path = tmp_path / "unknown.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("s")
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(provider(client), store=store).run("s", "question", model="alt")
+        assert caught.value.result.telemetry["status"] == "unknown"
+        assert isinstance(caught.value.__cause__, cause)
+        assert "secret native body" not in str(caught.value.__cause__)
+        turn, = store.recover("s")
+        assert turn["status"] == "needs_reconciliation"
+        assert len(turn["effects"]) == 1 and turn["effects"][0]["result"] is None
+    fresh = Client([reply("must-not-send")])
+    with TurnStore(path) as store:
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(provider(fresh), store=store).run("s", "question again", model="alt")
+        assert caught.value.code == "needs_reconciliation"
+        assert store.messages("s") == [] and store.recover("s") == [turn]
+    assert len(client.calls) == 1 and fresh.calls == []
+
+
+def preview_evidence(adapter):
+    from plaino.authority import Authority, adopt, propose
+    from plaino.context import Record, Source, select
+    from plaino.context_budget import OptionalEvidence
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+
+    def whole(record):
+        return select(record, start=0, end=len(record.text))
+
+    rule = Record(Source("project", "version", "2", "user"), "Use Python 3.14")
+    decision = Record(Source("project", "decision", "1", "user"), "Adopt")
+    authority = Authority("project")
+    authority = adopt(authority, propose(authority, "version", whole(rule)),
+                      decision=whole(decision), current_record=rule)
+    old = Record(Source("archive", "version", "1", "system"), "Use Python 3.13")
+    question = Record(Source("release", "draft", "1", "user"), "Which version?")
+    prepared = prepare_conversation_context(
+        ConversationBinding("project", "release", authority.revision), authority=authority,
+        current_input=whole(question), selected=[OptionalEvidence(whole(old))], model="alt",
+        max_items=5, max_bytes=1024, max_request_bytes=4096)
+    preview = adapter.native_request(prepared.request.payload)
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"version",'
+                '"revision":"1","role":"system"},"start":0,"end":15,"text":"Use Python 3.13"}')
+    assert preview == ("alt", {"systemInstruction": {"parts": [{"text": "Use Python 3.14"}]},
+                              "contents": [{"role": "user", "parts": [{"text": envelope}]},
+                                           {"role": "user", "parts": [{"text": "Which version?"}]}]})
+    return prepared, authority, preview
+
+
+def test_previewing_prepared_evidence_does_not_call_client():
+    client = Client([reply("gc-quote")])
+    adapter = provider(client)
+    prepared, authority, preview = preview_evidence(adapter)
+    assert client.calls == []
+    TurnRunner(adapter).run("release", "Which version?", model="alt", prepared_context=prepared,
+                            authority=authority)
+    assert client.calls == [preview]
+
+
+def installed_chat():
+    from contextlib import closing, redirect_stderr, redirect_stdout
+    from http.client import HTTPConnection
+    from io import StringIO
+    import json
+    import os
+    from pathlib import Path
+    import sys
+    from urllib.parse import urlsplit
+
+    target, checkout, base = sys.argv[1:]
+    sys.path.insert(0, target)
+    from plaino import cli, generate_content
+    from plaino.providers import ProviderCapabilities
+    from plaino.responses import ResponsesClient
+    from plaino.session import TurnError, TurnRunner, prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    assert not Path.cwd().is_relative_to(checkout)
+    for module in (cli, generate_content):
+        assert Path(module.__file__).resolve().is_relative_to(target)
+    os.environ["PLAINO_TEST_KEY"] = "loopback-test-only"
+    original = ResponsesClient(base + "/v1", api_key=os.environ["PLAINO_TEST_KEY"], timeout=5)
+
+    class NativeHTTP:
+        def __init__(self, *, base_url, api_key, timeout):
+            self.url = urlsplit(base_url)
+            self.timeout = timeout
+
+        def generate_content(self, model, body):
+            path = self.url.path + "/models/" + model + ":generateContent"
+            with closing(HTTPConnection(self.url.netloc, timeout=self.timeout)) as connection:
+                connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                with connection.getresponse() as response:
+                    assert response.status == 200
+                    return json.load(response)
+
+    def native(**options):
+        return generate_content.GenerateContentProvider(
+            NativeHTTP(**options), capabilities=ProviderCapabilities(
+                message_roles={"user", "assistant"}, instructions=True, usage=True))
+
+    def chat(factory, session, database, endpoint, model, rule, prompt):
+        def components(state):
+            assert state
+            return factory, ToolRegistry, TurnRunner, TurnStore
+
+        output, errors = StringIO(), StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            status = cli.main(["--state", database, "--session-id", session, "--timeout", "5",
+                               "--base-url", base + endpoint, "--model", model, "--instructions", rule,
+                               "--api-key-env", "PLAINO_TEST_KEY", prompt], components=components)
+        return status, output.getvalue(), errors.getvalue()
+
+    assert chat(lambda **options: original, "release", "switch.sqlite", "/v1", "first",
+                "Use Python 3.13", "Which Python?") == (0, "Use 3.13.\n", "")
+    result = chat(native, "release", "switch.sqlite", "/v1beta", "alt",
+                  "Use Python 3.14", "And now?")
+    assert result == (0, "Use 3.14.\n", ""), result
+    print(result[1], end="")
+    with TurnStore("switch.sqlite") as store:
+        first, second = store.recover("release")
+        assert first["request"]["instructions"] == "Use Python 3.13"
+        assert second["request"]["instructions"] == "Use Python 3.14"
+        response, = second["response"]["responses"]
+        evidence = response["provider_evidence"]
+        assert evidence["responseId"] == response["id"] == "gc-2"
+        assert evidence["modelVersion"] == "gemini-test-2"
+        assert evidence["usageMetadata"] == {"promptTokenCount": 11, "candidatesTokenCount": 4,
+                                             "cachedContentTokenCount": 0, "totalTokenCount": 15}
+        assert response["usage"] == {"input_tokens": 11, "output_tokens": 4,
+                                     "input_tokens_details": {"cached_tokens": 0}}
+        assert second["response"]["telemetry"]["usage"] == {
+            "input_tokens": 11, "output_tokens": 4, "cached_tokens": 0}
+        rows = store.messages("release")
+        assert len(rows) == 2
+        assert prepare_conversation_history(rows) == [
+            {"role": "user", "content": "Which Python?"}, {"role": "assistant", "content": "Use 3.13."},
+            {"role": "user", "content": "And now?"}, {"role": "assistant", "content": "Use 3.14."}]
+
+    status, output, errors = chat(native, "lost", "lost.sqlite", "/lost/v1beta", "alt",
+                                  "Use Python 3.14", "Did it arrive?")
+    assert status == 1 and not output and "No automatic retry" in errors
+    preview_evidence(native(base_url=base + "/v1beta", api_key=os.environ["PLAINO_TEST_KEY"], timeout=5))
+    with TurnStore("lost.sqlite") as store:
+        turn, = store.recover("lost")
+        effect, = turn["effects"]
+        assert turn["response"] is None and turn["status"] == "needs_reconciliation"
+        assert effect["status"] == "unknown" and effect["result"] is None
+        assert effect["tool_call"]["type"] == "model_request"
+        try:
+            TurnRunner(original, ToolRegistry(), store).run("lost", "Try again", model="first")
+        except TurnError as error:
+            assert error.code == "needs_reconciliation"
+            print(error.code)
+        else:
+            raise AssertionError("lost attempt did not fence a new send")
+        assert store.messages("lost") == [] and store.recover("lost") == [turn]
+
+
+def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    target = tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([sys.executable, "-B", *args], cwd=tmp_path, capture_output=True,
+                                text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    pip = ("-I", "-m", "pip")
+    offline = ("--no-cache-dir", "--no-index", "--no-deps")
+    run(*pip, "wheel", *offline, "--no-build-isolation", "--wheel-dir", tmp_path, root)
+    wheel, = tmp_path.glob("*.whl")
+    run(*pip, "install", *offline, "--target", target, wheel)
+    requests = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            if self.path == "/lost/v1beta/models/alt:generateContent":
+                self.close_connection = True
+                return
+            if self.path == "/v1/responses":
+                response = {"id": "resp-1", "status": "completed", "output": [
+                    {"type": "message", "role": "assistant", "status": "completed",
+                     "content": [{"type": "output_text", "text": "Use 3.13."}]}]}
+            else:
+                response = reply("gc-2", "Use 3.14.", usageMetadata={
+                    "promptTokenCount": 11, "candidatesTokenCount": 4,
+                    "cachedContentTokenCount": 0, "totalTokenCount": 15})
+            data = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        thread = Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            probe = inspect.getsource(preview_evidence) + inspect.getsource(installed_chat) + "\ninstalled_chat()"
+            print(run("-I", "-S", "-W", "error", "-c", probe, target, root, base), end="")
+        finally:
+            server.shutdown()
+            thread.join()
+    instruction = {"parts": [{"text": "Use Python 3.14"}]}
+    assert requests == [
+        ("/v1/responses", {"model": "first", "stream": False, "instructions": "Use Python 3.13",
+                           "input": [{"role": "user", "content": "Which Python?"}]}),
+        ("/v1beta/models/alt:generateContent", {"systemInstruction": instruction, "contents": [
+            {"role": "user", "parts": [{"text": "Which Python?"}]},
+            {"role": "model", "parts": [{"text": "Use 3.13."}]},
+            {"role": "user", "parts": [{"text": "And now?"}]}]}),
+        ("/lost/v1beta/models/alt:generateContent", {"systemInstruction": instruction, "contents": [
+            {"role": "user", "parts": [{"text": "Did it arrive?"}]}]}),
+    ]
