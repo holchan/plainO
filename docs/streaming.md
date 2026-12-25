@@ -154,6 +154,16 @@ the usual cancellation and reader ownership rules apply. The reader controls
 chunk sizes and may already have fetched more bytes than the parser consumes.
 This limit provides no timeout for a blocked reader or repeated empty chunks.
 
+With the [Responses HTTP client](responses.md#streaming-and-cancellation),
+set `max_stream_bytes` and pass the parser's `cancellation` token as
+`stream_cancellation` on the client. Each stream counts SSE body bytes after
+HTTP transfer decoding, not HTTP headers, chunk sizes or chunk separators.
+Ignored heartbeats, split UTF-8 bytes and SSE line endings all count. An
+allowance ending exactly after the terminal event's blank line suffices:
+the client stops there without parsing any buffered tail. One byte short
+raises `SSEStreamTooLargeError` before that event can be delivered. These
+checks operate inside a single event pull, independently of turn event limits.
+
 Each frame is limited to `plaino.streaming.MAX_FRAME_BYTES` (1 MiB, including
 comments, ignored fields, the initial BOM, and all line endings through the
 blank-line delimiter). The limit counts UTF-8 bytes, resets after each frame,

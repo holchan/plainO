@@ -1,6 +1,7 @@
 # Responses HTTP client
 
-`plaino.responses.ResponsesClient(base_url, api_key=None, timeout=60)` submits
+`plaino.responses.ResponsesClient(base_url, api_key=None, timeout=60, *,
+max_stream_bytes=None, stream_cancellation=None)` submits
 one explicit model request per operation using the Python standard library.
 Construction and module import perform no network I/O. There is no implicit
 conversation history, environment credential lookup, tool dispatch or retry.
@@ -281,6 +282,27 @@ reconciliation. Even a terminal readback is not remote exactly-once proof.
 
 ## Streaming and cancellation
 
+To bound a stream even when the peer sends only heartbeats, configure the
+client in Python. These keyword-only options do not change the request body,
+`create` or `retrieve`. Both default to `None`.
+
+```python
+from plaino.cancellation import CancellationToken
+from plaino.responses import ResponsesClient
+
+stop = CancellationToken(turn_id="preview")
+client = ResponsesClient("http://localhost:8000/v1", timeout=10,
+                         max_stream_bytes=8_388_608, stream_cancellation=stop)
+```
+
+Each `client.stream(payload)` gets a fresh byte allowance. The constructor
+requires a positive built-in `int` (not a bool) for a supplied limit and a
+`CancellationToken` for a supplied token. The client shares that same token
+across its streams and never resets or closes it. A host can call
+`stop.request("user stopped preview")` from another thread. A request before
+first advancement prevents the POST; later streams on this client also stop
+before submission. Use a fresh token and client for an independent scope.
+
 Streams require `text/event-stream`. HTTP bytes are read incrementally and passed
 to `plaino.streaming.iter_sse(chunks)`; UTF-8 decoding, SSE framing, frame limits
 and `[DONE]` handling belong to that module. Each yielded object must have a
@@ -320,8 +342,16 @@ Exhaustion, exceptions and explicit iterator `.close()` release the HTTP respons
 and connection. Use `contextlib.closing` when breaking out early; a `for` loop's
 `break` alone does not close a retained iterator. Closing a suspended iterator is
 local interruption, not remote cancellation acknowledgement or refund evidence.
-There is no cross-thread cancellation of a blocking `next()` call; its socket
-timeout bounds a stalled read. No provider cancellation endpoint is called.
+The parser checks for cancellation even while consuming ignored comments.
+`CancellationRequested` preserves the local reason and `turn_id`. A checkpoint
+cannot interrupt a blocking socket read; `timeout` bounds stalled socket I/O,
+not total turn time. No provider cancellation endpoint is called.
+
+`plaino.streaming.SSEStreamTooLargeError` or local cancellation releases the
+response without draining it. Already delivered text is only a preview. After
+submission, the durable runner retains the prefix as stream evidence, not a
+published answer. A local stop does not establish a remote outcome: inspect
+and reconcile unknown attempts before sending another prompt, even on restart.
 
 ## Verification scope
 
