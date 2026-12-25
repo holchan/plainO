@@ -124,6 +124,43 @@ def test_rejects_model_stream_integer_substitution(tmp_path, dropped):
         inspect_reconciliation_progress(store, **options)
 
 
+def test_accepts_governed_text_part_input(tmp_path, dropped):
+    path, options, _ = interrupted(tmp_path, dropped, "stream_reconciliation")
+    content = [{"type": "input_text", "text": "Question"}]
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("UPDATE turns SET request_json=json_set(request_json, "
+                         "'$.request.input[0].content', json(?), '$.request.instructions', ?) "
+                         "WHERE turn_id=?", (json.dumps(content), "Keep this local.", options["turn_id"]))
+        database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json, "
+                         "'$.arguments.input[0].content', json(?), '$.arguments.instructions', ?) "
+                         "WHERE turn_id=? AND json_extract(tool_call_json, '$.type')='model_request'",
+                         (json.dumps(content), "Keep this local.", options["turn_id"]))
+    with TurnStore(path, read_only=True) as store:
+        facts = inspect_reconciliation_progress(store, **options)
+    assert facts.response_id == "resp-7"
+    assert facts.readback_id == "check-7"
+
+
+@pytest.mark.parametrize("location, content", [
+    ("content", [{"type": "function_call_output", "call_id": "previous", "output": "test"}]),
+    ("content", [{"type": "input_text", "text": 7}]),
+    ("instructions", 7),
+])
+def test_rejects_unsupported_cli_request(tmp_path, dropped, location, content):
+    path, options, _ = interrupted(tmp_path, dropped, "stream_reconciliation")
+    member = ("$.request.instructions" if location == "instructions"
+              else "$.request.input[0].content")
+    effect_member = "$.arguments." + member
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("UPDATE turns SET request_json=json_set(request_json, ?, json(?)) WHERE turn_id=?",
+                         (member, json.dumps(content), options["turn_id"]))
+        database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json, ?, json(?)) "
+                         "WHERE turn_id=? AND json_extract(tool_call_json, '$.type')='model_request'",
+                         (effect_member, json.dumps(content), options["turn_id"]))
+    with TurnStore(path, read_only=True) as store, pytest.raises(ValueError):
+        inspect_reconciliation_progress(store, **options)
+
+
 @pytest.mark.parametrize("column, index, member, value", [
     ("result_json", 0, None, None),
     ("result_json", 0, "$.evidence.effect_ids[1]", "foreign"),

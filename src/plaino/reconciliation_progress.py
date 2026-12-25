@@ -44,6 +44,26 @@ def _call(effect: dict, kind: str, name: str, call_id: str, arguments: dict) -> 
         raise ValueError("Inconsistent stream attempt or call identity")
 
 
+def _valid_cli_request(request: object) -> bool:
+    if (not isinstance(request, dict) or not set(request) <= {"model", "input", "stream", "instructions"}
+            or not isinstance(request.get("input"), list) or not request["input"]):
+        return False
+    if "instructions" in request and not isinstance(request["instructions"], str):
+        return False
+    for item in request["input"]:
+        if (not isinstance(item, dict) or item.get("role") not in ("user", "assistant")
+                or set(item) != {"role", "content"}):
+            return False
+        content = item["content"]
+        if isinstance(content, str):
+            continue
+        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or set(content[0]) != {"type", "text"} or content[0].get("type") != "input_text"
+                or not isinstance(content[0].get("text"), str)):
+            return False
+    return request["input"][-1]["role"] == "user"
+
+
 def _dropped_response(observation: dict, turn_id: str, model_id: str) -> str:
     raw = observation.get("raw_evidence")
     output = observation.get("output_events")
@@ -144,11 +164,7 @@ def inspect_reconciliation_progress(
             or len(turn["effects"]) != 4
             or proposal.get("schema") != "plaino.streaming.proposal/1" or "max_tool_rounds" in proposal
             or not isinstance(request, dict) or request.get("stream") is not True
-            or not set(request) <= {"model", "input", "stream", "instructions"}
-            or not isinstance(request.get("input"), list) or not request["input"]
-            or any(not isinstance(item, dict) or item.get("role") not in ("user", "assistant")
-                   or set(item) != {"role", "content"} for item in request["input"])
-            or request["input"][-1]["role"] != "user"):
+            or not _valid_cli_request(request)):
         raise ValueError("Expected an unpublished initial no-tool stream")
     _identifier(request.get("model"), "model")
     model, publication, diagnostic, marker = turn["effects"]
