@@ -114,6 +114,16 @@ def test_one_complete_turn_in_a_larger_window(tmp_path, dropped):
         inspect_reconciliation_progress(store, **options)
 
 
+def test_rejects_model_stream_integer_substitution(tmp_path, dropped):
+    path, options, _ = interrupted(tmp_path, dropped, "stream_reconciliation")
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json, "
+                         "'$.arguments.stream', 1) WHERE json_extract(tool_call_json, "
+                         "'$.type')='model_request'")
+    with TurnStore(path, read_only=True) as store, pytest.raises(ValueError):
+        inspect_reconciliation_progress(store, **options)
+
+
 @pytest.mark.parametrize("column, index, member, value", [
     ("result_json", 0, None, None),
     ("result_json", 0, "$.evidence.effect_ids[1]", "foreign"),

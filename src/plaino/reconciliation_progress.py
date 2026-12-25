@@ -3,7 +3,7 @@
 from dataclasses import asdict, dataclass
 import json
 
-from .event_output import EventOutputLimits, ResponsesEventAdapter
+from .event_output import ResponsesEventAdapter
 from .store import TurnStore
 
 
@@ -31,10 +31,16 @@ def _identifier(value: object, name: str) -> str:
     return value
 
 
+def _exact_json(value: object) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("Invalid stored evidence") from None
+
+
 def _call(effect: dict, kind: str, name: str, call_id: str, arguments: dict) -> None:
-    if effect["call_id"] != call_id or effect["tool_call"] != {
-        "type": kind, "name": name, "call_id": call_id, "arguments": arguments,
-    }:
+    expected = {"type": kind, "name": name, "call_id": call_id, "arguments": arguments}
+    if effect["call_id"] != call_id or _exact_json(effect["tool_call"]) != _exact_json(expected):
         raise ValueError("Inconsistent stream attempt or call identity")
 
 
@@ -48,33 +54,9 @@ def _dropped_response(observation: dict, turn_id: str, model_id: str) -> str:
             or not isinstance(raw, list) or not isinstance(output, list) or len(raw) != len(output)):
         raise ValueError("Expected a dropped stream without a terminal response")
     response_id = _identifier(observation.get("response_id"), "response_id")
-    raw_chars = sum(len(json.dumps(event, ensure_ascii=True, allow_nan=False,
-                                   separators=(",", ":"))) for event in raw)
-    if not raw or raw_chars < len(raw):
-        raise ValueError("Invalid stream evidence")
-    try:
-        adapter = ResponsesEventAdapter(
-            response_id, origin=model_id, turn=turn_id,
-            limits=EventOutputLimits(max_events=len(raw), max_event_chars=raw_chars,
-                                     max_total_chars=raw_chars),
-        )
-        expected_output = [asdict(item) for event in raw for item in adapter.feed(event)]
-    except (TypeError, ValueError, RecursionError, UnicodeError):
-        raise ValueError("Invalid stream evidence") from None
-    if len(expected_output) != len(output):
-        raise ValueError("Inconsistent output event evidence")
-    for expected, actual in zip(expected_output, output, strict=True):
-        try:
-            expected_json = json.dumps(expected, sort_keys=True, ensure_ascii=True,
-                                       allow_nan=False, separators=(",", ":"))
-            actual_json = json.dumps(actual, sort_keys=True, ensure_ascii=True,
-                                     allow_nan=False, separators=(",", ":"))
-        except (TypeError, ValueError, RecursionError, UnicodeError):
-            raise ValueError("Invalid output event evidence") from None
-        if actual_json != expected_json:
-            raise ValueError("Inconsistent output event evidence")
+    adapter = ResponsesEventAdapter(response_id, origin=model_id, turn=turn_id)
     identified = False
-    for index, (event, entry) in enumerate(zip(raw, output, strict=True)):
+    for event, entry in zip(raw, output, strict=True):
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
             raise ValueError("Invalid stream evidence")
         kind = event["type"]
@@ -96,13 +78,13 @@ def _dropped_response(observation: dict, turn_id: str, model_id: str) -> str:
             if event["response_id"] != response_id:
                 raise ValueError("Conflicting stream response identity")
             identified = True
-        rendered = entry.get("event") if isinstance(entry, dict) else None
-        reference = rendered.get("reference") if isinstance(rendered, dict) else None
-        if (not isinstance(reference, dict) or reference.get("turn") != turn_id
-                or reference.get("origin") != model_id or entry.get("call_id") is not None
-                or reference.get("source") != f"events/{index}" or entry.get("input_index") != index
-                or entry.get("event_type") != kind or entry.get("response_id") != response_id
-                or rendered.get("kind") == "tool_proposal"):
+        try:
+            preview, = adapter.feed(event)
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("Invalid stream evidence") from None
+        if (preview.call_id is not None or preview.event.kind == "tool_proposal"
+                or preview.event.complete or preview.response_status != "in_progress"
+                or _exact_json(entry) != _exact_json(asdict(preview))):
             raise ValueError("Inconsistent output event identity")
     if not identified:
         raise ValueError("No response identity in original stream evidence")
