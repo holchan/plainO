@@ -39,7 +39,10 @@ The reader uses one `TurnStore.recovery_page`. Supply `after_id` (exclusive)
 and `upper_id` (inclusive) to select another turn window. Limits apply to the
 whole page. A missing selection, insufficient budget, inconsistent receipts,
 terminal stream, tool or continuation work, repeated marker or settled turn
-raises `ValueError`. The reader never polls, writes, retries or grants access.
+raises `ValueError`. The request and attempt must match, including JSON types.
+Messages contain direct text or a single prepared `input_text` part; any
+instructions must be text. The reader checks the saved previews against the
+original events. It never polls, writes, retries or grants access.
 
 Serialize session work and check current state again before acting. Confirm
 the terminal provider outcome and local nonpublication independently. If

@@ -15,6 +15,7 @@ from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from test_cli import installed_cli, saved_state_snapshot, sse_reply, sse_wire, stream_events
 from test_responses import json_reply, provider
+from test_session import prepared_drafts
 from test_streaming_store import fail_write, remove_write_failure
 
 
@@ -124,17 +125,21 @@ def test_rejects_model_stream_integer_substitution(tmp_path, dropped):
         inspect_reconciliation_progress(store, **options)
 
 
-def test_accepts_governed_text_part_input(tmp_path, dropped):
-    path, options, _ = interrupted(tmp_path, dropped, "stream_reconciliation")
-    content = [{"type": "input_text", "text": "Question"}]
-    with closing(sqlite3.connect(path)) as database, database:
-        database.execute("UPDATE turns SET request_json=json_set(request_json, "
-                         "'$.request.input[0].content', json(?), '$.request.instructions', ?) "
-                         "WHERE turn_id=?", (json.dumps(content), "Keep this local.", options["turn_id"]))
-        database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json, "
-                         "'$.arguments.input[0].content', json(?), '$.arguments.instructions', ?) "
-                         "WHERE turn_id=? AND json_extract(tool_call_json, '$.type')='model_request'",
-                         (json.dumps(content), "Keep this local.", options["turn_id"]))
+def test_accepts_governed_text_part_input(tmp_path):
+    journal = tmp_path / "governed.sqlite"
+    prepared, authority = prepared_drafts(session="chat")
+    with provider(sse_reply(sse_wire(partial_stream()))) as (base, requests), TurnStore(journal) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "earlier", {})
+        runner = DurableStreamingTurnRunner(ResponsesClient(base + "/v1", timeout=3), store)
+        with pytest.raises(DurableStreamingTurnError, match="stream_unknown") as stopped:
+            runner.run("chat", "Where do drafts go?", model="example-model",
+                       prepared_context=prepared, authority=authority)
+    request = json.loads(requests[0]["body"])
+    assert request["input"][-1]["content"] == [{"type": "input_text", "text": "Where do drafts go?"}]
+    assert request["instructions"] == "Keep drafts private."
+    path, options, _ = interrupted(tmp_path, (journal.read_bytes(), stopped.value.turn_id),
+                                   "stream_reconciliation")
     with TurnStore(path, read_only=True) as store:
         facts = inspect_reconciliation_progress(store, **options)
     assert facts.response_id == "resp-7"
@@ -148,15 +153,19 @@ def test_accepts_governed_text_part_input(tmp_path, dropped):
 ])
 def test_rejects_unsupported_cli_request(tmp_path, dropped, location, content):
     path, options, _ = interrupted(tmp_path, dropped, "stream_reconciliation")
-    member = ("$.request.instructions" if location == "instructions"
-              else "$.request.input[0].content")
-    effect_member = "$.arguments." + member
+    member = "instructions" if location == "instructions" else "input[0].content"
     with closing(sqlite3.connect(path)) as database, database:
         database.execute("UPDATE turns SET request_json=json_set(request_json, ?, json(?)) WHERE turn_id=?",
-                         (member, json.dumps(content), options["turn_id"]))
+                         ("$.request." + member, json.dumps(content), options["turn_id"]))
         database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json, ?, json(?)) "
                          "WHERE turn_id=? AND json_extract(tool_call_json, '$.type')='model_request'",
-                         (effect_member, json.dumps(content), options["turn_id"]))
+                         ("$.arguments." + member, json.dumps(content), options["turn_id"]))
+        proposal, = database.execute("SELECT request_json FROM turns WHERE turn_id=?",
+                                     (options["turn_id"],)).fetchone()
+    attempted = json.loads(effects(path, options["turn_id"])[0][1])["arguments"]
+    assert attempted == json.loads(proposal)["request"]
+    saved = attempted["instructions"] if location == "instructions" else attempted["input"][0]["content"]
+    assert saved == content
     with TurnStore(path, read_only=True) as store, pytest.raises(ValueError):
         inspect_reconciliation_progress(store, **options)
 
