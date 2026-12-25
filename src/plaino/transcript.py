@@ -91,6 +91,26 @@ class TranscriptPage:
     continuation: TranscriptContinuation | None
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedTextHit:
+    """A decoded speaker range pinned to its export and original receipt body."""
+
+    revision: str
+    session_id: str
+    identity: str
+    parent_sha256: str
+    index: int
+    role: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedTextResult:
+    hits: tuple[PublishedTextHit, ...]
+    truncated: bool
+
+
 def _check_json(value: object, budget: int, depth: int = 0) -> int:
     """Reject lossy Python values and oversized scalars before JSON encoding."""
     if depth > _MAX_DEPTH:
@@ -506,9 +526,7 @@ def select_jsonl(
                         ("max_selected_bytes", max_selected_bytes)):
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer")
-    if (type(expected_revision) is not str
-            or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None):
-        raise ValueError("expected_revision must contain 64 lowercase hexadecimal digits")
+    _require_revision(expected_revision)
     if type(identities) is not tuple:
         raise TypeError("identities must be a tuple")
     if len(identities) > max_selected_count:
@@ -550,5 +568,105 @@ def select_jsonl(
     if len(selected) != len(identities):
         raise TranscriptError("selected evidence identity not found")
     result = tuple(selected[identity] for identity in identities)
+    _checkpoint(cancellation)
+    return result
+
+
+def _require_revision(expected_revision: str) -> None:
+    if (type(expected_revision) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None):
+        raise ValueError("expected_revision must contain 64 lowercase hexadecimal digits")
+
+
+def _speaker_matches(
+    evidence: Evidence, session_id: str, max_receipt_bytes: int, role: str, literal: str,
+    cancellation: CancellationToken | None,
+) -> Iterator[tuple[str, int, int, int]]:
+    """Validate one candidate, then yield only ranges in admitted dialogue."""
+    if (evidence.kind, evidence.role, evidence.state) != ("message", "assistant", "recorded"):
+        return
+    envelope = evidence.content
+    if not evidence.identity.startswith("message:") and not (
+            isinstance(envelope, dict) and "message_id" in envelope):
+        return
+    if not isinstance(envelope, dict) or set(envelope) != {"message_id", "session_id", "content"}:
+        raise TranscriptError("invalid recorded assistant envelope")
+    message_id = envelope["message_id"]
+    body = envelope["content"]
+    if (type(message_id) is not int or message_id <= 0 or evidence.order != message_id
+            or evidence.identity != f"message:{message_id}" or type(body) is not str):
+        raise TranscriptError("invalid recorded assistant envelope")
+    if type(envelope["session_id"]) is not str or envelope["session_id"] != session_id:
+        raise TranscriptError("recorded message session mismatch")
+    if not body.lstrip(" \t\r\n").startswith("{"):
+        return
+    if len(body) > max_receipt_bytes:
+        raise TranscriptError("receipt exceeds max_receipt_bytes")
+    encoded = body.encode("utf-8")
+    if len(encoded) > max_receipt_bytes:
+        raise TranscriptError("receipt exceeds max_receipt_bytes")
+    from .session import prepare_conversation_history
+
+    row = {"role": "assistant", "content": body}
+    try:
+        messages = prepare_conversation_history((row,))
+    except ValueError:
+        raise TranscriptError("invalid published conversation receipt") from None
+    if messages == [row]:
+        return
+    parent_sha256 = hashlib.sha256(encoded).hexdigest()
+    for index, message in enumerate(messages):
+        _checkpoint(cancellation)
+        if message["role"] != role:
+            continue
+        offset = 0
+        while (start := message["content"].find(literal, offset)) != -1:
+            _checkpoint(cancellation)
+            offset = start + len(literal)
+            yield parent_sha256, index, start, offset
+
+
+def find_published_text(
+    path: str | os.PathLike[str], *, limits: Limits, expected_revision: str,
+    expected_session_id: str, role: str, literal: str, max_hits: int,
+    max_receipt_bytes: int, cancellation: CancellationToken | None = None,
+) -> PublishedTextResult:
+    """Locate non-overlapping speaker text without acquiring or activating it.
+
+    Offsets count Unicode code points in one decoded message. A full result
+    still requires admission of all remaining receipts and the literal file pin.
+    """
+    _checkpoint(cancellation)
+    _limits(limits)
+    _require_revision(expected_revision)
+    for name, value in (("max_hits", max_hits), ("max_receipt_bytes", max_receipt_bytes)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if type(role) is not str or role not in ("user", "assistant"):
+        raise ValueError("role must be user or assistant")
+    if type(expected_session_id) is not str or not expected_session_id.strip():
+        raise ValueError("expected_session_id must be a nonempty Unicode string")
+    if type(literal) is not str or not literal:
+        raise ValueError("literal must be a nonempty Unicode string")
+    _check_json(expected_session_id, limits.max_record_bytes)
+    _check_json(literal, min(limits.max_record_bytes, max_receipt_bytes))
+
+    hits = []
+    truncated = False
+    digest = hashlib.sha256()
+    with _stable_reader(Path(path).absolute(), cancellation, "dialogue search") as stream:
+        for evidence in _validated_records(stream, limits, cancellation, digest):
+            for parent_sha256, index, start, end in _speaker_matches(
+                evidence, expected_session_id, max_receipt_bytes, role, literal, cancellation,
+            ):
+                if len(hits) == max_hits:
+                    truncated = True
+                    break
+                hits.append(PublishedTextHit(expected_revision, expected_session_id,
+                                             evidence.identity, parent_sha256, index, role, start, end))
+            del evidence
+    if digest.hexdigest() != expected_revision:
+        raise TranscriptError("transcript revision changed; restart browsing")
+    result = PublishedTextResult(tuple(hits), truncated)
     _checkpoint(cancellation)
     return result
