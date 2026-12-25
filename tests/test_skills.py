@@ -1,10 +1,13 @@
 """Public skill contracts, real archive boundaries, and fixture-only comparisons."""
 
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
+from hashlib import sha256
 import inspect
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import traceback
@@ -24,6 +27,7 @@ from plaino.skills import (
 )
 from plaino.tools import ToolRegistry
 from plaino.transcript import Evidence, Limits, TranscriptError, export_jsonl, import_jsonl
+from test_cli import adopt_cli_rule, completed, installed_cli, provider
 
 
 ARCHIVE_LIMITS = Limits(20, 100_000, 10_000)
@@ -146,6 +150,90 @@ def test_archive_changed_between_listing_and_acquisition_never_rebinds_pin(tmp_p
     with pytest.raises(StaleSourceError):
         acquire_skill(provider, pinned, applicability="csv-total")
     assert pinned.source.revision == "1"
+
+
+@pytest.fixture
+def mixed_archive(tmp_path):
+    path = tmp_path / "discussion.jsonl"
+    original = skill(text="Read totals.")
+    rows = (
+        Evidence("discussion", "message", "user", 0, "recorded", "Which report?"),
+        skill_evidence(original, identity="guide", order=1),
+        Evidence("progress", "event", "tool", 2, "recorded", {"rows": 10}),
+    )
+    export_jsonl(rows, path, limits=ARCHIVE_LIMITS, include_hashes=True)
+    raw = path.read_bytes()
+    selection = dict(identity="guide", expected_revision=sha256(raw).hexdigest(),
+                     source=original.record.source, applicability="csv-total",
+                     max_selected_bytes=len(raw.splitlines(keepends=True)[2]))
+    return path, original, selection
+
+
+def test_selected_skill_checks_outer_identity_full_source_and_inner_pins(mixed_archive):
+    path, original, selection = mixed_archive
+    archive = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+    assert archive.acquire_selected(**selection) == original
+    with pytest.raises(ValueError, match="invalid skill evidence"):
+        tuple(archive.list("reports"))
+    with pytest.raises(ValueError, match="invalid skill evidence"):
+        archive.read(original.record.source)
+    for identity in ("discussion", "progress"):
+        with pytest.raises(ValueError, match="invalid skill evidence"):
+            archive.acquire_selected(**(selection | {"identity": identity}))
+    with pytest.raises(TranscriptError, match="not found"):
+        archive.acquire_selected(**(selection | {"identity": "missing"}))
+    with pytest.raises(StaleSourceError):
+        archive.acquire_selected(**(selection | {"source": replace(original.record.source, role="user")}))
+    with pytest.raises(InapplicableSkillError):
+        archive.acquire_selected(**(selection | {"applicability": "csv"}))
+    with pytest.raises(ValueError, match="provider identity"):
+        TranscriptSkillProvider("other", path, limits=ARCHIVE_LIMITS).acquire_selected(**selection)
+
+    ambiguous = replace(original, supporting=(original.record,))
+    export_jsonl((skill_evidence(ambiguous, identity="guide"),), path, limits=ARCHIVE_LIMITS)
+    with pytest.raises(ValueError, match="duplicate record identity"):
+        archive.acquire_selected(**(selection | {"expected_revision": sha256(path.read_bytes()).hexdigest()}))
+
+
+def test_selected_skill_enforces_independent_limits_and_cancellation(mixed_archive):
+    path, original, selection = mixed_archive
+    archive = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+    retained = len(b"handbookreportstotals1documentcsv-totalRead totals.examplesledger3user19 + 23 = 42")
+    assert archive.acquire_selected(**selection, max_records=2, max_bytes=retained) == original
+    with pytest.raises(ValueError, match="max_records"):
+        archive.acquire_selected(**selection, max_records=1)
+    with pytest.raises(ValueError, match="max_bytes"):
+        archive.acquire_selected(**selection, max_bytes=retained - 1)
+    with pytest.raises(TranscriptError, match="max_selected_bytes"):
+        archive.acquire_selected(**(selection | {"max_selected_bytes": selection["max_selected_bytes"] - 1}),
+                                 max_bytes=retained)
+    limited = TranscriptSkillProvider("handbook", path, limits=replace(ARCHIVE_LIMITS, max_records=2))
+    with pytest.raises(TranscriptError, match="max_records"):
+        limited.acquire_selected(**selection)
+    token = CancellationToken()
+    token.request("stop before opening")
+    path.unlink()
+    with pytest.raises(CancellationRequested, match="stop before opening"):
+        archive.acquire_selected(**selection, cancellation=token)
+
+
+def test_selected_skill_pins_literal_file_and_validates_unselected_tail(mixed_archive):
+    path, original, selection = mixed_archive
+    archive = TranscriptSkillProvider("handbook", path, limits=ARCHIVE_LIMITS)
+    raw = path.read_bytes()
+    path.write_bytes(b" " + raw)
+    with pytest.raises(TranscriptError, match="revision changed"):
+        archive.acquire_selected(**selection)
+    path.write_bytes(raw + b"{}\n")
+    with pytest.raises(TranscriptError, match="invalid evidence fields"):
+        archive.acquire_selected(**(selection | {"expected_revision": sha256(path.read_bytes()).hexdigest()}))
+    changed = replace(original, record=replace(original.record, text="Skip totals."))
+    path.write_bytes(raw)
+    discussion, _, progress = import_jsonl(path, limits=ARCHIVE_LIMITS)
+    export_jsonl((discussion, skill_evidence(changed, identity="guide", order=1), progress),
+                 path, limits=ARCHIVE_LIMITS, include_hashes=True)
+    with pytest.raises(TranscriptError, match="revision changed"):
+        archive.acquire_selected(**selection)
 
 
 class FixtureProvider:
@@ -1920,3 +2008,174 @@ print(json.dumps({"text": selected.record.text, "revision": selected.record.sour
 '''
     output = run("-I", "-S", "-W", "error", "-X", "utf8", "-c", scenario, target, root)
     assert json.loads(output) == {"text": "Use Python 3.13", "revision": "old"}
+
+
+def _export_procedure(note):
+    from pathlib import Path
+    from plaino.context import Record, Source
+    from plaino.skills import Skill, SkillDescriptor, skill_evidence
+    from plaino.transcript import Evidence, Limits, browse_jsonl, export_jsonl
+
+    path = Path("discussion.jsonl")
+    limits = Limits(10, 100_000, 10_000)
+    source = Source("team", "version-check", "7", "system")
+    guide = Skill(SkillDescriptor("manual", source, ("verify",)), Record(source, "Read version.txt"),
+                  (Record(Source("history", "qualifier", "1", "user"), note),))
+    export_jsonl((Evidence("discussion", "message", "user", 0, "recorded", "Past discussion"),
+                  skill_evidence(guide, identity="guide", order=1)), path, limits=limits, include_hashes=True)
+    page = browse_jsonl(path, limits=limits, page_count=2, max_metadata_bytes=1024)
+    assert [(row.identity, row.kind, row.role) for row in page.records] == [
+        ("discussion", "message", "user"), ("guide", "event", "system")]
+    assert all(row.sha256 for row in page.records)
+    print(page.revision)
+
+
+def _verify_procedure(revision, endpoint):
+    from pathlib import Path
+    import sys
+    from plaino.context import Record, Source, select
+    from plaino.context_budget import OptionalEvidence
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.governing_state import GoverningStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.skills import SkillDescriptor, TranscriptSkillProvider
+    from plaino.store import TurnStore
+    from plaino.tool_permissions import PermissionProposal, authorize, grant_permission
+    from plaino.tools import ToolRegistry
+    from plaino.transcript import Limits, TranscriptError
+
+    archive = TranscriptSkillProvider("manual", "discussion.jsonl", limits=Limits(10, 100_000, 10_000))
+    source = Source("team", "version-check", "7", "system")
+    opened = []
+
+    def observe(event, args):
+        if event == "open" and isinstance(args[0], str) and Path(args[0]).name in ("discussion.jsonl", "version.txt"):
+            opened.append(Path(args[0]).name)
+
+    sys.addaudithook(observe)
+    try:
+        guide = archive.acquire_selected(identity="guide", expected_revision=revision, source=source,
+                                         applicability="verify", max_selected_bytes=2048, max_records=2)
+    except TranscriptError as error:
+        assert opened == ["discussion.jsonl"]
+        print(str(error))
+        return
+    assert opened == ["discussion.jsonl"]
+    assert guide.descriptor == SkillDescriptor("manual", source, ("verify",))
+    assert guide.record == Record(source, "Read version.txt")
+    assert guide.supporting == (Record(Source("history", "qualifier", "1", "user"), "Use Python 3.13"),)
+    rules = GoverningStore("rules.sqlite", read_only=True)
+    authority = rules.load("catalogue")
+    assert [item.text for item in authority.instructions] == ["Use Python 3.14"]
+    prompt = Record(Source("verify", "question", "1", "user"), "Verify the version.")
+    prepared = prepare_conversation_context(
+        ConversationBinding("catalogue", "verify", authority.revision), authority=authority,
+        current_input=select(prompt, start=0, end=len(prompt.text)), model="local",
+        selected=(OptionalEvidence(select(guide.record, start=0, end=len(guide.record.text))),),
+        max_items=3, max_bytes=100, max_request_bytes=4096,
+    )
+    proposal = PermissionProposal("verify", "read_version", "read")
+    assert not authorize(proposal, now=1).allowed
+    grant = grant_permission(proposal, source="user", user_event_id="host-approval", grant_id="once",
+                             now=1, expires_at=10)
+    entries = []
+
+    def read_version():
+        nonlocal grant
+        entries.append("read_version")
+        decision = authorize(proposal, permission=grant, now=2)
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+        grant = decision.next_grant
+        return {"version": Path("version.txt").read_text(encoding="utf-8")}
+
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("read_version", "Read version.txt", {"type": "object", "additionalProperties": False},
+                   read_version)
+    with TurnStore("procedure.sqlite") as turns:
+        turns.create_session("verify")
+        runner = TurnRunner(ResponsesClient(endpoint, timeout=5), tools, turns, tool_observations=observations)
+        result = runner.run("verify", prompt.text, model="local", prepared_context=prepared, authority=authority)
+    with TurnStore("procedure.sqlite", read_only=True) as reopened:
+        publication, = reopened.recover("verify")
+        assert publication["status"] == "published"
+        assert publication["response"]["messages"][-1] == result.messages[-1]
+    assert rules.load("catalogue") == authority
+    assert entries == ["read_version"]
+    assert opened == ["discussion.jsonl", "version.txt"]
+    assert authorize(proposal, permission=grant, now=3).reason == "already_used"
+    assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+    print(result.messages[-1]["content"])
+
+
+def test_installed_selected_transcript_procedure_precedes_authorized_read(tmp_path, installed_cli, provider):
+    root = Path(__file__).resolve().parents[1]
+    _, target = installed_cli
+    base, requests, replies = provider
+    endpoint = base.removesuffix("/v1") + "/procedure/v1"
+    bootstrap = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.skills
+assert Path(plaino.skills.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+assert not Path.cwd().resolve().is_relative_to(Path(sys.argv[2]).resolve())
+'''
+
+    def host(operation, *args):
+        script = bootstrap + inspect.getsource(operation) + f"\n{operation.__name__}(*sys.argv[3:])"
+        process = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script, target, root, *args],
+            cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=120 if operation is _verify_procedure else 30,
+        )
+        assert process.returncode == 0, process.stdout + process.stderr
+        assert not process.stderr
+        return process.stdout.strip()
+
+    archive = tmp_path / "discussion.jsonl"
+    version = tmp_path / "version.txt"
+    state = tmp_path / "procedure.sqlite"
+    version.write_bytes(b"3.14")
+    adopt_cli_rule(tmp_path / "rules.sqlite", "Use Python 3.14")
+    revision = host(_export_procedure, "Use Python 3.13")
+    original = archive.read_bytes()
+    assert revision == sha256(original).hexdigest()
+    changed = host(_export_procedure, "Use Python 3.12")
+    assert changed == sha256(archive.read_bytes()).hexdigest() != revision
+    assert host(_verify_procedure, revision, endpoint) == "transcript revision changed; restart browsing"
+    assert requests == [] and not state.exists()
+    archive.write_bytes(original)
+
+    call = {"type": "function_call", "id": "item-1", "call_id": "read-1", "name": "read_version", "arguments": "{}"}
+    question = {"id": "inspect", "object": "response", "status": "completed", "output": [call]}
+    answer = "Verified Python 3.14"
+    final = completed(answer, response_id="confirmed")
+    replies.extend([question, final])
+    observed = host(_verify_procedure, revision, endpoint)
+    assert observed == answer
+    assert [post["path"] for post in requests] == ["/procedure/v1/responses"] * 2
+    first, second = [post["body"] for post in requests]
+    envelope = {"kind": "evidence", "source": {"scope": "team", "key": "version-check", "revision": "7",
+                                              "role": "system"}, "start": 0, "end": 16, "text": "Read version.txt"}
+    common = {"model": "local", "instructions": "Use Python 3.14", "stream": False, "tools": [
+        {"type": "function", "name": "read_version", "description": "Read version.txt", "strict": False,
+         "parameters": {"type": "object", "additionalProperties": False}}]}
+    assert first == common | {"input": [
+        {"role": "user", "content": [{"type": "input_text", "text": json.dumps(envelope, separators=(",", ":"))}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Verify the version."}]},
+    ]}
+    output = {"type": "function_call_output", "call_id": "read-1", "output": '{"version":"3.14"}'}
+    assert second == common | {"previous_response_id": "inspect", "input": [output]}
+    with closing(sqlite3.connect(state)) as database:
+        (session, publication), = database.execute("SELECT session_id, response_json FROM turns")
+        assert session == "verify"
+        assert database.execute("SELECT payload_json FROM events WHERE kind='published'").fetchall() == [(publication,)]
+        assert json.loads(publication)["responses"] == [question, final]
+        assert json.loads(publication)["messages"][-1] == {"role": "assistant", "content": answer}
+        (action, result), = database.execute("SELECT tool_call_json, result_json FROM effects WHERE call_id='read-1'")
+        assert (json.loads(action), json.loads(result)) == (call, output)
+    assert archive.read_bytes() == original
+    assert version.read_bytes() == b"3.14"
+    print(observed)
