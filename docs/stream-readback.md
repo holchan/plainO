@@ -1,4 +1,53 @@
-# Inspect one interrupted stream
+# Locate and inspect interrupted streams
+
+## Find local attempts by response ID
+
+If you have a provider response ID but not the local effect ID, start with a
+read-only search. No client, credential or provider selection is needed.
+
+```python
+from plaino.store import TurnStore
+from plaino.stream_readback import locate_interrupted_streams
+
+with TurnStore(".state/locator.sqlite", read_only=True) as store:
+    query = dict(session_id="chat", response_id="resp_trace",
+                 limit=1, max_effects=20, max_bytes=100_000)
+    page = locate_interrupted_streams(store, **query)
+    while True:
+        for match in page.matches:
+            print(match.turn_id, match.effect_id, match.call_id)
+        for effect_id in page.unidentifiable_effect_ids:
+            print("Unidentifiable:", effect_id)
+        if page.exhausted:
+            break
+        page = locate_interrupted_streams(store, **query, after_id=page.next_after_id,
+                                          upper_id=page.upper_id)
+```
+
+Each call returns a `StreamLocatorPage` for **one** [recovery page](store.md).
+`limit` counts turns, not matches. `max_effects` and `max_bytes` bound all
+complete records on that page, including unrelated evidence. Even an empty page
+of matches has `after_id`, `upper_id`, `next_after_id` and `exhausted`. For more
+pages, keep the upper bound and pass the next cursor as above. New turns are
+excluded, but existing effects can settle between reads.
+
+`matches` holds every matching `StreamLocator` in turn and effect insertion order.
+These detached values contain only `session_id`, `turn_id`, model `effect_id` and
+`call_id`, `evidence_effect_id`, `evidence_call_id` and `response_id`. Only an
+unknown streamed model request on an unpublished stream proposal qualifies.
+The literal ID must be in its own recorded diagnostic, not a parent request,
+raw event or settled round. IDs can collide; the host must decide which attempt
+to inspect, not assume the first match is unique.
+
+Check `unidentifiable_effect_ids` on **each** page: a missing diagnostic or
+absent/null response ID leaves the attempt unknown, not evidence that no work
+ran. Invalid IDs, conflicting or ambiguous links, unrecorded diagnostics and
+page budget violations raise `ValueError` without partial results. Discovery
+does not look up, settle or replay anything. For a separate authorized inspection,
+pass the chosen match's session, turn and model effect IDs with the same budgets
+and that page's **input** `after_id` and `upper_id`.
+
+## Inspect one selected attempt
 
 Use `plaino.stream_readback.inspect_stream_attempt` when a streamed turn stopped
 without a durable model result. Select the **unknown model effect**, not the
