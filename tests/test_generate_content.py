@@ -1,6 +1,8 @@
 """Native generateContent text mapping and continuation behavior."""
 
 from copy import deepcopy
+from dataclasses import dataclass
+from functools import partialmethod
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
 import json
@@ -30,15 +32,15 @@ class Client:
     def generate_content(self, model, body):
         self.calls.append((model, deepcopy(body)))
         reply = self.replies.pop(0)
-        if isinstance(reply, Exception):
+        if issubclass(type(reply), Exception):
             raise reply
-        return deepcopy(reply)
+        return reply
 
 
-def reply(response_id, text="Answer.", **extra):
+def reply(response_id, text="Answer.", *, index=0, parts=None, **extra):
     return {"responseId": response_id, "modelVersion": "gemini-test-2", **extra,
-            "candidates": [{"index": 0, "finishReason": "STOP",
-                            "content": {"role": "model", "parts": [{"text": text}]}}]}
+            "candidates": [{"index": index, "finishReason": "STOP", "content": {
+                "role": "model", "parts": [{"text": text}] if parts is None else parts}}]}
 
 
 def provider(client, **kwargs):
@@ -107,6 +109,9 @@ def test_unsupported_inputs_and_capabilities_never_enter_client():
     (None, []), ([{"text": "partial"}], ["partial"]),
     ([{"thought": True, "text": "internal"}], []),
     ([{"thought": True, "text": "internal"}, {"text": "draft"}], ["draft"]),
+    ([{"thought": True, "text": "internal", "thoughtSignature": "YWJj"}], []),
+    ([{"thought": True, "text": "internal"}, {"text": "draft", "thought": False}], ["draft"]),
+    ([{"thought": True, "text": "internal"}, {"text": "draft", "thoughtSignature": "YWJj"}], ["draft"]),
 ])
 def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, visible):
     raw = reply("gc-truncated")
@@ -145,12 +150,12 @@ def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, 
     reply("gc", extra={1: "private payload"}),
     {"responseId": "gc", "candidates": reply("gc")["candidates"] * 2},
     {"responseId": "gc", "candidates": []},
-    {"responseId": "gc", "candidates": [{"index": 1, "finishReason": "STOP",
-      "content": {"role": "model", "parts": [{"text": "x"}]}}]},
-    {"responseId": "gc", "candidates": [{"index": 0, "finishReason": "STOP",
-      "content": {"role": "model", "parts": [{"text": "x", "thought": True}]}}]},
-    {"responseId": "gc", "candidates": [{"index": 0, "finishReason": "STOP",
-      "content": {"role": "model", "parts": [{"functionCall": {"name": "x"}}]}}]},
+    reply("gc", index=1),
+    reply("gc", parts=[{"text": "x", "thought": True}]),
+    reply("gc", parts=[{"text": "x", "thought": 0}]),
+    reply("gc", parts=[{"text": "x", "thoughtSignature": False}]),
+    reply("gc", parts=[{"functionCall": {"name": "x"}}]),
+    reply("gc", parts=[{"text": "x", "functionCall": {"name": "x"}}]),
 ])
 def test_ambiguous_reply_is_rejected(raw):
     client = Client([raw])
@@ -160,16 +165,10 @@ def test_ambiguous_reply_is_rejected(raw):
 
 
 def test_usage_and_text_parts_stay_detached_from_native_evidence():
-    raw = reply("gc", usageMetadata={"candidatesTokenCount": 0, "totalTokenCount": 17},
-                extension={"source": ["native"]})
-    raw["candidates"][0]["content"]["parts"] = [{"text": "one "}, {"text": "two"}]
+    raw = reply("gc", parts=[{"text": "one "}, {"text": "two"}], extension={"source": ["native"]},
+                usageMetadata={"candidatesTokenCount": 0, "totalTokenCount": 17})
     original = deepcopy(raw)
-
-    class Borrowed:
-        def generate_content(self, model, body):
-            return raw
-
-    result = provider(Borrowed()).create({"model": "alt", "input": "x"})
+    result = provider(Client([raw])).create({"model": "alt", "input": "x"})
     assert result["usage"] == {"output_tokens": 0}
     assert result["output"][0]["content"] == [
         {"type": "output_text", "text": "one "}, {"type": "output_text", "text": "two"}]
@@ -179,8 +178,8 @@ def test_usage_and_text_parts_stay_detached_from_native_evidence():
     assert result["provider_evidence"] == original
 
 
-@pytest.mark.parametrize("bound", [False, True])
-def test_lazy_callable_is_idle_until_create(bound):
+@pytest.mark.parametrize("shape", ["plain", "bound", "slot", "partial"])
+def test_lazy_callable_is_idle_until_create(shape):
     events = []
 
     class Lazy:
@@ -192,8 +191,16 @@ def test_lazy_callable_is_idle_until_create(bound):
             events.append(args[-2:])
             return reply("sent")
 
-    method = MethodType(Lazy(), object()) if bound else Lazy()
-    adapter = provider(SimpleNamespace(generate_content=method))
+    @dataclass(slots=True)
+    class Slotted:
+        generate_content: object
+
+    class Bound:
+        generate_content = partialmethod(Lazy.__call__, "endpoint")
+
+    method = MethodType(Lazy(), object()) if shape == "bound" else Lazy()
+    clients = {"slot": Slotted(method), "partial": Bound()}
+    adapter = provider(clients.get(shape, SimpleNamespace(generate_content=method)))
     request = {"model": "alt", "input": "preview"}
     preview = adapter.native_request(adapter.validate_request(request))
     assert events == []
@@ -213,17 +220,11 @@ def test_deferred_client_and_reply_do_not_run():
 
     with pytest.raises(TypeError, match="synchronous"):
         provider(Deferred())
+    with pytest.raises(TypeError, match="synchronous"):
+        provider(object())
     with pytest.raises(ResponsesProtocolError):
         provider(Wrapped()).create({"model": "alt", "input": "x"})
     assert entered == []
-
-
-def test_snapshot_limit_rejects_request_before_client_entry():
-    client = Client([])
-    adapter = provider(client, request_limits=SnapshotLimits(max_bytes=40))
-    with pytest.raises(ValueError, match="Invalid generateContent request"):
-        adapter.validate_request({"model": "alt", "input": "x" * 100})
-    assert client.calls == []
 
 
 def test_snapshot_bounds_cover_aliases_native_expansion_and_result():
@@ -231,6 +232,10 @@ def test_snapshot_bounds_cover_aliases_native_expansion_and_result():
     for _ in range(35):
         repeated = [repeated, repeated]
     client = Client([reply("gc", extra=repeated)])
+    with pytest.raises(ValueError, match="^Invalid generateContent request$"):
+        provider(client, request_limits=SnapshotLimits(max_bytes=40)).validate_request(
+            {"model": "alt", "input": "x" * 100})
+    assert client.calls == []
     limits = SnapshotLimits(max_occurrences=100)
     adapter = provider(client, request_limits=limits, result_limits=limits)
     with pytest.raises(ValueError, match="^Invalid generateContent request$"):
@@ -246,9 +251,23 @@ def test_snapshot_bounds_cover_aliases_native_expansion_and_result():
 @pytest.mark.parametrize("outcome, cause", [
     (TimeoutError("secret native body"), ResponsesTransportError),
     (reply("blocked", promptFeedback={"blockReasonMessage": "Prompt blocked."}), ResponsesProtocolError),
+    (None, ResponsesProtocolError),
 ])
 def test_unknown_or_blocked_reply_fences_reopened_runner(tmp_path, outcome, cause):
-    client = Client([outcome])
+    reads = []
+
+    class Deferred:
+        @property
+        def __class__(self):
+            reads.append("class")
+            error = ValueError("secret native body")
+            error.response = {"id": "fabricated", "status": "failed"}
+            raise error
+
+        def __await__(self):
+            raise AssertionError("unexpected await")
+
+    client = Client([Deferred() if outcome is None else outcome])
     path = tmp_path / "unknown.sqlite"
     with TurnStore(path) as store:
         store.create_session("s")
@@ -256,6 +275,9 @@ def test_unknown_or_blocked_reply_fences_reopened_runner(tmp_path, outcome, caus
             TurnRunner(provider(client), store=store).run("s", "question", model="alt")
         assert caught.value.result.telemetry["status"] == "unknown"
         assert isinstance(caught.value.__cause__, cause)
+        assert reads == [] and not hasattr(caught.value.__cause__, "response")
+        if cause is ResponsesProtocolError:
+            assert str(caught.value.__cause__) == "Invalid generateContent response"
         assert "secret native body" not in str(caught.value.__cause__)
         turn, = store.recover("s")
         assert turn["status"] == "needs_reconciliation"
@@ -377,6 +399,11 @@ def installed_chat():
         evidence = response["provider_evidence"]
         assert evidence["responseId"] == response["id"] == "gc-2"
         assert evidence["modelVersion"] == "gemini-test-2"
+        assert evidence["candidates"][0]["content"]["parts"] == [
+            {"text": "internal", "thought": True}, {"text": "Use ", "thought": False},
+            {"text": "3.14.", "thoughtSignature": "YWJj"}]
+        assert response["output"][0]["content"] == [
+            {"type": "output_text", "text": "Use "}, {"type": "output_text", "text": "3.14."}]
         assert evidence["usageMetadata"] == {"promptTokenCount": 11, "candidatesTokenCount": 4,
                                              "cachedContentTokenCount": 0, "totalTokenCount": 15}
         assert response["usage"] == {"input_tokens": 11, "output_tokens": 4,
@@ -441,9 +468,11 @@ def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
                     {"type": "message", "role": "assistant", "status": "completed",
                      "content": [{"type": "output_text", "text": "Use 3.13."}]}]}
             else:
-                response = reply("gc-2", "Use 3.14.", usageMetadata={
-                    "promptTokenCount": 11, "candidatesTokenCount": 4,
-                    "cachedContentTokenCount": 0, "totalTokenCount": 15})
+                response = reply("gc-2", parts=[
+                    {"text": "internal", "thought": True}, {"text": "Use ", "thought": False},
+                    {"text": "3.14.", "thoughtSignature": "YWJj"}], usageMetadata={
+                        "promptTokenCount": 11, "candidatesTokenCount": 4,
+                        "cachedContentTokenCount": 0, "totalTokenCount": 15})
             data = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

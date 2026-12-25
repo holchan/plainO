@@ -1,7 +1,7 @@
 """Bounded text conversion for an explicitly injected generateContent client."""
 
 import inspect
-from types import FunctionType, MethodType
+from types import CoroutineType, FunctionType, GeneratorType, MethodType
 from typing import Protocol
 
 from plaino.providers import ProviderCapabilities, SnapshotLimits, UnsupportedCapability, _snapshot
@@ -49,7 +49,8 @@ class GenerateContentProvider:
         deferred = inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
         function = method if type(method) is FunctionType else inspect.getattr_static(
             type(method), "__call__", None)
-        if not callable(method) or (type(function) is FunctionType and function.__code__.co_flags & deferred):
+        if (not callable(method) and inspect.getattr_static(type(method), "__get__", None) is None
+                or type(function) is FunctionType and function.__code__.co_flags & deferred):
             raise TypeError("client must provide synchronous generate_content(model, body)")
         self._client = client
         self._capabilities = capabilities
@@ -124,8 +125,7 @@ class GenerateContentProvider:
                     parts.append({"text": part["text"]})
             else:
                 raise ValueError
-            contents.append({"role": "model" if role == "assistant" else "user",
-                             "parts": parts})
+            contents.append({"role": "model" if role == "assistant" else "user", "parts": parts})
         body = {"contents": contents}
         if "instructions" in payload:
             if not self.capabilities.instructions:
@@ -142,8 +142,8 @@ class GenerateContentProvider:
         except Exception:
             raise ResponsesTransportError("generateContent client outcome is unknown") from None
         if type(raw) is not dict:
-            if ((inspect.iscoroutine(raw) and inspect.getcoroutinestate(raw) == inspect.CORO_CREATED)
-                    or (inspect.isgenerator(raw) and inspect.getgeneratorstate(raw) == inspect.GEN_CREATED)):
+            if ((type(raw) is CoroutineType and inspect.getcoroutinestate(raw) == inspect.CORO_CREATED)
+                    or (type(raw) is GeneratorType and inspect.getgeneratorstate(raw) == inspect.GEN_CREATED)):
                 raw.close()
             raise ResponsesProtocolError("Invalid generateContent response")
         try:
@@ -180,13 +180,13 @@ class GenerateContentProvider:
                 raise ValueError
         output = []
         for part in parts:
-            if type(part) is not dict or type(part.get("text")) is not str:
+            if (type(part) is not dict or type(part.get("text")) is not str
+                    or part.keys() - {"text", "thought", "thoughtSignature"}
+                    or type(part.get("thought", False)) is not bool
+                    or type(part.get("thoughtSignature", "")) is not str):
                 raise ValueError
-            if not complete and set(part) == {"text", "thought"} and part["thought"] is True:
-                continue
-            if set(part) != {"text"}:
-                raise ValueError
-            output.append({"type": "output_text", "text": part["text"]})
+            if not part.get("thought"):
+                output.append({"type": "output_text", "text": part["text"]})
         if complete and not any(part["text"].strip() for part in output):
             raise ValueError
         result = {"id": response_id, "status": "completed" if complete else "incomplete",
