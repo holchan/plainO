@@ -2,7 +2,9 @@
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+import hashlib
 import inspect
+import re
 from typing import Literal
 
 from .cancellation import CancellationRequested, CancellationToken
@@ -123,6 +125,64 @@ def select(record: Record, *, start: int, end: int) -> Passage:
     if not start <= end <= len(record.text):
         raise ValueError("selection must satisfy 0 <= start <= end <= text length")
     return Passage(record.source, start, end, record.text[start:end])
+
+
+def _window_bounds(text: str, anchor: Passage, before: int, after: int) -> tuple[int, int]:
+    start = anchor.start
+    while start:
+        previous = text[start - 1]
+        if previous == "\n" or (previous == "\r" and text[start] != "\n"):
+            if not before:
+                break
+            before -= 1
+        start -= 1
+
+    for ending in re.compile(r"\r\n?|\n").finditer(text, anchor.end - 1):
+        if not after:
+            return start, ending.end()
+        after -= 1
+    return start, len(text)
+
+
+def select_line_window(
+    record: Record, anchor: Passage, *, expected_sha256: str, before: int, after: int, max_bytes: int,
+) -> Passage:
+    """Quote all physical lines touched by a pinned hit and its available neighbors.
+
+    The digest covers the entire strict UTF-8 original. The byte allowance covers
+    only the resulting contiguous passage, including its original terminators.
+    """
+    if not isinstance(record, Record) or not isinstance(anchor, Passage):
+        raise TypeError("line selection requires a Record and a Passage")
+    _bound("before", before)
+    _bound("after", after)
+    _bound("max_bytes", max_bytes)
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("expected_sha256 must be a lowercase SHA-256 digest")
+    text = record.text
+    if (anchor.source != record.source or not 0 <= anchor.start < anchor.end <= len(text)
+            or not text.startswith(anchor.text, anchor.start, anchor.end)):
+        raise ValueError("anchor must match a nonempty passage of the supplied record")
+
+    start, end = _window_bounds(text, anchor, before, after)
+    digest = hashlib.sha256()
+
+    def account(left: int, right: int) -> int:
+        size = 0
+        for offset in range(left, right, 4096):
+            chunk = text[offset:min(offset + 4096, right)].encode("utf-8")
+            digest.update(chunk)
+            size += len(chunk)
+        return size
+
+    account(0, start)
+    selected_bytes = account(start, end)
+    account(end, len(text))
+    if digest.hexdigest() != expected_sha256:
+        raise ValueError("original does not match expected_sha256")
+    if selected_bytes > max_bytes:
+        raise ValueError("line window exceeds max_bytes")
+    return select(record, start=start, end=end)
 
 
 def _close_reader(reader: Iterator[Passage]) -> None:

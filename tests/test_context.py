@@ -1,7 +1,11 @@
-from dataclasses import FrozenInstanceError, asdict
+from contextlib import closing
+from dataclasses import FrozenInstanceError, asdict, replace
+import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import traceback
@@ -11,7 +15,9 @@ import pytest
 from plaino import Passage, Record, Source, assemble, select
 from plaino import context
 from plaino.cancellation import CancellationRequested, CancellationToken
+from plaino.context import select_line_window
 from plaino.context_request import prepare_context_request
+from test_cli import KEY, adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
 def record(text, *, scope="chat", key="input", revision="1", role="user"):
@@ -814,6 +820,187 @@ def test_order_and_arbitrary_origin_roles_survive_without_provider_mapping():
         ("evidence", "document", "Quote"), ("message", "assistant", "Earlier"),
         ("message", "user", "Now"),
     ]
+
+
+def test_line_window_counts_complete_multibyte_lines_without_normalizing():
+    original = record("old\nA\u00e9\r\n\U0001f642B\rC\u2028D\nnext", scope="past", role="assistant")
+    anchor = Passage(original.source, 5, 9, "\u00e9\r\n\U0001f642")
+    limits = dict(expected_sha256=hashlib.sha256(original.text.encode()).hexdigest(), before=0, after=1)
+    quote = select_line_window(original, anchor, **limits, max_bytes=17)
+    assert quote == Passage(original.source, 4, 15, "A\u00e9\r\n\U0001f642B\rC\u2028D\n")
+    with pytest.raises(ValueError, match="max_bytes"):
+        select_line_window(original, anchor, **limits, max_bytes=16)
+
+
+def test_line_window_uses_exact_occurrence_and_half_open_terminators():
+    original = record("hit\r\n\rhit\r\ntail")
+    pin = hashlib.sha256(original.text.encode()).hexdigest()
+
+    def window(start, end, before=0, after=0):
+        return select_line_window(
+            original, select(original, start=start, end=end), expected_sha256=pin,
+            before=before, after=after, max_bytes=15,
+        )
+
+    second = Passage(original.source, 6, 11, "hit\r\n")
+    assert window(6, 9) == window(6, 11) == window(9, 10) == window(10, 11) == second
+    assert window(6, 9, before=1) == Passage(original.source, 5, 11, "\rhit\r\n")
+    assert window(6, 9, before=10**30, after=10**30) == whole(original)
+    assert window(0, 1, before=2) == Passage(original.source, 0, 5, "hit\r\n")
+    assert window(14, 15, after=2) == Passage(original.source, 11, 15, "tail")
+    terminated = record("one\n\n")
+    assert select_line_window(
+        terminated, select(terminated, start=4, end=5), before=0, after=1, max_bytes=1,
+        expected_sha256=hashlib.sha256(b"one\n\n").hexdigest(),
+    ) == Passage(terminated.source, 4, 5, "\n")
+
+
+def test_line_window_verifies_source_range_and_entire_original_before_quoting():
+    original = record("prefix\nhit\ncondition\n" + "x" * 5000)
+    anchor = select(original, start=7, end=10)
+    pin = hashlib.sha256(original.text.encode()).hexdigest()
+    limits = dict(before=0, after=1, max_bytes=14)
+    for field in ("scope", "key", "revision", "role"):
+        wrong = replace(anchor, source=replace(original.source, **{field: "other"}))
+        with pytest.raises(ValueError, match="anchor"):
+            select_line_window(original, wrong, expected_sha256=pin, **limits)
+    for wrong in (replace(anchor, text="HIT"), replace(anchor, start=6, end=9),
+                  replace(anchor, start=6000, end=6003), select(original, start=7, end=7)):
+        with pytest.raises(ValueError, match="anchor"):
+            select_line_window(original, wrong, expected_sha256=pin, **limits)
+    for changed in ("Prefix" + original.text[6:], original.text[:-1] + "y"):
+        with pytest.raises(ValueError, match="expected_sha256"):
+            select_line_window(replace(original, text=changed), anchor, expected_sha256=pin, **limits)
+    for bad_pin in (None, pin.upper(), pin[:-1], "g" * 64, pin + "\n"):
+        with pytest.raises(ValueError, match="expected_sha256"):
+            select_line_window(original, anchor, expected_sha256=bad_pin, **limits)
+    for field, value in (("before", -1), ("after", True), ("after", 1.0), ("max_bytes", float("inf"))):
+        with pytest.raises(ValueError, match=field):
+            select_line_window(original, anchor, expected_sha256=pin, **{**limits, field: value})
+
+
+def test_line_window_rejects_a_large_interior_line_without_copying_it():
+    probe = r'''
+import hashlib
+import sys
+import tracemalloc
+
+sys.path.insert(0, sys.argv[1])
+from plaino.context import Record, Source, select, select_line_window
+
+original = Record(Source("past", "large", "1", "user"), "left\n" + "\U0001f642" * 1_000_000 + "\nright")
+pin = hashlib.sha256(original.text.encode()).hexdigest()
+anchor = select(original, start=5, end=6)
+tracemalloc.start()
+try:
+    select_line_window(original, anchor, expected_sha256=pin, before=0, after=0, max_bytes=4_000_000)
+except ValueError as error:
+    assert "max_bytes" in str(error)
+else:
+    raise AssertionError("accepted a line without room for its terminator")
+print(tracemalloc.get_traced_memory()[1])
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-W", "error", "-c", probe, str(Path(context.__file__).parents[1])],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout) < 256 * 1024
+
+
+def test_installed_anchored_lines_in_governed_cli(tmp_path, installed_cli, provider):
+    destination, target = installed_cli
+    bootstrap = f"import sys; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args, status=0):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=destination, env={**os.environ, "CHAT_KEY": KEY}, timeout=30,
+            capture_output=True, encoding="utf-8",
+        )
+        assert result.returncode == status, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    archive = tmp_path / "past.sqlite"
+    state = tmp_path / "quotes.sqlite"
+    governing = tmp_path / "rules.sqlite"
+    adopt_cli_rule(governing, "Use Python 3.14")
+    original = "Draft only.\r\nUse Python 3.13\r\nUntil Friday.\r\nOther work."
+    digest = hashlib.sha256(original.encode()).hexdigest()
+    installed('''
+from plaino.context import Record, Source
+from plaino.evidence_store import EvidenceStore
+
+record = Record(Source("past", "note", "1", "user"), sys.argv[2])
+store = EvidenceStore(sys.argv[1], allowed_scopes=("past",))
+assert store.archive((record,)) == 1
+''', archive, original)
+    submit = '''
+from dataclasses import asdict
+import json
+import runpy
+from plaino.context import select_line_window
+from plaino.evidence_store import EvidenceStore
+from plaino.retrieval import LiteralIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+archive, digest, budget = sys.argv[1:4]
+store = EvidenceStore(archive, allowed_scopes=("past",))
+original, = store.records("past", max_records=1, max_archive_bytes=4096)
+limits = RetrievalLimits(1, 4096, 5, 5, 4)
+query = RetrievalQuery("3.13", ("past",), "pinned", limits, (original.source,), ("user",))
+index = LiteralIndex(unit="occurrence")
+index.rebuild((original,), limits=limits)
+hit, = retrieve((original,), query, index).hits
+assert hit.sha256 == digest
+assert (hit.passage.start, hit.passage.end, hit.passage.text) == (24, 28, "3.13")
+try:
+    quote = select_line_window(original, hit.passage, expected_sha256=digest,
+                               before=0, after=1, max_bytes=int(budget))
+except ValueError as error:
+    print(error)
+    sys.exit(2)
+pin = {**asdict(quote.source), "start": quote.start, "end": quote.end}
+sys.argv[1:4] = ["--evidence-archive", archive, "--evidence-scope", "past",
+                 "--archive-evidence", json.dumps(pin)]
+runpy.run_module("plaino.cli", run_name="__main__")
+'''
+    base_url, posts, replies = provider
+    prompt = "What qualified the old target?"
+    chat = ["--state", state, "--session-id", "today", "--durable-stream", "--governing-state", governing,
+            "--project-scope", "catalogue", "--base-url", base_url, "--model", "fixture",
+            "--api-key-env", "CHAT_KEY", "--max-evidence-bytes", "32", prompt]
+    assert "max_bytes" in installed(submit, archive, digest, "31", *chat, status=2)
+    assert posts == [] and not state.exists()
+    replies.append(sse_reply(sse_wire(stream_events("Until Friday."))))
+    answer = installed(submit, archive, digest, "32", *chat)
+    assert answer == "Until Friday.\n"
+    print(answer, end="")
+    post, = posts
+    assert post["path"] == "/v1/responses"
+    request = post["body"]
+    assert request["instructions"] == "Use Python 3.14" and request["stream"] is True
+    evidence, question = request["input"]
+    envelope = evidence["content"][0]["text"]
+    source = {"scope": "past", "key": "note", "revision": "1", "role": "user"}
+    assert evidence == {"role": "user", "content": [{"type": "input_text", "text": envelope}]}
+    assert json.loads(envelope) == {
+        "kind": "evidence", "source": source, "start": 13, "end": 45,
+        "text": "Use Python 3.13\r\nUntil Friday.\r\n",
+    }
+    assert question == {"role": "user", "content": [{"type": "input_text", "text": prompt}]}
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        row, = database.execute("SELECT session_id, request_json FROM turns").fetchall()
+        assert row[0] == "today"
+        saved = json.loads(row[1])
+        assert saved["request"] == request
+        assert saved["context"]["request"] == {key: value for key, value in request.items() if key != "stream"}
+        assert saved["context"]["origins"] == ["governing", "selected", "current_input"]
+        assert saved["context"]["provenance"][1] == {
+            "item_index": 1, "kind": "evidence", "source": source, "start": 13, "end": 45,
+            "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+        }
+        assert database.execute("SELECT count(*) FROM events WHERE kind = 'published'").fetchone() == (1,)
 
 
 def test_unicode_offsets_and_exact_utf8_budget_preserve_codepoints():
