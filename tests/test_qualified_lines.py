@@ -1,0 +1,311 @@
+"""Same-line historical qualifier retrieval and governed evidence handoff."""
+
+from contextlib import closing
+from dataclasses import replace
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from plaino.cancellation import CancellationRequested, CancellationToken
+from plaino.context import Passage, Record, Source
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+from plaino.retrieval import RetrievalLimits, RetrievalQuery, retrieve
+from plaino.qualified_lines import QualifiedLineIndex
+from test_cli import KEY, adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire, stream_events
+
+
+ARCHIVE_LIMITS = RetrievalLimits(10, 2_000, 10, 10, 100)
+
+
+def record(key, text, *, revision="r1", role="user"):
+    return Record(Source("old-chat", key, revision, role), text)
+
+
+def query(*, text="Python 3.13", pins=(), roles=None, candidates=10, context=100):
+    return RetrievalQuery(
+        text, ("old-chat",), "pinned", RetrievalLimits(
+            10, 2_000, candidates, 10, context,
+        ), pins, roles,
+    )
+
+
+def test_qualified_index_finds_same_line_after_unrelated_candidate():
+    original = record(
+        "plan", "CI uses Python 3-13.\nPython 3.13 for docs.\n"
+        "CI: pin Python 3.13 until Friday.\n" + "x" * 500,
+    )
+    index = QualifiedLineIndex(("CI",), max_qualifiers=2, max_qualifier_bytes=8)
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    found = retrieve(
+        (original,), query(pins=(original.source,), candidates=1, context=40), index,
+    )
+    assert len(found.hits) == 1
+    assert found.hits[0].passage.start == 43
+    assert found.hits[0].passage.end == 77
+    assert found.hits[0].passage.text == "CI: pin Python 3.13 until Friday.\n"
+    assert found.metrics.context_bytes == 34
+
+
+def test_line_ranges_keep_crlf_unicode_and_digest_is_whole_record():
+    original = record("notes", "prefix\r\nCI: café Python 3.13\r\n")
+    index = QualifiedLineIndex(("CI",))
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    candidates = index.search(query(pins=(original.source,)))
+    assert [(item.start, item.end) for item in candidates] == [(8, 30)]
+    assert candidates[0].sha256 == hashlib.sha256(original.text.encode()).hexdigest()
+    result = retrieve((original,), query(pins=(original.source,)), index)
+    assert result.passages[0].text == "CI: café Python 3.13\r\n"
+
+
+def test_filters_apply_before_one_candidate_cap_and_split_lines_do_not_match():
+    stale = record("plan", "CI: Python 3.13", revision="old", role="assistant")
+    current = record("plan", "CI: Python 3.13", revision="new")
+    split = record("split", "CI: historical\nPython 3.13")
+    index = QualifiedLineIndex(("CI",))
+    index.rebuild((stale, current, split), limits=ARCHIVE_LIMITS)
+    found = index.search(query(
+        pins=(stale.source, current.source, split.source), roles=("user",), candidates=1,
+    ))
+    assert [(item.source.revision, item.start, item.end) for item in found] == [("new", 0, 15)]
+    assert index.search(query(pins=(current.source,), roles=("assistant",))) == []
+
+
+@pytest.mark.parametrize("bad", ["", "  ", "CI\n", "CI\r"])
+def test_qualifiers_and_query_are_literal_nonempty_single_line(bad):
+    with pytest.raises(ValueError):
+        QualifiedLineIndex((bad,))
+    index = QualifiedLineIndex(("CI",))
+    with pytest.raises(ValueError):
+        index.search(query(text=bad, pins=(record("x", "CI: Python 3.13").source,)))
+
+
+def test_qualifier_limits_and_context_overflow_are_explicit():
+    with pytest.raises(ValueError):
+        QualifiedLineIndex(("CI", "release"), max_qualifiers=1, max_qualifier_bytes=20)
+    with pytest.raises(ValueError):
+        QualifiedLineIndex(("é",), max_qualifiers=1, max_qualifier_bytes=1)
+    original = record("plan", "CI: pin Python 3.13 until Friday.\n")
+    index = QualifiedLineIndex(("CI",))
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    assert retrieve((original,), query(pins=(original.source,), context=33), index).passages == ()
+
+
+def test_rebuild_failure_leaves_previous_index_and_closes_reader():
+    original = record("plan", "CI: Python 3.13")
+    index = QualifiedLineIndex(("CI",))
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    closed = []
+
+    def reader():
+        try:
+            yield record("other", "CI: Python 3.14")
+        finally:
+            closed.append(True)
+            raise OSError("reader failed")
+
+    with pytest.raises(OSError):
+        index.rebuild(reader(), limits=ARCHIVE_LIMITS)
+    assert closed == [True]
+    assert index.search(query(pins=(original.source,)))
+
+
+def test_configuration_is_distinct_and_charges_aggregate_utf8():
+    for invalid in ((), ("CI", "CI"), ("\ud800",)):
+        with pytest.raises(ValueError):
+            QualifiedLineIndex(invalid)
+    for invalid_limit in (True, -1, float("inf")):
+        with pytest.raises(ValueError):
+            QualifiedLineIndex(("CI",), max_qualifiers=invalid_limit)
+    with pytest.raises(ValueError, match="max_qualifier_bytes"):
+        QualifiedLineIndex(("CI", "é"), max_qualifier_bytes=3)
+    assert QualifiedLineIndex(("CI", "é"), max_qualifier_bytes=4).qualifiers == ("CI", "é")
+
+
+def test_all_literals_on_one_body_once_in_source_order():
+    first = record("a", "é\rCI Python 3.13\r[prod]\nPython 3.13 [prod] CI CI\rCI [prod] Python 3.13")
+    last = record("z", "CI [prod] Python 3.13\n")
+    others = (record("b", "ci [prod] Python 3.13\nCI p Python 3.13\nCI [prod] Python 3-13"),
+              record("c", "CI [prod]"), record("d", "Python 3.13"))
+    records = (last, *others, first)
+    index = QualifiedLineIndex(("[prod]", "CI"))
+    index.rebuild(records, limits=ARCHIVE_LIMITS)
+    request = RetrievalQuery("Python 3.13", ("old-chat",), "all", ARCHIVE_LIMITS)
+    assert retrieve(records, request, index).passages == (
+        Passage(first.source, 24, 49, "Python 3.13 [prod] CI CI\r"),
+        Passage(first.source, 49, 70, "CI [prod] Python 3.13"),
+        Passage(last.source, 0, 22, "CI [prod] Python 3.13\n"),
+    )
+
+
+def test_eligibility_and_staleness_have_different_owners():
+    target = record("plan", "CI Python 3.13\ntail")
+    denied = (Record(Source("a", "plan", "r1", "user"), target.text),
+              record("a", target.text, role="assistant"), record("plan", target.text, revision="r0"))
+    index = QualifiedLineIndex(("CI",))
+    index.rebuild((*denied, target), limits=ARCHIVE_LIMITS)
+    request = query(pins=(target.source,), roles=("user",), candidates=1)
+    for policy in ("current", "pinned"):
+        match, = index.search(replace(request, revision_policy=policy))
+        assert match.source == target.source
+    permitted = replace(request, revision_policy="all", pins=())
+    match, = index.search(permitted)
+    assert match.source == denied[2].source
+    changed = replace(target, text="CI Python 3.13\nedit")
+    result = retrieve((changed,), request, index)
+    assert not result.hits and result.metrics.stale_candidates == 1
+
+
+def test_bounded_cancelled_rebuild_closes_iterator_and_keeps_snapshot():
+    token = CancellationToken()
+    index = QualifiedLineIndex(("CI",), cancellation=token)
+    original = record("first", "Python 3.13 CI")
+    request = query(pins=(original.source,))
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    replacement = Record(Source("p", "k", "r", "u"), "é")
+    extra = replace(replacement, source=Source("p", "j", "r", "u"))
+    for limits in (replace(ARCHIVE_LIMITS, max_archive_bytes=11), replace(ARCHIVE_LIMITS, max_records=1)):
+        with pytest.raises(ValueError, match="archive exceeds"):
+            index.rebuild((replacement, extra), limits=limits)
+        assert index.search(request)[0].source == original.source
+    events = []
+
+    def interrupted():
+        try:
+            token.request("stop rebuild")
+            yield replacement
+            pytest.fail("read after stop")
+        finally:
+            events.append("closed")
+
+    with pytest.raises(CancellationRequested, match="stop rebuild"):
+        index.rebuild(interrupted(), limits=ARCHIVE_LIMITS)
+    assert events == ["closed"]
+    with pytest.raises(CancellationRequested):
+        index.search(request)
+    assert index.search(request, cancellation=None)[0].source == original.source
+    index.rebuild((), limits=ARCHIVE_LIMITS, cancellation=None)
+    assert index.search(request, cancellation=None) == []
+
+
+def test_one_candidate_governed_cli(installed_cli, provider, tmp_path):
+    destination, target = installed_cli
+    archive = tmp_path / "originals.sqlite"
+    state = tmp_path / "session.sqlite"
+    governing = tmp_path / "rules.sqlite"
+    adopt_cli_rule(governing, "Use Python 3.13")
+    original = record(
+        "plan", "CI uses Python 3-13.\nPython 3.13 for docs.\n"
+        "CI: pin Python 3.13 until Friday.\n" + "x" * 500,
+    )
+    assert EvidenceStore(archive, allowed_scopes=("old-chat",)).archive((original,)) == 1
+    adopt_cli_rule(governing, "Use Python 3.14")
+    authority = GoverningStore(governing, read_only=True).load("catalogue")
+    assert authority.revision == 2
+    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=destination, env={**os.environ, "CHAT_KEY": KEY},
+            capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    lookup = """
+from dataclasses import asdict, replace
+import json
+from plaino.context import Source
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+from plaino.memory_context import MemoryContext
+from plaino.qualified_lines import QualifiedLineIndex
+from plaino.retrieval import LiteralIndex, RetrievalLimits, RetrievalQuery
+
+store = EvidenceStore(sys.argv[1], allowed_scopes=("old-chat",))
+memory = MemoryContext(GoverningStore(sys.argv[2], read_only=True), store)
+limits = RetrievalLimits(1, 2000, 1, 1, 40)
+pin = Source("old-chat", "plan", "r1", "user")
+query = RetrievalQuery("Python 3.13", ("old-chat",), "pinned", limits, (pin,), ("user",))
+originals = (store.get(pin),)
+literal, qualified = LiteralIndex(unit="line"), QualifiedLineIndex(("CI",))
+for index in (literal, qualified):
+    index.rebuild(originals, limits=limits)
+short = replace(query, limits=replace(limits, max_context_bytes=33))
+print(json.dumps([asdict(memory.acquire_pinned(request, index).result)
+                  for request, index in ((query, literal), (query, qualified), (short, qualified))]))
+"""
+    literal, qualified, short = json.loads(installed(lookup, archive, governing))
+    source = {"scope": "old-chat", "key": "plan", "revision": "r1", "role": "user"}
+    docs, = literal["hits"]
+    assert docs["passage"] == {"source": source, "start": 21, "end": 43, "text": "Python 3.13 for docs.\n"}
+    assert literal["metrics"]["context_bytes"] == 22
+    hit, = qualified["hits"]
+    chosen = hit["passage"]
+    assert chosen == {"source": source, "start": 43, "end": 77, "text": "CI: pin Python 3.13 until Friday.\n"}
+    assert hit["sha256"] == hashlib.sha256(original.text.encode()).hexdigest()
+    assert qualified["metrics"]["context_bytes"] == 34
+    assert qualified["metrics"]["candidates_examined"] == 1
+    assert short["hits"] == [] and short["metrics"]["context_bytes"] == 0
+    assert short["metrics"]["context_omissions"] == 1
+    pin = {**chosen["source"], "start": chosen["start"], "end": chosen["end"]}
+
+    base_url, posts, replies = provider
+    replies.extend(sse_reply(sse_wire(stream_events(text))) for text in (
+        "CI then: 3.13; now: 3.14", "Current: Python 3.14",
+    ))
+    cli = "runpy.run_module('plaino.cli', run_name='__main__')"
+    session = ["--state", str(state), "--session-id", "returning"]
+    chat = [*session, "--durable-stream", "--governing-state", str(governing),
+            "--project-scope", "catalogue", "--base-url", base_url, "--model", "fixture",
+            "--api-key-env", "CHAT_KEY"]
+
+    first = installed(
+        cli, *chat, "--evidence-archive", str(archive), "--evidence-scope", "old-chat",
+        "--archive-evidence", json.dumps(pin), "Historical target?",
+    )
+    assert first == "CI then: 3.13; now: 3.14\n"
+    print(first, end="")
+    assert installed(cli, *chat, "Current target?") == "Current: Python 3.14\n"
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v1/responses"]
+    initial, reopened = (post["body"] for post in posts)
+    assert initial["instructions"] == reopened["instructions"] == "Use Python 3.14"
+    assert initial["stream"] is reopened["stream"] is True
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    quote, question = initial["input"]
+    envelope = quote["content"][0]["text"]
+    assert quote == message("user", envelope)
+    assert json.loads(envelope) == {"kind": "evidence", **chosen}
+    assert question == message("user", "Historical target?")
+    assert reopened["input"] == [question, message("assistant", first.rstrip("\n")), message("user", "Current target?")]
+    with closing(sqlite3.connect(state)) as database:
+        saved, later = (json.loads(row[0]) for row in database.execute(
+            "SELECT request_json FROM turns WHERE session_id='returning' ORDER BY rowid"))
+        assert database.execute(
+            "SELECT count(*) FROM turns WHERE session_id='returning' AND response_json IS NOT NULL"
+        ).fetchone() == (2,)
+        assert database.execute(
+            "SELECT json_extract(request_json,'$.request.instructions') FROM turns "
+            "WHERE session_id='returning' ORDER BY rowid LIMIT 1"
+        ).fetchone() == ("Use Python 3.14",)
+    for proposal, wire in ((saved, initial), (later, reopened)):
+        assert proposal["context"]["binding"]["authority_revision"] == 2
+        assert proposal["request"]["input"] == wire["input"]
+        assert proposal["request"]["instructions"] == "Use Python 3.14"
+    assert saved["context"]["origins"] == ["governing", "selected", "current_input"]
+    assert saved["context"]["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 43, "end": 77,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    assert later["context"]["origins"] == ["governing", "recent", "recent", "current_input"]
+    assert GoverningStore(governing, read_only=True).load("catalogue") == authority

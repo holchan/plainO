@@ -1,0 +1,87 @@
+# Qualified historical lines
+
+`plaino.qualified_lines.QualifiedLineIndex` is an explicit, replaceable
+retrieval provider for a narrow archive task: find a literal query on the same
+physical line as every configured literal qualifier. It does not infer
+qualifiers, normalize text, rank by meaning, or read an archive itself.
+
+Use a nonempty tuple of distinct, nonblank strings (default maximum 64,
+4096 UTF-8 bytes total). Neither the query nor a qualifier may contain CR
+or LF. Order does not matter; case, spaces and punctuation do. The index
+keeps each qualifying line once, including its original CRLF, LF or lone CR
+if present. U+2028 is ordinary content. Inspect neighboring lines separately
+if a qualification might extend beyond the selected line.
+
+## Find and inspect
+
+With plainO installed, run this Python example in an empty working directory.
+It creates a synthetic archive, then reopens it and searches without sending.
+
+```python
+from dataclasses import asdict, replace
+import json
+from plaino import Record, Source
+from plaino.evidence_store import EvidenceStore
+from plaino.qualified_lines import QualifiedLineIndex
+from plaino.retrieval import RetrievalLimits, RetrievalQuery, retrieve
+
+old_source = Source("old-chat", "plan", "r1", "user")
+text = ("CI uses Python 3-13.\nPython 3.13 for docs.\n"
+        "CI: pin Python 3.13 until Friday.\n" + "x" * 500)
+archive = "originals.sqlite"
+scopes = ("old-chat",)
+EvidenceStore(archive, allowed_scopes=scopes).archive([Record(old_source, text)])
+store = EvidenceStore(archive, allowed_scopes=scopes)
+records = (store.get(old_source),)
+limits = RetrievalLimits(1, 2000, 1, 1, 40)
+index = QualifiedLineIndex(("CI",), max_qualifiers=4, max_qualifier_bytes=128)
+index.rebuild(records, limits=limits)
+query = RetrievalQuery("Python 3.13", scopes, "pinned", limits, (old_source,), ("user",))
+result = retrieve(records, query, index)
+hit, = result.hits
+line = hit.passage
+print(line.source, line.start, line.end, repr(line.text), hit.sha256)
+assert (line.start, line.end, result.metrics.context_bytes) == (43, 77, 34)
+short = replace(query, limits=replace(limits, max_context_bytes=33))
+assert retrieve(records, short, index).metrics.context_omissions == 1
+selection = {**asdict(line.source), "start": line.start, "end": line.end}
+print(json.dumps(selection))
+```
+
+`LiteralIndex(unit="line")` would spend the only candidate on the docs
+line `[21,43)`. Here the qualifiers, query, scopes, roles and revision policy
+all apply before that cutoff. The index offers claims in source and range
+order. `retrieve` checks the whole original's digest and admits complete
+ranges. Offsets count characters, not bytes. Rebuild explicitly after changes.
+
+For cooperative cancellation, bind a `CancellationToken` to the index and
+pass the same token to `retrieve`. It does not forward tokens to custom
+providers. Direct `rebuild` and `search` calls accept a per-call override;
+explicit `None` disables the default. A failed rebuild preserves the prior index.
+
+## Send deliberately
+
+Continue in Python only when ready to send. Supply an existing governed
+`rules.sqlite` with the corrected `Use Python 3.14` rule adopted for `catalogue`
+([governing state](governing-state.md)), and configure `OPENAI_API_KEY`,
+`OPENAI_BASE_URL` and `OPENAI_MODEL` for an authorized Responses endpoint.
+These commands make two requests. Passing JSON as one argument avoids shell
+quoting problems.
+
+```python
+import os, subprocess, sys
+
+chat = [sys.executable, "-B", "-m", "plaino.cli", "--durable-stream",
+        "--state", "session.sqlite", "--session-id", "returning",
+        "--governing-state", "rules.sqlite", "--project-scope", "catalogue",
+        "--base-url", os.environ["OPENAI_BASE_URL"], "--model", os.environ["OPENAI_MODEL"]]
+subprocess.run([*chat, "--evidence-archive", archive, "--evidence-scope", line.source.scope,
+                "--archive-evidence", json.dumps(selection), "Historical target?"], check=True)
+subprocess.run([*chat, "Current target?"], check=True)
+```
+
+The CLI reacquires the line by immutable source and offsets, not by pasted
+text. Only the current rule governs. The next request includes ordinary
+published chat history, not the evidence envelope. For a local demonstration
+using scripted loopback replies, run `python -B -W error -m pytest -p no:cacheprovider -q -s tests/test_qualified_lines.py::test_one_candidate_governed_cli`
+from the checkout with the test and build dependencies installed.
