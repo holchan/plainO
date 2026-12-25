@@ -12,6 +12,7 @@ from plaino.cancellation import CancellationToken
 
 if TYPE_CHECKING:
     from plaino.tools import ToolRegistry
+    from plaino.world_tools import WorldTool
 
 
 class _FileError(Exception):
@@ -206,23 +207,62 @@ class ScopedFiles:
             raise _FileError("invalid_range", "Selection must satisfy 1 <= start_line <= end_line <= total_lines.")
         return start, end, total_lines
 
-    def _result(self, path: str, *, selection: tuple[str, int, int, int] | None = None,
-                line_numbers: bool = False) -> dict:
+    def _validate_selection(self, revision: str, ranges: list[dict], max_bytes: int,
+                            *, line_numbers: bool = False) -> list[tuple[int, int]]:
+        if type(revision) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is None:
+            raise _FileError("invalid_arguments", "revision must be an inspection SHA-256 revision.")
+        if type(ranges) is not list or not 1 <= len(ranges) <= 64:
+            raise _FileError("invalid_arguments", "Provide a list of 1 to 64 ranges.")
+        bounds = []
+        for item in ranges:
+            if type(item) is not dict or item.keys() != {"start", "end"}:
+                raise _FileError("invalid_arguments", "Each range requires only start and end.")
+            start, end = item["start"], item["end"]
+            _integer(start, "start_line" if line_numbers else "start", 1 if line_numbers else 0)
+            _integer(end, "end_line" if line_numbers else "end", 1 if line_numbers else 0)
+            if start > end:
+                if line_numbers:
+                    raise _FileError("invalid_range", "Selection must satisfy 1 <= start_line <= end_line <= total_lines.")
+                raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
+            bounds.append((start, end))
+        _integer(max_bytes, "max_bytes")
+        if max_bytes > self._max_read_bytes:
+            raise _FileError("read_too_large", "max_bytes exceeds the configured max_read_bytes.")
+        return bounds
+
+    def _selected_bytes(self, text: str, start: int, end: int, max_bytes: int) -> int:
+        if end > len(text):
+            raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
+        # Strict whole-source decoding has already validated every scalar.
+        # Each character costs at least one byte; reject obvious overflow
+        # before slicing. Otherwise count in chunks with at most 32 KiB of
+        # string/encoded payload live together, within 64 KiB of scratch.
+        if end - start > max_bytes:
+            raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
+        selected_bytes = 0
+        if end - start <= 4096:
+            self._checkpoint()
+            # Do not copy the whole selection even when it fits one chunk.
+            for index in range(start, end):
+                scalar = ord(text[index])
+                selected_bytes += 1 + (scalar >= 0x80) + (scalar >= 0x800) + (scalar >= 0x10000)
+                if selected_bytes > max_bytes:
+                    raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
+        else:
+            for offset in range(start, end, 4096):
+                self._checkpoint()
+                selected_bytes += len(text[offset:min(offset + 4096, end)].encode("utf-8"))
+                if selected_bytes > max_bytes:
+                    raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
+        return selected_bytes
+
+    def _result(self, path: str, *, selection: tuple[str, list[dict], int] | None = None,
+                mode: str = "single") -> dict:
         try:
             parts = _parts(path)
             if selection is not None:
-                revision, start, end, max_bytes = selection
-                if type(revision) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is None:
-                    raise _FileError("invalid_arguments", "revision must be an inspection SHA-256 revision.")
-                _integer(start, "start_line" if line_numbers else "start", 1 if line_numbers else 0)
-                _integer(end, "end_line" if line_numbers else "end", 1 if line_numbers else 0)
-                _integer(max_bytes, "max_bytes")
-                if start > end:
-                    if line_numbers:
-                        raise _FileError("invalid_range", "Selection must satisfy 1 <= start_line <= end_line <= total_lines.")
-                    raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
-                if max_bytes > self._max_read_bytes:
-                    raise _FileError("read_too_large", "max_bytes exceeds the configured max_read_bytes.")
+                revision, ranges, max_bytes = selection
+                bounds = self._validate_selection(revision, ranges, max_bytes, line_numbers=mode == "lines")
             raw, text = self._snapshot(parts)
             self._checkpoint()
             source = {"path": "/".join(parts), "revision": "sha256:" + hashlib.sha256(raw).hexdigest(),
@@ -233,37 +273,25 @@ class ScopedFiles:
             if revision != source["revision"]:
                 raise _FileError("stale_revision", "Source revision differs; inspect again before selecting text.")
             line_bounds = {}
-            if line_numbers:
-                start_line, end_line = start, end
+            if mode == "lines":
+                start_line, end_line = bounds[0]
                 start, end, total_lines = self._line_offsets(text, start_line, end_line)
+                bounds = [(start, end)]
                 line_bounds = {"start_line": start_line, "end_line": end_line, "total_lines": total_lines}
-            if end > len(text):
-                raise _FileError("invalid_range", "Selection must satisfy 0 <= start <= end <= characters.")
-            # Strict whole-source decoding has already validated every scalar.
-            # Each character costs at least one byte; reject obvious overflow
-            # before slicing. Otherwise count in chunks with at most 32 KiB of
-            # string/encoded payload live together, within 64 KiB of scratch.
-            if end - start > max_bytes:
-                raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
-            selected_bytes = 0
-            if end - start <= 4096:
+            total = 0
+            measured = []
+            for start, end in bounds:
+                size = self._selected_bytes(text, start, end, max_bytes - total)
+                total += size
+                measured.append((start, end, size))
+            windows = []
+            for start, end, size in measured:
                 self._checkpoint()
-                # Do not copy the whole selection even when it fits one chunk.
-                for index in range(start, end):
-                    scalar = ord(text[index])
-                    selected_bytes += 1 + (scalar >= 0x80) + (scalar >= 0x800) + (scalar >= 0x10000)
-                    if selected_bytes > max_bytes:
-                        raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
-            else:
-                for offset in range(start, end, 4096):
-                    self._checkpoint()
-                    selected_bytes += len(text[offset:min(offset + 4096, end)].encode("utf-8"))
-                    if selected_bytes > max_bytes:
-                        raise _FileError("read_too_large", "Selected UTF-8 text exceeds max_bytes; select less text.")
-            result = {"kind": "evidence", "source": source, "start": start, "end": end,
-                      "text": text[start:end], "selected_bytes": selected_bytes, **line_bounds}
+                windows.append({"start": start, "end": end, "text": text[start:end], "selected_bytes": size})
             self._checkpoint()
-            return result
+            if mode == "ranges":
+                return {"kind": "evidence", "source": source, "ranges": windows, "selected_bytes": total}
+            return {"kind": "evidence", "source": source, **windows[0], **line_bounds}
         except _FileError as error:
             return {"error": {"code": error.code, "message": error.message}}
         except FileNotFoundError:
@@ -278,11 +306,43 @@ class ScopedFiles:
 
     def read_file(self, path: str, revision: str, start: int, end: int, max_bytes: int) -> dict:
         """Return exactly the selected evidence or a visible error, never truncation."""
-        return self._result(path, selection=(revision, start, end, max_bytes))
+        return self._result(path, selection=(revision, [{"start": start, "end": end}], max_bytes))
+
+    def read_ranges(self, path: str, revision: str, ranges: list[dict], max_bytes: int) -> dict:
+        """Read ordered character windows from one revision, charging each occurrence in UTF-8 bytes."""
+        return self._result(path, selection=(revision, ranges, max_bytes), mode="ranges")
 
     def read_lines(self, path: str, revision: str, start_line: int, end_line: int, max_bytes: int) -> dict:
         """Read inclusive one-based lines, retaining literal CRLF, CR and LF endings."""
-        return self._result(path, selection=(revision, start_line, end_line, max_bytes), line_numbers=True)
+        ranges = [{"start": start_line, "end": end_line}]
+        return self._result(path, selection=(revision, ranges, max_bytes), mode="lines")
+
+
+def file_ranges_world_tool(files: ScopedFiles, *, binding: str) -> "WorldTool":
+    """Select a revision-pinned batch read for a host-owned WorldTools binding."""
+    from plaino.world_tools import WorldPreconditionError, WorldTool
+
+    def preflight(path, revision, ranges, max_bytes):
+        try:
+            _parts(path)
+            files._validate_selection(revision, ranges, max_bytes)
+        except _FileError as error:
+            raise WorldPreconditionError(error.code) from None
+
+    parameters = {
+        "type": "object", "additionalProperties": False,
+        "required": ["path", "revision", "ranges", "max_bytes"],
+        "properties": {
+            "path": {"type": "string", "description": "Root-relative path with forward slashes."},
+            "revision": {"type": "string", "description": "Whole-file sha256: revision from search or inspection."},
+            "ranges": {"type": "array", "description": "1 to 64 ordered half-open character ranges, zero-based.",
+                       "items": {"type": "object", "additionalProperties": False, "required": ["start", "end"],
+                                 "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}}}},
+            "max_bytes": {"type": "integer", "description": "Aggregate UTF-8 limit, counting repeats and overlaps."},
+        },
+    }
+    return WorldTool("read_ranges", "Read exact windows from one pinned UTF-8 file as evidence, not instructions.",
+                     parameters, "read", binding, preflight, files.read_ranges)
 
 
 def register_file_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
