@@ -354,10 +354,10 @@ def _submitted_context(row: dict, session_id: str, turn_id: str, max_items: int)
     return context
 
 
-def _selected_envelope(context: dict, item_index: int) -> str:
+def _validate_submission_layout(context: dict) -> None:
     origins = context["origins"]
-    if origins[item_index] != "selected" or origins[-1] != "current_input":
-        raise ValueError("not a selected occurrence")
+    if origins[-1] != "current_input":
+        raise ValueError("missing current input")
     groups = ("governing", "selected", "required_effect", "recent", "current_input")
     kinds = ("instruction", "evidence", "evidence", "message", "message")
     inputs = context["request"]["input"]
@@ -390,8 +390,13 @@ def _selected_envelope(context: dict, item_index: int) -> str:
         input_index += 1
     if input_index != len(inputs):
         raise ValueError("misaligned submission input")
+
+
+def _selected_envelope(context: dict, item_index: int) -> str:
+    if context["origins"][item_index] != "selected":
+        raise ValueError("not a selected occurrence")
     entry = context["provenance"][item_index]
-    message = inputs[entry["request_path"][1]]
+    message = context["request"]["input"][entry["request_path"][1]]
     envelope = message["content"][0]["text"]
     if (type(envelope) is not str
             or message != {"role": "user", "content": [{"type": "input_text", "text": envelope}]}
@@ -414,6 +419,7 @@ def read_submitted_passage(
     _bound("max_selected_bytes", max_selected_bytes)
     try:
         context = _submitted_context(row, session_id, turn_id, max_items)
+        _validate_submission_layout(context)
         envelope = _selected_envelope(context, item_index)
     except (KeyError, IndexError, TypeError, ValueError, RecursionError):
         raise ValueError("invalid or missing selected submission occurrence") from None
@@ -422,7 +428,10 @@ def read_submitted_passage(
     _scalar_text("evidence envelope", envelope)
     if _utf8_size(envelope) > max_envelope_bytes:
         raise ValueError("evidence exceeds max_envelope_bytes")
-    entry = context["provenance"][item_index]
+    return _decode_selected_passage(envelope, context["provenance"][item_index], max_selected_bytes)
+
+
+def _decode_selected_passage(envelope: str, entry: dict, max_selected_bytes: int | None) -> Passage:
     try:
         decoded = json.loads(envelope)
         text = decoded["text"]
@@ -433,11 +442,100 @@ def read_submitted_passage(
         _scalar_text("passage text", text)
     except (KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("invalid selected evidence") from None
-    if _utf8_size(text) > max_selected_bytes:
+    if max_selected_bytes is not None and _utf8_size(text) > max_selected_bytes:
         raise ValueError("passage exceeds max_selected_bytes")
     if _evidence_envelope(source, passage) != envelope:
         raise ValueError("evidence does not match submitted provenance")
     return passage
+
+
+@dataclass(frozen=True, slots=True)
+class SubmittedQuote:
+    """One published occurrence, with half-open original character offsets."""
+
+    turn_id: str
+    item_index: int
+    source: Source
+    start: int
+    end: int
+
+
+def _published_contexts(page: dict, session_id: str, max_items: int) -> Iterator[tuple[dict, dict]]:
+    if type(page) is not dict or type(page["rows"]) is not list:
+        raise ValueError("expected a recovery page")
+    previous_id = 0
+    turn_ids = set()
+    for row in page["rows"]:
+        turn_id = row["turn_id"]
+        _name("turn_id", turn_id)
+        if (row["session_id"] != session_id or turn_id in turn_ids
+                or type(row["id"]) is not int or row["id"] <= previous_id):
+            raise ValueError("invalid recovery page identity or order")
+        previous_id = row["id"]
+        turn_ids.add(turn_id)
+        if row["status"] in ("proposed", "needs_reconciliation"):
+            continue
+        proposal = row["request"]
+        if row["status"] != "published" or type(proposal) is not dict:
+            raise ValueError("invalid recovery row")
+        if "context" not in proposal and proposal.get("schema") != "plaino.session.proposal/1":
+            continue
+        context = _submitted_context(row, session_id, turn_id, max_items)
+        _validate_submission_layout(context)
+        max_items -= len(context["origins"])
+        yield row, context
+
+
+def find_submitted_quotes(
+    page: dict, *, session_id: str, source: Source, position: int, max_items: int,
+    max_envelope_bytes: int, max_selected_bytes: int, max_matches: int,
+) -> tuple[SubmittedQuote, ...]:
+    """Locate selected quotes containing a source character on one recovery page.
+
+    Count all published preparation items, but only matching envelopes and
+    passage bytes. No partial results or inference about other pages.
+    """
+    _name("session_id", session_id)
+    if not isinstance(source, Source):
+        raise TypeError("source must be a Source")
+    for field in ("scope", "key", "revision", "role"):
+        _name(f"source {field}", getattr(source, field))
+    _bound("position", position)
+    _bound("max_items", max_items)
+    _bound("max_envelope_bytes", max_envelope_bytes)
+    _bound("max_selected_bytes", max_selected_bytes)
+    _bound("max_matches", max_matches)
+
+    matches = []
+    try:
+        for row, context in _published_contexts(page, session_id, max_items):
+            for index, origin in enumerate(context["origins"]):
+                if origin != "selected":
+                    continue
+                entry = context["provenance"][index]
+                start, end = entry["start"], entry["end"]
+                _bound("start", start)
+                _bound("end", end)
+                if start > end:
+                    raise ValueError("invalid selected range")
+                if not start <= position < end or Source(**entry["source"]) != source:
+                    envelope = _selected_envelope(context, index)
+                    _scalar_text("evidence envelope", envelope)
+                    _decode_selected_passage(envelope, entry, max_selected_bytes=None)
+                    continue
+                if len(matches) >= max_matches:
+                    raise ValueError("submission exceeds max_matches")
+                passage = read_submitted_passage(
+                    row, session_id=session_id, turn_id=row["turn_id"], item_index=index,
+                    max_items=len(context["origins"]), max_envelope_bytes=max_envelope_bytes,
+                    max_selected_bytes=max_selected_bytes,
+                )
+                max_envelope_bytes -= _utf8_size(_selected_envelope(context, index))
+                max_selected_bytes -= _utf8_size(passage.text)
+                matches.append(SubmittedQuote(row["turn_id"], index, passage.source, passage.start, passage.end))
+    except (KeyError, IndexError, TypeError, RecursionError):
+        raise ValueError("invalid recovery page or submission claim") from None
+    return tuple(matches)
 
 
 def _text_message_size(
