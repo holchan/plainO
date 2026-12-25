@@ -1,7 +1,9 @@
 """Inspect the saved prefix of one interrupted CLI stream reconciliation."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 
+from .event_output import EventOutputLimits, ResponsesEventAdapter
 from .store import TurnStore
 
 
@@ -46,6 +48,31 @@ def _dropped_response(observation: dict, turn_id: str, model_id: str) -> str:
             or not isinstance(raw, list) or not isinstance(output, list) or len(raw) != len(output)):
         raise ValueError("Expected a dropped stream without a terminal response")
     response_id = _identifier(observation.get("response_id"), "response_id")
+    raw_chars = sum(len(json.dumps(event, ensure_ascii=True, allow_nan=False,
+                                   separators=(",", ":"))) for event in raw)
+    if not raw or raw_chars < len(raw):
+        raise ValueError("Invalid stream evidence")
+    try:
+        adapter = ResponsesEventAdapter(
+            response_id, origin=model_id, turn=turn_id,
+            limits=EventOutputLimits(max_events=len(raw), max_event_chars=raw_chars,
+                                     max_total_chars=raw_chars),
+        )
+        expected_output = [asdict(item) for event in raw for item in adapter.feed(event)]
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise ValueError("Invalid stream evidence") from None
+    if len(expected_output) != len(output):
+        raise ValueError("Inconsistent output event evidence")
+    for expected, actual in zip(expected_output, output, strict=True):
+        try:
+            expected_json = json.dumps(expected, sort_keys=True, ensure_ascii=True,
+                                       allow_nan=False, separators=(",", ":"))
+            actual_json = json.dumps(actual, sort_keys=True, ensure_ascii=True,
+                                     allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            raise ValueError("Invalid output event evidence") from None
+        if actual_json != expected_json:
+            raise ValueError("Inconsistent output event evidence")
     identified = False
     for index, (event, entry) in enumerate(zip(raw, output, strict=True)):
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):

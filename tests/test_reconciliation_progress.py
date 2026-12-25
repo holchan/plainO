@@ -145,6 +145,22 @@ def test_rejects_hole_or_conflict(tmp_path, dropped, column, index, member, valu
     assert "Part" not in str(rejected.value) and "foreign" not in str(rejected.value)
 
 
+@pytest.mark.parametrize("field, value", [
+    ("[0].event.raw", '{"type":"response.created","response":{"id":"resp-other","status":"in_progress"}}'),
+    ("[1].response_status", "completed"),
+    ("[1].event.complete", True),
+])
+def test_rejects_conflicting_output(tmp_path, dropped, field, value):
+    path, options, _ = interrupted(tmp_path, dropped, "stream_reconciliation")
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json, ?, json(?)) "
+                         "WHERE json_extract(tool_call_json, '$.type')='stream_evidence'",
+                         ("$.arguments.observation.output_events" + field, json.dumps(value)))
+    with TurnStore(path, read_only=True) as store, pytest.raises(ValueError) as rejected:
+        inspect_reconciliation_progress(store, **options)
+    assert "resp-other" not in str(rejected.value) and "Part" not in str(rejected.value)
+
+
 READBACK = """
 import json
 from plaino.responses import ResponsesClient
