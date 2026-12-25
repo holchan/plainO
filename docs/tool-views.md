@@ -25,7 +25,8 @@ from plaino.tool_views import ToolView
 
 with TemporaryDirectory() as directory:
     Path(directory, "notes.txt").write_bytes(b"blue\n")
-    registry = ToolRegistry()
+    events = []
+    registry = ToolRegistry(observe=events.append)
     register_file_tools(registry, allowed_root=directory)
     responses = ToolView(registry, ["inspect_file"], presentation="responses")
     chat = ToolView(registry, ["inspect_file"], presentation="chat_completions")
@@ -52,6 +53,9 @@ with TemporaryDirectory() as directory:
     assert chat.format_result(result) == {
         "role": "tool", "tool_call_id": "call-1", "content": result["output"],
     }
+    assert chat.format_observed_results(
+        (proposal,), (events[-1],), max_calls=1, max_bytes=1024,
+    ) == (chat.format_result(result),)
 ```
 
 The explicit host decision precedes dispatch. A view never creates a grant or
@@ -147,6 +151,49 @@ details and warnings that effects may have occurred. It does not classify tool
 text as instructions or infer success. The continuation owner correlates the
 result with the authorized call and explicitly publishes it to the provider.
 
+## Continue with a complete set of observations
+
+If your host owns a serialized provider loop, keep the normalized proposals in
+provider order. Collect the terminal events from `ToolRegistry(observe=...)`,
+not the `attempted` events or bare `dispatch` return values. Once the host has
+checked local outcomes, it can explicitly send a Responses continuation:
+
+```python
+outputs = responses.format_observed_results(
+    (read_a, read_b), (terminal_b, terminal_a), max_calls=2, max_bytes=4096,
+)
+answer = client.create({
+    "model": model, "previous_response_id": original_response["id"],
+    "input": list(outputs),
+})
+```
+
+Both inputs must be nonempty tuples. Each distinct call ID must have one
+`completed` event with `handler_started` exactly `True`, matching call ID,
+name, original argument **text** and nested `function_call_output` ID. Equivalent
+JSON with different spacing does not match. The view checks the original native
+envelope in its own presentation and requires the name in the target selection.
+A Responses item `id` never replaces `call_id`. Either view can project calls
+from either presentation; the detached dictionaries come back as a tuple in
+proposal order. Selecting a different output view does not reapply its input
+`max_call_bytes` or convert provider conversation state.
+
+`max_calls` and `max_bytes` are required nonnegative integers, not booleans.
+The byte limit includes brackets and commas in the **output** array serialized
+with `json.dumps(outputs, ensure_ascii=True, separators=(",", ":"))`, not the
+rest of the HTTP request. Exact fits pass. A missing, extra, repeated, failed,
+inconsistent or over-budget set raises `ValueError` without returning a prefix.
+
+This is correlation, not proof of permission or success. The host must bind
+each exact operation to current authority, journal the attempt, claim its grant
+before dispatch and record the actual observation. A completed handler can
+return a file error such as `stale_revision`: check the file result's `kind`,
+source revision and selected range against the approved read separately. The
+formatter preserves opaque output text, consumes no grants and does no I/O.
+If a terminal is missing, leave the attempt unknown and reconcile it rather
+than resending a partial set or repeating the read. Do not also run this loop
+when `TurnRunner` owns continuation.
+
 ## Authority and recovery boundaries
 
 Changing presentation changes no root, permission, precondition, process grant
@@ -175,7 +222,7 @@ ownership and cancellation semantics.
 Run from the repository root with the configured Python environment:
 
 ```powershell
-python -B -m pytest tests/test_tool_views.py -q -o pythonpath=src
+python -B -W error -m pytest -q -p no:cacheprovider -o pythonpath=src tests/test_tool_views.py tests/test_tool_result_sets.py
 ```
 
 The tests exercise both formats over the same registered deterministic
@@ -189,8 +236,8 @@ checking Windows handle release before garbage collection. Literal serialized
 envelopes test exact-fit byte admission in both
 formats, and an isolated `tracemalloc` regression checks rejection of an existing
 4 MiB argument with less than 256 KiB of admission scratch. These tests establish
-adapter protocol behavior, not real-model competence. Production search/edit
-operations and a Chat Completions transport
-are absent from this snapshot; their combined conformance remains a prerequisite
-integration check. This module supplies presentation only and invents no hooks
-for those independently owned implementations.
+adapter protocol behavior, not real-model competence. With the configured wheel
+build dependencies, the installed-host test sends two pinned reads in call
+order, withholds a missing-terminal continuation, checks SQLite outcomes and
+grant receipts after reopen, and runs ordinary chat. The HTTP replies are
+scripted; Chat Completions result formatting requires no network connection.
