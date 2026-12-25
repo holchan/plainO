@@ -1,7 +1,8 @@
 # Derived context cache
 
 `plaino.context_cache` provides an optional in-memory cache for the immutable
-`ContextItem` tuples returned by [context assembly](context.md). Each caller
+`ContextItem` tuples returned by [context assembly](context.md) or a prepared
+conversation's `plan.items`. Each caller
 creates and owns its `ContextCache`. Original records, current instructions and
 the authoritative source revision registry remain outside the cache. Nothing
 reads files, extracts memory, calls a model or assembles context implicitly.
@@ -49,7 +50,7 @@ including combining characters, rather than UTF-8 byte or grapheme indices.
 the passage text or its original record.
 
 `ContextKey(scope, instruction_revision, instructions=(), selected=(),
-messages=())` describes all assembly inputs. Its groups contain
+messages=())` describes ordinary assembly inputs. Its groups contain
 `PassageRevision` values. `ContextKey.from_passages(...)` accepts the equivalent
 groups of `Passage` values. Group containers/iterables are detached into tuples;
 keys and their contained revision values are immutable and hashable. Order,
@@ -94,12 +95,83 @@ revisions from the external authority or explicitly invalidate old entries. Keep
 original records separately; cache eviction and invalidation only remove derived
 values. Recheck material authority at a consequential boundary.
 
+## Reopen a selected quote in a governed session
+
+Use `ContextKey.from_conversation(binding, *, authority, selected=(),
+required_effects=(), recent=(), current_input)` for a prepared conversation.
+The project and numeric revision must match the supplied `Authority`, even
+when there are no active rules. Instructions come from `authority.instructions`
+in their original project scope. Effects must come from that project or session.
+History must be session-local user or assistant passages, followed by a
+session-local user input. The key stores these exact bodies, not just labels:
+`current-input/current` with `send` cannot hit an entry for `test`.
+
+Only `selected` takes an ordered tuple of **pins**, not bodies. Use the
+`selected` occurrences actually admitted by the planner, not omitted candidates
+or required effects. The source owner must ensure each pin identifies immutable
+text; a pin alone cannot detect a changed original under the same revision.
+Preserve order and duplicates. The other inputs are passages. Bound keys never
+match ordinary keys, even when the project and session have the same name.
+
+This host has an existing `rules.sqlite` for `project` and no prior messages
+or required effects. It retains a preview, then reloads the rules before using
+the pin. The selected text remains evidence, even if it quotes an old rule.
+
+```python
+from plaino.context import Passage, Record, Source, select
+from plaino.context_budget import OptionalEvidence
+from plaino.context_cache import ContextCache, ContextKey, PassageRevision
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.governing_state import GoverningStore
+
+cache = ContextCache(max_entries=4, max_bytes=32_000)
+prompt = Passage(Source("chat", "current-input", "current", "user"), 0, 4, "test")
+
+def inputs():
+    authority = GoverningStore("rules.sqlite", read_only=True).load("project")
+    binding = ConversationBinding("project", "chat", authority.revision)
+    return dict(binding=binding, authority=authority, current_input=prompt)
+
+def prepare(snapshot, quote):
+    return prepare_conversation_context(
+        **snapshot, selected=(OptionalEvidence(quote),), model="demo",
+        max_items=16, max_bytes=4096, max_request_bytes=8192,
+    )
+
+def remember(original):
+    snapshot = inputs()
+    preview = prepare(snapshot, select(original, start=5, end=20))
+    pins = tuple(PassageRevision.from_passage(item.passage)
+                 for item, origin in zip(preview.plan.items, preview.origins, strict=True)
+                 if origin == "selected")
+    if pins and cache.put(ContextKey.from_conversation(**snapshot, selected=pins), preview.plan.items):
+        return pins
+    return ()
+
+pins = remember(Record(Source("archive", "notes", "saved", "assistant"), "Old: Use Python 3.13."))
+fresh = inputs()
+key = ContextKey.from_conversation(**fresh, selected=pins)
+items = cache.get(key)
+if pins and items is not None:
+    recovered = items[len(key.instructions)].passage
+    prepared = prepare(fresh, recovered)
+```
+
+For a continuing chat, include the current published `recent` passages and any
+`required_effects` in both snapshots. A miss requires explicit source selection
+or proceeding without the optional quote. A hit does not authorize submission:
+an old binding and an old snapshot can still match each other. Check authority
+again before sending, and pass the freshly prepared context and matching
+authority to the existing durable runner only on deliberate submission.
+Neither the key nor the cache opens a store, writes a journal or sends a turn.
+
 ## Operations and limits
 
 - `get(key)` returns an immutable context tuple and marks it most recently used.
   A miss returns `None`; an empty tuple is a hit.
 - `put(key, context)` copies the iterable to a tuple and validates its count,
-  kinds, source identities and ranges against the key. A mismatch raises
+  kinds, source identities and ranges against the key. For bound keys it also
+  checks every non-pin body. A mismatch raises
   `ValueError`; unsupported types raise `TypeError`. It consumes at most the
   expected item count plus one, then rejects excess. Body text containing
   surrogate code points raises the fixed `ValueError` message
@@ -143,6 +215,13 @@ the strict UTF-8 encoding of compact JSON with `ensure_ascii=False` and separato
  [[kind, source.scope, source.key, source.revision, source.role, start, end, text], ...]]
 ```
 
+For a bound key the charge is `[session_scope, str(authority_revision),
+project_scope, authority_revision, selected_count, non_pin_bodies, items]`.
+`items` has the same layout as above. `non_pin_bodies` charges the additional
+key text in instruction, required effect, recent and current input order. The
+selected count splits evidence into quotes and effects; the last message is
+always the current input.
+
 JSON escaping and punctuation count. Invalid Unicode is rejected at key or body
 admission before encoding. Accounting encodes strings in chunks of at most 256
 Python characters, counting string quotes once and preserving the exact JSON
@@ -178,6 +257,11 @@ From the checkout root with the project's test dependencies available:
 ```powershell
 python -m pytest tests/test_context_cache.py tests/test_context.py tests/test_context_request.py -q -o pythonpath=src
 ```
+
+`test_installed_governed_cache_reuse_across_cli_and_host` runs installed CLI,
+Python host and CLI again against the same SQLite journal. It checks captured
+loopback requests and retained provenance after a project correction. Replies
+are scripted, not evidence of live model behavior.
 
 The tests use real `Source`, `Record`, `Passage`, `select` and `assemble` values.
 They cover stale and mismatched revisions, instruction corrections, independent

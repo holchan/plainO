@@ -2,11 +2,13 @@
 
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 
+from .authority import Authority
 from .context import ContextItem, Passage, Source
+from .conversation_context import ConversationBinding
 
 
 def _bound(name: str, value: int) -> None:
@@ -51,13 +53,25 @@ class PassageRevision:
         return cls(passage.source, passage.start, passage.end)
 
 
-def _check_scope(scope: str, group: str, ref: PassageRevision) -> None:
+def _check_source(
+    scope: str, group: str, ref: PassageRevision, binding: ConversationBinding | None = None,
+) -> None:
+    if binding is not None:
+        if group == "instructions":
+            scope = binding.project_scope
+        elif group == "required_effects" and ref.source.scope == binding.project_scope:
+            return
+        elif group == "messages" and ref.source.role not in ("user", "assistant"):
+            raise ValueError("recent messages must have user or assistant role")
+        elif group == "current_input" and ref.source.role != "user":
+            raise ValueError("current input must have user role")
     if group != "selected" and ref.source.scope != scope:
         raise ValueError(f"{group} scope must match the context scope")
 
 
 def _passage_revisions(
     scope: str, group: str, passages: Iterable[Passage],
+    binding: ConversationBinding | None = None, bodies: list[str] | None = None,
 ) -> tuple[PassageRevision, ...]:
     iterator = iter(passages)
     try:
@@ -68,7 +82,10 @@ def _passage_revisions(
             except StopIteration:
                 break
             ref = PassageRevision.from_passage(passage)
-            _check_scope(scope, group, ref)
+            _check_source(scope, group, ref, binding)
+            if bodies is not None:
+                _scalar_text("context body", passage.text)
+                bodies.append(passage.text)
             refs.append(ref)
     except BaseException as primary:
         try:
@@ -93,17 +110,70 @@ class ContextKey:
     instructions: tuple[PassageRevision, ...] = ()
     selected: tuple[PassageRevision, ...] = ()
     messages: tuple[PassageRevision, ...] = ()
+    binding: ConversationBinding | None = field(default=None, kw_only=True)
+    required_effects: tuple[PassageRevision, ...] = field(default=(), kw_only=True)
+    _bodies: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("scope", "instruction_revision"):
             _label(name, getattr(self, name))
-        for name in ("instructions", "selected", "messages"):
+        if self.binding is not None:
+            if not isinstance(self.binding, ConversationBinding):
+                raise TypeError("binding must be a ConversationBinding")
+            if (self.scope != self.binding.session_scope
+                    or self.instruction_revision != str(self.binding.authority_revision)):
+                raise ValueError("key must match the bound session and authority revision")
+        for name in ("instructions", "selected", "required_effects", "messages"):
             refs = tuple(getattr(self, name))
             for ref in refs:
                 if not isinstance(ref, PassageRevision):
                     raise TypeError("key groups must contain PassageRevision values")
-                _check_scope(self.scope, name, ref)
+                _check_source(self.scope, name, ref, self.binding)
             object.__setattr__(self, name, refs)
+        if self.binding is None:
+            if self.required_effects or self._bodies != ():
+                raise ValueError("effect and body identities require a conversation binding")
+        else:
+            if not self.messages or self.messages[-1].source.role != "user":
+                raise ValueError("a bound key requires a final user input")
+            refs = self.instructions + self.required_effects + self.messages
+            if type(self._bodies) is not tuple or len(self._bodies) != len(refs):
+                raise ValueError("bound passages require exact bodies")
+            for ref, text in zip(refs, self._bodies, strict=True):
+                if not isinstance(text, str) or len(text) != ref.end - ref.start:
+                    raise ValueError("bound body must match the passage range")
+                _scalar_text("context body", text)
+
+    @classmethod
+    def from_conversation(
+        cls, binding: ConversationBinding, *, authority: Authority,
+        selected: tuple[PassageRevision, ...] = (), required_effects: Iterable[Passage] = (),
+        recent: Iterable[Passage] = (), current_input: Passage,
+    ) -> "ContextKey":
+        """Bind admitted quote pins and exact required passages to one snapshot."""
+        if not isinstance(binding, ConversationBinding):
+            raise TypeError("binding must be a ConversationBinding")
+        if not isinstance(authority, Authority):
+            raise TypeError("authority must be an Authority")
+        if authority.scope != binding.project_scope:
+            raise ValueError("authority scope must match the bound project")
+        if authority.revision != binding.authority_revision:
+            raise ValueError("authority revision must match the explicit binding")
+        if not isinstance(selected, tuple) or not all(
+            isinstance(pin, PassageRevision) for pin in selected
+        ):
+            raise TypeError("selected must be a tuple of PassageRevision pins")
+        scope = binding.session_scope
+        current = PassageRevision.from_passage(current_input)
+        _check_source(scope, "current_input", current, binding)
+        _scalar_text("context body", current_input.text)
+        bodies: list[str] = []
+        instructions = _passage_revisions(scope, "instructions", authority.instructions, binding, bodies)
+        effects = _passage_revisions(scope, "required_effects", required_effects, binding, bodies)
+        history = _passage_revisions(scope, "messages", recent, binding, bodies)
+        bodies.append(current_input.text)
+        return cls(scope, str(binding.authority_revision), instructions, selected, history + (current,),
+                   binding=binding, required_effects=effects, _bodies=tuple(bodies))
 
     @classmethod
     def from_passages(
@@ -149,6 +219,11 @@ def _entry_size(key: ContextKey, items: tuple[ContextItem, ...]) -> int:
     # [scope,revision,[...]] has six framing bytes, excluding string quotes.
     size = 6 + _json_string_size(encoder, key.scope)
     size += _json_string_size(encoder, key.instruction_revision)
+    if key.binding is not None:
+        size += 1 + _json_string_size(encoder, key.binding.project_scope)
+        size += 1 + len(str(key.binding.authority_revision))
+        size += 1 + len(str(len(key.selected)))
+        size += 2 + sum(1 + _json_string_size(encoder, text) for text in key._bodies)
     for index, item in enumerate(items):
         passage = item.passage
         source = passage.source
@@ -234,10 +309,14 @@ class ContextCache:
         of an existing validation/iteration failure.
         """
         _key(key)
+        bound = key.binding is not None
+        bodies = iter(key._bodies)
         expected = [
-            (kind, ref)
-            for kind, refs in (("instruction", key.instructions),
-                               ("evidence", key.selected), ("message", key.messages))
+            (kind, ref, next(bodies) if exact else None)
+            for kind, refs, exact in (("instruction", key.instructions, bound),
+                                      ("evidence", key.selected, False),
+                                      ("evidence", key.required_effects, bound),
+                                      ("message", key.messages, bound))
             for ref in refs
         ]
         iterator = iter(context)
@@ -252,10 +331,13 @@ class ContextCache:
                     raise ValueError("context does not match key: too many items")
                 if not isinstance(item, ContextItem):
                     raise TypeError("context must contain ContextItem values")
-                actual = (item.kind, PassageRevision.from_passage(item.passage))
-                if actual != expected[len(items)]:
+                kind, ref, text = expected[len(items)]
+                actual = PassageRevision.from_passage(item.passage)
+                if item.kind != kind or actual != ref:
                     raise ValueError("context does not match key: kind, source or range")
                 _scalar_text("context body", item.passage.text)
+                if text is not None and text != item.passage.text:
+                    raise ValueError("context does not match key: body")
                 items.append(item)
             if len(items) != len(expected):
                 raise ValueError("context does not match key: missing items")
