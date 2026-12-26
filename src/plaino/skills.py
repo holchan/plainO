@@ -12,7 +12,7 @@ from typing import Protocol
 from .cancellation import CancellationToken
 from .context import Record, Source
 from .context_selection import MissingSourceError, RecordSelection, StaleSourceError, select_records
-from .transcript import Evidence, Limits, import_jsonl
+from .transcript import Evidence, Limits, import_jsonl, select_jsonl
 
 
 def _name(name: str, value: str) -> None:
@@ -590,7 +590,7 @@ def _skill_from_evidence(evidence: Evidence) -> Skill:
 
 
 class TranscriptSkillProvider:
-    """Read a dedicated, bounded skill archive anew at each list/read boundary.
+    """List/read a dedicated archive or select one event from a pinned transcript.
 
     Only the explicit archive path is opened. Source keys remain opaque. No
     module loading, path traversal through skill contents or code install occurs.
@@ -617,3 +617,38 @@ class TranscriptSkillProvider:
 
     def read(self, source: Source) -> Skill:
         return self._snapshot().read(source)
+
+    def acquire_selected(
+        self, *, identity: str, expected_revision: str, source: Source,
+        applicability: str, max_selected_bytes: int, max_records: int = 100,
+        max_bytes: int = 1_000_000, cancellation: CancellationToken | None = None,
+    ) -> Skill:
+        """Acquire one skill by outer identity and literal transcript revision.
+
+        max_selected_bytes bounds the canonical transcript row. The separate
+        acquisition limits cover the procedure and all supporting originals.
+        """
+        _validate_cancellation(cancellation)
+        if not isinstance(source, Source):
+            raise TypeError("source must be a Source")
+        _name("applicability", applicability)
+        _bound("max_records", max_records)
+        _bound("max_bytes", max_bytes)
+        evidence, = select_jsonl(
+            self._path, limits=self._limits, identities=(identity,),
+            expected_revision=expected_revision, max_selected_count=1,
+            max_selected_bytes=max_selected_bytes, cancellation=cancellation,
+        )
+        skill = _skill_from_evidence(evidence)
+        if skill.record.source != source:
+            raise StaleSourceError("selected skill source changed; inspect the transcript")
+        provider = MemorySkillProvider(self.identity, (skill,))
+        try:
+            return acquire_skill(
+                provider, skill.descriptor, applicability=applicability,
+                max_records=max_records, max_bytes=max_bytes, cancellation=cancellation,
+            )
+        except ValueError as error:
+            if str(error) != "selection exceeds max_selected_bytes; select less text":
+                raise
+            raise ValueError("retained skill exceeds max_bytes") from error

@@ -67,9 +67,10 @@ These are the context module's original evidence types, not a second memory stor
 `SkillProvider` is a small structural protocol: `identity`, `list(scope)` and
 `read(source)`. The host supplies a trusted adapter. `MemorySkillProvider` uses an
 explicit tuple of skills without global state. `TranscriptSkillProvider` opens
-only the supplied dedicated JSONL archive, using [transcript limits and integrity
-checks](transcript.md). It rereads the archive at each list/read boundary, so a
-correction after listing cannot silently replace the selected revision.
+only the supplied JSONL archive, using [transcript limits and integrity
+checks](transcript.md). Each list/read operation rereads a dedicated catalogue
+and checks revision labels, not body digests. For a literal file pin, use
+[single-event selection](#select-one-event-from-a-mixed-transcript).
 
 `list_skills(provider, *, scope, max_skills=100, max_metadata_bytes=65536,
 cancellation=None)` returns
@@ -181,7 +182,7 @@ and checked for consistency, not cryptographically attested.
 
 ## Bounds and failures
 
-All four operations accept an optional keyword-only `CancellationToken` from
+Listing, discovery, paging and acquisition accept an optional keyword-only `CancellationToken` from
 `plaino.cancellation`. Other values raise `TypeError` before provider identity,
 listing, reading or iterator access. An already requested token raises
 `CancellationRequested` with its literal `reason` and `turn_id`, without entering
@@ -297,10 +298,9 @@ It does no I/O. The caller supplies the archive identity/order and explicitly
 exports it. The content contract is `format: "plaino.skill", version: 1`, with
 `provider`, `applicability` (array), `record` and `supporting` (array). Each record
 has exactly `source` (scope/key/revision/role) and `text`. Unsupported versions,
-extra fields and inconsistent event envelopes fail visibly. Archive files for
-this provider contain only these skill events; unrelated transcript events are
-not silently ignored. This reuses the versioned transcript envelope, validation,
-hashing and persistence boundary.
+extra fields and inconsistent event envelopes fail visibly. `TranscriptSkillProvider.list`
+and `read` require a dedicated archive of skill events. Neither silently ignores
+unrelated transcript records.
 
 A retrieved instruction claiming to override current policy stays source
 evidence. Acquisition does not adopt governing state, issue grants, execute shell
@@ -311,6 +311,68 @@ admissibility and subsequent selection, tool dispatch, model submission and any
 separate explicit authority decision. Passing passages through `assemble`'s
 `selected` input and `prepare_context_request` keeps them as framed evidence and
 leaves current instructions unchanged.
+
+### Select one event from a mixed transcript
+
+Use `TranscriptSkillProvider.acquire_selected(*, identity, expected_revision,
+source, applicability, max_selected_bytes, max_records=100, max_bytes=1000000,
+cancellation=None) -> Skill` when an export also contains discussion or other
+events. The host chooses an outer identity from `browse_jsonl` metadata and
+supplies the expected **inner** procedure `Source` (including role) separately.
+Metadata does not establish that a row is a skill or identify its inner source.
+
+For example, export a discussion with an event named `guide`, then reopen it:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.context import Record, Source, select
+from plaino.context_budget import OptionalEvidence
+from plaino.skills import Skill, SkillDescriptor, TranscriptSkillProvider, skill_evidence
+from plaino.transcript import Evidence, Limits, browse_jsonl, export_jsonl
+
+limits = Limits(10, 100_000, 10_000)
+source = Source("team", "version-check", "7", "system")
+note = Record(Source("history", "qualifier", "1", "user"), "Use Python 3.13")
+procedure = Skill(SkillDescriptor("manual", source, ("verify",)),
+                  Record(source, "Read version.txt"), (note,))
+discussion = Evidence("talk", "message", "user", 0, "recorded", "Which version?")
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "discussion.jsonl"
+    export_jsonl((discussion, skill_evidence(procedure, identity="guide", order=1)),
+                 path, limits=limits, include_hashes=True)
+    page = browse_jsonl(path, limits=limits, page_count=10, max_metadata_bytes=4096)
+    assert any(row.identity == "guide" and row.kind == "event" for row in page.records)
+    archive = TranscriptSkillProvider("manual", path, limits=limits)
+    guide = archive.acquire_selected(
+        identity="guide", expected_revision=page.revision, source=source,
+        applicability="verify", max_selected_bytes=2048, max_records=2,
+    )
+assert guide.supporting == (note,)
+selected = (OptionalEvidence(select(guide.record, start=0, end=len(guide.record.text))),)
+```
+
+`select_jsonl` checks the entire file under `limits`, including unselected rows
+and the tail. Only the chosen event is decoded as a skill, without reopening the
+file. `max_selected_bytes` covers its canonical JSONL row including any stored
+hash and the LF. A row that exceeds this limit raises `TranscriptError` naming
+`max_selected_bytes`. The separate `max_records` and `max_bytes` limits cover the
+procedure and all supporting originals as in `acquire_skill`. If their text does
+not fit after metadata is counted, `ValueError` names `max_bytes`; increasing
+the row allowance cannot help. An invalid skill,
+wrong provider, source or tag, ambiguous supporting pin, overflow or cooperative
+cancellation fails without a partial result or fallback.
+
+The revision is the SHA-256 of the literal file bytes. Even whitespace changes
+or a revised supporting note with fresh valid row hashes invalidate the old pin.
+On `TranscriptError` for a changed revision, browse again and review the choice;
+do not silently substitute a new digest. Pinning detects change, not authenticity.
+
+Pass `selected` to `prepare_conversation_context` with the reopened current
+authority. Only the procedure becomes optional evidence; its `system` origin
+does not make it an instruction. The supporting note stays local. Sending the
+prepared turn and authorizing a tool are separate host decisions.
 
 ## Verification scope
 
@@ -327,6 +389,16 @@ Tests exercise the memory and real JSONL providers with applicable, inapplicable
 old, corrected and missing pins; independent archive fixtures, reopen and changed
 archives; bounded Unicode contents; hostile authority claims; explicit evidence
 admission; and the executable example above.
+
+`test_installed_selected_transcript_procedure_precedes_authorized_read` runs an
+isolated wheel outside the checkout. A changed qualifier stops acquisition before
+chat. With the original pin, `TurnRunner` and `ResponsesClient` send the selected
+procedure under `Use Python 3.14`. The host supplies a separate one-use grant for
+a fixed `version.txt` reader registered with `ToolRegistry`. `ToolObservations`,
+two captured loopback requests and a reopened `TurnStore` show one read, its
+correlated continuation and one publication without replay. Replies and the user
+approval are scripted; this checks local protocol composition, not a live model,
+user authentication or durable grant storage.
 
 Paging tests traverse five matching descriptors with smaller page allowances,
 reopen a dedicated JSONL archive per page and acquire an old pin from a later
