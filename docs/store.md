@@ -119,7 +119,7 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
 ```
 
 Read-only stores support `sessions`, `session_page`, `messages`, `events`, `message_page`,
-`event_page`, `recovery_page`, `unobserved_page`, `recover` and `export_transcript`
+`event_page`, `publication`, `recovery_page`, `unobserved_page`, `recover` and `export_transcript`
 with their normal detached return values and ordering. Except for `sessions`,
 `session_page` and `unobserved_page`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
@@ -136,6 +136,58 @@ reconciliation using the original evidence and independent external outcome
 checks. Recovery IDs are local locators, not grants or provider completion
 claims. The CLI guide includes an executable offline interruption-to-inspection
 example with no external dispatch.
+
+## Read one published turn
+
+For a saved durable conversation, run:
+
+```sh
+python -m plaino.cli --state conversation.sqlite --session-id release --state-status --durable-stream
+```
+
+Choose the `turn_id` of the desired `published` entry in `turns`, not an effect
+ID, provider response ID or message position. For direct chat omit
+`--durable-stream`. Status reports identities and statuses, not answers.
+Once you have the pair, a separate Python host needs no credentials or history
+scan. For example, to display the saved answer instead of a stream preview:
+
+```python
+import json
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+
+turn_id = input("Published turn ID: ")
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    receipt = store.publication("release", turn_id, max_bytes=65_536)
+
+if receipt.get("schema") != "plaino.session.turn/1":
+    raise ValueError("expected a conversation receipt")
+rows = [{"role": "assistant", "content": json.dumps(receipt)}]
+for message in prepare_conversation_history(rows):
+    if message["role"] == "assistant":
+        print(message["content"])
+```
+
+`publication(session_id, turn_id, *, max_bytes)` returns the detached original
+response object, including any native provider receipts. The host above checks
+the conversation schema and projects the assistant envelope. The store accepts
+host-defined objects too; it adds no schema, speaker or authority.
+
+On writable and read-only stores one SQLite statement selects only the exact
+pair's `response_json` and checks for pending effects. Missing or foreign IDs,
+unpublished turns (including reconciliation without publication) and responses
+with any unobserved effect raise `KeyError`. A later interruption neither hides
+an earlier publication nor becomes resolved by reading it. The lookup never
+decodes requests, separate effect payloads or other receipts, and does not audit
+message or event copies. It closes its cursor and preserves any caller transaction
+and its snapshot, including local changes.
+
+IDs must be nonblank strings. `max_bytes` must be a positive `int` (not `bool`).
+Only the response object counts, as compact UTF-8 JSON with `ensure_ascii=False`
+and `separators=(",", ":")`. Exact fits succeed; overflow raises
+`ValueError("publication exceeds max_bytes")`. Invalid arguments and malformed
+stored TEXT or JSON also raise `ValueError`. The selected object is decoded
+before charging, so memory use can scale with that one response.
 
 ## Rediscover saved conversations
 
