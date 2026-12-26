@@ -45,6 +45,68 @@ A grant matches only the same conversation, tool and effect. It does not restric
 arguments, paths, recipients or resource versions. The dispatcher must validate
 arguments and enforce any narrower target constraints separately.
 
+## Match a newly identified world call
+
+When a provider assigns a new call ID, match the **operation**, not the ID.
+`match_permission(call, grants, *, now)` accepts a trusted `PermissionProposal`
+and a host-selected list or tuple of up to `MAX_PREVIEW_ITEMS` (100)
+`(PermissionGrant, revision)` tuples. Revisions must be positive integers, not
+booleans. Malformed entries, duplicate grant IDs, nonfinite times and oversized
+inputs raise an error, even if two earlier grants already matched.
+
+The immutable `PermissionMatch.status` is `unique`, `no_match` (including an
+empty set), or `ambiguous`. Only `unique` supplies a `grant_id` and `revision`;
+otherwise both are `None`. Each candidate must pass `authorize` at `now`.
+Order and revision numbers never break ties. This operation performs no I/O,
+creates no grants and consumes no authority, even for a one-use grant.
+
+For example, this host explicitly chooses the complete conversation inventory
+in its selected `GrantStore`. Supply the existing `TurnStore`, trusted
+`WorldTool` definitions, shared `ToolObservations` and clock:
+
+```python
+import json
+from plaino.tool_permissions import MAX_PREVIEW_ITEMS, match_permission
+from plaino.world_tools import GrantSelection, WorldTools
+
+def world_for(session_id, store, grants, tools, observations, clock):
+    def select(call):
+        proposal = world.proposal(call["name"], json.loads(call["arguments"]))
+        try:
+            current = grants.list_grants(
+                session_id, max_grants=MAX_PREVIEW_ITEMS, max_bytes=65536,
+            )
+        except ValueError:
+            return None
+        snapshots = [(item.grant, item.revision) for item in current]
+        match = match_permission(proposal, snapshots, now=clock())
+        if match.status != "unique":
+            return None
+        return GrantSelection(match.grant_id, match.revision)
+
+    world = WorldTools(session_id=session_id, store=store, grants=grants,
+                       tools=tools, select_grant=select, observations=observations,
+                       clock=clock)
+    return world
+```
+
+The registry validates the call before selection. `WorldTools.proposal` binds
+the registered name, provider configuration, schema, effect and exact argument
+values, including any path, range and pinned revision. Use that same operation
+when recording a user approval. Never take a grant ID from model arguments.
+The matcher's count limit does not bound bytes or establish completeness.
+`list_grants` rejects an inventory over either limit; refuse rather than
+matching a truncated set. Refresh on every call, including after restart:
+even a reusable grant advances its revision on each successful claim.
+
+For durable streaming, share the store, world and observations with
+`DurableStreamingTurnRunner` and run inside `with world.bind_stream(runner):`.
+`WorldTools` still claims the observed revision atomically and rechecks current
+conditions. A conflict or revocation is not permission to try another grant.
+The provider must still enforce native preconditions, such as the pinned file
+revision at read time. Neither a match nor a claim receipt proves execution;
+reconcile unknown outcomes before any repeat.
+
 ## Preview repeated calls
 
 Use `preview_permissions(calls, grants, *, now)` to see which calls would be

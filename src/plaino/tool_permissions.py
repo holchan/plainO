@@ -182,6 +182,56 @@ def authorize(
 
 
 @dataclass(frozen=True, slots=True)
+class PermissionMatch:
+    """Only a unique prediction identifies a candidate for a later live claim."""
+
+    status: Literal["unique", "no_match", "ambiguous"]
+    grant_id: str | None = None
+    revision: int | None = None
+
+
+_GrantSnapshot = tuple[PermissionGrant, int]
+
+
+def match_permission(
+    call: PermissionProposal,
+    grants: list[_GrantSnapshot] | tuple[_GrantSnapshot, ...],
+    *,
+    now: float,
+) -> PermissionMatch:
+    """Match one trusted operation without spending or ranking the supplied grants."""
+    if not isinstance(call, PermissionProposal):
+        raise TypeError("call must be a PermissionProposal")
+    _time("now", now)
+    if type(grants) not in (list, tuple):
+        raise TypeError("grants must be a list or tuple")
+    if len(grants) > MAX_PREVIEW_ITEMS:
+        raise ValueError(f"grants exceed the preview limit of {MAX_PREVIEW_ITEMS}")
+
+    seen: set[str] = set()
+    eligible: list[tuple[str, int]] = []
+    for pair in grants:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise TypeError("each grant must be a (PermissionGrant, revision) tuple")
+        grant, revision = pair
+        if not isinstance(grant, PermissionGrant):
+            raise TypeError("each snapshot must contain a PermissionGrant")
+        if type(revision) is not int or revision <= 0:
+            raise ValueError("grant revision must be a positive integer")
+        if grant.grant_id in seen:
+            raise ValueError("duplicate grant_id in match snapshots")
+        seen.add(grant.grant_id)
+        if authorize(call, permission=grant, now=now).allowed:
+            eligible.append((grant.grant_id, revision))
+
+    if not eligible:
+        return PermissionMatch("no_match")
+    if len(eligible) > 1:
+        return PermissionMatch("ambiguous")
+    return PermissionMatch("unique", *eligible[0])
+
+
+@dataclass(frozen=True, slots=True)
 class PermissionPreview:
     """Ordered predictions without authority to dispatch."""
 

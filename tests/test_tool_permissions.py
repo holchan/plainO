@@ -1,16 +1,28 @@
+from contextlib import closing
 from dataclasses import FrozenInstanceError, asdict, replace
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import inspect
 import json
 from math import nextafter
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+from threading import Thread
 import traceback
 
 import pytest
 
 from plaino.grant_store import GrantStore
 from plaino.tool_permissions import (
+    MAX_PREVIEW_ITEMS,
     PermissionGrant,
     PermissionProposal,
     authorize,
     grant_permission,
+    match_permission,
     preview_permissions,
     revoke_permission,
 )
@@ -66,6 +78,316 @@ def test_wildcards_are_literal_names_not_authority_patterns():
 def test_grant_lifetime_has_inclusive_start_and_exclusive_expiry(now, allowed, reason):
     result = authorize(proposal(), permission=user_grant(), now=now)
     assert (result.allowed, result.reason) == (allowed, reason)
+
+
+def test_match_requires_one_exact_eligible_snapshot_without_consuming_it():
+    selected = user_grant()
+    other = user_grant(grant_id="other", one_use=False)
+    pair = [(selected, 1), (other, 7)]
+    for grants in (pair, tuple(reversed(pair))):
+        result = match_permission(proposal(), grants, now=110)
+        assert (result.status, result.grant_id, result.revision) == ("ambiguous", None, None)
+
+    denied = [
+        (user_grant(grant_id="expired", expires_at=110), 1),
+        (replace(selected, grant_id="revoked", revoked_at=105), 2),
+        (replace(selected, grant_id="spent", consumed_at=105), 2),
+        (user_grant(grant_id="future", now=111), 1),
+        (user_grant(proposal(tool_name="*"), grant_id="literal"), 1),
+        (user_grant(proposal(effect="read"), grant_id="read"), 1),
+        (user_grant(proposal(conversation_id="elsewhere"), grant_id="elsewhere"), 1),
+    ]
+    for grants in ([], denied):
+        result = match_permission(proposal(), grants, now=110)
+        assert (result.status, result.grant_id, result.revision) == ("no_match", None, None)
+    for revision in (1, 6):
+        snapshots = [*denied, (selected, revision)]
+        result = match_permission(proposal(), snapshots, now=110)
+        assert (result.status, result.grant_id, result.revision) == ("unique", "grant-1", revision)
+        assert snapshots == [*denied, (selected, revision)]
+        assert selected.consumed_at is None
+        with pytest.raises(FrozenInstanceError):
+            result.revision = 42
+
+
+def test_match_checks_even_empty_and_already_ambiguous_inventories():
+    with pytest.raises(TypeError, match="PermissionProposal"):
+        match_permission({}, [], now=110)
+    for invalid in (float("inf"), float("nan"), True):
+        with pytest.raises(ValueError, match="finite timestamp"):
+            match_permission(proposal(), [], now=invalid)
+    with pytest.raises(TypeError, match="list or tuple"):
+        match_permission(proposal(), iter(()), now=110)
+    grants = [(user_grant(grant_id=str(index)), 1) for index in range(MAX_PREVIEW_ITEMS)]
+    assert match_permission(proposal(), grants, now=110).status == "ambiguous"
+    with pytest.raises(ValueError, match="preview limit"):
+        match_permission(proposal(), [*grants, (user_grant(), 1)], now=110)
+    with pytest.raises(ValueError, match="duplicate grant_id"):
+        match_permission(proposal(), [*grants[:2], (grants[0][0], 9)], now=110)
+    for invalid in (True, 0, -1, 1.0, "1"):
+        with pytest.raises(ValueError, match="positive integer"):
+            match_permission(proposal(), [*grants[:2], (user_grant(), invalid)], now=110)
+    for invalid in (user_grant(), (user_grant(),), [user_grant(), 1], (proposal(), 1)):
+        with pytest.raises(TypeError, match="PermissionGrant"):
+            match_permission(proposal(), [*grants[:2], invalid], now=110)
+
+
+def _installed_approval_host():
+    from dataclasses import replace
+    import json
+    from pathlib import Path
+    import sys
+
+    target, checkout, operation = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino
+    from plaino.file_tools import ScopedFiles
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+    from plaino.tool_permissions import MAX_PREVIEW_ITEMS, grant_permission, match_permission
+    from plaino.world_tools import GrantSelection, WorldPreconditionError, WorldTool, WorldTools
+
+    assert Path(plaino.__file__).resolve().is_relative_to(target)
+    assert not Path.cwd().resolve().is_relative_to(checkout)
+    root = Path("workspace").resolve()
+    files = ScopedFiles(root)
+    grants = GrantStore("grants.sqlite")
+    parameters = {"type": "object", "additionalProperties": False, "properties": {
+        "path": {"type": "string"}, "revision": {"type": "string"}, "start": {"type": "integer"},
+        "end": {"type": "integer"}, "max_bytes": {"type": "integer"}},
+        "required": ["path", "revision", "start", "end", "max_bytes"]}
+    approvals = {"approved": ["allow-version", "old-binding"], "ambiguous": ["alpha", "beta"],
+                 "limited": ["first", "second"], "race": ["original", "replacement"]}
+    if operation == "seed":
+        source = files.inspect_file("version.txt")["source"]
+        arguments = {"path": "version.txt", "revision": source["revision"],
+                     "start": 0, "end": 4, "max_bytes": 4}
+        Path("approved.json").write_text(json.dumps(arguments), encoding="utf-8")
+    else:
+        arguments = json.loads(Path("approved.json").read_text(encoding="utf-8"))
+        assert grants.get("allow-version").revision == 1
+
+    def run_session(session, store):
+        observations = ToolObservations()
+        now = 110
+        selections = []
+
+        def preflight(**values):
+            if values["path"] != "version.txt" or values["max_bytes"] > 4:
+                raise WorldPreconditionError("outside_scope")
+
+        def read(**values):
+            with Path("entries.jsonl").open("a", encoding="utf-8") as entries:
+                print(json.dumps([session, values]), file=entries)
+            return files.read_file(**values)
+
+        def select(call):
+            nonlocal now
+            proposal = world.proposal(call["name"], json.loads(call["arguments"]))
+            try:
+                inventory = grants.list_grants(
+                    session, max_grants=1 if session == "limited" else MAX_PREVIEW_ITEMS,
+                    max_bytes=65536,
+                )
+            except ValueError as error:
+                selections.append(str(error))
+                return None
+            match = match_permission(proposal, [(item.grant, item.revision) for item in inventory], now=now)
+            selections.append((match.status, match.grant_id, match.revision))
+            if match.status != "unique":
+                return None
+            if session == "race":
+                now = 120
+                GrantStore("grants.sqlite").revoke(
+                    match.grant_id, expected_revision=match.revision, source="user",
+                    user_event_id="withdraw", now=now,
+                )
+            return GrantSelection(match.grant_id, match.revision)
+
+        tool = WorldTool("read_file", "Read a pinned range", parameters, "read",
+                         "files-v1:" + str(root), preflight, read)
+        world = WorldTools(session_id=session, store=store, grants=grants, tools=[tool],
+                           select_grant=select, observations=observations, clock=lambda: now)
+        scope = world.proposal("read_file", arguments)
+        if operation == "seed":
+            store.create_session(session)
+            for identity in approvals[session]:
+                approved_scope = scope
+                if identity == "old-binding":
+                    previous = WorldTools(session_id=session, store=store, grants=grants,
+                                          tools=[replace(tool, binding="files-v0:" + str(root))],
+                                          select_grant=lambda call: None, observations=observations)
+                    approved_scope = previous.proposal("read_file", arguments)
+                grants.create(grant_permission(
+                    approved_scope, source="user", user_event_id="user-" + identity, grant_id=identity,
+                    now=120 if identity == "replacement" else 100, expires_at=200, one_use=False,
+                ))
+            return
+
+        if session == "approved":
+            current = grants.get("allow-version")
+            snapshots = [(current.grant, current.revision)]
+            for change in ({"path": "other.txt"}, {"revision": "sha256:" + "0" * 64}):
+                changed = world.proposal("read_file", {**arguments, **change})
+                assert match_permission(changed, snapshots, now=now).status == "no_match"
+        if session in ("approved", "ambiguous"):
+            client = ResponsesClient(f"{operation}/{session}/v1", timeout=5)
+            runner = DurableStreamingTurnRunner(client, store, tools=world, tool_observations=observations)
+            with world.bind_stream(runner):
+                runner.run(session, "Read the version", model="local")
+            if session == "approved":
+                assert selections == [("unique", "allow-version", 1), ("unique", "allow-version", 2)]
+            else:
+                assert selections == [("ambiguous", None, None)]
+            return
+
+        call = {"type": "function_call", "name": "read_file", "arguments": json.dumps(arguments),
+                "call_id": session + "-1"}
+        turn, attempt = session + "-turn", session + "-attempt"
+        store.begin_turn(session, turn, {"model": "local"})
+        store.record_attempt(turn, attempt, call)
+        result = world.dispatch(call)
+        store.record_observation(turn, attempt, result)
+        code = json.loads(result["output"])["error"]["code"]
+        if session == "limited":
+            assert selections == ["grant inventory exceeds max_grants"]
+            assert code == "no_grant"
+        else:
+            assert selections == [("unique", "original", 1)]
+            assert code == "stale_grant_revision"
+            current = grants.list_grants(session, max_grants=2, max_bytes=65536)
+            alternative = match_permission(scope, [(item.grant, item.revision) for item in current], now=now)
+            assert (alternative.status, alternative.grant_id, alternative.revision) == ("unique", "replacement", 1)
+
+    with TurnStore("turns.sqlite") as store:
+        for session in approvals:
+            run_session(session, store)
+
+
+def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
+    checkout = Path(__file__).resolve().parents[1]
+    target = tmp_path / "installed"
+    wheels = tmp_path / "wheels"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "version.txt").write_bytes(b"3.14")
+    revision = "sha256:" + hashlib.sha256(b"3.14").hexdigest()
+    arguments = {"path": "version.txt", "revision": revision, "start": 0, "end": 4, "max_bytes": 4}
+    pip = [sys.executable, "-B", "-I", "-m", "pip"]
+    offline = ["--no-deps", "--no-cache-dir", "--no-index"]
+    subprocess.run([*pip, "wheel", *offline, "--no-build-isolation", "--wheel-dir", wheels, checkout],
+                   check=True, cwd=tmp_path, timeout=90)
+    wheel, = wheels.glob("*.whl")
+    subprocess.run([*pip, "install", *offline, "--target", target, wheel],
+                   check=True, cwd=tmp_path, timeout=90)
+
+    def host(operation):
+        program = inspect.getsource(_installed_approval_host) + "\n_installed_approval_host()\n"
+        subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-", target, checkout, operation],
+                       input=program, text=True, cwd=tmp_path, timeout=60, check=True)
+
+    host("seed")
+    approved = "/approved/v1/responses"
+    ambiguous = "/ambiguous/v1/responses"
+    scripts = {approved: [("read-a", "fresh-9"), ("read-b", "fresh-17"), ("finish", None)],
+               ambiguous: [("ask", "ambiguous-1"), ("decline", None)]}
+    answers = {approved: "Version 3.14.", ambiguous: "Read declined."}
+    requests = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            index = sum(path == self.path for path, payload in requests)
+            requests.append((self.path, request))
+            if self.path not in scripts or index >= len(scripts[self.path]):
+                self.send_error(400, "Unexpected request")
+                return
+            identity, call_id = scripts[self.path][index]
+            if call_id is not None:
+                output = {"type": "function_call", "id": "item-" + call_id, "call_id": call_id,
+                          "status": "completed", "name": "read_file", "arguments": json.dumps(arguments)}
+            else:
+                output = {"type": "message", "id": "message-" + identity, "role": "assistant",
+                          "status": "completed", "content": [{"type": "output_text", "text": answers[self.path]}]}
+            events = [
+                {"type": "response.created", "response": {"id": identity, "status": "in_progress"}},
+                {"type": "response.completed", "response": {
+                    "id": identity, "status": "completed", "model": "local", "output": [output]}},
+            ]
+            body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            host(f"http://127.0.0.1:{server.server_port}")
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert [path for path, request in requests] == [approved] * 3 + [ambiguous] * 2
+    evidence = {"kind": "evidence", "source": {"path": "version.txt", "revision": revision,
+                "encoding": "utf-8", "bytes": 4, "characters": 4}, "start": 0, "end": 4,
+                "text": "3.14", "selected_bytes": 4}
+    refusal = {"error": {"code": "no_grant", "message": "World tool refused before provider execution."}}
+    for path, rounds in scripts.items():
+        first, *continuations = [request for route, request in requests if route == path]
+        assert "previous_response_id" not in first
+        assert first["input"] == [{"role": "user", "content": "Read the version"}]
+        assert first["stream"] is True and first["model"] == "local"
+        tool, = first["tools"]
+        assert tool["name"] == "read_file"
+        assert set(tool["parameters"]["properties"]) == set(arguments)
+        for request, (parent, call_id) in zip(continuations, rounds[:-1], strict=True):
+            assert request["previous_response_id"] == parent
+            assert request["stream"] is True and request["tools"] == first["tools"]
+            output, = request["input"]
+            assert (output["type"], output["call_id"]) == ("function_call_output", call_id)
+            assert json.loads(output["output"]) == (evidence if path == approved else refusal)
+
+    entries = [json.loads(line) for line in (tmp_path / "entries.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert entries == [["approved", arguments], ["approved", arguments]]
+    with closing(sqlite3.connect(tmp_path / "turns.sqlite")) as turns:
+        publications = turns.execute("SELECT session_id, content FROM messages WHERE role='assistant' "
+                                     "ORDER BY message_id").fetchall()
+        assert [session for session, content in publications] == ["approved", "ambiguous"]
+        for (session, content), route in zip(publications, (approved, ambiguous), strict=True):
+            envelope = json.loads(content)
+            assert envelope["schema"] == "plaino.session.turn/1"
+            assert envelope["messages"] == [
+                {"role": "user", "content": "Read the version"},
+                {"role": "assistant", "content": answers[route]},
+            ]
+            assert [response["id"] for response in envelope["responses"]] == [
+                identity for identity, call_id in scripts[route]
+            ]
+        assert turns.execute("SELECT session_id FROM events WHERE kind='published' ORDER BY event_id").fetchall() == [
+            ("approved",), ("ambiguous",),
+        ]
+    database = tmp_path / "grants.sqlite"
+    with closing(sqlite3.connect(database)) as grants:
+        receipts = grants.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts "
+                                  "ORDER BY rowid").fetchall()
+        assert receipts == [("allow-version", "fresh-9", 2), ("allow-version", "fresh-17", 3)]
+        assert dict(grants.execute("SELECT grant_id, revision FROM plaino_grants")) == {
+            "allow-version": 3, "old-binding": 1, "alpha": 1, "beta": 1, "first": 1, "second": 1,
+            "original": 2, "replacement": 1,
+        }
+    artifact = checkout / ".state" / "atdd-exact-grants.sqlite"
+    artifact.parent.mkdir(exist_ok=True)
+    shutil.copyfile(database, artifact)
+    approved_reads = sum(session == "approved" for session, values in entries)
+    ambiguous_reads = sum(session == "ambiguous" for session, values in entries)
+    revisions = ",".join(str(row[2]) for row in receipts)
+    print(f"approved reads={approved_reads} revisions={revisions} ambiguous reads={ambiguous_reads}")
 
 
 def test_preview_ordered_grant_consumption(tmp_path):
