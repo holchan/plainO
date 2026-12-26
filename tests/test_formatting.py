@@ -1,25 +1,31 @@
-"""Behavior tests for the standalone leaf; no package installation is required."""
+"""Standalone formatter behavior and installed durable chat inspection."""
 
+from contextlib import closing
 from dataclasses import FrozenInstanceError, asdict
 import inspect
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import textwrap
 import traceback
+import weakref
 
 import pytest
 
-# The bootstrap repository has no packaging configuration; keep this setup local
-# to the owned test file rather than changing shared package/test configuration.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from test_cli import (
+    KEY, installed_cli, provider, saved_state_snapshot, sse_reply, sse_wire, stream_events,
+)
 from plaino.cancellation import CancellationRequested, CancellationToken  # noqa: E402
 from plaino.formatting import (  # noqa: E402
     EventMapping,
     FormatEvent,
     FormatLimits,
+    SourceRange,
     SourceRef,
     format_events,
 )
@@ -253,6 +259,57 @@ def test_duplicate_occurrences_are_preserved_without_cross_origin_deduplication(
     assert [m.input_index for m in result.mappings] == [0, 1, 2]
     assert [m.reference.origin for m in result.mappings] == ["import-a", "import-a", "import-b"]
     assert len({(m.start, m.end) for m in result.mappings}) == 3
+
+
+def test_source_range_rejects_non_body_and_partial_selections():
+    reference = SourceRef("archive", "reply")
+    reply = FormatEvent(reference, "assistant", "A\tB\\u0009C", True)
+    events = [reply, FormatEvent(reference, "assistant", "partial"), reply]
+    plain = format_events(events)
+    with pytest.raises(ValueError, match="trace_ranges=True"):
+        plain.source_range(12, 18)
+    with pytest.raises(TypeError, match="trace_ranges"):
+        format_events(events, trace_ranges=1)
+    result = format_events(events, trace_ranges=True)
+    assert (result.text, result.mappings, result.input_exhausted) == (
+        plain.text, plain.mappings, plain.input_exhausted,
+    )
+    assert result.mappings[1].omission == "incomplete"
+    assert result.text[12:18] == result.text[19:25] == r"\u0009"
+    selected = result.source_range(12, 18)
+    assert selected == SourceRange(0, reference, "text", 1, 2)
+    with pytest.raises(FrozenInstanceError):
+        selected.start = 0
+    assert result.source_range(20, 24) == SourceRange(0, reference, "text", 4, 8)
+    assert result.source_range(39, 54) == SourceRange(2, reference, "text", 0, 10)
+    for start, end in [(-1, 12), (12, 12), (18, 12), (53, 55), (0, 1), (10, 12),
+                       (26, 28), (25, 40), (13, 18), (12, 17), (13, 15)]:
+        with pytest.raises(ValueError):
+            result.source_range(start, end)
+    for start, end in [(True, 12), (12, 18.0), (None, 18)]:
+        with pytest.raises(TypeError):
+            result.source_range(start, end)
+
+
+def test_trace_only_reads_bounded_prefix_and_does_not_retain_body():
+    reads = []
+
+    class Original(str):
+        def __getitem__(self, index):
+            reads.append(index)
+            return super().__getitem__(index)
+
+    body = Original("A\t" + "x" * 1_000_000)
+    original = weakref.ref(body)
+    reference = SourceRef("archive", "large")
+    reader = iter([FormatEvent(reference, "assistant", body, True), "unread"])
+    result = format_events(reader, limits=FormatLimits(max_events=1, max_chars=13), trace_ranges=True)
+    assert result.text == "Assistant:\nA" and result.mappings[0].changes == ("truncated",)
+    assert not result.input_exhausted and next(reader) == "unread"
+    del reader, body
+    assert original() is None
+    assert result.source_range(11, 12) == SourceRange(0, reference, "text", 0, 1)
+    assert reads == [0, 1]
 
 
 def test_unsupported_missing_and_filtered_inputs_have_explicit_omissions():
@@ -938,7 +995,8 @@ def test_failed_acquisition_preserves_failure_and_closes_no_unacquired_resource(
 
 @pytest.mark.parametrize("view", ["messages", "raw", "asciidoc"])
 @pytest.mark.parametrize("request_index", [0, 4096])
-def test_body_cancellation_stops_within_4096_original_characters(view, request_index):
+@pytest.mark.parametrize("trace_ranges", [False, True])
+def test_body_cancellation_stops_within_4096_original_characters(view, request_index, trace_ranges):
     token = CancellationToken(turn_id="body-preview")
     reads, calls = [], []
 
@@ -964,7 +1022,7 @@ def test_body_cancellation_stops_within_4096_original_characters(view, request_i
             calls.append("close")
 
     with pytest.raises(CancellationRequested) as caught:
-        format_events(Reader(), view=view, cancellation=token, manage_iterator=True)
+        format_events(Reader(), view=view, cancellation=token, manage_iterator=True, trace_ranges=trace_ranges)
     assert (caught.value.reason, caught.value.turn_id) == ("stop escaping original", "body-preview")
     assert request_index < len(reads) <= request_index + 4096
     assert reads == list(range(len(reads)))
@@ -1213,3 +1271,172 @@ def test_documented_report_example():
     assert format_events([event], view="raw").text == (
         'Raw JSON (unvalidated) / Tool observation:\n{"count":2}'
     )
+
+
+def _check_installed_ranges():
+    from unittest import TestCase
+
+    from plaino.formatting import FormatEvent, FormatLimits, SourceRange, SourceRef, format_events
+
+    reference = SourceRef("saved", "message", "turn", 2)
+    body = "A\tB\\u0009C"
+    reply = FormatEvent(reference, "assistant", body, True)
+    mixed = "\U0001f680e\u0301\u96ea"
+    raw = '{"label":"' + mixed + '",\t"id":1}'
+    other = FormatEvent(reference, "assistant", mixed, True, raw, "json")
+    messages = format_events([reply, other, reply], trace_ranges=True)
+    assert messages.text[12:18] == messages.text[19:25] == r"\u0009"
+    for start, end, expected in [(12, 18, "\t"), (19, 25, r"\u0009")]:
+        selection = messages.source_range(start, end)
+        assert selection.reference is reference and selection.input_index == 0
+        assert body[selection.start:selection.end] == expected
+    assert messages.source_range(39, 42) == SourceRange(1, reference, "text", 0, 3)
+    assert messages.text[39:42] == mixed[:3]
+    assert messages.source_range(57, 63) == SourceRange(2, reference, "text", 1, 2)
+    serialized = format_events([reply, other], view="raw", trace_ranges=True)
+    assert serialized.mappings[0].omission == "missing_raw"
+    position = serialized.text.index(mixed)
+    chosen = serialized.source_range(position, position + len(mixed) + 8)
+    assert chosen == SourceRange(1, reference, "raw", 10, 17)
+    assert raw[chosen.start:chosen.end] == mixed + '",\t'
+
+    original = "<\n\t&"
+    document = format_events(
+        [FormatEvent(reference, "assistant", original, True), reply], view="asciidoc",
+        limits=FormatLimits(max_chars=36), trace_ranges=True,
+    )
+    assert document.text == "== Assistant\n\n&#60; +\n&#92;u0009"
+    assert "truncated" in document.mappings[0].changes
+    assert document.mappings[1].omission == "output_limit"
+    check = TestCase()
+    for start, end, expected in [(14, 19, "<"), (19, 22, "\n"), (22, 32, "\t"), (14, 32, "<\n\t")]:
+        selected = document.source_range(start, end)
+        assert selected.field == "text" and original[selected.start:selected.end] == expected
+        with check.assertRaises(ValueError):
+            document.source_range(start, end - 1)
+    with check.assertRaises(ValueError):
+        document.source_range(32, 33)
+
+
+def _inspect_installed_preview():
+    from plaino.event_output import adapt_response_events
+    from plaino.formatting import SourceRef, format_events
+    from plaino.store import TurnStore
+
+    with TurnStore("history.sqlite") as store:
+        page = store.recovery_page("chat", limit=2, max_effects=5, max_bytes=100_000)
+    assert page["exhausted"]
+    published, interrupted = page["rows"]
+    assert published["status"] == "published"
+    assert interrupted["status"] == "needs_reconciliation"
+    assert [effect["tool_call"]["type"] for effect in interrupted["effects"]
+            if effect["status"] == "unknown"] == ["model_request", "stream_publication"]
+
+    def retained_events(turn):
+        effects = {effect["tool_call"]["type"]: effect for effect in turn["effects"]}
+        model = effects["model_request"]
+        observation = model["result"]
+        if observation is None:
+            evidence = effects["stream_evidence"]["tool_call"]["arguments"]
+            assert evidence["model_effect_id"] == model["effect_id"]
+            observation = evidence["observation"]
+        adapted = adapt_response_events(
+            observation["raw_evidence"], response_id=observation["response_id"],
+            origin=model["effect_id"], turn=turn["turn_id"],
+        )
+        return [output.event for output in adapted]
+
+    earlier = retained_events(published)
+    later = retained_events(interrupted)
+    delta, = [event for event in later if event.kind == "assistant"]
+    assert delta.text == "unfinished" and not delta.complete
+    assert format_events(later, trace_ranges=True).text == ""
+    preview = format_events(earlier + later, trace_ranges=True)
+    assert preview.text == "Assistant:\nA\\u0009B\\u0009C"
+    assert preview.text[12:18] == preview.text[19:25] == r"\u0009"
+    tab, literal = preview.source_range(12, 18), preview.source_range(19, 25)
+    source = earlier[tab.input_index]
+    assert source.complete and source.kind == "assistant" and source.text == "A\tB\\u0009C"
+    assert tab.reference is literal.reference is source.reference
+    assert source.reference == SourceRef(
+        published["effects"][0]["effect_id"], "events/2/response/output/0/content/0", published["turn_id"], 2,
+    )
+    assert tab.input_index == literal.input_index and tab.field == literal.field == "text"
+    assert source.text[tab.start:tab.end] == "\t"
+    assert source.text[literal.start:literal.end] == r"\u0009"
+    print(f"{tab.field}[{tab.start}:{tab.end}] {literal.field}[{literal.start}:{literal.end}]",
+          interrupted["status"])
+
+
+def test_installed_preview_ranges_survive_interrupted_chat_restart(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    root = Path(__file__).resolve().parents[1]
+    assert not target.resolve().is_relative_to(root) and not tmp_path.resolve().is_relative_to(root)
+    bootstrap = (
+        f"import sys, runpy, pathlib; sys.path.insert(0, {str(target)!r})\n"
+        "import plaino.formatting\n"
+        "assert pathlib.Path(plaino.formatting.__file__).resolve().is_relative_to(pathlib.Path(sys.path[0]).resolve())\n"
+    )
+    base, requests, replies = provider
+    state = tmp_path / "history.sqlite"
+    body = "A\tB\\u0009C"
+    complete = stream_events(body)
+    partial = stream_events("unfinished")[:-1]
+    partial[0]["response"]["id"] = "resp_interrupted"
+    for events in (complete, partial):
+        for sequence, event in enumerate(events):
+            event["sequence_number"] = sequence
+        replies.append(sse_reply(sse_wire(events)))
+
+    def run(program, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + program, *args],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": KEY}, input="", capture_output=True,
+            encoding="utf-8", timeout=20,
+        )
+        assert KEY not in result.stdout + result.stderr
+        return result
+
+    def prompt(text):
+        return run(
+            "runpy.run_module('plaino.cli', run_name='__main__')", "--durable-stream", "--state", state,
+            "--model", "fixture-model", "--api-key-env", "CHAT_KEY",
+            "--base-url", base.removesuffix("/v1") + "/preview/v1", text,
+        )
+
+    first = prompt("First?")
+    assert (first.returncode, first.stdout, first.stderr) == (0, body + "\n", "")
+    second = prompt("Next?")
+    assert (second.returncode, second.stdout) == (1, "unfinished"), second.stderr
+    assert "displayed text is partial" in second.stderr
+    assert state.is_file()
+    before = saved_state_snapshot(state)
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT COUNT(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+        assert database.execute("SELECT COUNT(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (1,)
+        (role, content), = database.execute("SELECT role, content FROM messages").fetchall()
+        publication = json.loads(content)
+        assert role == "assistant" and publication["schema"] == "plaino.session.turn/1"
+        assert publication["messages"] == [
+            {"role": "user", "content": "First?"}, {"role": "assistant", "content": body},
+        ]
+        rows = database.execute("SELECT tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
+        assert json.loads(rows[0][1])["raw_evidence"] == complete
+        assert json.loads(rows[-1][0])["arguments"]["observation"]["raw_evidence"] == partial
+
+    host = run(inspect.getsource(_check_installed_ranges) + inspect.getsource(_inspect_installed_preview)
+               + "\n_check_installed_ranges()\n_inspect_installed_preview()")
+    assert (host.returncode, host.stderr) == (0, "")
+    assert host.stdout == "text[1:2] text[3:9] needs_reconciliation\n"
+    assert saved_state_snapshot(state) == before
+    blocked = prompt("Do not resend")
+    assert (blocked.returncode, blocked.stdout) == (1, "")
+    assert "retained outcomes require inspection" in blocked.stderr
+    assert saved_state_snapshot(state) == before
+    assert [request["path"] for request in requests] == ["/preview/v1/responses"] * 2
+    context = [{"role": "user", "content": "First?"}]
+    assert [request["body"]["input"] for request in requests] == [
+        context, context + [{"role": "assistant", "content": body}, {"role": "user", "content": "Next?"}],
+    ]
+    assert all(request["body"]["stream"] is True for request in requests)
+    print(host.stdout, end="")

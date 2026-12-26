@@ -4,7 +4,8 @@ These view inputs are not a provider protocol or a conversation history schema.
 The caller owns adaptation, original evidence, access policy and registration.
 """
 
-from dataclasses import dataclass
+from bisect import bisect_left
+from dataclasses import dataclass, field
 from collections.abc import AsyncIterator, Iterable, Iterator
 import inspect
 import unicodedata
@@ -117,10 +118,53 @@ class EventMapping:
 
 
 @dataclass(frozen=True)
+class SourceRange:
+    """Half-open character offsets in one caller-supplied text or raw field."""
+
+    input_index: int
+    reference: SourceRef
+    field: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
 class FormattedOutput:
     text: str
     mappings: tuple[EventMapping, ...]
     input_exhausted: bool
+
+    def source_range(self, start: int, end: int) -> SourceRange:
+        """Resolve whole rendered units in one body; requires trace_ranges=True."""
+        raise ValueError("source_range requires trace_ranges=True")
+
+
+@dataclass(frozen=True)
+class _BodyTrace:
+    input_index: int
+    field: str
+    boundaries: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _TracedOutput(FormattedOutput):
+    _bodies: tuple[_BodyTrace, ...] = field(repr=False)
+
+    def source_range(self, start: int, end: int) -> SourceRange:
+        if type(start) is not int or type(end) is not int:
+            raise TypeError("source_range offsets must be integers")
+        if not 0 <= start < end <= len(self.text):
+            raise ValueError("selection must be nonempty and within the output")
+        index = bisect_left(self._bodies, end, key=lambda body: body.boundaries[-1])
+        if index == len(self._bodies) or start < self._bodies[index].boundaries[0]:
+            raise ValueError("selection must be inside one rendered body")
+        body = self._bodies[index]
+        first = bisect_left(body.boundaries, start)
+        last = bisect_left(body.boundaries, end)
+        if body.boundaries[first] != start or body.boundaries[last] != end:
+            raise ValueError("selection splits a rendered character")
+        mapping = self.mappings[body.input_index]
+        return SourceRange(mapping.input_index, mapping.reference, body.field, first, last)
 
 
 def _checkpoint(cancellation: CancellationToken | None) -> None:
@@ -157,7 +201,7 @@ def _asciidoc_text(text: str) -> str:
 
 def _body(
     text: str, budget: int, limit: int, asciidoc: bool,
-    cancellation: CancellationToken | None,
+    cancellation: CancellationToken | None, boundaries: list[int] | None,
 ) -> tuple[str, tuple[str, ...]]:
     parts: list[str] = []
     changes: list[str] = []
@@ -170,6 +214,8 @@ def _body(
             truncated = True
             break
         parts.append(rendered)
+        if boundaries is not None:
+            boundaries.append(boundaries[-1] + len(rendered))
         budget -= len(rendered)
         if escaped and "controls_escaped" not in changes:
             changes.append("controls_escaped")
@@ -187,12 +233,15 @@ def format_events(
     limits: FormatLimits = FormatLimits(),
     manage_iterator: bool = False,
     cancellation: CancellationToken | None = None,
+    trace_ranges: bool = False,
 ) -> FormattedOutput:
     """Select and format occurrences in supplied order without merging/deduping.
 
     messages/asciidoc select completed, supported roles with readable text.
     raw selects supplied raw text, including partial/unsupported events, with
     explicit flags. JSON stays unvalidated text, not an executable document.
+    trace_ranges records emitted character boundaries for source_range lookups
+    without retaining the original fields or reading the input again.
 
     At most max_events are pulled; input_exhausted is true only if StopIteration
     was observed. A false value means the remainder is unknown, even at an exact
@@ -210,6 +259,8 @@ def format_events(
     _checkpoint(cancellation)
     if type(manage_iterator) is not bool:
         raise TypeError("manage_iterator must be a bool")
+    if type(trace_ranges) is not bool:
+        raise TypeError("trace_ranges must be a bool")
     if view not in ("messages", "raw", "asciidoc"):
         raise ValueError("view must be 'messages', 'raw' or 'asciidoc'")
     if not isinstance(limits, FormatLimits):
@@ -230,6 +281,7 @@ def format_events(
         _checkpoint(cancellation)
         result = _format_iterator(
             iterator, view=view, kinds=kinds, limits=limits, cancellation=cancellation,
+            trace_ranges=trace_ranges,
         )
     except BaseException as primary:
         if manage_iterator:
@@ -278,9 +330,11 @@ def _format_iterator(
     kinds: frozenset[str] | None,
     limits: FormatLimits,
     cancellation: CancellationToken | None,
+    trace_ranges: bool,
 ) -> FormattedOutput:
     parts: list[str] = []
     mappings: list[EventMapping] = []
+    traces: list[_BodyTrace] = []
     size = 0
     exhausted = False
     for index in range(limits.max_events):
@@ -327,15 +381,22 @@ def _format_iterator(
             if available < 0:
                 omission = "output_limit"
             else:
+                start = size + len(separator)
+                boundaries = [start + len(header)] if trace_ranges else None
                 body, body_changes = _body(
                     content, available, limits.max_event_chars, view == "asciidoc", cancellation,
+                    boundaries,
                 )
+                if boundaries is not None and body:
+                    source_field = "raw" if view == "raw" else "text"
+                    traces.append(_BodyTrace(index, source_field, tuple(boundaries)))
                 changes += body_changes
-                start = size + len(separator)
                 parts.extend((separator, header, body))
                 size = end = start + len(header) + len(body)
         mappings.append(EventMapping(
             index, event.reference, event.kind, event.complete,
             start, end, omission, changes,
         ))
+    if trace_ranges:
+        return _TracedOutput("".join(parts), tuple(mappings), exhausted, tuple(traces))
     return FormattedOutput("".join(parts), tuple(mappings), exhausted)

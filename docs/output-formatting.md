@@ -113,6 +113,45 @@ Omitted events have an empty span at the current output position and an explicit
 evidence to readable text. An output containing only the text may hide these
 omissions; it must not be presented as a complete archive.
 
+## Trace a preview selection
+
+Pass `trace_ranges=True` when formatting to resolve a nonempty selection in
+`preview.text` back to one supplied body. The same visible characters can have
+different origins: a tab expands to six characters, while a literal backslash
+followed by `u0009` is already six characters.
+
+```python
+from plaino.formatting import FormatEvent, SourceRef, format_events
+
+body = "A\tB\\u0009C"
+reply = FormatEvent(SourceRef("request-7", "reply", "turn-2", 2), "assistant", body, True)
+preview = format_events([reply], trace_ranges=True)
+assert preview.text[12:18] == preview.text[19:25] == r"\u0009"
+tab = preview.source_range(12, 18)
+literal = preview.source_range(19, 25)
+assert (tab.input_index, tab.reference, tab.field) == (0, reply.reference, "text")
+assert (tab.start, tab.end, body[tab.start:tab.end]) == (1, 2, "\t")
+assert (literal.start, literal.end, body[literal.start:literal.end]) == (3, 9, r"\u0009")
+```
+
+Both coordinate pairs are half-open Python string offsets, not bytes, graphemes
+or positions in rendered HTML. The frozen `SourceRange` identifies the original
+occurrence by `input_index` even when references repeat. Its `field` is `text`
+for messages and AsciiDoc, or `raw` for raw output (the supplied serialization,
+not a decoded JSON value). Keep the exact inputs to slice them yourself. The
+trace neither stores the original body nor fetches or authenticates evidence.
+
+For example, `preview.source_range(12, 17)` raises `ValueError`: select the
+whole tab escape instead. Each control escape, AsciiDoc character reference or
+generated hard break is indivisible. Labels, separators, cross-event selections,
+empty, reversed or out-of-bounds ranges and untraced lookups also raise
+`ValueError`. Non-integer offsets, including booleans, raise `TypeError`.
+Omitted events and truncated tails have no selectable characters.
+
+After interruption, a host can pass events adapted from retained evidence to
+the same formatter. A delta stays incomplete in the messages view. Looking up
+a range does not select context, reconcile an effect or resend a request.
+
 ## Text safety and limits
 
 Plain/raw output is text for a text widget, not HTML. Use a text API such as DOM
@@ -271,6 +310,9 @@ independent of body length and the configured source cap.
 That scratch bound excludes caller-owned input strings/source storage and the
 actual output buffers and mappings. Output storage grows with the produced view
 under `max_chars`; mapping storage grows with consumed events under `max_events`.
+Opt-in tracing records body boundaries during that same pass, using additional
+storage bounded by displayed characters plus admitted events. It does not
+change reader ownership, cancellation checkpoints or exhaustion reporting.
 Large configured budgets permit large outputs and mapping collections; they do
 not reserve those amounts in advance. Reference/kind fields are limited to 512
 code points; selection accepts at most 32 kind names. Caller iterator execution
@@ -294,9 +336,11 @@ From the repository root, using the installed environment above:
 
 Tests use independent expected text and spans, interleaved sources/turns, repeated
 events, partial/unknown input, Unicode, malicious markup, invalid boundaries,
-iterator failure, explicit truncation and bounded stream consumption. These are
-local callable tests; they establish neither actual provider pairing nor rich
-browser rendering.
+iterator failure, explicit truncation and bounded stream consumption. The
+installed restart test uses a wheel outside the checkout, two scripted local
+SSE replies and a fresh Python host. It checks the two ranges, unchanged SQLite
+rows and blocked reentry without a third request. These checks do not establish
+live provider compatibility or rich browser rendering.
 
 Reader ownership tests retain real-file-backed generators and check handle
 closure before return, exact preview text/mappings, pull counts, borrowed
