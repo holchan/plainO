@@ -166,14 +166,20 @@ def _validate_object_keys(value, ancestors):
         ancestors.remove(identity)
 
 
-def _response(value, *, inspection=False):
+def _response(value, *, inspection=False, include_failed_response=False):
     if not isinstance(value, dict):
         raise ResponsesProtocolError("Expected a JSON response object")
-    if "error" in value and value["error"] is not None:
+    status = value.get("status")
+    error = value.get("error")
+    if inspection and include_failed_response and status == "failed":
+        if not isinstance(error, dict) or not all(
+            isinstance(error.get(field), str) and error[field].strip() for field in ("code", "message")
+        ):
+            raise ResponsesProtocolError("Failed response requires a nonblank error code and message")
+    elif error is not None:
         raise ResponsesProviderError(response=value)
     if not isinstance(value.get("id"), str) or not value["id"]:
         raise ResponsesProtocolError("Response is missing its id")
-    status = value.get("status")
     if status in ("failed", "cancelled") and not inspection:
         raise ResponsesProviderError(response=value)
     if status not in ("completed", "incomplete", "queued", "in_progress", "failed", "cancelled"):
@@ -328,8 +334,10 @@ class ResponsesClient:
         with self._post(body, False) as response:
             return _response(self._direct_response(response))
 
-    def retrieve(self, response_id: str) -> dict:
-        """GET one known outcome, without polling, resubmission or settlement."""
+    def retrieve(self, response_id: str, *, include_failed_response: bool = False) -> dict:
+        """GET one known outcome, optionally retaining a failed response with structured error details."""
+        if type(include_failed_response) is not bool:
+            raise TypeError("include_failed_response must be a bool")
         if not isinstance(response_id, str) or not response_id.strip():
             raise ValueError("response_id must be a nonblank Unicode scalar string") from None
         try:
@@ -340,7 +348,8 @@ class ResponsesClient:
         if segment in (".", ".."):
             segment = segment.replace(".", "%2E")
         with self._request("GET", self._path + "/" + segment) as response:
-            value = _response(self._direct_response(response), inspection=True)
+            value = _response(self._direct_response(response), inspection=True,
+                              include_failed_response=include_failed_response)
         if value["id"] != response_id:
             raise ResponsesProtocolError("Inspection response identity mismatch")
         return value

@@ -232,8 +232,10 @@ Reconcile against available provider evidence before deliberately resubmitting.
 ## Inspect a known response after interruption
 
 If an interrupted submission or stream yielded a response ID, deliberately read
-the provider's retained outcome with `retrieve(response_id: str) -> dict`. This
-method immediately sends exactly one GET to the configured Responses collection
+the provider's retained outcome with
+`retrieve(response_id: str, *, include_failed_response: bool = False) -> dict`.
+The flag must be a boolean; other values raise `TypeError` before I/O.
+The method sends exactly one GET to the configured Responses collection
 path plus one percent-encoded identity segment. It sends configured authentication
 and `Accept: application/json`, with no body or model request. Construction stays
 idle. The ID must be a nonblank Unicode scalar string; invalid IDs fail locally
@@ -241,9 +243,13 @@ before connection construction. Slashes, query/fragment delimiters, percent sign
 and Unicode inside an ID are encoded as segment contents, preserving the endpoint
 and origin. Returned `id` must equal the literal requested ID.
 
-Use the existing public provider adapter by explicitly injecting the operation:
+By default, a non-null top-level `error` raises `ResponsesProviderError` with
+the decoded evidence. To distinguish a retained failure from an unsuccessful
+lookup, explicitly inject the opt-in operation into the provider adapter:
 
 ```python
+import functools
+
 from plaino.providers import ProviderCapabilities, ResponsesProvider
 from plaino.responses import ResponsesClient
 
@@ -252,7 +258,7 @@ client = ResponsesClient("https://provider.example/v1", api_key="YOUR_API_KEY")
 provider = ResponsesProvider(
     client,
     capabilities=ProviderCapabilities(outcome_inspection=True),
-    inspect=client.retrieve,
+    inspect=functools.partial(client.retrieve, include_failed_response=True),
 )
 observation = provider.inspect_response("resp_known")  # One GET; no resubmission.
 print(observation["status"])
@@ -262,10 +268,24 @@ The example declares only inspection support. Declare other adapter capabilities
 explicitly if also using it for model turns. Readback preserves the literal model,
 output, usage and additional provider fields. `queued` and `in_progress` remain
 nonterminal observations. A later read requires another explicit call; there is
-no polling, retry, cancellation or replay. Unlike `create`, inspection returns
-valid `failed` and `cancelled` status objects when their top-level `error` is absent
-or null. A non-null top-level API `error` still raises `ResponsesProviderError`
-with the decoded evidence. The same response shape rules, strict UTF-8 JSON,
+no polling, retry, cancellation or replay. Default inspection also returns valid
+`failed` and `cancelled` objects with an absent or null `error`.
+
+With `include_failed_response=True`, a `failed` response must have an HTTP 2xx
+status, the requested ID, array `output` and an `error` object with nonblank
+string `code` and `message`. Missing or malformed failure details raise
+`ResponsesProtocolError`. An error-only object or a non-null error on any other
+status still raises `ResponsesProviderError`. Keep the detached observation
+private: it retains the literal error message, output and provider extensions.
+
+For a durable stream, pass this adapter to `inspect_stream_attempt` **instead of**
+calling `inspect_response` first. The receipt correlates that one GET with the
+unknown model attempt. `prepare_stream_reconciliation` can draft the identified
+terminal status without copying the private details. Neither step releases the
+turn; a named operator must explicitly apply the draft with `--reconcile-turn`
+and `--reconciliation` before sending a new prompt.
+
+The same response shape rules, strict UTF-8 JSON,
 duplicate-member, finite-number and decoded scalar checks apply, as do the direct
 body limit, overflow detection and all consumed HTTP framing checks described
 above. Mismatched IDs and malformed bodies raise `ResponsesProtocolError`;
