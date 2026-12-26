@@ -81,10 +81,8 @@ with TurnStore(path, read_only=True) as store:
                                      max_pages=2, max_items=2, max_input_bytes=4096)
     assert (report.effect_id, report.publication_effect_id, report.evidence_effect_id) == tuple(
         effect['effect_id'] for effect in turn['effects'])
-    if report.matched:
-        print(f'Matched {report.item_count} input items for {report.response_id}')
-    else:
-        print(f'Input mismatch at item {report.first_difference}')
+    print(f'Matched {report.item_count} input items for {report.response_id}' if report.matched
+          else f'Input mismatch at item {report.first_difference}')
     print(json.dumps(asdict(receipt)))
 """
 
@@ -144,9 +142,8 @@ def interrupted_chat(installed_cli, tmp_path, lane, pages, expected, rules=None)
             traffic.append(("GET", target_path + "&after=quote%2F%2B"))
         assert [(request["method"], request["path"]) for request in requests] == traffic
         yield state, StreamReadback(**json.loads(receipt)), summary, cli, chat, requests
-        if rules:
-            traffic.append(("POST", prefix))
-        assert [(request["method"], request["path"]) for request in requests] == traffic
+        expected_traffic = traffic + ([("POST", prefix)] if rules else [])
+        assert [(request["method"], request["path"]) for request in requests] == expected_traffic
 
 
 def test_read_input_pages_before_cli_reconciliation(installed_cli, tmp_path):
@@ -351,7 +348,7 @@ def test_recheck_pending_state_and_reject_stale_readback_before_reader(pending):
 
 @pytest.mark.parametrize("field,value", [
     ("request.input", [message("different")]), ("context.request.input", [message("different")]),
-    ("publication", "foreign"), ("request.tools", []),
+    ("publication", "foreign"), ("request.tools", []), ("shifted_range", 99),
     ("limits.max_events", -1), ("context.binding.authority_revision", False),
     ("context.origins[#-1]", "recent"), ("context.provenance[#-1].source.scope", "foreign"),
     ("context.provenance[1]", None), ("context.provenance[1].source.role", "user"),
@@ -369,6 +366,9 @@ def test_contradictory_stream_or_provenance_rejected_before_read(pending, field,
         elif field == "publication":
             database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json,'$.arguments.model_effect_id',?) "
                              "WHERE call_id=?", (value, receipt.turn_id + ":publication"))
+        elif field == "shifted_range":
+            database.execute("UPDATE turns SET request_json=json_set(request_json,"
+                             "'$.context.provenance[0].start',?,'$.context.provenance[0].end',?)", (value, value + 20))
         elif value is None:
             database.execute("UPDATE turns SET request_json=json_remove(request_json,?)", ("$." + field,))
         else:

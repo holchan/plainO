@@ -112,11 +112,18 @@ def _check_prepared(context, session_id, request, max_bytes):
             raise ValueError("Misaligned request provenance")
 
 
+def _check_proposal(store, turn, max_bytes):
+    journal = store.event_page(turn["session_id"], limit=max_bytes, max_bytes=max_bytes)
+    events = [event for event in journal["rows"] if event["turn_id"] == turn["turn_id"]]
+    if (not journal["exhausted"] or not events or events[0]["type"] != "proposal"
+            or events[0]["effect_id"] is not None or not _same_json(events[0]["data"], turn["request"])
+            or any(event["type"] == "proposal" for event in events[1:])):
+        raise ValueError("Missing or conflicting stream proposal event")
+
+
 def _selection(store, readback, window):
-    _identifier("response_id", readback.response_id)
-    _identifier("call_id", readback.call_id)
-    _identifier("evidence_call_id", readback.evidence_call_id)
-    _identifier("evidence_effect_id", readback.evidence_effect_id)
+    for name in ("response_id", "call_id", "evidence_call_id", "evidence_effect_id"):
+        _identifier(name, getattr(readback, name))
     turn, model, evidence, response_id = _stream_attempt(
         store, session_id=readback.session_id, turn_id=readback.turn_id,
         effect_id=readback.effect_id, **window,
@@ -155,6 +162,7 @@ def _selection(store, readback, window):
             or not _same_json(proposal.get("request"), request)):
         raise ValueError("Expected matching no-tool streaming requests")
     _identifier("model", request.get("model"))
+    _check_proposal(store, turn, window["max_bytes"])
     try:
         _check_diagnostic(evidence["tool_call"]["arguments"]["observation"], response_id,
                           turn_id, model["effect_id"], proposal["limits"])
