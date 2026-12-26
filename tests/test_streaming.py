@@ -1,6 +1,7 @@
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from functools import partial
+import http.client
 import inspect
 import json
 import subprocess
@@ -195,6 +196,102 @@ def test_heartbeat_cancellation_stops_without_data_eof_or_another_pull(file_chun
         assert next(reader) == b": caller tail\n\n"
     events.close()
     assert reader.close_calls == int(owned)
+
+
+def test_http_heartbeat_stop_keeps_unknown_attempts(tmp_path, monkeypatch):
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+    state = tmp_path / "stop.sqlite"
+    token = CancellationToken(turn_id="heartbeat")
+    first = b": still working\r\n\r\n"
+    second = b": another heartbeat\n\n"
+    received = bytearray()
+    reading_again = threading.Event()
+    disconnected = threading.Event()
+    requests, errors = [], []
+    read = http.client.HTTPResponse.read1
+
+    def observe_read(response, size=-1):
+        if received == first:
+            reading_again.set()
+        chunk = read(response, size)
+        received.extend(chunk)
+        return chunk
+
+    monkeypatch.setattr(http.client.HTTPResponse, "read1", observe_read)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.close_connection = True
+            self.connection.settimeout(3)
+            requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(first)
+            assert reading_again.wait(3), "client did not consume the first heartbeat"
+            assert token.request("stop during heartbeat read")
+            self.wfile.write(second)
+            try:
+                assert self.rfile.read(1) == b""
+            except (ConnectionResetError, ConnectionAbortedError):
+                pass
+            disconnected.set()
+
+    class HeartbeatServer(HTTPServer):
+        def handle_error(self, request, client_address):
+            errors.append(sys.exception())
+
+    with HeartbeatServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}/stop/v1"
+        try:
+            with TurnStore(state) as store:
+                store.create_session("chat")
+                client = ResponsesClient(base, timeout=10, stream_cancellation=token)
+                runner = DurableStreamingTurnRunner(client, store)
+                with pytest.raises(DurableStreamingTurnError) as stopped:
+                    runner.run("chat", "Start", model="local-test")
+                assert not errors, errors
+                assert stopped.value.code == "stream_unknown"
+                assert stopped.value.stream_result.status == "cancelled"
+                assert disconnected.wait(3), "client did not release the open stream"
+                assert received.startswith(first) and len(received) > len(first)
+                assert (first + second).startswith(received)
+                assert token.requested and not token.snapshot().closed
+
+            with TurnStore(state) as store:
+                runner = DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), store)
+                turn, = runner.recover("chat")
+                assert turn["status"] == "needs_reconciliation"
+                assert {effect["tool_call"]["type"] for effect in turn["effects"]
+                        if effect["status"] == "unknown"} == {"model_request", "stream_publication"}
+                evidence, = [effect["tool_call"]["arguments"]["observation"] for effect in turn["effects"]
+                             if effect["tool_call"]["type"] == "stream_evidence"]
+                print(evidence["status"])
+                assert evidence["status"] == "cancelled"
+                assert evidence["raw_evidence"] == [] and evidence["terminal_status"] is None
+                with pytest.raises(DurableStreamingTurnError) as fenced:
+                    runner.run("chat", "Continue", model="local-test")
+                assert fenced.value.code == "needs_reconciliation"
+                assert runner.recover("chat") == [turn]
+                assert store.messages("chat") == []
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+            if errors:
+                raise errors[0]
+    assert not errors, errors
+    assert requests == [("/stop/v1/responses", {"model": "local-test", "stream": True,
+                                              "input": [{"role": "user", "content": "Start"}]})]
 
 
 def test_cancel_between_events_in_one_chunk_prevents_another_reader_pull(file_chunks):

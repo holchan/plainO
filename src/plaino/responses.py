@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from urllib.parse import quote, urlsplit
 
+from .cancellation import CancellationToken
+
 
 MAX_DIRECT_BODY_BYTES = 8 * 1024 * 1024
 """Maximum successful direct response body size, in bytes before UTF-8 decoding."""
@@ -184,7 +186,9 @@ def _response(value, *, inspection=False):
 class ResponsesClient:
     """Synchronous standard-library HTTP client for a configured API base URL."""
 
-    def __init__(self, base_url, api_key=None, timeout=60):
+    def __init__(self, base_url, api_key=None, timeout=60, *,
+                 max_stream_bytes: int | None = None,
+                 stream_cancellation: CancellationToken | None = None):
         if not isinstance(base_url, str) or any(
             ord(c) <= 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF
             for c in base_url
@@ -220,6 +224,15 @@ class ResponsesClient:
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be a finite positive number of seconds")
+        if max_stream_bytes is not None:
+            if type(max_stream_bytes) is not int:
+                raise TypeError("max_stream_bytes must be an integer or None")
+            if max_stream_bytes < 1:
+                raise ValueError("max_stream_bytes must be positive")
+        if stream_cancellation is not None and not isinstance(stream_cancellation, CancellationToken):
+            raise TypeError("stream_cancellation must be a CancellationToken or None")
+        self._max_stream_bytes = max_stream_bytes
+        self._stream_cancellation = stream_cancellation
         self._scheme = url.scheme
         self._host = host
         self._port = port
@@ -286,9 +299,11 @@ class ResponsesClient:
         except (OSError, http.client.HTTPException):
             raise ResponsesTransportError("Responses connection interrupted; remote outcome may be unknown") from None
         finally:
-            if response is not None:
-                response.close()
-            connection.close()
+            try:
+                connection.close()
+            finally:
+                if response is not None and not response.closed:
+                    response.close()
 
     @staticmethod
     def _direct_response(response):
@@ -335,12 +350,19 @@ class ResponsesClient:
         body = self._body(payload, True)
         from .streaming import iter_sse
 
+        options = {}
+        if self._max_stream_bytes is not None:
+            options["max_stream_bytes"] = self._max_stream_bytes
+        if self._stream_cancellation is not None:
+            self._stream_cancellation.checkpoint()
+            options["cancellation"] = self._stream_cancellation
+
         with self._post(body, True) as response:
             def chunks():
                 while chunk := response.read1(65536):
                     yield chunk
 
-            for event in iter_sse(chunks()):
+            for event in iter_sse(chunks(), **options):
                 if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"]:
                     raise ResponsesProtocolError("Expected a typed Responses stream event")
                 kind = event["type"]

@@ -22,6 +22,7 @@ from itertools import product
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.responses import (
     MAX_TRAILER_BYTES,
     MAX_TRAILER_FIELDS,
@@ -32,6 +33,7 @@ from plaino.responses import (
     ResponsesProviderError,
     ResponsesTransportError,
 )
+from plaino.streaming import SSEStreamTooLargeError
 
 
 PAYLOAD = {
@@ -504,6 +506,96 @@ print(json.dumps(provider.inspect_response("resp_test")))
         assert request["path"] == "/responses/resp_test"
         assert request["body"] == b""
         assert request["headers"]["Authorization"] == "Bearer fake-wheel-key"
+
+
+def test_installed_cli_stops_at_http_stream_budget(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+    pip = [sys.executable, "-B", "-m", "pip"]
+    flags = ["--no-cache-dir", "--no-index", "--no-deps"]
+    subprocess.run([*pip, "wheel", *flags, "--no-build-isolation", "--wheel-dir", wheels, root],
+                   cwd=tmp_path, check=True, timeout=120)
+    wheel, = wheels.glob("*.whl")
+    subprocess.run([*pip, "install", *flags, "--target", target, wheel],
+                   cwd=tmp_path, check=True, timeout=120)
+    state = tmp_path / "budget.sqlite"
+    delta = {"type": "response.output_text.delta", "item_id": "msg-1", "output_index": 0,
+             "content_index": 0, "delta": "Hold"}
+    disconnected = threading.Event()
+
+    def hold_open(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(frame(delta) + b": heartbeat\r\n\r\n" * 50)
+        observe_disconnect(handler, disconnected)
+
+    probe = r'''
+import os, sys
+from functools import partial
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from plaino import cli
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
+assert Path(cli.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+os.environ["PLAINO_TEST_KEY"] = "fake-budget-key"
+
+def components(state):
+    assert state
+    return partial(ResponsesClient, max_stream_bytes=512), ToolRegistry, TurnRunner, TurnStore
+
+code = cli.main(["--model", "local-test", "--base-url", sys.argv[2], "--timeout", "10",
+                 "--api-key-env", "PLAINO_TEST_KEY", "--durable-stream", "--state", sys.argv[3],
+                 sys.argv[4]], components=components)
+sys.stdin.read()
+raise SystemExit(code)
+'''
+
+    def invoke(prompt):
+        command = [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                   target, base + "/budget/v1", state, prompt]
+        with subprocess.Popen(command, cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8") as process:
+            released = disconnected.wait(5) and process.poll() is None
+            try:
+                stdout, stderr = process.communicate(input="", timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            sys.stdout.write(stdout)
+            sys.stderr.write(stderr)
+            assert process.returncode == 1, stderr
+            assert released, "peer must observe socket release before the CLI process exits"
+            return stdout, stderr
+
+    def retained():
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+            return [(json.loads(call), result) for call, result in database.execute(
+                "SELECT tool_call_json, result_json FROM effects ORDER BY rowid")]
+
+    with provider(hold_open) as (base, requests):
+        stdout, stderr = invoke("Start")
+        assert stdout == "Hold"
+        assert "displayed text is partial" in stderr
+        effects = retained()
+        assert sorted(call["type"] for call, result in effects if result is None) == [
+            "model_request", "stream_publication"]
+        observation, = [call["arguments"]["observation"] for call, result in effects
+                        if call["type"] == "stream_evidence" and result is not None]
+        assert observation["status"] == "failed"
+        assert observation["raw_evidence"] == [delta]
+        assert observation["terminal_status"] is None
+        stdout, stderr = invoke("Continue")
+        assert stdout == "" and "retained outcomes require inspection; no work sent" in stderr
+        assert retained() == effects
+        request, = requests
+        assert (request["method"], request["path"]) == ("POST", "/budget/v1/responses")
+        assert json.loads(request["body"])["stream"] is True
 
 
 DIRECT_BODY_LIMIT = 8 * 1024 * 1024
@@ -1181,6 +1273,86 @@ def test_stream_preserves_order_tool_usage_and_unknown_events_with_injected_pars
         assert requests[0]["headers"]["Accept"] == "text/event-stream"
         assert b"".join(parser_boundary).startswith(b"".join(frame(event) for event in events))
         assert payload == PAYLOAD
+
+
+def test_stream_controls_validate_without_opening_http(endpoint_transport_guard):
+    class Integer(int):
+        pass
+
+    base = "http://127.0.0.1"
+    for invalid in (False, True, "512", 1.0, Integer(1)):
+        with pytest.raises(TypeError, match="max_stream_bytes"):
+            ResponsesClient(base, max_stream_bytes=invalid)
+    for invalid in (-1, 0):
+        with pytest.raises(ValueError, match="max_stream_bytes"):
+            ResponsesClient(base, max_stream_bytes=invalid)
+    with pytest.raises(TypeError, match="stream_cancellation"):
+        ResponsesClient(base, stream_cancellation=threading.Event())
+    with pytest.raises(TypeError):
+        ResponsesClient(base, None, 3, 512)
+    token = CancellationToken(turn_id="local-turn")
+    client = ResponsesClient(base, stream_cancellation=token)
+    events = client.stream(PAYLOAD)
+    token.request("stop before submission")
+    client.stream(PAYLOAD).close()
+    for stream in (events, client.stream(PAYLOAD)):
+        with pytest.raises(CancellationRequested) as caught:
+            next(stream)
+        assert (caught.value.reason, caught.value.turn_id) == ("stop before submission", "local-turn")
+    assert endpoint_transport_guard == {"connections": 0, "dns": 0, "sockets": 0, "posts": 0, "bodies": []}
+
+
+def test_stream_controls_do_not_restrict_create_or_retrieve():
+    token = CancellationToken()
+    token.request()
+    with provider(json_reply(RESULT)) as (base, requests):
+        client = ResponsesClient(base, max_stream_bytes=1, stream_cancellation=token)
+        assert client.create(PAYLOAD) == client.retrieve(RESULT["id"]) == RESULT
+        assert [request["method"] for request in requests] == ["POST", "GET"]
+        assert json.loads(requests[0]["body"]) == {**PAYLOAD, "stream": False}
+
+
+def test_http_stream_budget_counts_only_consumed_sse_bytes(monkeypatch):
+    delta = {"type": "response.output_text.delta", "delta": "caf\u00e9"}
+    terminal = {"type": "response.completed", "response": RESULT}
+    wire = b": heartbeat\r\n\r\n" * 40 + frame(delta) + frame(terminal).replace(b"\n", b"\r\n")
+    split = wire.index(b"\xc3") + 1
+    disconnected = threading.Event()
+    closed = []
+    close = _ResponsesHTTPResponse.close
+
+    def record_close(response):
+        closed.append(response)
+        close(response)
+
+    def respond(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        write_direct_body(handler, "chunked", wire[:split], terminal=False)
+        write_direct_body(handler, "chunked", wire[split:] + b"data: invalid\n\n", terminal=False)
+        observe_disconnect(handler, disconnected)
+
+    monkeypatch.setattr(_ResponsesHTTPResponse, "close", record_close)
+    with provider(respond) as (base, requests):
+        client = ResponsesClient(base, timeout=3, max_stream_bytes=len(wire),
+                                 stream_cancellation=CancellationToken())
+        for selected in (client, client, ResponsesClient(base, timeout=3)):
+            assert list(selected.stream(PAYLOAD)) == [delta, terminal]
+            assert disconnected.wait(3)
+            disconnected.clear()
+        short = ResponsesClient(base, timeout=3, max_stream_bytes=len(wire) - 1)
+        events = short.stream(PAYLOAD)
+        assert next(events) == delta
+        with pytest.raises(SSEStreamTooLargeError):
+            next(events)
+        assert disconnected.wait(3)
+        events.close()
+        assert list(events) == []
+        assert len(closed) == len(set(closed)) == len(requests) == 4
+        assert all(response.closed for response in closed)
+        assert all(json.loads(request["body"]) == {**PAYLOAD, "stream": True} for request in requests)
 
 
 def test_stream_is_lazy_and_close_before_iteration_does_not_send():
