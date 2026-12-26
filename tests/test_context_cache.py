@@ -1,6 +1,9 @@
+from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -8,9 +11,13 @@ import traceback
 
 import pytest
 
+from plaino.authority import Authority, adopt, propose, revoke
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
+from plaino.context_budget import OptionalEvidence
 from plaino.context_cache import ContextCache, ContextKey, PassageRevision
 from plaino.context_request import prepare_context_request
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from test_cli import installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
 def passage(text="quote", *, scope="archive", key="note", revision="r1", role="document"):
@@ -1385,6 +1392,80 @@ def test_invalid_keys_and_ranges_fail_at_the_public_boundary():
         cache.put({}, [])
 
 
+def test_bound_plan_keeps_pins_effects_and_recent_positions_and_charges_bodies():
+    binding = ConversationBinding("proj\u00e9ct", "chat", 0)
+    authority = Authority(binding.project_scope)
+    quote = passage("note")
+    effect = passage("done", scope=binding.project_scope, role="tool")
+    local = passage("read", scope="chat", role="tool")
+    history = passage("last", scope="chat", role="assistant")
+    current = passage("say\n", scope="chat", role="user")
+    pins = tuple(map(PassageRevision.from_passage, (quote, quote, effect)))
+    inputs = dict(authority=authority, required_effects=(local,), recent=(history,), current_input=current)
+    prepared = prepare_conversation_context(
+        binding, **inputs, model="example", max_items=6, max_bytes=500, max_request_bytes=4096,
+        selected=tuple(map(OptionalEvidence, (quote, quote, effect, passage("omitted")))),
+    )
+    items = prepared.plan.items
+    assert prepared.origins == ("selected", "selected", "selected", "required_effect", "recent", "current_input")
+    assert tuple(item.passage for item in items) == (quote, quote, effect, local, history, current)
+    key = ContextKey.from_conversation(binding, selected=pins, **inputs)
+    rows = [[item.kind, item.passage.source.scope, "note", "r1", item.passage.source.role,
+             0, 4, item.passage.text] for item in items]
+    charge = len(json.dumps(["chat", "0", binding.project_scope, 0, 3, ["read", "last", "say\n"], rows],
+                            ensure_ascii=False, separators=(",", ":")).encode())
+    cache = ContextCache(max_entries=2, max_bytes=charge)
+    assert cache.put(key, items) and cache.size_bytes == charge
+    assert not ContextCache(max_entries=2, max_bytes=charge - 1).put(key, items)
+    for change in (
+        {"selected": pins[:2], "required_effects": (effect, local)},
+        {"selected": pins[::-1]}, {"selected": pins[1:]},
+        {"recent": (replace(history, text="next"),)},
+        {"required_effects": (replace(local, text="sent"),)},
+    ):
+        other = ContextKey.from_conversation(binding, **{**inputs, "selected": pins, **change})
+        assert cache.get(other) is None
+    for index in (3, 4, 5):
+        changed = replace(items[index], passage=replace(items[index].passage, text="swap"))
+        reader = InsertionReader((*items[:index], changed, *items[index + 1:]))
+        with pytest.raises(ValueError, match="body"):
+            cache.put(key, reader)
+        assert reader.close_calls == 1 and reader.next_calls == index + 1
+        assert cache.size_bytes == charge and cache.get(key) == items
+    assert cache.invalidate(key) and cache.size_bytes == 0 and cache.get(key) is None
+
+
+def test_bound_revision_misses_after_return_to_empty_authority():
+    empty = Authority("project")
+    rule = passage("Use Python", scope="project", role="user")
+    decision = passage("Yes", scope="project", key="approval", role="user")
+    active = adopt(empty, propose(empty, "runtime", rule), decision=decision,
+                   current_record=Record(rule.source, rule.text))
+    revoked = revoke(active, "runtime", decision=decision, expected_revision=1)
+    prompt = passage("Which?", scope="chat", role="user")
+
+    def key(authority):
+        return ContextKey.from_conversation(ConversationBinding("project", "chat", authority.revision),
+                                            authority=authority, current_input=prompt)
+
+    cache = ContextCache(max_entries=2, max_bytes=1024)
+    assert cache.put(key(empty), (ContextItem("message", prompt),))
+    assert empty.instructions == revoked.instructions == ()
+    assert cache.get(key(revoked)) is None
+
+
+def test_bound_key_releases_failed_effect_reader_before_history():
+    events = []
+    current = passage("now", scope="chat", role="user")
+    effects = PassageGroup("effects", events, [current, passage(), current])
+    history = PassageGroup("recent", events)
+    with pytest.raises(ValueError, match="scope"):
+        ContextKey.from_conversation(ConversationBinding("rules", "chat", 0), authority=Authority("rules"),
+                                     required_effects=effects, recent=history, current_input=current)
+    assert events == [("effects", "open"), ("effects", "close")]
+    assert effects.reader.next_calls == 2
+
+
 def test_installed_wheel_runs_documented_cache_example_outside_checkout(tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels = tmp_path / "wheels"
@@ -1421,3 +1502,187 @@ print(json.dumps({
     assert Path(result["module"]).is_relative_to(target)
     assert result["context"] == [["evidence", "saved-3", "Keep café."]]
     assert result["entries_after_invalidation"] == 0
+
+
+def test_installed_governed_cache_reuse_across_cli_and_host(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    endpoint, requests, replies = provider
+    answers = ("Ready.", "Compared.", "Current Python 3.14")
+    replies.extend(sse_reply(sse_wire(stream_events(answer))) for answer in answers)
+
+    def run(*args):
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-S", "-W", "error", "-X", "utf8", *args],
+            cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=30,
+            env={**os.environ, "PYTHONPATH": str(target), "OPENAI_API_KEY": "offline-cache-fixture",
+                 "NO_PROXY": "127.0.0.1"},
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    cli = ("-m", "plaino.cli", "--base-url", endpoint, "--model", "demo", "--durable-stream",
+           "--state", "governed.sqlite", "--session-id", "chat", "--project-scope", "project",
+           "--governing-state", "rules.sqlite")
+    setup = '''
+import os, sys
+from pathlib import Path
+from plaino import context_cache
+from plaino.authority import Authority, propose
+from plaino.context import Passage, Record, Source, select
+from plaino.governing_state import GoverningStore
+
+assert Path(context_cache.__file__).resolve().is_relative_to(os.environ["PYTHONPATH"])
+
+def adopt(revision, text):
+    rules = GoverningStore("rules.sqlite")
+    source = Source("project", "guide", str(revision), "user")
+    original = Record(source, text)
+    proposal = propose(rules.load("project"), "python", select(original, start=0, end=len(text)))
+    rules.record_proposal(str(revision), proposal, original_record=original)
+    rules.adopt("project", str(revision), expected_revision=revision - 1, current_record=original,
+                decision=Passage(Source("project", "accept", str(revision), "user"), 0, 3, "Yes"))
+'''
+    run("-c", setup + 'adopt(1, "Use Python 3.13")')
+    assert run(*cli, "Ready?") == "Ready.\n"
+    assert len(requests) == 1
+    host = '''
+from contextlib import closing
+from dataclasses import replace
+import sqlite3
+from plaino.context_budget import OptionalEvidence
+from plaino.context_cache import ContextCache, ContextKey, PassageRevision
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.responses import ResponsesClient
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+
+def rejects(operation):
+    try:
+        operation()
+    except ValueError:
+        return
+    raise AssertionError("expected rejection")
+
+def snapshot():
+    authority = GoverningStore("rules.sqlite", read_only=True).load("project")
+    with TurnStore("governed.sqlite", read_only=True) as turns:
+        history = prepare_conversation_history(turns.messages("chat"))
+    recent = tuple(Passage(Source("chat", f"message-{index}", "published", item["role"]),
+                           0, len(item["content"]), item["content"]) for index, item in enumerate(history))
+    return dict(binding=ConversationBinding("project", "chat", authority.revision),
+                authority=authority, recent=recent, current_input=prompt)
+
+def prepare(inputs, quote):
+    return prepare_conversation_context(**inputs, selected=(OptionalEvidence(quote),),
+                                        model="demo", max_items=8, max_bytes=1024, max_request_bytes=4096)
+
+def remember():
+    record = Record(Source("archive", "notes", "saved", "assistant"), "Old: Use Python 3.13.")
+    quote = select(record, start=5, end=20)
+    pins = (PassageRevision.from_passage(quote),)
+    first = snapshot()
+    old = ContextKey.from_conversation(**first, selected=pins)
+    preview = prepare(first, quote)
+    assert cache.put(old, preview.plan.items)
+    adopt(2, "Use Python 3.14")
+    corrected = snapshot()
+    rejects(lambda: ContextKey.from_conversation(**{**first, "authority": corrected["authority"]}))
+    key = ContextKey.from_conversation(**corrected, selected=pins)
+    assert cache.get(key) is None and cache.get(old) == preview.plan.items
+    with TurnStore("governed.sqlite") as turns:
+        runner = DurableStreamingTurnRunner(client, turns)
+        rejects(lambda: runner.run("chat", prompt.text, model="demo", prepared_context=preview,
+                                   authority=corrected["authority"]))
+    assert cache.invalidate(old)
+    admitted = prepare(corrected, quote).plan.items
+    assert cache.put(key, admitted)
+    for index, text in ((0, "Use Python 3.12"), (2, "Other?"), (4, "send")):
+        swap = replace(admitted[index], passage=replace(admitted[index].passage, text=text))
+        rejects(lambda: cache.put(key, (*admitted[:index], swap, *admitted[index + 1:])))
+    assert cache.get(key) == admitted
+    return pins
+
+def check_empty_project():
+    empty = dict(binding=ConversationBinding("project", "chat", 0), authority=Authority("project"),
+                 current_input=prompt)
+    key = ContextKey.from_conversation(**empty)
+    plain = ContextKey.from_passages("chat", instruction_revision="0", messages=(prompt,))
+    other = ContextKey.from_conversation(ConversationBinding("other", "chat", 0),
+                                         authority=Authority("other"), current_input=prompt)
+    assert key != other and key != plain
+    foreign = replace(prompt, source=replace(prompt.source, scope="outside"))
+    for change in ({"current_input": foreign}, {"recent": (foreign,)}, {"authority": Authority("other")},
+                   {"required_effects": (foreign,)},
+                   {"current_input": replace(prompt, source=replace(prompt.source, role="assistant"))},
+                   {"recent": (replace(prompt, source=replace(prompt.source, role="tool")),)}):
+        rejects(lambda: ContextKey.from_conversation(**{**empty, **change}))
+
+prompt = Passage(Source("chat", "current-input", "current", "user"), 0, 4, "test")
+client = ResponsesClient(sys.argv[1], timeout=5)
+cache = ContextCache(max_entries=2, max_bytes=8192)
+with closing(sqlite3.connect("file:governed.sqlite?mode=ro", uri=True)) as journal:
+    before = journal.execute("PRAGMA data_version").fetchone()
+    check_empty_project()
+    pins = remember()
+    fresh = snapshot()
+    key = ContextKey.from_conversation(**fresh, selected=pins)
+    assert ContextCache(max_entries=2, max_bytes=8192).get(key) is None
+    changed = {**fresh, "current_input": replace(prompt, text="send")}
+    assert cache.get(ContextKey.from_conversation(**changed, selected=pins)) is None
+    items = cache.get(key)
+    assert items[0].passage == fresh["authority"].instructions[0]
+    recovered = items[len(key.instructions)].passage
+    assert PassageRevision.from_passage(recovered) == pins[0]
+    prepared = prepare(fresh, recovered)
+    assert prepared.plan.items == items
+    assert journal.execute("PRAGMA data_version").fetchone() == before
+
+with TurnStore("governed.sqlite") as turns:
+    runner = DurableStreamingTurnRunner(client, turns)
+    runner.run("chat", prompt.text, model="demo", prepared_context=prepared, authority=fresh["authority"])
+'''
+    assert run("-c", setup + host, endpoint) == ""
+    assert len(requests) == 2
+    output = run(*cli, "Which version?")
+    assert output == "Current Python 3.14\n"
+    print(output, end="")
+    assert [post["path"] for post in requests] == ["/v1/responses"] * 3
+    first, comparison, last = [post["body"] for post in requests]
+    assert [body["instructions"] for body in (first, comparison, last)] == [
+        "Use Python 3.13", "Use Python 3.14", "Use Python 3.14",
+    ]
+    source = {"scope": "archive", "key": "notes", "revision": "saved", "role": "assistant"}
+    envelope = {"kind": "evidence", "source": source, "start": 5, "end": 20, "text": "Use Python 3.13"}
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    history = [message("user", "Ready?"), message("assistant", "Ready."), message("user", "test")]
+    assert comparison == {
+        "model": "demo", "stream": True, "instructions": "Use Python 3.14",
+        "input": [message("user", json.dumps(envelope, separators=(",", ":"))), *history],
+    }
+    assert last["input"] == [*history, message("assistant", "Compared."), message("user", "Which version?")]
+    with closing(sqlite3.connect(tmp_path / "governed.sqlite")) as database:
+        assert database.execute("SELECT count(*) FROM turns WHERE session_id='chat' "
+                                "AND response_json IS NOT NULL").fetchone() == (3,)
+        contexts = [json.loads(row[0])["context"] for row in database.execute(
+            "SELECT request_json FROM turns WHERE session_id='chat' ORDER BY rowid")]
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (3,)
+    assert [context["binding"]["authority_revision"] for context in contexts] == [1, 2, 2]
+    saved = contexts[1]
+    assert saved["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    rule, quote, *messages = saved["provenance"]
+    assert rule["source"] == {"scope": "project", "key": "guide", "revision": "2", "role": "user"}
+    assert (quote["kind"], quote["source"], quote["start"], quote["end"]) == ("evidence", source, 5, 20)
+    assert [entry["source"]["scope"] for entry in messages] == ["chat"] * 3
+    guide = (Path(__file__).resolve().parents[1] / "docs/context-cache.md").read_text(encoding="utf-8")
+    example = guide.split("```python\n")[2].split("```", 1)[0]
+    assert run("-c", example + '''
+assert prepared.request.payload["instructions"] == "Use Python 3.14"
+assert prepared.origins == ("governing", "selected", "current_input")
+assert recovered.text == "Use Python 3.13"
+''') == ""
+    assert len(requests) == 3
