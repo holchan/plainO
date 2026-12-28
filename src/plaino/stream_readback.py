@@ -1,6 +1,7 @@
-"""Locate unresolved streamed model attempts and explicitly inspect one remote outcome."""
+"""Inspect saved direct responses and unresolved streamed model attempts explicitly."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 from typing import Protocol
 
@@ -52,6 +53,161 @@ class StreamReadback:
     evidence_call_id: str
     response_id: str
     observation: dict
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedResponseReadback:
+    """Detached direct receipt identity, original status and separate remote evidence."""
+
+    session_id: str
+    turn_id: str
+    effect_id: str
+    call_id: str
+    local_status: str
+    response_id: str
+    local_fingerprint: str
+    observation: dict
+
+
+def _fingerprint(turn: dict) -> str:
+    encoded = json.dumps(turn, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _prepared_attempt(store: TurnStore, *, session_id: str, turn_id: str, effect_id: str,
+                      limit: int, max_effects: int, max_bytes: int, after_id: int,
+                      upper_id: int | None) -> tuple[dict, dict, dict]:
+    for name, value in (("session_id", session_id), ("turn_id", turn_id), ("effect_id", effect_id)):
+        _identifier(name, value)
+    page = store.recovery_page(session_id, limit=limit, max_effects=max_effects,
+                               max_bytes=max_bytes, after_id=after_id, upper_id=upper_id)
+    turns = [row for row in page["rows"]
+             if row["turn_id"] == turn_id and row["session_id"] == session_id]
+    if len(turns) != 1:
+        raise ValueError("Expected one matching prepared turn in the recovery page")
+    turn = turns[0]
+    proposal, effects = turn["request"], turn["effects"]
+    if (turn["response"] is not None or type(proposal) is not dict
+            or proposal.get("schema") != "plaino.session.proposal/1" or len(effects) != 1):
+        raise ValueError("Expected a single unpublished prepared model request")
+    context, request = proposal.get("context"), proposal.get("request")
+    if (type(context) is not dict or context.get("schema") != "plaino.conversation.submission/1"
+            or type(context.get("binding")) is not dict
+            or context["binding"].get("session_scope") != session_id
+            or type(request) is not dict or context.get("request") != request
+            or type(request.get("input")) is not list
+            or ("instructions" in request and type(request["instructions"]) is not str)
+            or any(key in request for key in ("tools", "tool_choice", "previous_response_id", "conversation"))
+            or request.get("stream", False) is not False):
+        raise ValueError("Expected a tool-free direct request with matching session binding")
+    _identifier("project_scope", context["binding"].get("project_scope"))
+    _identifier("model", request.get("model"))
+    revision = context["binding"].get("authority_revision")
+    if type(revision) is not int or revision < 0:
+        raise ValueError("Expected a valid prepared authority revision")
+    model = effects[0]
+    call, result = model["tool_call"], model["result"]
+    if (model["effect_id"] != effect_id or model["status"] != "observed"
+            or type(call) is not dict or call.get("type") != "model_request"
+            or call.get("name") != "responses.create" or model["call_id"] != f"{turn_id}:model:0"
+            or type(call.get("arguments")) is not dict or call["arguments"] != request
+            or type(result) is not dict or result.get("type") != "model_response"):
+        raise ValueError("Expected the matching observed responses.create model_response")
+    _check_call(model)
+    response = result.get("response")
+    if (type(response) is not dict or type(response.get("status")) is not str
+            or response["status"] not in ("queued", "in_progress")
+            or type(response.get("output")) is not list or response["output"]
+            or response.get("error") is not None or response.get("incomplete_details") is not None):
+        raise ValueError("Expected an empty queued or in_progress model_response")
+    _identifier("response_id", response.get("id"))
+    return turn, model, response
+
+
+def _direct_observation(value: object, response_id: str) -> dict:
+    if type(value) is not dict or value.get("id") != response_id:
+        raise ResponsesProtocolError("Inspection response identity mismatch")
+    status, output, error = value.get("status"), value.get("output"), value.get("error")
+    if (type(status) is not str or status not in ("queued", "in_progress", "completed", "failed", "cancelled")
+            or type(output) is not list or value.get("incomplete_details") is not None
+            or (status in ("queued", "in_progress") and output)
+            or (status != "failed" and error is not None)
+            or (status == "failed" and (type(error) is not dict or any(
+                type(error.get(key)) is not str or not error[key].strip() for key in ("code", "message"))))):
+        raise ResponsesProtocolError("Unusable direct inspection status or conflicting fields")
+    for item in output:
+        if type(item) is dict and item.get("type") == "reasoning":
+            summary = item.get("summary")
+            if (type(summary) is not list or any(
+                    type(part) is not dict or part.get("type") != "summary_text"
+                    or type(part.get("text")) is not str for part in summary)):
+                raise ResponsesProtocolError("Unusable direct inspection reasoning summary")
+            continue
+        if (type(item) is not dict or item.get("type") != "message"
+                or item.get("role") != "assistant" or item.get("status", "completed") != "completed"
+                or type(item.get("content")) is not list):
+            raise ResponsesProtocolError("Direct inspection requires assistant messages without calls")
+        for part in item["content"]:
+            if (type(part) is not dict or part.get("type") not in ("output_text", "refusal")
+                    or type(part.get("text" if part["type"] == "output_text" else "refusal")) is not str):
+                raise ResponsesProtocolError("Unusable direct inspection message content")
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError, UnicodeError) as error:
+        raise ResponsesProtocolError("Inspection must be Unicode JSON evidence") from error
+
+
+def inspect_prepared_response(
+    store: TurnStore, provider: InspectionProvider, *, session_id: str, turn_id: str,
+    effect_id: str, limit: int, max_effects: int, max_bytes: int,
+    after_id: int = 0, upper_id: int | None = None,
+) -> PreparedResponseReadback:
+    """Look up one retained queued direct response, without writes, polling or publication."""
+    turn, model, response = _prepared_attempt(
+        store, session_id=session_id, turn_id=turn_id, effect_id=effect_id, limit=limit,
+        max_effects=max_effects, max_bytes=max_bytes, after_id=after_id, upper_id=upper_id,
+    )
+    local_fingerprint = _fingerprint(turn)
+    capabilities = getattr(provider, "capabilities", None)
+    inspect = getattr(provider, "inspect_response", None)
+    if (not isinstance(capabilities, ProviderCapabilities) or not capabilities.outcome_inspection
+            or not callable(inspect)):
+        raise UnsupportedCapability("outcome_inspection")
+    observation = _direct_observation(inspect(response["id"]), response["id"])
+    return PreparedResponseReadback(session_id, turn_id, effect_id, model["call_id"],
+                                    response["status"], response["id"], local_fingerprint, observation)
+
+
+def prepare_direct_reconciliation(
+    store: TurnStore, readback: PreparedResponseReadback, *, readback_id: str, actor: str, decision: str,
+    limit: int, max_effects: int, max_bytes: int, after_id: int = 0, upper_id: int | None = None,
+) -> dict:
+    """Recheck a direct receipt and draft text-free evidence for TurnRunner.reconcile."""
+    if not isinstance(readback, PreparedResponseReadback):
+        raise TypeError("readback must be a PreparedResponseReadback")
+    _identifier("readback_id", readback_id)
+    _identifier("actor", actor)
+    if type(decision) is not str or decision != "allow_new_turn":
+        raise ValueError("Expected explicit allow_new_turn decision")
+    turn, model, response = _prepared_attempt(
+        store, session_id=readback.session_id, turn_id=readback.turn_id, effect_id=readback.effect_id,
+        limit=limit, max_effects=max_effects, max_bytes=max_bytes, after_id=after_id, upper_id=upper_id,
+    )
+    if (readback.call_id != model["call_id"] or readback.local_status != response["status"]
+            or readback.response_id != response["id"] or readback.local_fingerprint != _fingerprint(turn)):
+        raise ValueError("Readback no longer matches the recorded direct attempt")
+    observation = _direct_observation(readback.observation, response["id"])
+    if observation["status"] not in ("completed", "failed", "cancelled"):
+        raise ValueError("Expected a terminal provider status")
+    draft = {
+        "session_id": readback.session_id, "turn_id": readback.turn_id, "effect_ids": [],
+        "provider": {"response_id": response["id"], "status": observation["status"], "readback_id": readback_id},
+        "publication": {"status": "not_published"}, "authority": {"actor": actor, "decision": decision},
+    }
+    if len(json.dumps(draft, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        raise ValueError("Reconciliation exceeds 64 KiB")
+    return draft
 
 
 def _identifier(name: str, value: object) -> str:
