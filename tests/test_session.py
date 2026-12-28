@@ -1,9 +1,11 @@
 """Behavioral checks use the real registry and explicit deterministic providers."""
 
-import json
+import hashlib
 import inspect
+import json
 import math
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -101,8 +103,8 @@ class InstructionText(str):
 
 
 @contextmanager
-def direct_provider(*replies):
-    """Capture real POSTs; None drops the acknowledgement after receipt."""
+def direct_provider(*replies, paths=None):
+    """Capture POSTs; bytes supply SSE, None drops the acknowledgement."""
     requests, errors = [], []
     remaining = iter(replies)
 
@@ -111,15 +113,18 @@ def direct_provider(*replies):
             pass
 
         def do_POST(self):
+            if paths is not None:
+                paths.append(self.path)
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             try:
                 reply = next(remaining)
                 if reply is None:
                     self.close_connection = True
                     return
-                body = json.dumps(reply).encode("utf-8")
+                streaming = isinstance(reply, bytes)
+                body = reply if streaming else json.dumps(reply).encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -223,11 +228,12 @@ def message_store(request, tmp_path):
             yield store
 
 
-def test_direct_chat_is_one_payload_request_and_preserves_original_response():
+@pytest.mark.parametrize("options", [{}, {"assistant_history": "final_response"}])
+def test_direct_chat_is_one_payload_request_and_preserves_original_response(options):
     raw = response("r1", message("Hello"))
     client, store = Client(raw), MemoryTurnStore()
     result = runner(client, store=store, clock=iter([10, 10.25, 11, 12]).__next__).run(
-        "support", "Hi", model="requested-model")
+        "support", "Hi", model="requested-model", **options)
     assert client.requests == [{"model": "requested-model", "input": [{"role": "user", "content": "Hi"}]}]
     assert result.response_ids == ("r1",)
     assert result.responses == (raw,)
@@ -243,6 +249,233 @@ def test_direct_chat_is_one_payload_request_and_preserves_original_response():
     assert publication["responses"] == [raw]
     assert publication["telemetry"]["total_latency_seconds"] == 1.0
     assert publication["telemetry"]["model"] != publication["responses"][0]["model"]
+
+
+@pytest.mark.parametrize("invalid", [None, True, [], "final", "FINAL_RESPONSE"])
+def test_invalid_assistant_history_precedes_io(invalid):
+    client, store = Client(), MemoryTurnStore()
+    with pytest.raises(ValueError, match="assistant_history"):
+        runner(client, store=store, clock=lambda: pytest.fail("started turn")).run(
+            "support", "Which version?", assistant_history=invalid)
+    assert client.requests == [] and events(store) == []
+
+
+def test_final_response_selects_ordered_text_without_rewriting_prior_history(message_store):
+    prior = response("old", message("Checking."), call("old-read"))
+    first = response("one", message("Probably."), call("read-a"))
+    second = response("two", call("read-b"), message("Possibly."))
+    mixed = message("Verified. ")
+    mixed["content"].extend([{"type": "refusal", "refusal": "Cannot share."},
+                             {"type": "output_text", "text": " Done."}])
+    final = response("three", mixed, message(""), message("Next."))
+    client = Client(prior, response("old-final", message("Checked.")), first, second, final)
+    turns = runner(client, registry(), message_store)
+    old = turns.run("support", "Check.")
+    assert [item["content"] for item in old.messages] == ["Check.", "Checking.", "Checked."]
+    original = message_store.messages("support")[0]
+    result = turns.run("support", "Again?", assistant_history="final_response")
+    user = {"role": "user", "content": "Again?"}
+    assert client.requests[2]["input"] == [*old.messages, user]
+    assert result.messages == (user, {"role": "assistant", "content": "Verified. Cannot share. Done."},
+                               {"role": "assistant", "content": ""}, {"role": "assistant", "content": "Next."})
+    previous, current = message_store.messages("support")
+    assert previous == original
+    receipt = json.loads(current["content"])
+    assert receipt["schema"] == "plaino.session.turn/1"
+    assert receipt["messages"] == list(result.messages)
+    assert receipt["responses"] == list(result.responses) == [first, second, final]
+    assert receipt["output"] == list(result.output) == first["output"] + second["output"] + final["output"]
+    assert receipt["telemetry"]["usage"] == result.telemetry["usage"] == {
+        "input_tokens": 51, "output_tokens": 15, "cached_tokens": None}
+    assert [request["input"][0]["call_id"] for request in client.requests[-2:]] == ["read-a", "read-b"]
+
+
+def test_final_response_without_text_never_publishes_interim_answer():
+    client = Client(response("first", message("Guess"), call()), response("last", {"type": "reasoning"}))
+    turns = runner(client, registry())
+    result = turns.run("support", "Check.", assistant_history="final_response")
+    assert result.messages == ({"role": "user", "content": "Check."},)
+    assert json.loads(turns.store.messages("support")[0]["content"])["messages"] == list(result.messages)
+
+
+def test_final_response_lost_after_read_preserves_unknown_and_fences_reopen(tmp_path):
+    from plaino.file_tools import ScopedFiles
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    (tmp_path / "42.txt").write_bytes(b"3.14")
+    files = ScopedFiles(tmp_path)
+    revision = files.inspect_file("42.txt")["source"]["revision"]
+    reads = []
+
+    def lookup(order):
+        reads.append(order)
+        return files.read_file(f"{order}.txt", revision, 0, 4, 4)
+
+    first = response("one", message("Probably 3.13."), call("read-42"))
+    path = tmp_path / "turns.sqlite"
+    with direct_provider(first, None) as (base, requests):
+        client = ResponsesClient(base, timeout=3)
+        with TurnStore(path) as store:
+            store.create_session("support")
+            with pytest.raises(TurnError) as lost:
+                runner(client, registry(lookup), store).run("support", "Which version?",
+                                                            assistant_history="final_response")
+            assert lost.value.result.messages == () and lost.value.result.responses == (first,)
+            original, = store.recover("support")
+            assert original["status"] == "needs_reconciliation"
+            model, read, continuation = original["effects"]
+            assert model["result"]["response"] == first
+            assert read["call_id"] == "read-42" and json.loads(read["result"]["output"])["text"] == "3.14"
+            assert continuation["status"] == "unknown" and continuation["result"] is None
+            assert continuation["tool_call"]["arguments"]["input"] == [read["result"]]
+        with TurnStore(path) as reopened:
+            with pytest.raises(TurnError) as blocked:
+                runner(client, registry(lookup), reopened).run("support", "Repeat?")
+            assert blocked.value.code == "needs_reconciliation"
+            assert reopened.recover("support") == [original]
+            assert reopened.messages("support") == []
+    assert len(requests) == 2 and reads == [42]
+
+
+def _installed_version_lookup():
+    import json
+    import sys
+    from pathlib import Path
+
+    import plaino
+    from plaino.file_tools import register_file_tools
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.tools import ToolRegistry
+    from plaino.world_tools import GrantSelection, WorldPreconditionError, WorldTool, WorldTools
+
+    base, session = sys.argv[1:]
+    assert Path(plaino.__file__).resolve().is_relative_to(Path("installed").resolve())
+    catalogue = ToolRegistry()
+    root = Path("workspace").resolve()
+    files = register_file_tools(catalogue, allowed_root=root)
+    spec, = [item for item in catalogue.specifications() if item["name"] == "read_file"]
+    revision = files.inspect_file("version.txt")["source"]["revision"]
+    approved = {"path": "version.txt", "revision": revision, "start": 0, "end": 4, "max_bytes": 4}
+
+    def preflight(**values):
+        if values != approved:
+            raise WorldPreconditionError("outside_scope")
+
+    def read(**values):
+        with Path("reads.jsonl").open("a", encoding="utf-8") as log:
+            print(json.dumps([session, values]), file=log)
+        return files.read_file(**values)
+
+    tool = WorldTool("read_file", spec["description"], spec["parameters"], "read",
+                     "files-v1:" + str(root), preflight, read)
+    observations = ToolObservations()
+    grants = GrantStore("grants.sqlite")
+    client = ResponsesClient(f"{base}/{session}/v1", timeout=5)
+    with TurnStore("turns.sqlite") as store:
+        store.create_session(session)
+        world = WorldTools(session_id=session, store=store, grants=grants, tools=[tool],
+                           select_grant=lambda call: GrantSelection(session, 1),
+                           observations=observations, clock=lambda: 110)
+        grants.create(grant_permission(world.proposal("read_file", approved), source="user",
+                                       user_event_id="approve-" + session, grant_id=session,
+                                       now=100, expires_at=200, one_use=True))
+        if session == "direct":
+            turns = TurnRunner(client, world, store, tool_observations=observations)
+            result = turns.run(session, "Which version?", model="local", assistant_history="final_response")
+            assert result.messages == ({"role": "user", "content": "Which version?"},
+                                       {"role": "assistant", "content": "Verified 3.14."})
+        else:
+            turns = DurableStreamingTurnRunner(client, store, tools=world, tool_observations=observations)
+            with world.bind_stream(turns):
+                turns.run(session, "Which version?", model="local")
+
+
+def test_installed_cli_continues_with_verified_tool_answer(tmp_path):
+    checkout = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(checkout)
+    pip = [sys.executable, "-B", "-I", "-m", "pip"]
+    offline = ["--no-deps", "--no-cache-dir", "--no-index"]
+    subprocess.run([*pip, "wheel", *offline, "--no-build-isolation", "--wheel-dir", "wheels", checkout],
+                   cwd=tmp_path, timeout=90, check=True)
+    wheel, = (tmp_path / "wheels").glob("*.whl")
+    target = tmp_path / "installed"
+    subprocess.run([*pip, "install", *offline, "--target", target, wheel], cwd=tmp_path, timeout=90, check=True)
+    environment = dict(os.environ, PYTHONPATH=str(target), OPENAI_API_KEY="loopback-only-key")
+    python = [sys.executable, "-B", "-P", "-S", "-W", "error"]
+    program = inspect.getsource(_installed_version_lookup) + "\n_installed_version_lookup()\n"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "version.txt").write_bytes(b"3.14")
+    revision = "sha256:" + hashlib.sha256(b"3.14").hexdigest()
+    arguments = {"path": "version.txt", "revision": revision, "start": 0, "end": 4, "max_bytes": 4}
+    sessions = ("direct", "stream")
+    rounds = {}
+    replies = []
+    for session in sessions:
+        guess = dict(message("Probably 3.13."), id="guess-" + session, status="completed")
+        read = dict(call("read-" + session, "read_file", json.dumps(arguments)), status="completed")
+        verified = dict(message("Verified 3.14."), id="verified-" + session, status="completed")
+        rounds[session] = [response(session + "-first", guess, read), response(session + "-last", verified)]
+        for reply in rounds[session]:
+            if session == "direct":
+                replies.append(reply)
+            else:
+                created = {"type": "response.created", "response": {"id": reply["id"], "status": "in_progress"}}
+                completed = {"type": "response.completed", "response": reply}
+                replies.append(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n"
+                                        for event in (created, completed)))
+    replies.extend(response("resume-" + session, message("Verified 3.14.")) for session in sessions)
+    paths = []
+    with direct_provider(*replies, paths=paths) as (base, requests):
+        for session in sessions:
+            subprocess.run([*python, "-", base, session], input=program, text=True,
+                           env=environment, cwd=tmp_path, timeout=30, check=True)
+        for session in sessions:
+            cli = subprocess.run([*python, "-m", "plaino.cli", "--model", "local", "--base-url", base + "/resume/v1",
+                                  "--state", "turns.sqlite", "--session-id", session, "Repeat?"],
+                                 env=environment, cwd=tmp_path, timeout=30, text=True, stdout=subprocess.PIPE,
+                                 check=True)
+            assert cli.stdout == "Verified 3.14.\n"
+            print(session, cli.stdout, end="")
+
+    assert paths == [f"/{route}/v1/responses" for route in (*sessions, "resume") for _ in range(2)]
+    history = [{"role": "user", "content": "Which version?"}, {"role": "assistant", "content": "Verified 3.14."}]
+    assert requests[4:] == [{"model": "local", "stream": False,
+                             "input": [*history, {"role": "user", "content": "Repeat?"}]}] * 2
+    evidence = {"kind": "evidence", "source": {"path": "version.txt", "revision": revision, "encoding": "utf-8",
+                                               "bytes": 4, "characters": 4},
+                "start": 0, "end": 4, "text": "3.14", "selected_bytes": 4}
+    reads = (tmp_path / "reads.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in reads] == [[session, arguments] for session in sessions]
+    with closing(sqlite3.connect(tmp_path / "grants.sqlite")) as grants:
+        assert grants.execute("SELECT grant_id, call_id FROM plaino_grant_receipts ORDER BY rowid").fetchall() == [
+            (session, "read-" + session) for session in sessions]
+    database = tmp_path / "turns.sqlite"
+    with closing(sqlite3.connect(database)) as turns:
+        for index, session in enumerate(sessions):
+            initial, continuation = requests[index * 2:index * 2 + 2]
+            tool, = initial["tools"]
+            assert tool["name"] == "read_file"
+            common = {"model": "local", "stream": session == "stream", "tools": [tool]}
+            assert initial == {**common, "input": history[:1]}
+            result, = continuation["input"]
+            assert continuation == {**common, "previous_response_id": session + "-first", "input": [result]}
+            assert result == {"type": "function_call_output", "call_id": "read-" + session, "output": result["output"]}
+            assert json.loads(result["output"]) == evidence
+            first, resumed = [json.loads(row[0]) for row in turns.execute(
+                "SELECT content FROM messages WHERE session_id=? ORDER BY message_id", (session,))]
+            assert first["schema"] == "plaino.session.turn/1"
+            assert first["messages"] == history and first["responses"] == rounds[session]
+            assert resumed["messages"] == [{"role": "user", "content": "Repeat?"}, history[1]]
+    artifact = checkout / ".state" / "atdd-verified-chat.sqlite"
+    artifact.parent.mkdir(exist_ok=True)
+    shutil.copyfile(database, artifact)
 
 
 @pytest.mark.parametrize("instructions", [None, "", " \tUse e\u0301 and \U0001f680.\x00\nLiteral \\ud800\r "])

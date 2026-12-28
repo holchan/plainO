@@ -4,7 +4,7 @@
 clock=time.monotonic, include_usage_details=False)`
 owns one synchronous model/tool continuation. `run(session_id, user_input, *, model="gpt-4.1",
 instructions=None, prepared_context=None, authority=None, max_context_chars=1000000,
-max_tool_rounds=8, cancel=None)` sends ordinary chat with one `client.create(payload)`
+max_tool_rounds=8, cancel=None, assistant_history="all_responses")` sends ordinary chat with one `client.create(payload)`
 request. It does not construct a workflow or extract memory. Construction and
 obtaining tool definitions do not execute work; calling `run` does.
 
@@ -360,9 +360,26 @@ client = ResponsesClient("https://provider.example/v1", api_key="YOUR_API_KEY")
 with TurnStore("conversation.sqlite") as store:
     store.create_session("support")  # once per new session
     runner = TurnRunner(client, tools, store, tool_observations=observations)
-    result = runner.run("support", "Where is order 42?", model="YOUR_MODEL")
-    print(result.messages[-1]["content"])
+    result = runner.run("support", "Where is order 42?", model="YOUR_MODEL",
+                        assistant_history="final_response")
+    for message in result.messages:
+        if message["role"] == "assistant":
+            print(message["content"])
 ```
+
+By default, `assistant_history="all_responses"` publishes assistant messages
+from every round, including text alongside a tool call. Choose `"final_response"`
+to match durable streaming: the new user message appears once, followed only by
+text and refusals from the final response, in order. If that response has no
+such parts, only the user message is published. A guess before a lookup stays in
+`result.responses` and `result.output`, but ordinary CLI chat reopening the same
+`--state` and `--session-id` won't resend it as an answer.
+
+This per-run choice affects `result.messages` and the new receipt's `messages`
+only. It is not sent to the provider, does not rewrite earlier receipts, and
+makes no difference for a single response. Other values raise `ValueError`
+before store or provider access. A lost continuation publishes nothing; inspect
+and reconcile the unknown attempt before continuing.
 
 ## Evidence, publication and recovery
 
