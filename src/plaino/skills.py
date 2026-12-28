@@ -454,6 +454,40 @@ def _validate_records(
     _checkpoint(cancellation)
 
 
+def _acquisition_budget(
+    provider: SkillProvider, descriptor: SkillDescriptor, *, applicability: str,
+    max_records: int, max_bytes: int, cancellation: CancellationToken | None,
+) -> int:
+    _validate_cancellation(cancellation)
+    _bound("max_records", max_records)
+    _bound("max_bytes", max_bytes)
+    _name("applicability", applicability)
+    if not isinstance(descriptor, SkillDescriptor):
+        raise TypeError("descriptor must be a SkillDescriptor")
+    _checkpoint(cancellation)
+    if descriptor.provider != provider.identity:
+        raise ValueError("selected provider identity mismatch")
+    if applicability not in descriptor.applicability:
+        raise InapplicableSkillError("skill does not declare the requested applicability")
+    remaining = _charge(_descriptor_strings(descriptor), max_bytes, cancellation)
+    if max_records == 0:
+        raise ValueError("skill exceeds max_records")
+    return remaining
+
+
+def _read_skill(
+    provider: SkillProvider, descriptor: SkillDescriptor, cancellation: CancellationToken | None,
+) -> Skill:
+    _checkpoint(cancellation)
+    skill = provider.read(descriptor.source)
+    _checkpoint(cancellation)
+    if not isinstance(skill, Skill):
+        raise TypeError("provider must return a Skill")
+    if skill.descriptor != descriptor:
+        raise StaleSourceError("selected skill descriptor changed; inspect the catalogue")
+    return skill
+
+
 def acquire_skill(
     provider: SkillProvider, descriptor: SkillDescriptor, *, applicability: str,
     max_records: int = 100, max_bytes: int = 1_000_000,
@@ -469,27 +503,11 @@ def acquire_skill(
     follows acquisition. Adapter I/O/allocations are outside these result limits.
     Cancellation checkpoints do not interrupt synchronous provider code.
     """
-    _validate_cancellation(cancellation)
-    _bound("max_records", max_records)
-    _bound("max_bytes", max_bytes)
-    _name("applicability", applicability)
-    if not isinstance(descriptor, SkillDescriptor):
-        raise TypeError("descriptor must be a SkillDescriptor")
-    _checkpoint(cancellation)
-    if descriptor.provider != provider.identity:
-        raise ValueError("selected provider identity mismatch")
-    if applicability not in descriptor.applicability:
-        raise InapplicableSkillError("skill does not declare the requested applicability")
-    remaining = _charge(_descriptor_strings(descriptor), max_bytes, cancellation)
-    if max_records == 0:
-        raise ValueError("skill exceeds max_records")
-    _checkpoint(cancellation)
-    skill = provider.read(descriptor.source)
-    _checkpoint(cancellation)
-    if not isinstance(skill, Skill):
-        raise TypeError("provider must return a Skill")
-    if skill.descriptor != descriptor:
-        raise StaleSourceError("selected skill descriptor changed; inspect the catalogue")
+    remaining = _acquisition_budget(
+        provider, descriptor, applicability=applicability, max_records=max_records,
+        max_bytes=max_bytes, cancellation=cancellation,
+    )
+    skill = _read_skill(provider, descriptor, cancellation)
     if len(skill.supporting) >= max_records:
         raise ValueError("skill exceeds max_records")
     for record in skill.supporting:
@@ -501,6 +519,74 @@ def acquire_skill(
     _validate_records(records, max_records=max_records, remaining=remaining, cancellation=cancellation)
     _checkpoint(cancellation)
     return skill
+
+
+def select_skill_records(
+    provider: SkillProvider, descriptor: SkillDescriptor, *, applicability: str,
+    supporting: tuple[Source, ...], max_scanned: int, max_metadata_bytes: int,
+    max_records: int, max_bytes: int, cancellation: CancellationToken | None = None,
+) -> tuple[Record, ...]:
+    """Read one procedure and only the pinned supporting originals, in caller order.
+
+    Scan limits cover all supporting labels, including excluded records. Result
+    limits cover the descriptor, chosen labels and whole admitted texts. Neither
+    limits provider I/O or allocations. No partial Skill or authority is created.
+    """
+    _bound("max_scanned", max_scanned)
+    _bound("max_metadata_bytes", max_metadata_bytes)
+    if not isinstance(supporting, tuple):
+        raise TypeError("supporting must be a tuple of Source pins")
+    if len(supporting) > max_scanned:
+        raise ValueError("requested support exceeds max_scanned")
+    remaining = _acquisition_budget(
+        provider, descriptor, applicability=applicability, max_records=max_records,
+        max_bytes=max_bytes, cancellation=cancellation,
+    )
+    if len(supporting) >= max_records:
+        raise ValueError("skill exceeds max_records")
+    pins = {_source_strings(descriptor.source)[:3]}
+    label_budget = min(remaining, max_metadata_bytes)
+    unused = label_budget
+    for source in supporting:
+        _checkpoint(cancellation)
+        if not isinstance(source, Source):
+            raise TypeError("supporting pins must be Source values")
+        fields = _source_strings(source)
+        unused = _charge(fields, unused, cancellation)
+        if fields[:3] in pins:
+            raise ValueError("duplicate requested skill source pin")
+        pins.add(fields[:3])
+    remaining -= label_budget - unused
+
+    skill = _read_skill(provider, descriptor, cancellation)
+    if len(skill.supporting) > max_scanned:
+        raise ValueError("skill support exceeds max_scanned")
+    by_pin = {_source_strings(skill.record.source)[:3]: skill.record}
+    available_keys = set()
+    scan_remaining = max_metadata_bytes
+    for record in skill.supporting:
+        _checkpoint(cancellation)
+        fields = _source_strings(record.source)
+        scan_remaining = _charge(fields, scan_remaining, cancellation)
+        if fields[:3] in by_pin:
+            raise ValueError("duplicate record identity makes skill selection ambiguous")
+        by_pin[fields[:3]] = record
+        available_keys.add(fields[:2])
+
+    chosen = [skill.record]
+    for source in supporting:
+        _checkpoint(cancellation)
+        fields = _source_strings(source)
+        if fields[:2] not in available_keys:
+            raise MissingSourceError("requested supporting source is unavailable")
+        record = by_pin.get(fields[:3])
+        if record is None or record.source != source:
+            raise StaleSourceError("requested supporting revision or role is unavailable")
+        chosen.append(record)
+    records = tuple(chosen)
+    _validate_records(records, max_records=max_records, remaining=remaining, cancellation=cancellation)
+    _checkpoint(cancellation)
+    return records
 
 
 class MemorySkillProvider:
