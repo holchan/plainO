@@ -1,11 +1,15 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import FrozenInstanceError
 import gc
+import hashlib
 import inspect
 import io
 import json
 import logging
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import sys
 import traceback
@@ -15,6 +19,7 @@ import warnings
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(1, str(Path(__file__).resolve().parent))
 
 from plaino.messages import (  # noqa: E402
     FunctionCallPart,
@@ -23,8 +28,11 @@ from plaino.messages import (  # noqa: E402
     Message,
     SourceReference,
     TextPart,
+    published_tool_exchange,
     to_responses_input,
 )
+from test_cli import installed_cli
+from test_responses import json_reply, provider
 
 
 def _assert_payload_free_admission_error(error, expected, markers):
@@ -1291,3 +1299,340 @@ def test_source_offsets_and_call_identity_are_validated():
         FunctionCallPart("call-1", "lookup;ignore", "{}")
     with pytest.raises(ValueError, match="tool_call_id"):
         Message("tool", [TextPart("orphan")])
+
+
+READ_ARGUMENTS = r'{ "path": "version\u002etxt" }'
+READ_CALL = {"type": "function_call", "id": "provider-item", "call_id": "read-7",
+             "name": "read_file", "arguments": READ_ARGUMENTS, "status": "completed",
+             "metadata": {"flag": True}}
+FIRST_RESPONSE = {"id": "original-1", "status": "completed", "output": [READ_CALL],
+                  "metadata": {"private": "original endpoint"},
+                  "usage": {"input_tokens": 1, "total_tokens": 3, "output_tokens_details": {"reasoning_tokens": 1}}}
+FINAL_RESPONSE = {"id": "original-2", "status": "completed", "previous_response_id": "original-1",
+                  "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4,
+                            "output_tokens_details": {"reasoning_tokens": 0}},
+                  "output": [{"type": "message", "role": "assistant", "status": "completed",
+                              "content": [{"type": "output_text", "text": "Read "},
+                                          {"type": "output_text", "text": "completed."}]}]}
+READ_SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}},
+               "required": ["path"], "additionalProperties": False}
+
+
+@pytest.fixture
+def published_read(tmp_path, request):
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    replies = iter([{**FIRST_RESPONSE, **getattr(request, "param", {})}, FINAL_RESPONSE])
+
+    class Client:
+        def create(self, payload):
+            return next(replies)
+
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("read_file", "Read version", READ_SCHEMA, lambda path: "3.13")
+    with TurnStore(tmp_path / "read.sqlite") as store:
+        store.create_session("source")
+        store.append_user_message("source", "Earlier prompt")
+        runner = TurnRunner(Client(), tools, store, tool_observations=observations, include_usage_details=True)
+        turn = runner.run("source", "Read it.", model="old", instructions="Yesterday")
+        row, = store.recovery_page("source", limit=1, max_effects=3, max_bytes=8192)["rows"]
+    return row, dict(session_id="source", turn_id=turn.turn_id, call_id="read-7",
+                     max_messages=4, max_bytes=4096)
+
+
+@pytest.mark.parametrize("published_read", [{"extension": json.loads("[" * 550 + "0" + "]" * 550)}], indirect=True)
+def test_exchange_compares_deep_journal_evidence(published_read):
+    row, selection = published_read
+    assert len(published_tool_exchange(row, **selection)) == 4
+    row["response"]["responses"][0]["extension"] = json.loads("[" * 550 + "false" + "]" * 550)
+    with pytest.raises(ValueError):
+        published_tool_exchange(row, **selection)
+
+
+def test_published_exchange_preserves_exact_text_and_local_effect_locators(published_read):
+    row, selection = published_read
+    first, tool, last = row["effects"]
+    output = ' \t"\u00e9\U0001f680" \\u0041\r\n '
+    tool["result"]["output"] = output
+    last["tool_call"]["arguments"]["input"][0]["output"] = output
+    original = deepcopy(row)
+    expected = [
+        {"role": "user", "content": [{"type": "input_text", "text": "Read it."}]},
+        {"type": "function_call", "call_id": "read-7", "name": "read_file", "arguments": READ_ARGUMENTS},
+        {"type": "function_call_output", "call_id": "read-7", "output": output},
+        {"role": "assistant", "content": [{"type": "input_text", "text": "Read completed."}]},
+    ]
+    size = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode())
+    history = published_tool_exchange(row, **{**selection, "max_bytes": size})
+    assert type(history) is tuple and to_responses_input(history) == expected
+    for message, effect, role in zip(history, [first, first, tool, last],
+                                     ["user", "assistant", "tool", "assistant"], strict=True):
+        assert message.role == role
+        assert message.source_references == (
+            SourceReference("source", row["turn_id"], effect["effect_id"], role),)
+    for override in ({"max_messages": 3}, {"max_bytes": size - 1}, {"session_id": "foreign"},
+                     {"turn_id": "foreign"}, {"call_id": "other"}):
+        with pytest.raises(ValueError):
+            published_tool_exchange(row, **{**selection, **override})
+    assert row == original
+    tool["result"]["output"] = "changed"
+    assert to_responses_input(history) == expected
+
+
+def test_exchange_rejects_conflicting_observations_and_publication(published_read):
+    row, selection = published_read
+    for change in (
+        lambda item: item.update(status="needs_reconciliation"),
+        lambda item: item["effects"].append(item["effects"][1]),
+        lambda item: item["effects"][1].update(effect_id=item["effects"][0]["effect_id"]),
+        lambda item: item["effects"][0]["result"].update(type="reconciled"),
+        lambda item: item["effects"][0]["tool_call"].update(name="responses.stream"),
+        lambda item: item["effects"][1]["tool_call"].update(arguments='{"path":"version.txt"}'),
+        lambda item: item["effects"][1]["result"].update(call_id="other"),
+        lambda item: item["effects"][2]["tool_call"]["arguments"].update(previous_response_id="other"),
+        lambda item: item["effects"][2]["tool_call"]["arguments"]["input"].append({}),
+        lambda item: item["request"]["input"][-1].update(content="substituted"),
+        lambda item: item["response"]["messages"][1].update(content="substituted"),
+        lambda item: item["response"]["responses"][0].update(id="foreign"),
+        lambda item: item["response"]["telemetry"]["response_ids"].reverse(),
+        lambda item: item["response"]["telemetry"].update(timing_error="invalid_clock"),
+        lambda item: item["response"]["telemetry"]["usage"].update(output_tokens=1),
+        lambda item: item["response"]["telemetry"]["usage"].update(reasoning_tokens=True),
+        lambda item: item["response"]["telemetry"]["usage"].update(total_tokens=6),
+        lambda item: item["response"]["output"].pop(),
+    ):
+        candidate = deepcopy(row)
+        change(candidate)
+        with pytest.raises(ValueError):
+            published_tool_exchange(candidate, **selection)
+
+
+@pytest.mark.parametrize("copy_name", ["request", "continuation", "tool", "response", "output"])
+def test_exchange_rejects_json_type_substitutions(published_read, copy_name):
+    row, selection = published_read
+    first, tool, last = row["effects"]
+    copies = {
+        "request": (first["tool_call"]["arguments"]["tools"][0], "strict", 0),
+        "continuation": (last["tool_call"]["arguments"]["tools"][0], "strict", 0),
+        "tool": (tool["tool_call"]["metadata"], "flag", 1),
+        "response": (row["response"]["responses"][0]["usage"], "input_tokens", True),
+        "output": (row["response"]["output"][0]["metadata"], "flag", 1),
+    }
+    record, field, replacement = copies[copy_name]
+    assert record[field] == replacement and type(record[field]) is not type(replacement)
+    record[field] = replacement
+    with pytest.raises(ValueError):
+        published_tool_exchange(row, **selection)
+
+
+@pytest.mark.parametrize("case", ["mixed", "refusal", "unfinished", "duplicate response", "usage", "reconciled"])
+def test_matching_copies_do_not_make_an_unsupported_exchange_valid(published_read, case):
+    row, selection = published_read
+    first, tool, last = row["effects"]
+    initial, final = row["response"]["responses"]
+    if case == "mixed":
+        initial["output"].append({"type": "reasoning", "summary": []})
+    elif case == "refusal":
+        final["output"][0]["content"] = [{"type": "refusal", "refusal": "Read completed."}]
+    elif case == "unfinished":
+        final["output"][0]["status"] = "in_progress"
+    elif case == "usage":
+        initial["usage"]["input_tokens"] = True
+    elif case == "duplicate response":
+        final["id"] = initial["id"]
+        row["response"]["telemetry"]["response_ids"][1] = initial["id"]
+    else:
+        tool["result"]["reconciled"] = True
+        last["tool_call"]["arguments"]["input"] = [deepcopy(tool["result"])]
+    first["result"]["response"] = deepcopy(initial)
+    last["result"]["response"] = deepcopy(final)
+    row["response"]["output"] = initial["output"] + final["output"]
+    with pytest.raises(ValueError):
+        published_tool_exchange(row, **selection)
+
+
+def _installed_host(target, cwd, function, *arguments, data=None):
+    script = f"import sys; sys.path.insert(0, {str(target)!r})\n"
+    script += inspect.getsource(function) + f"\n{function.__name__}()\n"
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script, *arguments],
+                            input=json.dumps(data).encode(), capture_output=True, cwd=cwd, timeout=20)
+    assert result.returncode == 0 and not result.stderr, result.stderr.decode()
+    return result.stdout.decode().strip()
+
+
+def _select_only():
+    import json
+    import sys
+    from plaino.messages import published_tool_exchange, to_responses_input
+
+    row, selection = json.load(sys.stdin)
+    exchange = published_tool_exchange(row, **selection)
+    print(json.dumps(to_responses_input(exchange)))
+
+
+def test_installed_atomic_exchange_without_provider(installed_cli, published_read, tmp_path):
+    _, target = installed_cli
+    payload = json.loads(_installed_host(target, tmp_path, _select_only, data=published_read))
+    assert len(payload) == 4 and payload[1]["arguments"] == READ_ARGUMENTS
+    assert payload[2] == {"type": "function_call_output", "call_id": "read-7", "output": '"3.13"'}
+
+
+def _record_read():
+    import json
+    from pathlib import Path
+    import sys
+    from plaino.file_tools import ScopedFiles
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnRunner, prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    files = ScopedFiles(Path.cwd())
+    revision = files.inspect_file("version.txt")["source"]["revision"]
+
+    def read_file(path):
+        with Path("entries").open("a", encoding="utf-8") as entries:
+            entries.write(path + "\n")
+        if path != "version.txt":
+            raise ValueError("not approved")
+        return files.read_file(path, revision, 0, 4, 4)
+
+    observations = ToolObservations()
+    registry = ToolRegistry(observe=observations)
+    registry.register("read_file", "Read pinned version", json.load(sys.stdin), read_file)
+    with TurnStore(".state/atdd-transfer.sqlite") as store:
+        store.create_session("versions")
+        store.append_user_message("versions", "Earlier prompt")
+        runner = TurnRunner(ResponsesClient(sys.argv[1], timeout=5), registry, store,
+                            tool_observations=observations)
+        result = runner.run("versions", "Read the version.", model="original", instructions="Yesterday")
+        assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+        assert prepare_conversation_history(store.messages("versions")) == [
+            {"role": "user", "content": "Earlier prompt"}, {"role": "user", "content": "Read the version."},
+            {"role": "assistant", "content": "Read completed."}]
+        print(result.turn_id)
+
+
+def _ask_fresh():
+    from copy import deepcopy
+    from pathlib import Path
+    from unittest import TestCase
+    import sys
+    from plaino.messages import Message, TextPart, published_tool_exchange, to_responses_input
+    from plaino.providers import ProviderCapabilities, ResponsesProvider
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+
+    accesses = []
+    def observe(event, args):
+        if event == "open" and isinstance(args[0], str) and Path(args[0]).name == "version.txt":
+            accesses.append(event)
+        if event == "socket.connect":
+            accesses.append(event)
+
+    sys.addaudithook(observe)
+    with TurnStore(".state/atdd-transfer.sqlite", read_only=True) as store:
+        pending = store.unobserved_page(limit=1, max_metadata_bytes=4096)
+        assert pending["exhausted"] and not pending["rows"]
+        page = store.recovery_page("versions", limit=1, max_effects=3, max_bytes=65536)
+        assert page["exhausted"]
+        row, = page["rows"]
+    endpoint = ResponsesProvider(ResponsesClient(sys.argv[1], timeout=5), capabilities=ProviderCapabilities(
+        message_roles=frozenset({"user", "assistant"}), instructions=True, function_calls=True))
+
+    def prepare(candidate):
+        history = published_tool_exchange(candidate, session_id="versions", turn_id=sys.argv[2],
+                                          call_id="read-7", max_messages=4, max_bytes=4096)
+        question = Message("user", (TextPart("Which version was recorded?"),))
+        return {"model": "fresh", "instructions": "Today", "input": to_responses_input((*history, question))}
+
+    assert row["effects"][2]["tool_call"]["arguments"]["tools"][0]["strict"] is False
+    assert row["response"]["telemetry"]["usage"]["input_tokens"] == 4
+    for change in (
+        lambda item: item["effects"][1].update(status="unknown", result=None),
+        lambda item: item["effects"][1]["result"].update(output="3.14"),
+        lambda item: item["effects"][2]["tool_call"]["arguments"]["tools"][0].update(strict=0),
+        lambda item: item["response"]["telemetry"]["usage"].update(input_tokens=42),
+    ):
+        candidate = deepcopy(row)
+        change(candidate)
+        TestCase().assertRaises(ValueError, prepare, candidate)
+    request = prepare(row)
+    assert not accesses
+    response = endpoint.create(request)
+    assert accesses == ["socket.connect"]
+    print(response["output"][0]["content"][0]["text"])
+
+
+def test_installed_transfer_published_read_to_another_endpoint(installed_cli, tmp_path, monkeypatch):
+    _, target = installed_cli
+    unrelated = tmp_path / "caller" / ".state" / "atdd-transfer.sqlite"
+    unrelated.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(unrelated)) as database:
+        database.execute("CREATE TABLE caller_state (value TEXT)")
+    caller_state = unrelated.read_bytes()
+    monkeypatch.chdir(unrelated.parents[1])
+    version = tmp_path / "version.txt"
+    version.write_bytes(b"3.13")
+    journal = tmp_path / ".state" / "atdd-transfer.sqlite"
+    journal.parent.mkdir()
+    replies = iter([FIRST_RESPONSE, FINAL_RESPONSE])
+    answer = "The recorded version was 3.13."
+    fresh = {"id": "fresh-1", "status": "completed", "output": [{"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": answer}]}]}
+    original_server = provider(lambda handler: json_reply(next(replies))(handler))
+    with original_server as (old, original_posts), provider(json_reply(fresh)) as (new, fresh_posts):
+        turn = _installed_host(target, tmp_path, _record_read, old + "/original/v1", data=READ_SCHEMA)
+        assert [(post["method"], post["path"]) for post in original_posts] == [("POST", "/original/v1/responses")] * 2
+        assert not fresh_posts
+        definition = {"type": "function", "name": "read_file", "description": "Read pinned version",
+                      "parameters": READ_SCHEMA, "strict": False}
+        proposal = {"model": "original", "instructions": "Yesterday", "tools": [definition], "input": [
+            {"role": "user", "content": "Earlier prompt"}, {"role": "user", "content": "Read the version."}]}
+        revision = "sha256:" + hashlib.sha256(b"3.13").hexdigest()
+        evidence = {"kind": "evidence", "source": {"path": "version.txt", "revision": revision,
+                    "encoding": "utf-8", "bytes": 4, "characters": 4}, "start": 0, "end": 4,
+                    "text": "3.13", "selected_bytes": 4}
+        output = {"type": "function_call_output", "call_id": "read-7",
+                  "output": json.dumps(evidence, separators=(",", ":"))}
+        continuation = {**proposal, "previous_response_id": "original-1", "input": [output]}
+        assert [json.loads(post["body"]) for post in original_posts] == [
+            {**proposal, "stream": False}, {**continuation, "stream": False}]
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as database:
+            saved, = database.execute("SELECT rowid, session_id, turn_id, request_json, response_json FROM turns")
+            assert saved[:3] == (1, "versions", turn) and json.loads(saved[3]) == proposal
+            publication = json.loads(saved[4])
+            assert publication["responses"] == [FIRST_RESPONSE, FINAL_RESPONSE]
+            assert publication["messages"] == [proposal["input"][-1], {"role": "assistant", "content": "Read completed."}]
+            effects = database.execute("SELECT rowid, turn_id, call_id, tool_call_json, result_json "
+                                       "FROM effects ORDER BY rowid").fetchall()
+            assert [effect[:3] for effect in effects] == [
+                (1, turn, turn + ":model:0"), (2, turn, "read-7"), (3, turn, turn + ":model:1")]
+            assert json.loads(effects[1][3]) == READ_CALL
+            assert [json.loads(effect[4]) for effect in effects] == [
+                {"type": "model_response", "response": FIRST_RESPONSE}, output,
+                {"type": "model_response", "response": FINAL_RESPONSE}]
+            assert json.loads(effects[2][3])["arguments"] == continuation
+        before = journal.read_bytes()
+        version.write_bytes(b"3.14")
+        returned = _installed_host(target, tmp_path, _ask_fresh, new + "/fresh/v1", turn)
+    assert returned == answer
+    assert len(original_posts) == 2 and len(fresh_posts) == 1
+    assert (fresh_posts[0]["method"], fresh_posts[0]["path"]) == ("POST", "/fresh/v1/responses")
+    assert json.loads(fresh_posts[0]["body"]) == {
+        "model": "fresh", "instructions": "Today", "stream": False, "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "Read the version."}]},
+            {"type": "function_call", "name": "read_file", "call_id": "read-7", "arguments": READ_ARGUMENTS},
+            output, {"role": "assistant", "content": [{"type": "input_text", "text": "Read completed."}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Which version was recorded?"}]}]}
+    assert (tmp_path / "entries").read_text(encoding="utf-8").splitlines() == ["version.txt"]
+    assert version.read_bytes() == b"3.14" and journal.read_bytes() == before
+    export = Path(__file__).resolve().parents[1] / ".state" / "atdd-transfer.sqlite"
+    export.parent.mkdir(exist_ok=True)
+    shutil.copyfile(journal, export)
+    assert export.read_bytes() == before
+    assert unrelated.read_bytes() == caller_state
+    print(returned)

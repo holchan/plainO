@@ -384,3 +384,168 @@ def to_responses_input(
         if missing_results:
             raise ValueError("function calls are missing results") from None
         return result
+
+
+def _exchange_question(proposal: dict) -> dict:
+    if (type(proposal) is not dict or proposal.keys() - {"model", "input", "instructions", "tools"}
+            or type(proposal.get("model")) is not str or not proposal["model"].strip()
+            or type(proposal.get("instructions", "")) is not str):
+        raise ValueError("expected an ordinary direct proposal")
+    tools = proposal.get("tools", [])
+    if type(tools) is not list or any(type(tool) is not dict for tool in tools):
+        raise ValueError("expected direct tool definitions")
+    inputs = proposal.get("input")
+    if (type(inputs) is not list or not inputs or any(
+            type(item) is not dict or set(item) != {"role", "content"}
+            or item["role"] not in ("user", "assistant") or type(item["content"]) is not str
+            for item in inputs) or inputs[-1]["role"] != "user"):
+        raise ValueError("expected direct text history ending in a user question")
+    return inputs[-1]
+
+
+def _same_json(left: object, right: object) -> bool:
+    """Compare retained JSON without equating booleans and numbers."""
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if type(left) is dict:
+            if left.keys() != right.keys():
+                return False
+            pending.extend((value, right[key]) for key, value in left.items())
+        elif type(left) is list:
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
+def _check_telemetry(telemetry: dict, model: str, initial: dict, final: dict) -> None:
+    from .telemetry import _usage
+
+    if type(telemetry) is not dict or type(telemetry.get("usage")) is not dict:
+        raise ValueError("missing direct telemetry")
+    first = telemetry.get("time_to_first_response_seconds")
+    total = telemetry.get("total_latency_seconds")
+    if (type(first) is not float or type(total) is not float or not 0 <= first <= total < math.inf
+            or initial["id"] == final["id"]):
+        raise ValueError("invalid direct response timing or identity")
+    detailed = "total_tokens" in telemetry["usage"]
+    before, after = (_usage(response, include_usage_details=detailed) for response in (initial, final))
+    usage = {key: None if value is None or after[key] is None else value + after[key]
+             for key, value in before.items()}
+    if not _same_json(telemetry, {
+        "status": "completed", "model": model, "response_count": 2, "tool_calls": 1,
+        "response_ids": [initial["id"], final["id"]], "usage": usage, "timing_error": None,
+        "time_to_first_response_seconds": first, "total_latency_seconds": total,
+    }):
+        raise ValueError("telemetry does not match the observed exchange")
+
+
+def _exchange_response(effect: dict, model_call_id: str, request: dict) -> dict:
+    expected_call = {"type": "model_request", "call_id": model_call_id,
+                     "name": "responses.create", "arguments": request}
+    result = effect["result"]
+    if (effect["call_id"] != model_call_id or not _same_json(effect["tool_call"], expected_call)
+            or type(result) is not dict or set(result) != {"type", "response"}
+            or result["type"] != "model_response" or type(result["response"]) is not dict):
+        raise ValueError("model effect does not match the direct request")
+    response = result["response"]
+    output = response.get("output")
+    if (type(response.get("id")) is not str or not response["id"].strip()
+            or response.get("status") != "completed" or response.get("error") is not None
+            or response.get("incomplete_details") is not None
+            or ("previous_response_id" in response
+                and response["previous_response_id"] != request.get("previous_response_id"))
+            or type(output) is not list or len(output) != 1 or type(output[0]) is not dict
+            or output[0].get("status", "completed") != "completed"):
+        raise ValueError("expected one completed model output")
+    return response
+
+
+def _exchange_answer(item: dict) -> str:
+    content = item.get("content")
+    if (item.get("type") != "message" or item.get("role") != "assistant"
+            or type(content) is not list or not content
+            or any(type(part) is not dict or part.get("type") != "output_text"
+                   or type(part.get("text")) is not str for part in content)):
+        raise ValueError("expected a text-only assistant answer")
+    return "".join(part["text"] for part in content)
+
+
+def _exchange_effects(row: dict, session_id: str, turn_id: str, call_id: str) -> list[dict]:
+    if (type(row) is not dict or set(row) != {
+            "id", "session_id", "turn_id", "status", "request", "response", "effects"}
+            or type(row["id"]) is not int or row["id"] <= 0
+            or row["session_id"] != session_id or row["turn_id"] != turn_id
+            or row["status"] != "published"):
+        raise ValueError("expected the selected published recovery row")
+    effects = row["effects"]
+    if type(effects) is not list or len(effects) != 3:
+        raise ValueError("expected exactly three effects")
+    for effect in effects:
+        if (type(effect) is not dict or set(effect) != {
+                "effect_id", "call_id", "status", "tool_call", "result"}
+                or effect["status"] != "observed"):
+            raise ValueError("expected complete observed effects")
+        _bounded_name(effect["effect_id"], "effect_id")
+    if (len({effect["effect_id"] for effect in effects}) != 3
+            or call_id in (f"{turn_id}:model:0", f"{turn_id}:model:1")):
+        raise ValueError("ambiguous exchange identities")
+    return effects
+
+
+def published_tool_exchange(
+    row: dict, *, session_id: str, turn_id: str, call_id: str,
+    max_messages: int, max_bytes: int,
+) -> tuple[Message, ...]:
+    """Select one finished direct tool exchange from a recovery row.
+
+    References locate journal effects, not authority. This projection neither
+    reads a store nor continues a response; the host owns subsequent submission.
+    """
+    _bounded_name(session_id, "session_id")
+    _bounded_name(turn_id, "turn_id")
+    _bounded_name(call_id, "call_id", max_chars=MAX_CALL_ID_CHARS)
+    first, tool, last = _exchange_effects(row, session_id, turn_id, call_id)
+    proposal = row["request"]
+    question = _exchange_question(proposal)
+    initial = _exchange_response(first, f"{turn_id}:model:0", proposal)
+    call = initial["output"][0]
+    result = tool["result"]
+    if (call.get("type") != "function_call" or call.get("call_id") != call_id
+            or call.get("role", "assistant") != "assistant" or "content" in call
+            or type(call.get("arguments")) is not str
+            or tool["call_id"] != call_id or not _same_json(tool["tool_call"], call)
+            or type(result) is not dict or set(result) != {"type", "call_id", "output"}
+            or result["type"] != "function_call_output" or result["call_id"] != call_id
+            or type(result["output"]) is not str):
+        raise ValueError("expected the selected function call and its exact output")
+    function = FunctionCallPart(call_id, call.get("name"), call["arguments"])
+    continuation = {**proposal, "previous_response_id": initial["id"], "input": [result]}
+    final = _exchange_response(last, f"{turn_id}:model:1", continuation)
+    answer = final["output"][0]
+    text = _exchange_answer(answer)
+    publication = row["response"]
+    if (type(publication) is not dict or set(publication) != {
+            "schema", "messages", "responses", "output", "telemetry"}
+            or publication["schema"] != "plaino.session.turn/1"
+            or not _same_json(publication["messages"], [question, {"role": "assistant", "content": text}])
+            or not _same_json(publication["responses"], [initial, final])
+            or not _same_json(publication["output"], [call, answer])):
+        raise ValueError("publication does not match the observed exchange")
+    _check_telemetry(publication["telemetry"], proposal["model"], initial, final)
+
+    def message(role: Role, part: ContentPart, effect: dict) -> Message:
+        source = SourceReference(session_id, turn_id, effect["effect_id"], role)
+        return Message(role, (part,), (source,), call_id if role == "tool" else None)
+
+    history = (message("user", TextPart(question["content"]), first),
+               message("assistant", function, first),
+               message("tool", TextPart(result["output"]), tool),
+               message("assistant", TextPart(text), last))
+    to_responses_input(history, max_messages=max_messages, max_bytes=max_bytes)
+    return history

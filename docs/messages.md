@@ -166,3 +166,38 @@ parts per message, 1,000,000 encoded input bytes). Callers can lower them with
 `max_messages` and `max_bytes`; increasing limits beyond these defaults is not
 supported by this value layer. Provider token limits and the meaning of source
 access permissions remain the caller/adapter's responsibility.
+
+## Ask another endpoint about a finished tool read
+
+Given a saved `turn_id` and a `ResponsesProvider` named `fresh` supporting
+user/assistant roles, instructions and function calls, ask without a parent ID:
+
+```python
+from plaino.messages import Message, TextPart, published_tool_exchange, to_responses_input
+from plaino.store import TurnStore
+
+with TurnStore("versions.sqlite", read_only=True) as store:
+    pending = store.unobserved_page(limit=1, max_metadata_bytes=4096)
+    if pending["rows"] or not pending["exhausted"]:
+        raise RuntimeError("Resolve outstanding attempts before asking again")
+    page = store.recovery_page("versions", limit=10, max_effects=30, max_bytes=65536)
+    row, = [item for item in page["rows"] if item["turn_id"] == turn_id]
+
+exchange = published_tool_exchange(row, session_id="versions", turn_id=turn_id,
+                                   call_id="read-7", max_messages=4, max_bytes=4096)
+question = Message("user", (TextPart("Which version was recorded?"),))
+items = to_responses_input((*exchange, question), max_messages=5, max_bytes=8192)
+reply = fresh.create({"model": "fresh", "instructions": "Report the recorded value.", "input": items})
+```
+
+Only `create` submits work. Serialize access and authorize sharing first. Select
+one complete direct `TurnRunner` row by session, turn and function call ID.
+The frozen history keeps the last question, call with original arguments, exact
+tool output and completed assistant text. Session, turn, effect ID and role are
+local source locators, not authority. Earlier prompts, instructions, definitions,
+metadata and references stay off the wire.
+
+Selection checks the three observed effects, parent, continuation and publication,
+including JSON types, timing and usage (a missing counter makes its sum unknown).
+Mixed, streamed, reconciled, contradictory or over-budget rows fail without a
+prefix. Inspect the journal; do not replay the tool. Ordinary history is unchanged.
