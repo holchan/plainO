@@ -15,7 +15,11 @@ import traceback
 
 import pytest
 
+from plaino.cancellation import CancellationToken
 from plaino.grant_store import GrantStore
+from plaino.session import ToolObservations, TurnError
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tool_permissions import (
     MAX_PREVIEW_ITEMS,
     PermissionGrant,
@@ -23,6 +27,7 @@ from plaino.tool_permissions import (
     authorize,
     grant_permission,
     match_permission,
+    preview_permission_matches,
     preview_permissions,
     revoke_permission,
 )
@@ -130,6 +135,47 @@ def test_match_checks_even_empty_and_already_ambiguous_inventories():
     for invalid in (user_grant(), (user_grant(),), [user_grant(), 1], (proposal(), 1)):
         with pytest.raises(TypeError, match="PermissionGrant"):
             match_permission(proposal(), [*grants[:2], invalid], now=110)
+
+
+def test_ordered_matches_spend_only_a_unique_one_use_prediction():
+    read = proposal(effect="read")
+    write = proposal()
+    once = user_grant(read, grant_id="single")
+    reusable = user_grant(write, grant_id="repeat", one_use=False)
+    inventory = [(once, 1), (reusable, 7)]
+    calls = [read, write, read, proposal(effect=None), write]
+    predictions = preview_permission_matches(calls, inventory, now=110)
+    assert [(item.status, item.grant_id, item.revision) for item in predictions] == [
+        ("unique", "single", 1), ("unique", "repeat", 7), ("no_match", None, None),
+        ("no_match", None, None), ("unique", "repeat", 7),
+    ]
+    assert inventory == [(once, 1), (reusable, 7)] and once.consumed_at is None
+    tie = (replace(once, grant_id="other"), 9)
+    for snapshots in ([tie, *inventory], [*inventory, tie]):
+        matches = preview_permission_matches((read, read, write), snapshots, now=110)
+        assert [item.status for item in matches] == ["ambiguous", "ambiguous", "unique"]
+        assert all(item.grant_id is item.revision is None for item in matches[:2])
+
+
+def test_ordered_matches_validate_both_complete_inputs_including_empty_batches():
+    scope = proposal()
+    grants = [(user_grant(grant_id=str(index)), 1) for index in range(MAX_PREVIEW_ITEMS)]
+    assert preview_permission_matches([], grants, now=110) == ()
+    assert len(preview_permission_matches([scope] * MAX_PREVIEW_ITEMS, (), now=110)) == MAX_PREVIEW_ITEMS
+    with pytest.raises(ValueError, match="calls exceed"):
+        preview_permission_matches([scope] * (MAX_PREVIEW_ITEMS + 1), [], now=110)
+    with pytest.raises(ValueError, match="grants exceed"):
+        preview_permission_matches([], [*grants, (user_grant(), 1)], now=110)
+    with pytest.raises(ValueError, match="now"):
+        preview_permission_matches([], [], now=float("nan"))
+    with pytest.raises(TypeError, match="list or tuple"):
+        preview_permission_matches(iter([scope]), [], now=110)
+    with pytest.raises(TypeError, match="PermissionProposal"):
+        preview_permission_matches([scope, {}], [], now=110)
+    with pytest.raises(ValueError, match="duplicate grant_id"):
+        preview_permission_matches([], [*grants[:2], grants[0]], now=110)
+    with pytest.raises(ValueError, match="revision"):
+        preview_permission_matches([scope], [*grants[:2], (user_grant(), True)], now=110)
 
 
 def _installed_approval_host():
@@ -267,7 +313,7 @@ def _installed_approval_host():
             run_session(session, store)
 
 
-def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
+def _install_read_host(tmp_path, entry):
     checkout = Path(__file__).resolve().parents[1]
     target = tmp_path / "installed"
     wheels = tmp_path / "wheels"
@@ -285,16 +331,14 @@ def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
                    check=True, cwd=tmp_path, timeout=90)
 
     def host(operation):
-        program = inspect.getsource(_installed_approval_host) + "\n_installed_approval_host()\n"
+        program = inspect.getsource(entry) + f"\n{entry.__name__}()\n"
         subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-", target, checkout, operation],
                        input=program, text=True, cwd=tmp_path, timeout=60, check=True)
 
-    host("seed")
-    approved = "/approved/v1/responses"
-    ambiguous = "/ambiguous/v1/responses"
-    scripts = {approved: [("read-a", "fresh-9"), ("read-b", "fresh-17"), ("finish", None)],
-               ambiguous: [("ask", "ambiguous-1"), ("decline", None)]}
-    answers = {approved: "Version 3.14.", ambiguous: "Read declined."}
+    return host, arguments
+
+
+def _serve_read_host(host, scripts):
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -305,17 +349,11 @@ def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
             if self.path not in scripts or index >= len(scripts[self.path]):
                 self.send_error(400, "Unexpected request")
                 return
-            identity, call_id = scripts[self.path][index]
-            if call_id is not None:
-                output = {"type": "function_call", "id": "item-" + call_id, "call_id": call_id,
-                          "status": "completed", "name": "read_file", "arguments": json.dumps(arguments)}
-            else:
-                output = {"type": "message", "id": "message-" + identity, "role": "assistant",
-                          "status": "completed", "content": [{"type": "output_text", "text": answers[self.path]}]}
+            identity, output = scripts[self.path][index]
             events = [
                 {"type": "response.created", "response": {"id": identity, "status": "in_progress"}},
                 {"type": "response.completed", "response": {
-                    "id": identity, "status": "completed", "model": "local", "output": [output]}},
+                    "id": identity, "status": "completed", "model": "local", "output": output}},
             ]
             body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
             self.send_response(200)
@@ -332,6 +370,33 @@ def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
         finally:
             server.shutdown()
             thread.join()
+    return requests
+
+
+def _read_call(call_id, arguments):
+    return {"type": "function_call", "id": "item-" + call_id, "call_id": call_id,
+            "status": "completed", "name": "read_file", "arguments": json.dumps(arguments)}
+
+
+def _answer(identity, text):
+    return {"type": "message", "id": "message-" + identity, "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": text}]}
+
+
+def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
+    checkout = Path(__file__).resolve().parents[1]
+    host, arguments = _install_read_host(tmp_path, _installed_approval_host)
+    revision = arguments["revision"]
+    host("seed")
+    approved = "/approved/v1/responses"
+    ambiguous = "/ambiguous/v1/responses"
+    scripts = {approved: [("read-a", "fresh-9"), ("read-b", "fresh-17"), ("finish", None)],
+               ambiguous: [("ask", "ambiguous-1"), ("decline", None)]}
+    answers = {approved: "Version 3.14.", ambiguous: "Read declined."}
+    requests = _serve_read_host(host, {
+        route: [(identity, [_read_call(call_id, arguments) if call_id else _answer(identity, answers[route])])
+                for identity, call_id in rounds] for route, rounds in scripts.items()
+    })
 
     assert [path for path, request in requests] == [approved] * 3 + [ambiguous] * 2
     evidence = {"kind": "evidence", "source": {"path": "version.txt", "revision": revision,
@@ -388,6 +453,299 @@ def test_installed_match_reopened_grants_for_provider_assigned_calls(tmp_path):
     ambiguous_reads = sum(session == "ambiguous" for session, values in entries)
     revisions = ",".join(str(row[2]) for row in receipts)
     print(f"approved reads={approved_reads} revisions={revisions} ambiguous reads={ambiguous_reads}")
+
+
+def _installed_batch_host():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, checkout, base = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino
+    from plaino.file_tools import ScopedFiles
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import (
+        MAX_PREVIEW_ITEMS, grant_permission, match_permission, preview_permission_matches,
+    )
+    from plaino.world_tools import GrantSelection, WorldPreconditionError, WorldTool, WorldTools
+
+    assert Path(plaino.__file__).resolve().is_relative_to(target)
+    assert not Path.cwd().resolve().is_relative_to(checkout)
+    root = Path("workspace").resolve()
+    files = ScopedFiles(root)
+    source = files.inspect_file("version.txt")["source"]
+    pinned = {"path": "version.txt", "revision": source["revision"], "start": 0, "end": 4, "max_bytes": 4}
+    parameters = {"type": "object", "additionalProperties": False, "required": list(pinned),
+                  "properties": {key: {"type": "string" if type(value) is str else "integer"}
+                                 for key, value in pinned.items()}}
+    grants = GrantStore("grants.sqlite")
+
+    def distinct(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate argument")
+        return values
+
+    def run(session, identities, expected):
+        client = ResponsesClient(f"{base}/{session}/v1", timeout=5)
+        class Observations(ToolObservations):
+            def __call__(self, event):
+                super().__call__(event)
+                if session == "changed" and event["phase"] == "completed" and event["call"]["call_id"] == "changed-1":
+                    (root / "version.txt").write_bytes(b"3.15")
+
+        observations = Observations()
+        decisions = []
+        selected = {}
+        now = 110
+
+        def operation(call):
+            values = json.loads(call["arguments"], object_pairs_hook=distinct)
+            if type(values) is not dict or values.keys() != pinned.keys() or any(
+                type(values[key]) is not type(value) for key, value in pinned.items()
+            ):
+                raise ValueError("invalid read arguments")
+            return world.proposal(call["name"], values)
+
+        def inventory():
+            rows = grants.list_grants(session, max_grants=1 if session == "limited" else MAX_PREVIEW_ITEMS,
+                                      max_bytes=65536)
+            return [(row.grant, row.revision) for row in rows]
+
+        def approve(calls):
+            proposals = [operation(call) for call in calls]
+            try:
+                snapshots = inventory()
+            except ValueError as error:
+                decisions.append(str(error))
+                return False
+            matches = preview_permission_matches(proposals, snapshots, now=now)
+            decisions.append(tuple(match.status for match in matches))
+            if any(match.status != "unique" for match in matches):
+                return False
+            selected.update((call["call_id"], match.grant_id)
+                            for call, match in zip(calls, matches, strict=True))
+            return True
+
+        def select(call):
+            nonlocal now
+            match = match_permission(operation(call), inventory(), now=now)
+            if match.status != "unique" or match.grant_id != selected[call["call_id"]]:
+                return None
+            if session == "withdrawn":
+                now = 120
+                GrantStore("grants.sqlite").revoke(match.grant_id, expected_revision=match.revision,
+                                                  source="user", user_event_id="withdraw", now=now)
+            return GrantSelection(match.grant_id, match.revision)
+
+        def preflight(**values):
+            if values != pinned:
+                raise WorldPreconditionError("outside_scope")
+            if files.inspect_file(values["path"])["source"]["revision"] != values["revision"]:
+                raise WorldPreconditionError("stale_revision")
+
+        def read(**values):
+            with Path("entries.jsonl").open("a", encoding="utf-8") as entries:
+                print(json.dumps([session, values]), file=entries)
+            return files.read_file(**values)
+
+        tool = WorldTool("read_file", "Read a pinned range", parameters, "read",
+                         "files-v1:" + str(root), preflight, read)
+        with TurnStore("turns.sqlite") as store:
+            store.create_session(session)
+            world = WorldTools(session_id=session, store=store, grants=grants, tools=[tool],
+                               select_grant=select, observations=observations, clock=lambda: now)
+            for identity in identities:
+                grants.create(grant_permission(
+                    world.proposal("read_file", pinned), source="user", user_event_id="user-" + identity,
+                    grant_id=identity, now=120 if identity == "alternative" else 100,
+                    expires_at=110 if session == "expired" else 200, one_use=identity == "once",
+                ))
+            runner = DurableStreamingTurnRunner(client, store, tools=world, tool_observations=observations)
+            with world.bind_stream(runner):
+                try:
+                    runner.run(session, "Check twice", model="local", approve_tool_batch=approve)
+                except DurableStreamingTurnError as error:
+                    if session == "duplicate":
+                        assert error.code == "tool_batch_decision_failed"
+                        assert str(error.__cause__) == "duplicate argument"
+                    else:
+                        assert error.code == "tool_batch_declined", error.code
+                    assert observations.events() == []
+                else:
+                    assert expected == ("unique", "unique")
+            assert decisions == ([] if session == "duplicate" else [expected]), decisions
+        if expected != ("unique", "unique"):
+            with TurnStore("turns.sqlite") as reopened:
+                runner = DurableStreamingTurnRunner(client, reopened)
+                turn, = runner.recover(session)
+                assert (turn["status"], turn["unknown"]) == ("needs_reconciliation", "publication")
+                assert reopened.messages(session) == []
+                try:
+                    runner.run(session, "Try again", model="local")
+                except DurableStreamingTurnError as error:
+                    assert error.code == "needs_reconciliation"
+                else:
+                    raise AssertionError("unpublished batch admitted reentry")
+
+    run("short", ["once"], ("unique", "no_match"))
+    run("ambiguous", ["alpha", "beta"], ("ambiguous", "ambiguous"))
+    run("expired", ["old"], ("no_match", "no_match"))
+    run("limited", ["first", "second"], "grant inventory exceeds max_grants")
+    run("duplicate", ["valid"], None)
+    run("covered", ["reusable"], ("unique", "unique"))
+    run("withdrawn", ["original", "alternative"], ("unique", "unique"))
+    run("changed", ["pinned"], ("unique", "unique"))
+
+
+def test_installed_stream_checks_whole_batch_before_grant_claim(tmp_path):
+    host, arguments = _install_read_host(tmp_path, _installed_batch_host)
+    declined = ("short", "ambiguous", "expired", "limited", "duplicate")
+    continued = ("covered", "withdrawn", "changed")
+    scripts, batches = {}, {}
+    for session in declined + continued:
+        batches[session] = [_read_call(f"{session}-{index}", arguments) for index in (1, 2)]
+        route = f"/{session}/v1/responses"
+        scripts[route] = [(f"{session}-response-0", batches[session])]
+        if session in continued:
+            text = "Version 3.14." if session == "covered" else "Could not verify both reads."
+            scripts[route].append((f"{session}-response-1", [_answer(session, text)]))
+    batches["duplicate"][1]["arguments"] = '{"start": 7, ' + json.dumps(arguments)[1:]
+    requests = _serve_read_host(host, scripts)
+
+    assert [path for path, body in requests] == [
+        f"/{session}/v1/responses" for session in declined + continued
+        for index in range(2 if session in continued else 1)
+    ]
+    for session in declined + continued:
+        first, *rest = [body for path, body in requests if path == f"/{session}/v1/responses"]
+        assert first["input"] == [{"role": "user", "content": "Check twice"}]
+        assert first["stream"] is True and first["model"] == "local" and "previous_response_id" not in first
+        tool, = first["tools"]
+        assert tool["name"] == "read_file" and set(tool["parameters"]["required"]) == set(arguments)
+        if session in declined:
+            continue
+        followup, = rest
+        assert followup["previous_response_id"] == f"{session}-response-0"
+        assert followup["tools"] == first["tools"] and followup["stream"] is True
+        for call, item in zip(batches[session], followup["input"], strict=True):
+            assert (item["type"], item["call_id"]) == ("function_call_output", call["call_id"])
+            outcome = json.loads(item["output"])
+            if session == "withdrawn":
+                assert outcome["error"]["code"] == ("stale_grant_revision" if item["call_id"] == "withdrawn-1"
+                                                    else "no_grant")
+            elif item["call_id"] == "changed-2":
+                assert outcome["error"]["code"] == "stale_revision"
+            else:
+                assert outcome == {"kind": "evidence", "source": {"path": "version.txt", "bytes": 4,
+                                   "characters": 4, "encoding": "utf-8", "revision": arguments["revision"]},
+                                   "start": 0, "end": 4, "text": "3.14", "selected_bytes": 4}
+
+    entries = [json.loads(line) for line in (tmp_path / "entries.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert entries == [["covered", arguments], ["covered", arguments], ["changed", arguments]]
+    with closing(sqlite3.connect(tmp_path / "turns.sqlite")) as turns:
+        for session in declined:
+            rows = turns.execute("SELECT kind, payload_json FROM events WHERE session_id=? ORDER BY event_id",
+                                 (session,)).fetchall()
+            assert [kind for kind, payload in rows] == ["proposal", "attempt", "attempt", "observation"]
+            assert [json.loads(payload)["type"] for kind, payload in rows if kind == "attempt"] == [
+                "model_request", "stream_publication",
+            ]
+            assert json.loads(rows[-1][1])["raw_evidence"][-1]["response"]["output"] == batches[session]
+        messages = turns.execute("SELECT session_id, role, content FROM messages ORDER BY message_id").fetchall()
+        assert [(session, role) for session, role, content in messages] == [(name, "assistant") for name in continued]
+        assert json.loads(messages[0][2])["messages"] == [
+            {"role": "user", "content": "Check twice"}, {"role": "assistant", "content": "Version 3.14."},
+        ]
+    database = tmp_path / "grants.sqlite"
+    with closing(sqlite3.connect(database)) as grants:
+        assert grants.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts ORDER BY rowid").fetchall() == [
+            ("reusable", "covered-1", 2), ("reusable", "covered-2", 3), ("pinned", "changed-1", 2),
+        ]
+        revisions = dict(grants.execute("SELECT grant_id, revision FROM plaino_grants"))
+        assert (revisions["once"], revisions["original"], revisions["alternative"]) == (1, 2, 1)
+    artifact = Path(__file__).resolve().parents[1] / ".state" / "atdd-batch-grants.sqlite"
+    artifact.parent.mkdir(exist_ok=True)
+    shutil.copyfile(database, artifact)
+    print(f"insufficient: {sum(session == 'short' for session, values in entries)} reads")
+    print(f"approved: {sum(session == 'covered' for session, values in entries)} reads")
+
+
+@pytest.mark.parametrize("mode,code", [
+    ("truthy", "tool_batch_declined"), ("deferred", "tool_batch_declined"),
+    ("error", "tool_batch_decision_failed"), ("cancel", "cancelled"),
+    ("limit", "tool_limit"), ("duplicate", "duplicate_call"), ("later", "tool_batch_declined"),
+])
+def test_stream_decision_precedes_attempt_and_preserves_observed_calls(tmp_path, mode, code):
+    requests, decisions, entries = [], [], []
+    cancellation = CancellationToken()
+    observations = ToolObservations()
+    registry = ToolRegistry(observe=observations)
+    registry.register("read_file", "Read a number", {
+        "type": "object", "properties": {"number": {"type": "integer"}},
+        "required": ["number"], "additionalProperties": False,
+    }, lambda number: entries.append(number))
+
+    class Client:
+        def stream(self, payload):
+            requests.append(payload)
+            identity = f"round-{len(requests)}"
+            calls = [_read_call(f"{identity}-{number}", {"number": number}) for number in (1, 2)]
+            if mode == "duplicate" and len(requests) == 2:
+                calls[1]["call_id"] = "round-1-2"
+            yield {"type": "response.created", "response": {"id": identity, "status": "in_progress"}}
+            yield {"type": "response.completed", "response": {
+                "id": identity, "status": "completed", "model": "local", "output": calls}}
+
+    async def deferred():
+        pytest.fail("deferred decision ran")
+
+    def approve(calls):
+        decisions.append([call["call_id"] for call in calls])
+        calls[0]["arguments"] = '{"number": 99}'
+        if mode in ("later", "duplicate"):
+            return len(decisions) == 1
+        if mode == "deferred":
+            return deferred()
+        if mode == "error":
+            raise TurnError("host failure", code="stream_unknown")
+        if mode == "cancel":
+            cancellation.request()
+            return True
+        return 1
+
+    database = tmp_path / "turns.sqlite"
+    with TurnStore(database) as store:
+        store.create_session("chat")
+        runner = DurableStreamingTurnRunner(Client(), store, tools=registry, tool_observations=observations)
+        with pytest.raises(DurableStreamingTurnError) as stopped:
+            runner.run("chat", "Read numbers", approve_tool_batch=approve, cancellation=cancellation,
+                       max_tool_rounds=0 if mode == "limit" else 2)
+        assert stopped.value.code == code
+    count = 2 if mode in ("later", "duplicate") else 1
+    assert len(requests) == count
+    expected = [] if mode == "limit" else [["round-1-1", "round-1-2"]]
+    if mode == "later":
+        expected.append(["round-2-1", "round-2-2"])
+    assert decisions == expected
+    assert entries == ([1, 2] if count == 2 else [])
+    with TurnStore(database) as reopened:
+        runner = DurableStreamingTurnRunner(Client(), reopened)
+        turn, = runner.recover("chat")
+        assert turn["unknown"] == "publication" and reopened.messages("chat") == []
+        kinds = [effect["tool_call"]["type"] for effect in turn["effects"]]
+        assert kinds == ["model_request", "stream_publication"] + (
+            ["function_call", "function_call", "model_request"] if count == 2 else [])
+        terminal = turn["effects"][0]["result"]["raw_evidence"][-1]["response"]
+        assert json.loads(terminal["output"][0]["arguments"]) == {"number": 1}
+        runner.reconcile("chat", turn["turn_id"], {"operator": "checked unpublished local turn"})
+        assert runner.recover("chat")[0]["status"] == "reconciled"
+        assert reopened.messages("chat") == [] and len(requests) == count
 
 
 def test_preview_ordered_grant_consumption(tmp_path):

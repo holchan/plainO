@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass
+import inspect
 import json
 import math
 import time
@@ -357,8 +360,12 @@ class DurableStreamingTurnRunner:
 
     def run(self, session_id, user_input, *, model="gpt-4.1",
             instructions: str | None = None, prepared_context=None, authority=None,
-            cancellation=None, max_tool_rounds=8, on_output=None):
+            cancellation=None, max_tool_rounds=8, on_output=None,
+            approve_tool_batch: Callable[[tuple[dict, ...]], bool] | None = None):
+        """Optionally require exact True for a detached tuple of calls before each tool round."""
         _validate_on_output(on_output)
+        if approve_tool_batch is not None and not callable(approve_tool_batch):
+            raise TypeError("approve_tool_batch must be callable or None")
         if type(max_tool_rounds) is not int or max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must be a nonnegative integer")
         if instructions is not None:
@@ -459,6 +466,16 @@ class DurableStreamingTurnRunner:
                 stage = "missing_tool_observations"
                 if self.tool_observations is None:
                     raise DurableStreamingTurnError(stage)
+                if approve_tool_batch is not None:
+                    stage = "tool_batch_decision_failed"
+                    _check_cancellation(cancellation)
+                    decision = approve_tool_batch(tuple(deepcopy(calls)))
+                    if decision is not True:
+                        if (inspect.iscoroutine(decision)
+                                and inspect.getcoroutinestate(decision) == inspect.CORO_CREATED):
+                            decision.close()
+                        stage = "tool_batch_declined"
+                        raise DurableStreamingTurnError(stage)
                 continuation = []
                 for call in calls:
                     _check_cancellation(cancellation)
@@ -522,7 +539,7 @@ class DurableStreamingTurnRunner:
             if stage == "tool_dispatch" and isinstance(error, DurableStreamingTurnError):
                 error.stream_result = result
                 raise
-            if isinstance(error, TurnError):
+            if isinstance(error, TurnError) and stage != "tool_batch_decision_failed":
                 stage = error.code
             # Interrupts keep their original type. Best-effort diagnostics never
             # discharge the stable model attempt or authorize later work.

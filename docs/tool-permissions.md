@@ -107,6 +107,73 @@ The provider must still enforce native preconditions, such as the pinned file
 revision at read time. Neither a match nor a claim receipt proves execution;
 reconcile unknown outcomes before any repeat.
 
+## Check an entire proposed round
+
+Use `preview_permission_matches(calls, grants, *, now)` when the host has not
+assigned grant IDs. Pass a list or tuple of exact `PermissionProposal` values
+and the **complete** inventory of `(PermissionGrant, revision)` snapshots for
+that scope. Each collection is limited to `MAX_PREVIEW_ITEMS` (100). The same
+validation as `match_permission` applies even with zero calls; an invalid later
+entry raises rather than returning a prefix. The helper cannot detect omitted
+grants. Refuse an inventory error instead of paging, truncating or guessing.
+
+The result is a tuple of `PermissionMatch` values in call order at one explicit
+time. A unique one-use match is unavailable to later positions. Ambiguity and
+denial consume nothing and do not stop evaluation. Two calls for the same range
+with one one-use grant predict `unique`, then `no_match`. A reusable grant can
+predict `unique` twice, both at the **input** revision. No prediction reserves
+authority or changes the store. Use `preview_permissions` instead if the host
+already chose an exact grant ID for each operation.
+
+For a [durable tool round](streaming-store.md#explicit-tool-continuation),
+use the following callbacks in place of `select` in `world_for` above. Return
+`world, approve` from that factory. The batch callback sees raw arguments
+**before** registry validation: reject duplicate keys when decoding. The world
+proposal requires an object and rejects nonfinite numbers and invalid Unicode.
+Create grants only for trusted, schema-valid operations.
+
+```python
+from plaino.tool_permissions import preview_permission_matches
+
+chosen = {}
+
+def distinct(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("duplicate argument")
+    return values
+
+def operation(call):
+    values = json.loads(call["arguments"], object_pairs_hook=distinct)
+    return world.proposal(call["name"], values)
+
+def inventory():
+    rows = grants.list_grants(session_id, max_grants=MAX_PREVIEW_ITEMS, max_bytes=65536)
+    return [(row.grant, row.revision) for row in rows]
+
+def approve(calls):
+    proposals = [operation(call) for call in calls]
+    matches = preview_permission_matches(proposals, inventory(), now=clock())
+    if any(match.status != "unique" for match in matches):
+        return False
+    chosen.clear()
+    chosen.update((call["call_id"], match.grant_id)
+                  for call, match in zip(calls, matches, strict=True))
+    return True
+
+def select(call):
+    match = match_permission(operation(call), inventory(), now=clock())
+    if match.status != "unique" or match.grant_id != chosen[call["call_id"]]:
+        return None
+    return GrantSelection(match.grant_id, match.revision)
+```
+
+Pass `approve_tool_batch=approve` to `runner.run` inside `world.bind_stream`.
+Here an inventory exception stops the round. The live selector requires the
+same grant ID but refreshes its revision for every claim. A withdrawal, stale
+revision or changed file can still stop a read. There is no fallback grant,
+atomic external batch or rollback of an earlier read.
+
 ## Preview repeated calls
 
 Use `preview_permissions(calls, grants, *, now)` to see which calls would be
