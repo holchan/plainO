@@ -19,7 +19,7 @@ from plaino.context import Passage, Record, Source, assemble
 from plaino.context_cache import ContextCache, ContextKey
 from plaino.context_selection import MissingSourceError, StaleSourceError
 from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
-from test_cli import adopt_cli_rule, completed, installed_cli, provider
+from test_cli import adopt_cli_rule, completed, installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
 def record(text="Original observation", *, scope="archive", key="note", revision="1", role="assistant"):
@@ -544,6 +544,162 @@ from plaino.evidence_store import EvidenceStore, StaleSourceError
     return run
 
 
+def review_cli(installed_host, *args):
+    return installed_host('''
+import os, runpy
+os.environ["REVIEW_KEY"] = "loopback-fixture"
+runpy.run_module("plaino.cli", run_name="__main__")
+''', "--durable-stream", "--state", "chat.sqlite", "--session-id", "review", *args)
+
+
+@pytest.fixture
+def review_session(tmp_path, installed_host, provider):
+    project = tmp_path / "project"
+    project.mkdir()
+    raw = b'{"python":"3.13","tail":"private tail' + b"x" * 131072 + b'"}'
+    live = project / "ci.json"
+    live.write_bytes(raw)
+    receipt = installed_host('''
+from dataclasses import asdict
+from plaino.file_memory import FileSelection, acquire_files
+from plaino.file_tools import ScopedFiles
+
+files = ScopedFiles("project", max_read_bytes=200000)
+selection = FileSelection("ci.json", files.inspect_file("ci.json")["source"]["revision"])
+archive = EvidenceStore("saved.sqlite", allowed_scopes=["old"])
+pin, = acquire_files(files, archive, scope="old", selections=(selection,), max_files=1, max_archive_bytes=200000)
+print(json.dumps(asdict(pin)))
+''')
+    pin = Source(**json.loads(receipt))
+    assert pin == Source("old", "ci.json", "sha256:" + sha256(raw).hexdigest(), "tool")
+    live.unlink()
+    rules = tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    options = ("--model", "review-model", "--base-url", provider[0], "--api-key-env", "REVIEW_KEY",
+               "--governing-state", "rules.sqlite", "--project-scope", "catalogue")
+    provider[2].append(sse_reply(sse_wire(stream_events("Ready."))))
+    assert review_cli(installed_host, *options, "Begin review.") == "Ready."
+    assert len(provider[1]) == 1
+    assert provider[1][0]["body"]["instructions"] == "Use Python 3.13"
+    adopt_cli_rule(rules, "Use Python 3.14")
+    return pin, raw, options
+
+
+def compare_archived_version(installed_host, pin, archive, endpoint):
+    return installed_host('''
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.governing_state import GoverningStore
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner, prepare_conversation_history
+from plaino.store import TurnStore
+
+receipt, archive, endpoint = sys.argv[1:]
+pin = Source(**json.loads(receipt))
+reader = EvidenceStore(archive, allowed_scopes=["old"])
+try:
+    quote = reader.select(pin, start=11, end=15, max_selected_bytes=4,
+                          expected_sha256=pin.revision.removeprefix("sha256:"))
+except StaleSourceError as error:
+    print(type(error).__name__, str(error))
+else:
+    authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
+    prompt = "Compare versions."
+    with TurnStore("chat.sqlite") as turns:
+        history = prepare_conversation_history(turns.messages("review"))
+        recent = tuple(Passage(Source("review", f"message-{index}", "published", message["role"]),
+                               0, len(message["content"]), message["content"])
+                       for index, message in enumerate(history))
+        prepared = prepare_conversation_context(
+            ConversationBinding("catalogue", "review", authority.revision), authority=authority,
+            current_input=Passage(Source("review", "question", "1", "user"), 0, len(prompt), prompt),
+            recent=recent, selected=(OptionalEvidence(quote),), model="review-model",
+            max_items=5, max_bytes=128, max_request_bytes=4096,
+        )
+        runner = TurnRunner(ResponsesClient(endpoint, timeout=5), store=turns)
+        result = runner.run("review", prompt, model="review-model", prepared_context=prepared, authority=authority)
+        print(result.messages[-1]["content"])
+''', json.dumps(asdict(pin)), archive, endpoint)
+
+
+def test_installed_verified_range_in_reopened_governed_chat(tmp_path, installed_host, provider, review_session):
+    pin, _, options = review_session
+    endpoint, posts, replies = provider
+    answer = "Archived 3.13; current 3.14."
+    replies.extend([completed(answer, response_id="comparison"), sse_reply(sse_wire(stream_events(answer)))])
+    assert compare_archived_version(installed_host, pin, "saved.sqlite", endpoint) == answer
+    output = review_cli(installed_host, *options, "Repeat the comparison.")
+    print(output)
+    assert output == answer
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 3
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    envelope = json.dumps({"kind": "evidence", "source": asdict(pin), "start": 11, "end": 15,
+                           "text": "3.13"}, separators=(",", ":"))
+    history = [message("user", "Begin review."), message("assistant", "Ready.")]
+    prompt = message("user", "Compare versions.")
+    request = {"model": "review-model", "instructions": "Use Python 3.14",
+               "input": [message("user", envelope), *history, prompt]}
+    assert [post["body"] for post in posts] == [
+        {"model": "review-model", "stream": True, "instructions": "Use Python 3.13", "input": history[:1]},
+        {**request, "stream": False},
+        {**request, "stream": True, "input": [*history, prompt, message("assistant", answer),
+                                              message("user", "Repeat the comparison.")]},
+    ]
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
+        rows = db.execute("""SELECT request_json, response_json FROM turns
+                             WHERE session_id='review' ORDER BY rowid""").fetchall()
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+    assert len(rows) == 3 and all(publication for _, publication in rows)
+    assert all("private tail" not in proposal for proposal, _ in rows)
+    first, middle, last = [json.loads(proposal) for proposal, _ in rows]
+    assert first["context"]["binding"]["authority_revision"] == 1
+    assert last["request"] == posts[-1]["body"]
+    context = middle["context"]
+    assert middle["request"] == context["request"] == request
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": "review", "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    assert context["provenance"][0]["source"] == asdict(Source("catalogue", "storage", "2", "user"))
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": asdict(pin), "start": 11, "end": 15,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+
+
+def test_installed_stale_range_preserves_prior_cli_turn(tmp_path, installed_host, provider, review_session):
+    pin, raw, _ = review_session
+    endpoint, posts, _ = provider
+    comparison = endpoint.removesuffix("/v1") + "/compare/v1"
+    state = tmp_path / "chat.sqlite"
+    rules = tmp_path / "rules.sqlite"
+    journal = sqlite_snapshot(state)
+    governing = sqlite_snapshot(rules)
+    saved = (tmp_path / "saved.sqlite").read_bytes()
+    for name, changed in (("version", raw.replace(b"3.13", b"3.99")), ("suffix", raw[:-3] + b'y"}')):
+        archive = tmp_path / f"{name}.sqlite"
+        substitute = EvidenceStore(archive, allowed_scopes=["old"])
+        assert substitute.archive([Record(pin, changed.decode())]) == 1
+        assert substitute.select(pin, start=11, end=15, max_selected_bytes=4).text == changed[11:15].decode()
+        before = archive.read_bytes()
+        result = compare_archived_version(installed_host, pin, archive, comparison)
+        assert result == "StaleSourceError archived original does not match expected_sha256"
+        assert archive.read_bytes() == before
+        assert (tmp_path / "saved.sqlite").read_bytes() == saved
+        assert sqlite_snapshot(state) == journal
+        assert sqlite_snapshot(rules) == governing
+    status = review_cli(installed_host, "--state-status")
+    print(status)
+    turn, = json.loads(status)["turns"]
+    assert turn["status"] == "published"
+    assert [post["path"] for post in posts] == ["/v1/responses"]
+    assert sqlite_snapshot(state) == journal
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT count(*) FROM turns WHERE session_id='review'").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+
+
 @pytest.fixture
 def saved_notes(tmp_path, installed_host):
     root = tmp_path / "project"
@@ -920,6 +1076,67 @@ def test_bounded_select_reopens_large_original_with_bounded_python_allocation(en
     assert sqlite_snapshot(path) == before
 
 
+def test_verified_range_snapshot_and_space(encoded_database, monkeypatch):
+    import plaino.evidence_store as evidence_store
+
+    raw = b"a" * 4095 + b"\xf0\x9f\x99\x82e\xcc\x81\x00" + b"z" * 8_388_608
+    digest = sha256(raw).hexdigest()
+    original = record(raw.decode("utf-8"))
+    EvidenceStore(encoded_database, allowed_scopes=["archive"]).archive([original])
+    with closing(sqlite3.connect(encoded_database)) as db, db:
+        assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    reader = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+
+    def read(limit, end=4099):
+        return reader.select(original.source, start=4095, end=end, max_selected_bytes=limit,
+                             expected_sha256=digest)
+
+    expected = Passage(original.source, 4095, 4099, "\U0001f642e\u0301\x00")
+    with pytest.raises(ValueError, match="^selection exceeds max_selected_bytes$"):
+        read(7)
+    assert read(None) == expected
+    assert read(0, end=4095).text == ""
+
+    def measure(stale):
+        tracemalloc.start()
+        try:
+            if stale:
+                with pytest.raises(StaleSourceError, match="^archived original does not match expected_sha256$"):
+                    read(8)
+            else:
+                assert read(8) == expected
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        print(f"verified range stale={stale}: {peak} peak Python bytes")
+        assert peak < 512 * 1024
+
+    measure(False)
+    decode = evidence_store._record
+    changed = (raw[:-1] + b"!").decode("utf-8")
+
+    def replace_suffix_after_pin(row):
+        pin = decode(row)
+        with closing(sqlite3.connect(encoded_database)) as writer, writer:
+            writer.execute("UPDATE plaino_evidence_records SET original_text = ?", (changed,))
+        return pin
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_store, "_record", replace_suffix_after_pin)
+        end = len(original.text)
+        assert reader.select(original.source, start=end - 1, end=end, max_selected_bytes=1,
+                             expected_sha256=digest) == Passage(original.source, end - 1, end, "z")
+    measure(True)
+    with pytest.raises(StaleSourceError):
+        read(0, end=4095)
+    with pytest.raises(StaleSourceError):
+        read(None)
+    assert reader.select(original.source, start=4095, end=4099, max_selected_bytes=8) == expected
+    with closing(sqlite3.connect(encoded_database)) as db:
+        rows = db.execute("SELECT scope, source_key, revision, original_text FROM plaino_evidence_records")
+        assert rows.fetchall() == [("archive", "note", "1", changed)]
+
+
 def test_bounded_select_combining_sequences_across_chunks(encoded_database):
     store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
     # Both a combining sequence across a UTF-16 chunk and a combining scalar
@@ -964,6 +1181,9 @@ def test_bounded_select_validates_allowance_and_denies_scope_before_database_acc
     path = tmp_path / "evidence.sqlite"
     store = EvidenceStore(path, allowed_scopes=["archive"])
     path.unlink()
+    for invalid in (False, b"a" * 64, "A" * 64, "f" * 63, "g" * 64, "a" * 64 + "\n", "sha256:" + "b" * 64):
+        with pytest.raises(ValueError, match="expected_sha256"):
+            store.select(record().source, start=0, end=1, expected_sha256=invalid)
     for allowance in (-1, True, False, 1.0, float("inf"), "1"):
         with pytest.raises(ValueError, match="^max_selected_bytes must be a nonnegative integer$"):
             store.select(record().source, start=0, end=1, max_selected_bytes=allowance)

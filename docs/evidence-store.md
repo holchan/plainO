@@ -97,7 +97,7 @@ Selection, current authority and provider submission remain caller decisions.
 provenance; it performs no provider request. Metadata, selected-text and final
 request byte allowances are separate boundaries.
 
-## Quote numbered lines after a file changes
+## Verify a quote after a file changes
 
 Keep the `Source` returned by `acquire_files` in your capture receipt, outside
 the archive you will check. File capture pins the complete UTF-8 file as
@@ -106,7 +106,26 @@ complete original text encoded as strict UTF-8 at capture time; arbitrary
 revision labels have no digest semantics. Do not derive the expected digest
 from the archive being checked.
 
-For example, suppose the captured `notes.txt` started with two identical
+For a version inside a long line starting with `{"python":"3.13",`, use the
+retained `old/ci.json` file pin `saved_ci` and the known character offsets:
+
+```python
+from plaino.evidence_store import EvidenceStore
+
+reader = EvidenceStore("saved.sqlite", allowed_scopes=["old"])
+quote = reader.select(
+    saved_ci, start=11, end=15, max_selected_bytes=4,
+    expected_sha256=saved_ci.revision.removeprefix("sha256:"),
+)
+assert (quote.start, quote.end, quote.text) == (11, 15, "3.13")
+```
+
+Only the four quoted bytes count against the allowance. Verification still
+scans the entire archived file. If even the unquoted tail differs, stop on
+`StaleSourceError` before preparing or submitting the comparison. Check the
+receipt and archive rather than retrying without the digest.
+
+For a whole-line quote, suppose the captured `notes.txt` started with two identical
 `Use Python 3.13` lines ending in CRLF. In a later session, use the retained
 file pin `saved_note` to select the second occurrence, even if the live file
 now says `Use Python 3.14` or has been deleted:
@@ -204,12 +223,18 @@ another canonical store. The derived index can be discarded and rebuilt.
   revision and role. It never substitutes a different revision or reads a source
   key as a path. Editing or deleting an external source file cannot alter an
   archived original.
-- `select(source, *, start, end, max_selected_bytes=None) -> Passage` reads the pinned original and copies
+- `select(source, *, start, end, max_selected_bytes=None, expected_sha256=None) -> Passage` reads the pinned original and copies
   a zero-based, half-open range of Python Unicode character indices. Supplementary
   characters count as one character; combining characters retain their separate
   offsets. Empty ranges are valid. Negative, reversed, noninteger or out-of-range
   bounds raise `ValueError`; ranges are never clamped or text truncated.
-  Omitting the allowance (or passing `None`) preserves the full-original read.
+  Without either option, selection preserves the full-original read.
+  `expected_sha256` is optional. When supplied, it must be exactly 64 lowercase
+  hexadecimal digits (no prefix), validated before database access. Selection
+  hashes the complete strict UTF-8 text in the same snapshot as the pin, role
+  and range, even without a byte limit or for an empty range. A mismatch raises
+  `StaleSourceError` without returning a passage. With `None` there is no digest
+  check, even for a revision starting with `sha256:`.
   A finite `max_selected_bytes` must be a nonnegative integer excluding `bool`,
   validated before database access. It counts only the selected text's strict
   UTF-8 bytes, independently of SQLite's file encoding. An exact fit succeeds;
@@ -381,6 +406,10 @@ about real-model competence.
 An isolated wheel check captures a file, reopens its second line and compares it
 with a revision-checked live read through `TurnRunner` and a scripted loopback
 HTTP peer. Changing only the unquoted tail prevents submission and dispatch.
+Another installed check resumes a governed CLI conversation in a Python host,
+submits only `3.13` as evidence under the corrected `Use Python 3.14` rule,
+then continues in the CLI without resending the quote. Replacing the version
+or just its suffix leaves the prior publication intact with no comparison POST.
 UTF-8, UTF-16le and UTF-16be file regressions cover fresh-process originals,
 ranges and revision pins, idempotent duplicates and atomic conflict rollback.
 They also cover U+FFFE/U+FFFF in every stored field, whole-batch rejection for
