@@ -9,7 +9,9 @@ from typing import Literal
 from .authority import Authority
 from .context import ContextItem, Passage, Source, assemble
 from .context_budget import ContextPlan, OptionalEvidence, plan_context
-from .context_request import PreparedContextRequest, prepare_context_request
+from .context_request import (
+    PreparedContextRequest, RequestCharacter, RequestProvenance, prepare_context_request,
+)
 
 _Origin = Literal["governing", "selected", "required_effect", "recent", "current_input"]
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -112,6 +114,90 @@ class PreparedConversationContext:
     request: PreparedContextRequest
     plan: ContextPlan
     origins: tuple[_Origin, ...]
+
+    def trace_position(
+        self,
+        *,
+        authority: Authority,
+        model: str,
+        request_path: tuple[str | int, ...],
+        position: int,
+        max_items: int,
+        max_request_bytes: int,
+    ) -> RequestCharacter | None:
+        """Validate this snapshot and trace a decoded payload character without I/O.
+
+        Origins identify occurrences, not authenticated history. Currentness is
+        relative to the supplied authority, not secretly reloaded external state.
+        """
+        if not isinstance(authority, Authority):
+            raise TypeError("authority must be an Authority")
+        if (not isinstance(self.binding, ConversationBinding)
+                or not isinstance(self.plan, ContextPlan)
+                or not isinstance(self.request, PreparedContextRequest)):
+            raise ValueError("invalid prepared conversation contract")
+        self.binding.__post_init__()
+        if (authority.scope != self.binding.project_scope
+                or authority.revision != self.binding.authority_revision):
+            raise ValueError("authority differs from the bound project revision")
+        for name, limit in (("max_items", max_items), ("max_request_bytes", max_request_bytes)):
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        items = self.plan.items
+        if (type(items) is not tuple or type(self.origins) is not tuple or not items
+                or len(items) > max_items or len(items) != len(self.origins)):
+            raise ValueError("invalid prepared conversation items")
+        groups = {"governing": 0, "selected": 1, "required_effect": 2,
+                  "recent": 3, "current_input": 4}
+        kinds = ("instruction", "evidence", "evidence", "message", "message")
+        last_group = 0
+        governing = []
+        current_inputs = 0
+        for item, origin in zip(items, self.origins, strict=True):
+            if (not isinstance(item, ContextItem) or not isinstance(item.passage, Passage)
+                    or not isinstance(item.passage.source, Source)
+                    or type(origin) is not str or origin not in groups):
+                raise ValueError("invalid prepared conversation occurrence")
+            group = groups[origin]
+            if group < last_group or item.kind != kinds[group]:
+                raise ValueError("origin kind or order differs from conversation groups")
+            last_group = group
+            passage = item.passage
+            Passage.__post_init__(passage)
+            if origin == "governing":
+                if passage.source.scope != self.binding.project_scope:
+                    raise ValueError("governing scope must match the bound project")
+                governing.append(passage)
+            elif origin == "required_effect":
+                if passage.source.scope not in (self.binding.project_scope, self.binding.session_scope):
+                    raise ValueError("required effect scope must match the bound project or session")
+            elif origin in ("recent", "current_input"):
+                _message(passage, self.binding.session_scope, current=origin == "current_input")
+                current_inputs += origin == "current_input"
+        if (tuple(governing) != authority.instructions or current_inputs != 1
+                or self.origins[-1] != "current_input"):
+            raise ValueError("current instructions or final input differ from the binding")
+        provenance = self.request.provenance
+        if (type(provenance) is not tuple or len(provenance) != len(items)
+                or any(not isinstance(entry, RequestProvenance)
+                       or entry.source != item.passage.source
+                       for entry, item in zip(provenance, items, strict=True))):
+            raise ValueError("request provenance differs from original sources")
+        projected = tuple(
+            replace(item, passage=_in_scope(item.passage, self.binding.session_scope))
+            if item.kind == "instruction" else item for item in items
+        )
+        request = replace(self.request, provenance=tuple(
+            replace(entry, source=item.passage.source)
+            for entry, item in zip(provenance, projected, strict=True)
+        ))
+        hit = request.trace_position(
+            projected, scope=self.binding.session_scope, model=model,
+            request_path=request_path, position=position, max_items=max_items,
+            max_bytes=max_request_bytes,
+        )
+        return (replace(hit, source=items[hit.item_index].passage.source)
+                if hit is not None else None)
 
 
 def _in_scope(passage: Passage, scope: str) -> Passage:

@@ -80,6 +80,39 @@ with TemporaryDirectory(dir=".") as directory:
     assert store.load("catalogue").revision == 1
 ```
 
+## Trace a reviewed prompt character
+
+Call the bound preparation, rather than the single-scope request tracer, when
+project rules govern a different session:
+
+```python
+hit = prepared.trace_position(
+    authority=snapshot, model="example-model", request_path=("instructions",),
+    position=0, max_items=5, max_request_bytes=4000,
+)
+if hit is not None:
+    print(prepared.origins[hit.item_index], hit.source, hit.original_offset)
+```
+
+Positions are Python code-point indices in the decoded payload string, not byte
+indices in the outer HTTP JSON. For input text use
+`("input", message_index, "content", 0, "text")`. Each character of an evidence
+JSON escape maps to the same original character. `RequestCharacter` retains the
+original source (including scope, role and full revision pin), occurrence index,
+kind and absolute source offset. Identical text in different groups or repeated
+selections stays distinct. Instruction separators and evidence framing/metadata
+return `None`; invalid paths/positions raise `ValueError`.
+
+Before returning any hit, lookup checks the binding, exact current instructions,
+origin groups, final user input, complete payload and every provenance coordinate
+against the supplied snapshot and limits. Alteration elsewhere also rejects the
+lookup. Only instruction sources are temporarily projected to the session for
+the existing request tracer; the standalone tracer's scope rule is unchanged.
+Lookup does no I/O and neither authenticates caller-supplied history nor grants
+permission to submit. Reload/revalidate current authority separately before
+sending, and prepare/review again if it has changed. Tracing an old snapshot with
+its old authority is inspection, not proof that the rules are still current.
+
 ## Scope, order and provenance
 
 `ConversationBinding(project_scope, session_scope, authority_revision)` is an
