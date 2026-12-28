@@ -240,6 +240,29 @@ cannot authorize continuation: each returned output must match a newly observed
 terminal fact, exact call fields and `handler_started` flag. An unwired bridge
 can only be detected after dispatch; the admitted tool attempt remains unknown.
 
+To decline an entire tool round before its first attempt, pass
+`approve_tool_batch=callback` to `runner.run`. With tools enabled, the runner
+invokes it synchronously once per nonempty tool round, after recording the
+completed model observation and checking the round limit, call envelopes,
+IDs and observation wiring. The argument is a detached tuple of call dictionaries
+in provider order, including the original JSON argument strings. Editing the
+copy cannot change dispatch or evidence. Without the callback, dispatch remains
+per-call. Final text and proposal-only streams need no decision.
+
+Only the literal `True` continues. Other values, including deferred answers,
+stop with `tool_batch_declined`; ordinary callback exceptions stop with
+`tool_batch_decision_failed` and retain their cause. Cancellation is checked
+before the callback and before each attempt. A stopped decision makes no tool
+attempt or follow-up for that batch and publishes no messages. The original
+model observation remains recorded; the unresolved publication fences reentry
+until [explicit reconciliation](#unknown-outcomes-and-reconciliation).
+
+Keep the decision free of dispatch or claims. For example, [preview all grant
+matches](tool-permissions.md#check-an-entire-proposed-round) before letting
+`WorldTools` check and claim each operation against current authority. An
+accepted batch is not a transaction: earlier rounds or calls are not undone
+if a later check fails.
+
 Before each `StreamingTurn` construction the exact request has a committed
 `model_request` attempt, with call IDs `<turn_id>:model:0`, `:model:1`, etc.
 Before every dispatch the complete terminal call has its own stable effect ID

@@ -193,6 +193,43 @@ class PermissionMatch:
 _GrantSnapshot = tuple[PermissionGrant, int]
 
 
+def _preview_limit(name, items):
+    if type(items) not in (list, tuple):
+        raise TypeError(f"{name} must be a list or tuple")
+    if len(items) > MAX_PREVIEW_ITEMS:
+        raise ValueError(f"{name} exceed the preview limit of {MAX_PREVIEW_ITEMS}")
+
+
+def _inventory(grants) -> dict[str, _GrantSnapshot]:
+    _preview_limit("grants", grants)
+    current = {}
+    for pair in grants:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise TypeError("each grant must be a (PermissionGrant, revision) tuple")
+        grant, revision = pair
+        if not isinstance(grant, PermissionGrant):
+            raise TypeError("each snapshot must contain a PermissionGrant")
+        if type(revision) is not int or revision <= 0:
+            raise ValueError("grant revision must be a positive integer")
+        if grant.grant_id in current:
+            raise ValueError("duplicate grant_id in match snapshots")
+        current[grant.grant_id] = pair
+    return current
+
+
+def _match(call, current, now) -> PermissionMatch:
+    eligible = []
+    for grant, revision in current.values():
+        if authorize(call, permission=grant, now=now).allowed:
+            eligible.append((grant.grant_id, revision))
+
+    if not eligible:
+        return PermissionMatch("no_match")
+    if len(eligible) > 1:
+        return PermissionMatch("ambiguous")
+    return PermissionMatch("unique", *eligible[0])
+
+
 def match_permission(
     call: PermissionProposal,
     grants: list[_GrantSnapshot] | tuple[_GrantSnapshot, ...],
@@ -203,32 +240,32 @@ def match_permission(
     if not isinstance(call, PermissionProposal):
         raise TypeError("call must be a PermissionProposal")
     _time("now", now)
-    if type(grants) not in (list, tuple):
-        raise TypeError("grants must be a list or tuple")
-    if len(grants) > MAX_PREVIEW_ITEMS:
-        raise ValueError(f"grants exceed the preview limit of {MAX_PREVIEW_ITEMS}")
+    return _match(call, _inventory(grants), now)
 
-    seen: set[str] = set()
-    eligible: list[tuple[str, int]] = []
-    for pair in grants:
-        if type(pair) is not tuple or len(pair) != 2:
-            raise TypeError("each grant must be a (PermissionGrant, revision) tuple")
-        grant, revision = pair
-        if not isinstance(grant, PermissionGrant):
-            raise TypeError("each snapshot must contain a PermissionGrant")
-        if type(revision) is not int or revision <= 0:
-            raise ValueError("grant revision must be a positive integer")
-        if grant.grant_id in seen:
-            raise ValueError("duplicate grant_id in match snapshots")
-        seen.add(grant.grant_id)
-        if authorize(call, permission=grant, now=now).allowed:
-            eligible.append((grant.grant_id, revision))
 
-    if not eligible:
-        return PermissionMatch("no_match")
-    if len(eligible) > 1:
-        return PermissionMatch("ambiguous")
-    return PermissionMatch("unique", *eligible[0])
+def preview_permission_matches(
+    calls: list[PermissionProposal] | tuple[PermissionProposal, ...],
+    grants: list[_GrantSnapshot] | tuple[_GrantSnapshot, ...],
+    *,
+    now: float,
+) -> tuple[PermissionMatch, ...]:
+    """Predict ordered matches against a complete inventory, without claiming.
+
+    Both inputs are bounded by MAX_PREVIEW_ITEMS. Only a unique one-use
+    match leaves the local pool. Revisions describe the input, not future claims.
+    """
+    _time("now", now)
+    _preview_limit("calls", calls)
+    current = _inventory(grants)
+    matches = []
+    for call in calls:
+        if type(call) is not PermissionProposal:
+            raise TypeError("each call must be a PermissionProposal")
+        match = _match(call, current, now)
+        matches.append(match)
+        if match.grant_id is not None and current[match.grant_id][0].one_use:
+            del current[match.grant_id]
+    return tuple(matches)
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,11 +294,8 @@ def preview_permissions(
     admit each call atomically against current authority before dispatch.
     """
     _time("now", now)
-    for name, items in (("calls", calls), ("grants", grants)):
-        if type(items) not in (list, tuple):
-            raise TypeError(f"{name} must be a list or tuple")
-        if len(items) > MAX_PREVIEW_ITEMS:
-            raise ValueError(f"{name} exceed the preview limit of {MAX_PREVIEW_ITEMS}")
+    _preview_limit("calls", calls)
+    _preview_limit("grants", grants)
 
     current: dict[str, PermissionGrant] = {}
     for grant in grants:
