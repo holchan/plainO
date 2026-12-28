@@ -442,6 +442,217 @@ def test_installed_pair_admission_and_current_bytes(tmp_path, installed_cli):
     assert _run(tmp_path, installed_cli[1], "atomic") == ""
 
 
+def _repeat_preview(approved):
+    return dict(_call("preview", approved), call_id="preview-2", id="preview-2-item",
+                arguments=json.dumps(approved, sort_keys=True, indent=2))
+
+
+def _check_repeat_preview(output, approved):
+    assert output["type"] == "function_call_output" and output["call_id"] == "preview-2"
+    assert json.loads(output["output"]) == {
+        "status": "preview", "operation_id": "change-1", "identity": approved["identity"],
+        "path": "note.txt", "edits": approved["edits"], "applied_edits": [], "requires_readback": False,
+        "text": "blue\n", "old_revision": _revision(b"red\n"), "new_revision": _revision(b"blue\n"),
+    }
+
+
+class CountedPatch(LocalPatchProvider):
+    comparisons = accesses = 0
+
+    def compare_edit(self, request, preview):
+        self.comparisons += 1
+        return super().compare_edit(request, preview)
+
+    def _directories(self, parts):
+        self.accesses += 1
+        return super()._directories(parts)
+
+
+def _crash_repeated(base):
+    admissions = []
+    patch = LocalPatchProvider(Path.cwd())
+    approved = _review(patch)
+    authorized = [_call("preview", approved), _repeat_preview(approved), _call("apply", approved)]
+
+    class StopBeforeApply(TurnStore):
+        def record_attempt(self, turn_id, effect_id, tool_call):
+            if tool_call["type"] == "function_call":
+                assert tool_call == authorized[len(admissions)] and _review(patch) == approved
+            result = super().record_attempt(turn_id, effect_id, tool_call)
+            if tool_call["name"] == "apply_edit":
+                assert admissions == ["preview-1", "preview-2"]
+                os._exit(74)
+            return result
+
+    class ReviewedPreviews(ToolRegistry):
+        def dispatch(self, call):
+            assert call == authorized[len(admissions)] and call["name"] == "preview_edit"
+            admissions.append(call["call_id"])
+            output = super().dispatch(call)
+            (_check_preview if call["call_id"] == "preview-1" else _check_repeat_preview)(output, approved)
+            return output
+
+    observations = ToolObservations()
+    tools = ReviewedPreviews(observe=patch_turn_observer(observations))
+    register_patch_tools(tools, patch)
+    with StopBeforeApply("edit.sqlite") as store:
+        store.create_session("edit")
+        TurnRunner(ResponsesClient(base, timeout=5), tools=tools, store=store,
+                   tool_observations=observations).run("edit", "Review twice, then apply once", max_tool_rounds=3)
+    raise AssertionError("missed committed apply attempt")
+
+
+def _restart_repeated(base):
+    patch = CountedPatch(Path.cwd())
+    assert patch.readback_edit("change-1")["error"]["code"] == "operation_unknown"
+    with TurnStore("edit.sqlite", read_only=True) as store:
+        row, = store.recovery_page("edit", limit=1, max_effects=6, max_bytes=131072)["rows"]
+        _, first, _, second, _, pending = row["effects"]
+        assert row["response"] is None and row["status"] == "needs_reconciliation"
+        assert [effect["status"] for effect in row["effects"]] == ["observed"] * 5 + ["unknown"]
+        assert pending["result"] is None and store.messages("edit") == []
+        selection = dict(session_id="edit", turn_id=row["turn_id"], turn_position=row["id"],
+                         effect_id=pending["effect_id"], max_effects=6, max_bytes=131072)
+        for bound in ({"max_effects": 5}, {"max_bytes": 100}):
+            with TestCase().assertRaises(ValueError):
+                compare_pending_edit(store, patch, preview_effect_id=first["effect_id"], **(selection | bound))
+            assert patch.comparisons == patch.accesses == 0
+        for count, preview in enumerate((first, second), 1):
+            report = compare_pending_edit(store, patch, preview_effect_id=preview["effect_id"], **selection)
+            assert (report.session_id, report.turn_id, report.turn_position) == ("edit", row["turn_id"], row["id"])
+            assert (report.preview_effect_id, report.effect_id) == (preview["effect_id"], pending["effect_id"])
+            assert (report.preview_call_id, report.call_id) == (f"preview-{count}", "apply-1")
+            comparison = report.comparison
+            assert report.operation_id == comparison["operation_id"] == "change-1"
+            assert comparison["status"] == "comparison" and comparison["observed_state"] == "original"
+            assert comparison["path"] == "note.txt"
+            assert comparison["original_identity"] == comparison["source"]["identity"]
+            assert comparison["original_identity"] == json.loads(preview["tool_call"]["arguments"])["identity"]
+            assert comparison["old_revision"] == comparison["source"]["revision"] == _revision(b"red\n")
+            assert comparison["new_revision"] == _revision(b"blue\n")
+            assert patch.comparisons == patch.accesses == count
+            assert Path("note.txt").read_bytes() == b"red\n"
+            print(f"{report.operation_id}: {comparison['observed_state']}; awaiting reconciliation")
+    assert patch.readback_edit("change-1")["error"]["code"] == "operation_unknown"
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=patch_turn_observer(observations))
+    register_patch_tools(tools, patch)
+    with TurnStore("edit.sqlite") as store:
+        for runner, failure in ((TurnRunner, TurnError), (DurableStreamingTurnRunner, DurableStreamingTurnError)):
+            active = runner(ResponsesClient(base, timeout=5), store=store, tools=tools,
+                            tool_observations=observations)
+            with TestCase().assertRaises(failure) as stopped:
+                active.run("edit", "Start another turn")
+            assert stopped.exception.code == "needs_reconciliation"
+        assert observations.events() == [] and store.messages("edit") == []
+    command = "import sys; sys.path.insert(0, sys.argv.pop(1)); from plaino.cli import main; sys.exit(main())"
+    status = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", command, sys.argv[1],
+                             "--state-status", "--state", "edit.sqlite", "--session-id", "edit"],
+                            capture_output=True, text=True, timeout=60)
+    assert status.returncode == 0 and not status.stderr, status.stdout + status.stderr
+    assert "needs_reconciliation" in status.stdout
+    print(status.stdout.strip())
+
+
+def test_installed_repeated_preview_before_pending_apply(tmp_path, installed_cli, responses_server):
+    base, requests, replies = responses_server
+    base = base.removesuffix("/v1") + "/edit/v1"
+    note, state = tmp_path / "note.txt", tmp_path / "edit.sqlite"
+    note.write_bytes(b"red\n")
+    original = note.stat()
+    approved = _review(LocalPatchProvider(tmp_path))
+    calls = [_call("preview", approved), _repeat_preview(approved), _call("apply", approved)]
+    for kind, call in zip(("preview", "repeat", "apply"), calls):
+        replies.append(_response(kind, call))
+    assert _run(tmp_path, installed_cli[1], "crash-repeated", base, expected=74) == ""
+    before = _raw(state)
+    assert len(before["effects"]) == 6 and not before["messages"]
+    with TurnStore(state, read_only=True) as store:
+        turn, = store.recover("edit")
+        for index, (kind, call) in enumerate(zip(("preview", "repeat", "apply"), calls)):
+            model, effect = turn["effects"][index * 2:index * 2 + 2]
+            assert effect["tool_call"] == call
+            assert model["result"]["response"] == _response(kind, call)
+            assert model["tool_call"]["arguments"] | {"stream": False} == requests[index]["body"]
+            if index:
+                assert requests[index]["body"]["previous_response_id"] == ("resp_preview", "resp_repeat")[index - 1]
+                assert requests[index]["body"]["input"] == [turn["effects"][index * 2 - 1]["result"]]
+            else:
+                assert "previous_response_id" not in requests[index]["body"]
+                assert requests[index]["body"]["input"] == [{"role": "user", "content": "Review twice, then apply once"}]
+            if index < 2:
+                (_check_preview if index == 0 else _check_repeat_preview)(effect["result"], approved)
+            else:
+                assert effect["result"] is None
+    output = _run(tmp_path, installed_cli[1], "restart-repeated", base)
+    assert output.count("change-1: original; awaiting reconciliation") == 2 and "needs_reconciliation" in output
+    assert _raw(state) == before
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        assert database.execute("SELECT count(*) FROM effects").fetchone() == (6,)
+        assert database.execute("SELECT count(*) FROM effects WHERE call_id = 'apply-1' "
+                                "AND result_json IS NULL").fetchone() == (1,)
+        assert database.execute("SELECT count(*) FROM effects WHERE call_id IN ('preview-1','preview-2') "
+                                "AND result_json IS NOT NULL").fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM messages WHERE session_id = 'edit'").fetchone() == (0,)
+    assert note.read_bytes() == b"red\n" and os.path.samestat(original, note.stat())
+    assert note.stat().st_mtime_ns == original.st_mtime_ns
+    assert [request["path"] for request in requests] == ["/edit/v1/responses"] * 3
+    print(output)
+
+
+def test_repeated_preview_requires_exact_observations(tmp_path):
+    note = tmp_path / "note.txt"
+    note.write_bytes(b"red\n")
+    original = LocalPatchProvider(tmp_path)
+    approved = _review(original)
+    approved["edits"].append({"start": 3, "end": 3, "expected": "", "replacement": "!"})
+    plan = original.preview_edit(**approved)
+
+    def check(arguments, result, *, name="preview_edit", mutate=None, accepted=False):
+        pair = _pair(approved, plan)
+        prior = dict(pair[1][1], name=name, call_id="prior", id="prior-item", arguments=arguments)
+        output = dict(pair[1][2], call_id="prior", output=result)
+        pair[0][2]["response"]["output"].insert(0, prior)
+        pair[2][1]["arguments"]["input"].insert(0, output)
+        pair.insert(1, ("prior", prior, output))
+        if mutate is not None:
+            mutate(pair)
+        patch = CountedPatch(tmp_path)
+        with TurnStore(":memory:") as store:
+            _record(store, pair)
+            selection = dict(session_id="edit", turn_id="turn", turn_position=2, preview_effect_id="before",
+                             effect_id="pending", max_effects=5, max_bytes=65536)
+            if accepted:
+                report = compare_pending_edit(store, patch, **selection)
+                assert report.comparison["observed_state"] == "original"
+                assert patch.comparisons == patch.accesses == 1
+            else:
+                with TestCase().assertRaises(ValueError):
+                    compare_pending_edit(store, patch, **selection)
+                assert patch.comparisons == patch.accesses == 0
+
+    check(json.dumps(approved, indent=2, sort_keys=True), json.dumps(plan, indent=2, sort_keys=True), accepted=True)
+    for mutate in (lambda pair: pair[0][2]["response"]["output"].append(pair[1][1]),
+                   lambda pair: pair[1][2].update(call_id="foreign"),
+                   lambda pair: pair[1][2].update(status="failed"),
+                   lambda pair: pair[3][1]["arguments"].update(previous_response_id="foreign"),
+                   lambda pair: pair[3][1]["arguments"].update(input=[pair[2][2]])):
+        check(json.dumps(approved), json.dumps(plan), mutate=mutate)
+    for field, value in (("path", "other.txt"), ("identity", "other"), ("old_revision", _revision(b"other")),
+                         ("new_revision", _revision(b"other")), ("edits", plan["edits"][::-1]),
+                         ("text", "other"), ("requires_readback", 0), ("applied_edits", plan["edits"]),
+                         ("status", "rejected"), ("operation_id", "other")):
+        check(json.dumps(approved), json.dumps(plan | {field: value}))
+    check(json.dumps(approved), json.dumps({key: value for key, value in plan.items() if key != "text"}))
+    check(json.dumps(approved), '{"text":"blue!\\n",' + json.dumps(plan)[1:])
+    check(json.dumps(approved).replace('"start": 0', '"start": false'), json.dumps(plan))
+    check(json.dumps(approved), json.dumps({"error": {"code": "invalid_arguments"}}))
+    for changed in (dict(approved, path="other.txt"), dict(approved, edits=approved["edits"][::-1])):
+        check(json.dumps(changed), json.dumps(plan))
+    check(json.dumps(approved), json.dumps(dict(status="rejected", operation_id="change-1",
+          error={"code": "not_authorized"}, applied_edits=[], requires_readback=False)), name="apply_edit")
+
+
 if __name__ == "__main__":
     def _audit(event, args):
         if event == "os.rename" and Path(args[1]).name == "note.txt":
@@ -449,4 +660,5 @@ if __name__ == "__main__":
 
     assert Path(sys.modules["plaino.edit_readback"].__file__).is_relative_to(sys.argv[1])
     sys.addaudithook(_audit)
-    {"crash": _crash, "restart": _restart, "atomic": _atomic}[sys.argv[2]](*sys.argv[3:])
+    {"crash": _crash, "restart": _restart, "atomic": _atomic, "crash-repeated": _crash_repeated,
+     "restart-repeated": _restart_repeated}[sys.argv[2]](*sys.argv[3:])

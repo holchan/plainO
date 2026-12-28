@@ -106,7 +106,8 @@ def _proposals(response: dict, proposed: set[str]) -> list[dict]:
     return calls
 
 
-def _check_edit(call: dict, output: dict, selected: str) -> None:
+def _check_edit(call: dict, output: dict, selected_request: dict, selected_preview: dict) -> None:
+    selected = selected_request["operation_id"]
     saved = _stored_json(output["output"])
     error = saved.get("error")
     refusal = (set(saved) == {"error"} and type(error) is dict and not error.keys() - {"code", "message"}
@@ -126,6 +127,9 @@ def _check_edit(call: dict, output: dict, selected: str) -> None:
             return
         raise
     identity = request["operation_id"]
+    if (call["name"] == "preview_edit" and saved.get("status") == "preview"
+            and _same_json(request, selected_request) and _same_json(saved, selected_preview)):
+        return
     if (identity == selected or saved.get("operation_id", identity) != identity
             or not refusal and call["name"] == "apply_edit" and not _patch_settled(call, output)
             or not refusal and saved.get("status") != "rejected" and "operation_id" not in saved):
@@ -148,8 +152,9 @@ def _check_lookup(request: dict, saved: dict, selected: str) -> None:
         raise ValueError("conflicting readback")
 
 
-def _validate_rounds(row: dict, operation_id: str, selected_calls: set[str], max_bytes: int) -> None:
+def _validate_rounds(row: dict, request: dict, preview: dict, selected_calls: set[str], max_bytes: int) -> None:
     """Follow direct model rounds and their ordered dispatches up to the crash."""
+    operation_id = request["operation_id"]
     expected = initial = _initial(row, max_bytes)
     responses, proposed = set(), set()
     effects = iter(row["effects"])
@@ -188,7 +193,7 @@ def _validate_rounds(row: dict, operation_id: str, selected_calls: set[str], max
                 raise ValueError("uncorrelated tool output")
             if (proposal["name"] in ("preview_edit", "apply_edit", "readback_edit")
                     and proposal["call_id"] not in selected_calls):
-                _check_edit(proposal, output, operation_id)
+                _check_edit(proposal, output, request, preview)
             outputs.append(output)
         expected = {key: initial[key] for key in ("model", "tools", "instructions") if key in initial}
         expected.update(previous_response_id=response["id"], input=outputs)
@@ -219,8 +224,8 @@ def compare_pending_edit(
         if (observed["status"] != "observed" or call["type"] != "function_call" or call["name"] != "preview_edit"
                 or call["call_id"] == pending.call_id or not _same_json(request, _stored_json(call["arguments"]))):
             raise ValueError("expected matching preview")
-        _validate_rounds(row, request["operation_id"], {call["call_id"], pending.call_id}, max_bytes)
         preview = _stored_json(observed["result"]["output"])
+        _validate_rounds(row, request, preview, {call["call_id"], pending.call_id}, max_bytes)
     except (KeyError, IndexError, TypeError, ValueError, RecursionError, TurnError):
         raise ValueError("expected a matching direct preview and pending edit") from None
     comparison = provider.compare_edit(request, preview)
