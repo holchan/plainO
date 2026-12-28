@@ -23,10 +23,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import plaino.cli
 from plaino.cli import _ReplyClient, _prompts, main
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_ROOT = Path(plaino.__file__).resolve().parents[1]
 KEY = "cli-fixture-credential-71d8b9"
 
 
@@ -92,7 +94,7 @@ assert recorded == [], [(warning.category.__name__, str(warning.message)) for wa
 """
     result = subprocess.run(
         [sys.executable, "-B", "-c", script, outcome], cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(Path(sys.modules[main.__module__].__file__).resolve().parents[1])},
+        env={**os.environ, "PYTHONPATH": str(PACKAGE_ROOT)},
         capture_output=True, text=True, encoding="utf-8", timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -271,17 +273,20 @@ def command(tmp_path, provider):
     workdir = tmp_path / "working"
     workdir.mkdir()
 
-    def run(*arguments, input="", stdin=None, inject=True, credential=KEY):
+    def run(*arguments, input="", stdin=None, inject=True, credential=KEY, trace_imports=False):
         environment = {
             name: value for name, value in os.environ.items()
             if name not in ("PYTHONPATH", "OPENAI_API_KEY", "CHAT_KEY", "PLAINO_TEST_INJECT_BOUNDARIES",
                             "PYTHONUTF8", "PYTHONIOENCODING")
         }
-        paths = [str(ROOT / "src")]
+        paths = [str(PACKAGE_ROOT)]
         if inject:
             paths.insert(0, str(injection))
             environment["PLAINO_TEST_INJECT_BOUNDARIES"] = "yes"
         environment["PYTHONPATH"] = os.pathsep.join(paths)
+        if trace_imports:
+            environment["PYTHONVERBOSE"] = "1"
+            environment["PYTHONIOENCODING"] = "utf-8"
         if credential is not None:
             environment["CHAT_KEY"] = credential
         result = subprocess.run(
@@ -300,6 +305,16 @@ def command(tmp_path, provider):
         return result
 
     return run
+
+
+def test_product_command_loads_same_cli_as_parent(command, provider):
+    result = command("Ready?", inject=False, trace_imports=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Ready.\n"
+    assert [post["path"] for post in provider[1]] == ["/v1/responses"]
+    parent = Path(plaino.cli.__file__).resolve()
+    origins = [line for line in result.stderr.splitlines() if line.endswith("cli.py")]
+    assert any(line.endswith(str(parent)) for line in origins), (parent, origins)
 
 
 def test_single_prompt_uses_real_http_and_only_reply_goes_to_stdout(command, provider):
@@ -376,7 +391,7 @@ def test_help_needs_no_credential_or_provider(command, provider):
 
 
 def test_import_performs_no_network_or_runtime_imports(tmp_path):
-    environment = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+    environment = dict(os.environ, PYTHONPATH=str(PACKAGE_ROOT))
     result = subprocess.run([sys.executable, "-c", '''
 import socket, sys
 def forbidden(*args, **kwargs):
@@ -1924,7 +1939,7 @@ sys.addaudithook(guard)
     environment = {name: value for name, value in os.environ.items()
                    if name not in ("OPENAI_API_KEY", "CHAT_KEY", "STATUS_FORBIDDEN_CREDENTIAL",
                                    "PYTHONPATH", "PLAINO_TEST_INJECT_BOUNDARIES")}
-    environment["PYTHONPATH"] = os.pathsep.join((str(guards), str(ROOT / "src")))
+    environment["PYTHONPATH"] = os.pathsep.join((str(guards), str(PACKAGE_ROOT)))
 
     def start(*arguments, stdin=subprocess.PIPE):
         return subprocess.Popen(
@@ -3348,7 +3363,7 @@ def test_documented_archive_evidence_command_preserves_json_in_windows_powershel
         [str(shell), "-NoProfile", "-NonInteractive", "-File", str(script)],
         cwd=tmp_path, input=b"", capture_output=True, timeout=30,
         env={**{k: v for k, v in os.environ.items() if k != "PLAINO_TEST_INJECT_BOUNDARIES"},
-             "PYTHONPATH": str(ROOT / "src"), "CHAT_KEY": KEY},
+             "PYTHONPATH": str(PACKAGE_ROOT), "CHAT_KEY": KEY},
     )
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     assert result.stdout.replace(b"\r\n", b"\n") == b"Shell answer.\n" and result.stderr == b""
