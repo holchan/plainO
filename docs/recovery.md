@@ -50,14 +50,25 @@ target; refresh the read or investigate before proceeding.
 `tool_call` with the original argument string and provider fields intact.
 Its action is `await_readback`. A dispatch diagnostic is correlated only when
 its exact `turn_id:dispatch:<effect_id>` call ID and linked effect match the
-selected call; diagnostics for sibling calls do not affect selection. When
-present, `diagnostic_effect_id` and `diagnostic` identify the separate recorded
-evidence, and `phase`,
-`handler_started` and `output` expose the correlated registry terminal reported
-by either runner. Without a recorded terminal, those fields are `None`. This
-does not mean the handler did not start. Even a terminal diagnostic is not
-proof of the external outcome, and an unknown stream publication is not a
-function dispatch.
+selected call; diagnostics for sibling calls do not affect selection.
+
+- Missing diagnostic: `diagnostic_effect_id` and `diagnostic_status` are `None`.
+- Attempted diagnostic with an explicit null result and `unknown` status:
+  `diagnostic_effect_id` identifies that separate attempt and `diagnostic_status`
+  is `"unknown"`. The original call remains available for independent readback,
+  even when saving the diagnostic result rolled back after callback delivery.
+  The attempted terminal must match the exact call ID, name, original argument
+  string and correlated result, in either the direct or paired streamed shape.
+- Observed diagnostic: `diagnostic_status` is `"observed"`; `diagnostic` holds
+  the recorded evidence, and `phase`, `handler_started` and `output` expose its
+  correlated registry terminal reported by either runner.
+
+For both missing and unknown diagnostics, `diagnostic`, `phase`,
+`handler_started` and `output` remain `None`: an attempted diagnostic is not an
+observed result. This does not mean the handler did not start. Duplicate links,
+contradictory evidence and inconsistent states are rejected without changing the
+row. Even an observed terminal diagnostic is not proof of the external outcome,
+and an unknown stream publication is not a function dispatch.
 
 Obtain a fresh, independent observation of the exact external target, then
 explicitly reconcile with the owner before starting work that could duplicate
