@@ -28,6 +28,18 @@ assert result.messages[-1] == {"role": "assistant", "content": "Hello"}
 assert result.telemetry["response_count"] == 1
 ```
 
+## Contradictory completion
+
+A new `status="completed"` response is contradictory if `incomplete_details`
+is anything other than missing or JSON null (including `{}`, `false`, `0`, `""`
+and arrays). `TurnRunner` first retains its detached original model observation,
+then raises `TurnError(code="invalid_response")` before attempting a function
+call, consuming a grant, continuing or publishing. Telemetry is not completed;
+earlier published history is unchanged. The response is not rewritten into a
+partial answer. Genuine incomplete responses retain their existing semantics.
+Inspect retained attempts before resubmitting; use the existing explicit
+reconciliation path for unresolved effects, not an automatic retry.
+
 ## Explicit current instructions
 
 Pass `instructions: str | None = None` separately from ordinary user text:

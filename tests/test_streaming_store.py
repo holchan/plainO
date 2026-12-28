@@ -17,6 +17,12 @@ import traceback
 
 import pytest
 
+from test_cli import installed_cli, provider as incomplete_provider, sse_reply, sse_wire
+from test_session import (
+    exercise_installed_incomplete_archive, incomplete_archive_program, incomplete_database_rows,
+    installed_incomplete_process,
+)
+
 from plaino.cancellation import CancellationToken
 from plaino.responses import ResponsesClient
 from plaino.session import ToolObservations, TurnError, TurnRunner
@@ -3353,6 +3359,92 @@ def test_streamed_page_classification_uses_one_concurrent_commit_snapshot(tmp_pa
         assert later["rows"][0]["effects"][0]["result"] == {"type": "stream_publication_recorded"}
         assert not reader._connection.in_transaction
     assert client.calls == 0
+
+
+def test_installed_stream_incomplete_completion_reopens_without_read(tmp_path, installed_cli, incomplete_provider):
+    endpoint, database = exercise_installed_incomplete_archive(
+        tmp_path, installed_cli, incomplete_provider, stream=True)
+    original = incomplete_database_rows(database)
+    grants = incomplete_database_rows(tmp_path / "grants.sqlite")
+    target = installed_cli[1]
+    with closing(sqlite3.connect(database)) as reader:
+        effects = {json.loads(call)["type"]: (identity, result) for identity, call, result in reader.execute(
+            "SELECT effect_id,tool_call_json,result_json FROM effects")}
+        evidence, = reader.execute("SELECT tool_call_json FROM effects WHERE json_extract(tool_call_json,'$.type')='stream_evidence'").fetchone()
+    observation = json.loads(evidence)["arguments"]["observation"]
+    assert observation["response_id"] == "admitted-provider-id"
+    assert observation["status"] == "failed" and observation["error"] == "malformed_event"
+    assert observation["terminal_status"] is None
+    assert observation["raw_evidence"] == [{"type": "response.created", "response": {
+        "id": "admitted-provider-id", "status": "in_progress"}}]
+    assert effects["model_request"][1] is effects["stream_publication"][1] is None
+    status = installed_incomplete_process(target, tmp_path, "--state", database, "--session-id", "review",
+                                         "--state-status", "--durable-stream")
+    assert status.returncode == 0 and status.stderr == ""
+    turn, = json.loads(status.stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    assert [effect["response_id"] for effect in turn["effects"] if "response_id" in effect] == [
+        "admitted-provider-id"]
+    assert all(effects[kind][0] in status.stdout for kind in ("model_request", "stream_publication"))
+    assert incomplete_database_rows(database) == original
+    assert incomplete_database_rows(tmp_path / "grants.sqlite") == grants
+    restarted = installed_incomplete_process(target, tmp_path, endpoint, "stream", "restart",
+                                             program=incomplete_archive_program())
+    assert restarted.returncode == 0 and '"turn_error": "needs_reconciliation"' in restarted.stdout
+    assert incomplete_database_rows(database) == original
+    assert incomplete_database_rows(tmp_path / "grants.sqlite") == grants
+    assert len(incomplete_provider[1]) == 1 and not (tmp_path / "archive-entries").exists()
+
+
+@pytest.mark.parametrize("admitted_id,contradictory", [
+    ("admitted-provider-id", False), (None, False), (None, True),
+], ids=["admitted-prefix", "empty-prefix", "rejected-identity"])
+def test_installed_cli_recovery_reports_only_admitted_identity(
+    tmp_path, installed_cli, incomplete_provider, admitted_id, contradictory,
+):
+    import os
+
+    base, requests, replies = incomplete_provider
+    prefix = [] if admitted_id is None else [{"type": "response.created", "response": {
+        "id": admitted_id, "status": "in_progress"}}]
+    if contradictory:
+        prefix.append({"type": "response.completed", "response": {
+            "id": "not-admitted-provider-id", "status": "completed", "output": [],
+            "incomplete_details": {}}})
+    replies.append(sse_reply(sse_wire(prefix)))
+    environment = dict(os.environ, PYTHONPATH=str(installed_cli[1]), OPENAI_API_KEY="loopback-only-key")
+    command = [sys.executable, "-B", "-P", "-S", "-W", "error", "-m", "plaino.cli",
+               "--state", "stream.sqlite", "--session-id", "review", "--durable-stream"]
+
+    def invoke(*arguments):
+        result = subprocess.run([*command, *arguments], cwd=tmp_path, env=environment,
+                                capture_output=True, text=True, timeout=30)
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+        return result
+
+    stopped = invoke("--model", "local", "--base-url", base, "Compare versions.")
+    assert stopped.returncode == 1 and stopped.stdout == ""
+    assert "No automatic retry." in stopped.stderr
+    path = tmp_path / "stream.sqlite"
+    with closing(sqlite3.connect(path)) as reader:
+        before = list(reader.iterdump())
+        effects = {json.loads(call)["type"]: identity for identity, call in reader.execute(
+            "SELECT effect_id,tool_call_json FROM effects")}
+        raw, = reader.execute("SELECT tool_call_json FROM effects WHERE "
+                              "json_extract(tool_call_json,'$.type')='stream_evidence'").fetchone()
+        assert json.loads(raw)["arguments"]["observation"]["response_id"] == admitted_id
+    status = invoke("--state-status")
+    assert status.returncode == 0 and status.stderr == ""
+    turn, = json.loads(status.stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    assert all(effects[kind] in status.stdout for kind in ("model_request", "stream_publication"))
+    with closing(sqlite3.connect(path)) as reader:
+        assert list(reader.iterdump()) == before
+    assert len(requests) == 1
+    identities = [effect["response_id"] for effect in turn["effects"] if "response_id" in effect]
+    assert identities == ([] if admitted_id is None else [admitted_id])
+    assert "not-admitted-provider-id" not in status.stdout
 
 
 def test_installed_wheel_opts_into_durable_tool_continuation_outside_checkout(tmp_path):

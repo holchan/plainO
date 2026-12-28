@@ -19,6 +19,31 @@ result = turn.run()
 print(result.status, result.telemetry["total_latency_seconds"])
 ```
 
+A `response.completed` snapshot with non-null `incomplete_details` is rejected,
+including empty objects, false, zero, empty strings and arrays. Missing and null
+remain compatible; `response.incomplete` keeps its existing semantics. Rejection
+returns `status="failed"`, `error="malformed_event"`, `terminal_status=None`.
+Only the admitted prefix contributes raw evidence, callbacks, usage and event
+counts; the rejected terminal cannot deliver completed output. An earlier
+`response.created` retains its exact provider ID, and acquired readers are
+released synchronously once.
+
+When composed with `DurableStreamingTurnRunner`, this refusal leaves the model
+and publication attempts unresolved, with the admitted prefix retained separately.
+No tool dispatch, grant consumption, continuation or chat publication follows.
+After reopen, `--state-status --durable-stream` reports `needs_reconciliation`
+without changing rows or settling effects. Each stream-evidence effect reports
+its admitted provider `response_id` alongside the unchanged local effect IDs;
+the field is absent when no provider identity was admitted. Inspection neither
+infers an identity from rejected events nor opens a provider request.
+New work remains fenced before provider I/O until the existing explicit
+reconciliation path is satisfied; inspection is not reconciliation.
+The CLI reports `No automatic retry.` and does not print completed output from
+the rejected terminal. Any earlier streamed previews remain partial, not a
+published answer. Earlier publications remain readable.
+Installed loopback checks cover these boundaries and absent/null controls, not
+live-provider compatibility or model competence.
+
 Construction also admits caller-supplied `response_id`, `origin` and `turn`
 before sampling the clock or calling `client.stream`. Labels must be nonempty
 strings of at most 512 code points and contain only Unicode scalar values;
