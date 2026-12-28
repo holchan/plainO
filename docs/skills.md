@@ -180,6 +180,48 @@ providers must not reuse a pin for altered text. Optional transcript hashes dete
 changes relative to their digest, not authenticity. Provider identity is retained
 and checked for consistency, not cryptographically attested.
 
+### Keep only chosen supporting originals
+
+Use `select_skill_records` when a procedure and one example fit but the entire
+bundle does not. Supply the exact `Source` pins from a reviewed manifest or a
+previous inspection of `skill.supporting`. Discovery lists procedures and tags,
+not their supporting pins. Continuing the reporting example:
+
+```python
+from plaino.skills import select_skill_records
+
+appendix = Record(Source("examples", "appendix", "1", "document"), "x" * 4096)
+manual = MemorySkillProvider("team-handbook", (
+    Skill(descriptor, original, (appendix, support)),
+))
+ledger = Source("examples", "ledger", "1", "user")
+records = select_skill_records(
+    manual, descriptor, applicability="csv-total", supporting=(ledger,),
+    max_scanned=2, max_metadata_bytes=64, max_records=2, max_bytes=128,
+)
+assert records == (original, support)
+```
+
+The result is a tuple of whole original `Record` values, not a smaller `Skill`.
+The procedure comes first; `supporting=()` keeps only that procedure. Otherwise
+the remaining records follow caller order. Scope, key, revision **and role**
+must match. Repeating a scope/key/revision, even with a different role, is
+ambiguous in the request or anywhere in the bundle, including the procedure.
+A missing or stale pin fails the entire selection without fallback or retry.
+
+All four limits are required nonnegative integers. `max_scanned` counts every
+supporting record; `max_metadata_bytes` sums their scope, key, revision and role
+fields in strict UTF-8, including excluded records. Separately, `max_records`
+counts returned records. `max_bytes` charges the descriptor once, the selected
+support labels and all returned text in strict UTF-8. Excluded bodies cost no
+result bytes. Both budgets must fit; neither truncates a record.
+
+The provider still reads one complete `Skill`. Provider I/O, adapter allocation
+and transcript file limits are separate. Optional `cancellation` is cooperative.
+Selection neither adopts instructions nor grants tools. To send evidence, choose
+passages, inspect their admission in the prepared context and explicitly submit
+the turn. Admission does not establish that a model followed the procedure.
+
 ## Bounds and failures
 
 Listing, discovery, paging and acquisition accept an optional keyword-only `CancellationToken` from
@@ -269,7 +311,7 @@ inspection also failed, that exact original exception remains primary with this
 `TypeError` as its explicit cause. The ownership boundary remains the obtained
 iterator's single optional close call, never a separate wrapper or provider.
 
-Acquisition counts the procedural record and every supporting record.
+Full acquisition with `acquire_skill` counts the procedural record and every supporting record.
 `max_bytes` charges the descriptor string fields once, each supporting record's
 source fields, and every complete original body in strict UTF-8. It excludes
 container overhead, serialized framing and downstream provider request framing.
