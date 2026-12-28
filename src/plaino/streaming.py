@@ -68,6 +68,19 @@ def _validate_unicode_scalars(value: Any) -> None:
             pending.extend(current)
 
 
+def _apply_event_name(event: dict[str, Any], name: str | None) -> None:
+    if "type" not in event:
+        if name is None:
+            raise ValueError("SSE event has no type")
+        event["type"] = name
+        return
+    kind = event["type"]
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("SSE event type must be a nonblank string")
+    if name is not None and kind != name:
+        raise ValueError("SSE event name and type disagree")
+
+
 def _decode_segments(chunk: bytes) -> Iterator[bytes]:
     """Bound decoding work without decoding past a possible event boundary."""
     for offset in range(0, len(chunk), _DECODE_CHUNK_BYTES):
@@ -120,12 +133,12 @@ def _checkpoint(cancellation: CancellationToken | None) -> None:
 
 def _iter_sse(
     chunks: Iterable[bytes], close_chunks: bool, cancellation: CancellationToken | None,
-    max_stream_bytes: int | None,
+    max_stream_bytes: int | None, event_type_from_name: bool,
 ) -> Iterator[dict[str, Any]]:
     _checkpoint(cancellation)
     reader = iter(chunks)
     try:
-        for event in _parse_sse(reader, cancellation, max_stream_bytes):
+        for event in _parse_sse(reader, cancellation, max_stream_bytes, event_type_from_name):
             _checkpoint(cancellation)
             yield event
             _checkpoint(cancellation)
@@ -149,12 +162,13 @@ def iter_sse(
     chunks: Iterable[bytes], *, close_chunks: bool = False,
     cancellation: CancellationToken | None = None,
     max_stream_bytes: int | None = None,
+    event_type_from_name: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from Responses API SSE ``data`` events.
 
     UTF-8 sequences and protocol lines may cross input chunk boundaries. LF,
-    CRLF, and lone CR line endings are accepted; comment lines and fields other
-    than ``data`` are ignored. Multiple data lines are joined with a newline as
+    CRLF, and lone CR line endings are accepted. By default only ``data``
+    fields matter. Multiple data lines are joined with a newline as
     required by SSE before JSON decoding. The JSON object is yielded without
     filtering, so tool, usage, unknown, and provider error events are retained
     in their original order.
@@ -173,6 +187,11 @@ def iter_sse(
     integer number of bytes, including ignored frames, delimiters and partial
     UTF-8 sequences. Excess input raises ``SSEStreamTooLargeError``. Bytes
     after a delimited ``[DONE]`` are excluded. The default is unlimited.
+    ``event_type_from_name`` must be a bool. When true, one nonblank SSE ``event`` field
+    supplies a missing top-level ``type`` for that frame only. A supplied JSON
+    type must be a nonblank string and match any frame name exactly. Missing,
+    repeated or conflicting discriminators raise ``ValueError``. Normalized
+    dictionaries are derived events, not the original wire framing.
     ``close_chunks`` must be a bool. By default the acquired chunk iterator is
     borrowed and never closed. With ownership enabled, its optional synchronous
     ``close()`` is called once on exhaustion, failure or started-parser closure.
@@ -188,6 +207,8 @@ def iter_sse(
     Construction stays lazy, including acquisition and cleanup. This parser
     performs no network access and owns no response or turn lifecycle.
     """
+    if type(event_type_from_name) is not bool:
+        raise TypeError("event_type_from_name must be a bool")
     if type(close_chunks) is not bool:
         raise TypeError("close_chunks must be a bool")
     if cancellation is not None and not isinstance(cancellation, CancellationToken):
@@ -197,16 +218,17 @@ def iter_sse(
             raise TypeError("max_stream_bytes must be an integer or None")
         if max_stream_bytes < 1:
             raise ValueError("max_stream_bytes must be positive")
-    return _iter_sse(chunks, close_chunks, cancellation, max_stream_bytes)
+    return _iter_sse(chunks, close_chunks, cancellation, max_stream_bytes, event_type_from_name)
 
 
 def _parse_sse(
     chunks: Iterator[bytes], cancellation: CancellationToken | None,
-    remaining_bytes: int | None,
+    remaining_bytes: int | None, event_type_from_name: bool,
 ) -> Iterator[dict[str, Any]]:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     line: list[str] = []
     data_lines: list[str] = []
+    event_name: str | None = None
     frame_bytes = 0
     pending_cr = False
     skip_lf = False
@@ -222,11 +244,12 @@ def _parse_sse(
             )
 
     def finish_line() -> dict[str, Any] | None:
-        nonlocal frame_bytes, data_lines, terminated
+        nonlocal frame_bytes, data_lines, event_name, terminated
         text = "".join(line)
         line.clear()
         if not text:
             frame_bytes = 0
+            name, event_name = event_name, None
             if not data_lines:
                 return None
             payload = "\n".join(data_lines)
@@ -246,15 +269,21 @@ def _parse_sse(
             if not isinstance(event, dict):
                 raise ValueError("SSE data event must be a JSON object")
             _validate_unicode_scalars(event)
+            if event_type_from_name:
+                _apply_event_name(event, name)
             return event
 
         if text.startswith(":"):
             return None
         field, separator, value = text.partition(":")
+        if separator and value.startswith(" "):
+            value = value[1:]
         if field == "data":
-            if separator and value.startswith(" "):
-                value = value[1:]
             data_lines.append(value)
+        elif event_type_from_name and field == "event":
+            if event_name is not None or not value.strip():
+                raise ValueError("SSE event name must be unique and nonblank")
+            event_name = value
         return None
 
     def consume(decoded: str) -> Iterator[dict[str, Any]]:
