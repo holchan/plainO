@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1610,6 +1611,311 @@ def interrupted_stream():
             server.shutdown()
             thread.join(timeout=5)
             assert not thread.is_alive()
+
+
+@pytest.fixture
+def journal_http():
+    posts, replies = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            posts.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+            if not replies:
+                self.send_error(500, "Unexpected POST")
+                return
+            content_type, body = replies.pop(0)
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", posts, replies
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def installed_python(tmp_path, installed_store):
+    bootstrap = (
+        "import sys, pathlib; sys.path.insert(0, sys.argv.pop(1)); import plaino.store; "
+        "assert pathlib.Path(plaino.store.__file__).resolve().is_relative_to(sys.path[0]); "
+    )
+
+    def run(script, *args, send=False, expected=0):
+        env = {key: os.environ[key] for key in ("SYSTEMROOT", "TEMP", "TMP", "TMPDIR") if key in os.environ}
+        if send:
+            env.update(OPENAI_API_KEY="fixture-release-only", NO_PROXY="127.0.0.1")
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, installed_store, *args],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        if expected == 0:
+            assert result.stderr == ""
+        return result
+
+    return run
+
+
+def test_installed_publication_admits_only_selected_object(installed_python, paged_database):
+    raw = r' { "custom": ["caf\u00e9", "\ud83d\ude80", "e\u0301\r\n", null] } '
+    with TurnStore(paged_database) as store:
+        store.begin_turn("chat", "broken", {})
+        store.publish_turn("broken", {})
+    with closing(sqlite3.connect(paged_database)) as connection, connection:
+        connection.execute("UPDATE turns SET response_json=?, request_json='bad' WHERE turn_id='t1'", (raw,))
+        connection.execute("UPDATE effects SET tool_call_json='bad', result_json='bad' WHERE turn_id='t1'")
+        connection.execute("UPDATE turns SET response_json=? WHERE turn_id='broken'", ('{"a":1,"a":2}',))
+    before = exact_database_snapshot(paged_database)
+    installed_python(r'''
+from plaino.store import TurnStore
+expected = {"custom": ["caf\u00e9", "\U0001f680", "e\u0301\r\n", None]}
+limit = len('{"custom":["caf\u00e9","\U0001f680","e\u0301\\r\\n",null]}'.encode("utf-8"))
+with TurnStore(sys.argv[1], read_only=True) as store:
+    selected = store.publication("chat", "t1", max_bytes=limit)
+    assert selected == expected
+    selected["custom"].clear()
+    assert store.publication("chat", "t1", max_bytes=limit) == expected
+    for session, turn, budget, error_type, message in (
+        ("chat", "t1", limit - 1, ValueError, "publication exceeds max_bytes"),
+        ("chat", "broken", limit, ValueError, "invalid stored turn JSON"),
+        ("other", "t1", limit, KeyError, "no published response for this session and turn"),
+    ):
+        try:
+            store.publication(session, turn, max_bytes=budget)
+        except error_type as error:
+            assert error.args == (message,)
+        else:
+            raise AssertionError((session, turn, budget))
+''', paged_database)
+    assert exact_database_snapshot(paged_database) == before
+
+
+def test_publication_preserves_caller_changes_and_rejects_unsettled_turns(paged_database):
+    with TurnStore(paged_database) as store:
+        connection = store._connection
+        connection.execute("SAVEPOINT host")
+        connection.execute("UPDATE turns SET response_json='{}' WHERE turn_id='t1'")
+        assert store.publication("chat", "t1", max_bytes=2) == {}
+        with pytest.raises(ValueError, match="publication exceeds max_bytes"):
+            store.publication("chat", "t1", max_bytes=1)
+        connection.execute("UPDATE effects SET result_json=NULL WHERE turn_id='t1'")
+        for turn in ("t1", "pending", "missing"):
+            with pytest.raises(KeyError):
+                store.publication("chat", turn, max_bytes=1000)
+        connection.execute("ROLLBACK TO host")
+        connection.execute("RELEASE host")
+        assert store.publication("chat", "t1", max_bytes=1000) == json.loads(PAGE_MESSAGES[1]["content"])
+        store.record_observation("pending", "unknown", {"status": "cancelled"})
+        with pytest.raises(KeyError):
+            store.publication("chat", "pending", max_bytes=1000)
+
+
+def test_publication_requires_one_matching_publication_event(paged_database):
+    with closing(sqlite3.connect(paged_database, isolation_level=None)) as writer:
+        writer.execute("UPDATE turns SET session_id='other' WHERE turn_id='t1'")
+        with TurnStore(paged_database, read_only=True) as store:
+            for session in ("other", "chat"):
+                with pytest.raises(KeyError):
+                    store.publication(session, "t1", max_bytes=1000)
+            writer.execute("UPDATE turns SET session_id='chat' WHERE turn_id='t1'")
+            writer.execute("INSERT INTO events(session_id, turn_id, kind, payload_json) "
+                           "VALUES ('chat', 't1', 'published', '{}')")
+            with pytest.raises(KeyError):
+                store.publication("chat", "t1", max_bytes=1000)
+            writer.execute("DELETE FROM events WHERE turn_id='t1' AND kind='published'")
+            with pytest.raises(KeyError):
+                store.publication("chat", "t1", max_bytes=1000)
+
+
+def test_publication_validates_before_read_and_releases_failed_readers(paged_database):
+    with TurnStore(paged_database, read_only=True) as store:
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        for limit in (True, 0, -1, 1.5, "10", None):
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                store.publication("chat", "t1", max_bytes=limit)
+        for session, turn in ((" ", "t1"), ("chat", "")):
+            with pytest.raises(ValueError, match="nonempty string"):
+                store.publication(session, turn, max_bytes=1000)
+        assert statements == []
+        with closing(sqlite3.connect(paged_database, timeout=0, isolation_level=None)) as writer:
+            for raw, category in ((b"{}", "text"), (r'{"x":"\ud800"}', "JSON"), ('{"x":1e999}', "JSON")):
+                writer.execute("UPDATE turns SET response_json=? WHERE turn_id='t1'", (raw,))
+                with pytest.raises(ValueError, match=f"^invalid stored turn {category}$") as failure:
+                    store.publication("chat", "t1", max_bytes=1000)
+                assert failure.value.__traceback__ and not store._connection.in_transaction
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.rollback()
+        assert len(statements) == 3 and all(sql.startswith("SELECT") for sql in statements)
+
+
+@pytest.fixture
+def release_cli(tmp_path, installed_python, journal_http):
+    origin, posts, replies = journal_http
+    state = tmp_path / "release.sqlite"
+
+    def cli(prompt=None, *, durable=True, expected=0):
+        args = ["--state", state, "--session-id", "release"]
+        if durable:
+            args.append("--durable-stream")
+        if prompt is None:
+            args.append("--state-status")
+        else:
+            args.extend(["--base-url", origin + "/answer/v1", "--model", "fixture-model",
+                         "--instructions", "Use Python 3.14", prompt])
+        return installed_python("import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+                                *args, send=prompt is not None, expected=expected)
+
+    return state, cli, posts, replies
+
+
+READ_PUBLICATION = r'''
+import json, os
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+assert "OPENAI_API_KEY" not in os.environ
+database, session, turn, limit = sys.argv[1:]
+with TurnStore(database, read_only=True) as store:
+    receipt = store.publication(session, turn, max_bytes=int(limit))
+    assert receipt["schema"] == "plaino.session.turn/1"
+    history = prepare_conversation_history([{"role": "assistant", "content": json.dumps(receipt)}])
+    question, answer = history
+    assert question["role"] == "user" and answer["role"] == "assistant"
+    print(json.dumps(receipt))
+    print(answer["content"])
+'''
+
+
+def read_saved_answer(run, state, turn_id, expected_response, *, stream=None):
+    with closing(sqlite3.connect(state)) as connection:
+        (raw,), = connection.execute(
+            "SELECT response_json FROM turns WHERE session_id='release' AND turn_id=?", (turn_id,),
+        )
+        assert connection.execute(
+            "SELECT payload_json FROM events WHERE session_id='release' AND turn_id=? AND kind='published'",
+            (turn_id,),
+        ).fetchall() == [(raw,)]
+        assert connection.execute(
+            "SELECT count(*) FROM messages WHERE session_id='release' AND role='assistant' AND content=?", (raw,),
+        ).fetchone() == (1,)
+    budget = len(raw.encode("utf-8"))
+    result = run(READ_PUBLICATION, state, "release", turn_id, str(budget))
+    encoded, text = result.stdout.splitlines()
+    receipt = json.loads(encoded)
+    assert receipt == json.loads(raw)
+    assert receipt["responses"] == [expected_response]
+    if stream is not None:
+        assert receipt["stream"]["raw_evidence"] == stream
+    assert text == expected_response["output"][0]["content"][0]["text"]
+    return text, budget
+
+
+def test_installed_host_reads_one_cli_publication(release_cli, installed_python):
+    from test_cli import completed, sse_wire, stream_events
+
+    state, cli, posts, replies = release_cli
+    events = stream_events("Use 3.13")
+    events[-1]["response"] = completed("Use 3.14")
+    replies.append(("text/event-stream", sse_wire(events)))
+    cli("Which version?")
+    before = exact_database_snapshot(state)
+    status = json.loads(cli().stdout)
+    assert status["session_id"] == "release"
+    turn, = status["turns"]
+    assert turn["status"] == "published"
+    text, _ = read_saved_answer(installed_python, state, turn["turn_id"], events[-1]["response"], stream=events)
+    assert text == "Use 3.14"
+    assert exact_database_snapshot(state) == before
+    (path, body), = posts
+    assert path == "/answer/v1/responses"
+    request = json.loads(body)
+    assert request["instructions"] == "Use Python 3.14" and request["stream"] is True
+    artifact = Path(__file__).resolve().parents[1] / ".state" / "atdd-selected-reply.sqlite"
+    artifact.parent.mkdir(exist_ok=True)
+    shutil.copyfile(state, artifact)
+    assert exact_database_snapshot(artifact) == before
+    print(text)
+
+
+def test_installed_host_selects_before_interruption(release_cli, installed_python):
+    from test_cli import completed, sse_wire, stream_events
+
+    state, cli, posts, replies = release_cli
+    large = completed("Long answer. " * 1024, response_id="resp_earlier")
+    selected = stream_events("Short answer.")
+    replies.extend([
+        ("application/json", json.dumps(large).encode()),
+        ("text/event-stream", sse_wire(selected)),
+        ("text/event-stream", sse_wire(stream_events("Partial.")[:-1])),
+    ])
+    cli("Long version?", durable=False)
+    cli("Summary?")
+    cli("More?", expected=1)
+    before = exact_database_snapshot(state)
+    earlier, chosen, stopped = json.loads(cli().stdout)["turns"]
+    assert [turn["status"] for turn in (earlier, chosen, stopped)] == [
+        "published", "published", "needs_reconciliation",
+    ]
+    _, large_bytes = read_saved_answer(installed_python, state, earlier["turn_id"], large)
+    _, limit = read_saved_answer(installed_python, state, chosen["turn_id"], selected[-1]["response"])
+    assert limit < large_bytes
+    installed_python(r'''
+from plaino.store import TurnStore
+database, earlier, chosen, stopped, limit = sys.argv[1:]
+with TurnStore(database, read_only=True) as store:
+    for session, turn in [("release", stopped), ("other", chosen)]:
+        try:
+            store.publication(session, turn, max_bytes=int(limit))
+        except KeyError:
+            continue
+        raise AssertionError("substituted a publication")
+    try:
+        store.publication("release", earlier, max_bytes=int(limit))
+    except ValueError as error:
+        assert str(error) == "publication exceeds max_bytes"
+    else:
+        raise AssertionError("large receipt fit the selected budget")
+''', state, earlier["turn_id"], chosen["turn_id"], stopped["turn_id"], str(limit))
+    blocked = cli("Do not send", expected=1)
+    assert "retained outcomes require inspection" in blocked.stderr and blocked.stdout == ""
+    assert [path for path, _ in posts] == ["/answer/v1/responses"] * 3
+    assert exact_database_snapshot(state) == before
+
+
+def test_reconciled_stream_is_not_a_publication(release_cli, installed_python):
+    from test_cli import sse_wire, stream_events
+
+    state, cli, posts, replies = release_cli
+    partial = stream_events("Partial answer.")[:-1]
+    replies.append(("text/event-stream", sse_wire(partial)))
+    cli("More?", expected=1)
+    turn, = json.loads(cli().stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    readback = state.with_suffix(".json")
+    readback.write_text(json.dumps({
+        "session_id": "release", "turn_id": turn["turn_id"],
+        "effect_ids": [effect["effect_id"] for effect in turn["effects"] if effect["status"] == "unknown"],
+        "provider": {"status": "cancelled", "response_id": partial[0]["response"]["id"], "readback_id": "fixture-check"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "test-operator", "decision": "allow_new_turn"},
+    }), encoding="utf-8")
+    installed_python("import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+                     "--state", state, "--session-id", "release", "--reconcile-turn", turn["turn_id"],
+                     "--reconciliation", readback)
+    reconciled, = json.loads(cli().stdout)["turns"]
+    assert reconciled["status"] == "reconciled"
+    with TurnStore(state, read_only=True) as store:
+        with pytest.raises(KeyError):
+            store.publication("release", turn["turn_id"], max_bytes=65_536)
+    assert len(posts) == 1
 
 
 def test_locate_unobserved_attempts_across_reopened_cli_sessions(tmp_path, installed_store, interrupted_stream):
