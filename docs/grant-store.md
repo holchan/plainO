@@ -37,6 +37,40 @@ with TemporaryDirectory() as directory:
     assert store.get_receipt("attempt-8", "call-2") == admitted.receipt
 ```
 
+## Find the calls admitted by one approval
+
+When the host retained the original user approval event but not the generated
+grant or call IDs, reopen the database and inspect that exact approval:
+
+```python
+reader = GrantStore("permissions.sqlite", read_only=True)
+history = reader.inspect_approval(
+    "chat-7", "user-12", max_receipts=10, max_bytes=64_000,
+)
+if history is not None:
+    print(history.current.revision, history.current.revocation_user_event_id)
+    for receipt in history.receipts:
+        print(receipt.attempt_id, receipt.call_id, receipt.revision)
+```
+
+The exact, case-sensitive `(conversation_id, user_event_id)` pair identifies the
+originating approval, never its revocation event. Missing approvals return `None`.
+Both normal and read-only stores return a frozen `ApprovalHistory` containing
+the current `StoredGrant` and only that grant's original `ConsumptionReceipt`
+snapshots, ordered by admission revision. One read transaction keeps these facts
+consistent even when another connection claims or revokes concurrently. The
+first revocation remains on the current grant; it never rewrites old receipts.
+
+Limits must be nonnegative exact integers (not booleans). `max_bytes` counts the
+compact `ensure_ascii=False`, UTF-8 JSON of `dataclasses.asdict(history)`, using
+`separators=(",", ":")`, including object/array framing. An unused grant still
+needs room for its current snapshot. Overflow or inconsistent selected history
+raises `ValueError` without a partial result; unrelated grants are not decoded.
+Validation checks original terms, contiguous claims from revision 2, one-use
+consumption and the current revision including any final revocation. This is
+admission evidence, not proof of execution, current permission to dispatch,
+grant selection, repair or regrant. Use the existing claim CAS for new effects.
+
 ## Reopen and inspect saved grants
 
 Keep the conversation identity outside the grant inventory, such as in the

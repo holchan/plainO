@@ -1,7 +1,7 @@
 """Optional SQLite authority storage; no tool dispatch or effect retry."""
 
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from math import isfinite
 from os import PathLike, fspath
@@ -50,6 +50,14 @@ class ConsumptionReceipt:
     grant: PermissionGrant
     revision: int
     claimed_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalHistory:
+    """Current user authority and original admissions, not execution outcomes."""
+
+    current: StoredGrant
+    receipts: tuple[ConsumptionReceipt, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,6 +436,61 @@ class GrantStore:
         with self._transaction() as db:
             _exact_identities(db, attempt_id, call_id)
             return self._receipt(db, attempt_id, call_id)
+
+    def inspect_approval(
+        self, conversation_id: str, user_event_id: str, *, max_receipts: int, max_bytes: int,
+    ) -> ApprovalHistory | None:
+        """Read one approval and all its admissions in a single snapshot.
+
+        Exact originating identities select authority, never revocation events.
+        Nonnegative exact-integer limits bound receipt count and compact
+        ensure_ascii=False UTF-8 JSON of the returned dataclass fields.
+        Overflow or inconsistent history raises ValueError without a prefix.
+        """
+        _name("conversation_id", conversation_id)
+        _name("user_event_id", user_event_id)
+        for name, value in (("max_receipts", max_receipts), ("max_bytes", max_bytes)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        with self._transaction() as db:
+            _exact_identities(db, conversation_id, user_event_id)
+            with closing(db.execute(
+                f"""SELECT {_GRANT_COLUMNS} FROM plaino_grants
+                    WHERE conversation_id = ? COLLATE BINARY
+                    AND user_event_id = ? COLLATE BINARY""",
+                (conversation_id, user_event_id),
+            )) as rows:
+                row = rows.fetchone()
+            if row is None:
+                return None
+            current = self._stored_grant(row)
+            size = len(json.dumps(asdict(ApprovalHistory(current, ())), ensure_ascii=False,
+                                  allow_nan=False, separators=(",", ":")).encode("utf-8"))
+            if size > max_bytes:
+                raise ValueError("approval history exceeds max_bytes")
+            admitted = replace(current.grant, revoked_at=None)
+            receipts = []
+            with closing(db.execute(
+                f"""SELECT {_RECEIPT_COLUMNS} FROM plaino_grant_receipts
+                    WHERE grant_id = ? COLLATE BINARY ORDER BY revision""",
+                (current.grant.grant_id,),
+            )) as rows:
+                for row in rows:
+                    if len(receipts) >= max_receipts:
+                        raise ValueError("approval history exceeds max_receipts")
+                    receipt = self._stored_receipt(row)
+                    if (receipt.grant != admitted or receipt.revision != len(receipts) + 2
+                            or admitted.one_use and receipts):
+                        raise ValueError("inconsistent grant store record") from None
+                    size += len(json.dumps(asdict(receipt), ensure_ascii=False, allow_nan=False,
+                                           separators=(",", ":")).encode("utf-8")) + bool(receipts)
+                    if size > max_bytes:
+                        raise ValueError("approval history exceeds max_bytes")
+                    receipts.append(receipt)
+            if (current.revision != len(receipts) + 1 + (current.grant.revoked_at is not None)
+                    or admitted.one_use and (admitted.consumed_at is not None) != bool(receipts)):
+                raise ValueError("inconsistent grant store record") from None
+            return ApprovalHistory(current, tuple(receipts))
 
     def list_receipts(
         self, conversation_id: str, *, max_receipts: int, max_bytes: int,
