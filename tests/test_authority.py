@@ -1,6 +1,7 @@
 from contextlib import closing
 from copy import copy, deepcopy
 from dataclasses import FrozenInstanceError, replace
+from inspect import getsource
 import json
 import os
 from pathlib import Path
@@ -197,16 +198,33 @@ def test_compare_history_tracks_case_distinct_instruction_keys_in_tails():
     assert corrected.resulting.passage.text == "Allow sync."
 
 
+def test_instruction_slots_use_literal_text_for_adoption_and_replacement():
+    first = accept(Authority("catalogue"), record("Use Python 3.14"), key="python")
+    with pytest.raises(ValueError, match="proposal key must match change key"):
+        Change(1, FoldedKey("Python"), decision(), first.current[0])
+    second = accept(first, record("Check wheels", key="wheels"), key=FoldedKey("Python"))
+    updated = accept(second, record("Use Python 3.15", revision="2"), key=FoldedKey("python"))
+    assert updated.current == (updated.history[2].proposal, second.history[1].proposal)
+    updated.verify_instruction_basis(2, (first.instructions[0], whole(record("Check wheels", key="wheels"))))
+    added, replaced = updated.changes_since(1)
+    assert added.previous is None and replaced.previous == first.current[0]
+    distinct = accept(updated, record("Precomposed"), key=FoldedKey("\u00e9"))
+    distinct = accept(distinct, record("Decomposed"), key="e\u0301")
+    assert [item.text for item in distinct.instructions] == [
+        "Use Python 3.15", "Check wheels", "Precomposed", "Decomposed",
+    ]
+
+
 def test_compare_history_validates_literal_scope_key_and_user_role():
     empty = Authority("catalogue")
     with pytest.raises(ValueError):
         empty.compare_history(Authority(FoldedKey("Catalogue")))
     accepted = accept(empty, record("Use Python 3.13"))
     change, = accepted.history
-    for invalid in (replace(change, key=FoldedKey("Storage")),
+    for invalid in (legacy_value(change, key=FoldedKey("Storage")),
                     replace(change, decision=decision(role=FoldedKey("USER")))):
         with pytest.raises(ValueError):
-            accepted.compare_history(Authority("catalogue", (invalid,)))
+            accepted.compare_history(legacy_value(accepted, history=(invalid,)))
 
 
 def test_compare_history_includes_each_passage_and_proposal_key():
@@ -420,6 +438,159 @@ with TurnStore(sys.argv[1], read_only=True) as store:
         assert context["binding"] == {"project_scope": "catalogue", "session_scope": "chat", "authority_revision": 2}
         assert context["origins"] == ["governing", "selected", "current_input"]
         assert context["request"] == {key: value for key, value in body.items() if key != "stream"}
+
+
+@pytest.fixture
+def installed_rule_host(installed_cli, tmp_path):
+    _, target = installed_cli
+    bootstrap = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(target)!r})
+import plaino
+assert Path(plaino.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve())
+"""
+
+    def installed(script, *arguments):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *arguments],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": "test-only-loopback-token"},
+            input="", capture_output=True, encoding="utf-8", timeout=15,
+        )
+        assert (result.returncode, result.stderr) == (0, ""), result.stderr
+        print(result.stdout, end="")
+        return result.stdout
+
+    return installed
+
+
+@pytest.mark.parametrize("key_type", ["str", "FoldedKey"])
+def test_inactive_host_rule_key_leaves_governed_chat_reopenable(installed_rule_host, provider, tmp_path, key_type):
+    exercise_host_rule_withdrawal(installed_rule_host, provider, tmp_path, key_type, two_slots=False)
+
+
+@pytest.mark.parametrize("key_type", ["str", "FoldedKey"])
+def test_exact_host_rule_revocation_matches_reopened_cli(installed_rule_host, provider, tmp_path, key_type):
+    exercise_host_rule_withdrawal(installed_rule_host, provider, tmp_path, key_type, two_slots=True)
+
+
+def exercise_host_rule_withdrawal(installed, provider, tmp_path, key_type, *, two_slots):
+    base, posts, replies = provider
+    rules, state = tmp_path / "rules.sqlite", tmp_path / "chat.sqlite"
+    common = getsource(FoldedKey) + """
+from plaino.authority import Authority, Change, propose, revoke
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+store = GoverningStore('rules.sqlite')
+action = Record(Source('catalogue', 'withdrawal', '1', 'user'), 'Withdraw exactly Python.')
+approval = select(action, start=0, end=len(action.text))
+
+def rejects(operation, message):
+    try:
+        operation()
+    except ValueError as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError('withdrawal must be rejected')
+"""
+    installed(common + f"""
+for key, text in {([('python', 'Use Python 3.14'), ('Python', 'Check wheels')] if two_slots else [('python', 'Use Python 3.14')])!r}:
+    snapshot = store.load('catalogue')
+    original = Record(Source('catalogue', key, '1', 'assistant'), 'Notes: ' + text + '!')
+    candidate = propose(snapshot, key, select(original, start=7, end=7 + len(text)))
+    store.record_proposal(key, candidate, original_record=original)
+    store.adopt('catalogue', key, expected_revision=snapshot.revision,
+                decision=approval, current_record=original)
+""")
+    options = ["--durable-stream", "--state", str(state), "--session-id", "rule-chat",
+               "--governing-state", str(rules), "--project-scope", "catalogue",
+               "--base-url", base, "--model", "fixture-model", "--api-key-env", "CHAT_KEY"]
+
+    def chat(prompt, answer):
+        replies.append(sse_reply(sse_wire(stream_events(answer))))
+        output = installed("import runpy\nrunpy.run_module('plaino.cli', run_name='__main__')\n",
+                           *options, prompt)
+        assert output == answer + "\n"
+
+    chat("First?", "Saved.")
+    before_rules, before_chat = database_snapshot(rules), database_snapshot(state)
+    first_instructions = "Use Python 3.14" + ("\n\nCheck wheels" if two_slots else "")
+    assert len(posts) == 1 and posts[0]["body"]["instructions"] == first_instructions
+    if two_slots:
+        installed(common + f"""
+snapshot = store.load('catalogue')
+chosen = snapshot.current[1]
+pure = revoke(snapshot, {key_type}('Python'), decision=approval, expected_revision=2)
+returned = store.revoke('catalogue', {key_type}('Python'), decision=approval, expected_revision=2)
+reopened = GoverningStore('rules.sqlite', read_only=True).load('catalogue')
+for result in (pure, returned, reopened):
+    assert result.revision == 3
+    assert [str.__str__(item.key) for item in result.current] == ['python']
+    assert result.instructions == (snapshot.instructions[0],)
+    result.verify_instruction_basis(2, snapshot.instructions)
+    step, = result.changes_since(2)
+    assert (step.revision, str.__str__(step.key), step.previous, step.resulting, step.decision) == (
+        3, 'Python', chosen, None, approval)
+assert returned == pure == reopened
+""")
+        withdrawn = database_snapshot(rules)
+        installed(common + f"""
+snapshot = store.load('catalogue')
+rejects(lambda: store.revoke('catalogue', {key_type}('Python'), decision=approval,
+                            expected_revision=2), 'stale authority revision')
+rejects(lambda: store.revoke('catalogue', {key_type}('Python'), decision=approval,
+                            expected_revision=3), 'inactive instruction key')
+rejects(lambda: revoke(snapshot, {key_type}('Python'), decision=approval,
+                       expected_revision=3), 'inactive instruction key')
+""")
+        assert database_snapshot(rules) == withdrawn
+    else:
+        installed(common + f"""
+snapshot = store.load('catalogue')
+rejects(lambda: revoke(snapshot, {key_type}('Python'), decision=approval,
+                       expected_revision=1), 'inactive instruction key')
+rejects(lambda: Authority('catalogue', snapshot.history + (
+    Change(2, {key_type}('Python'), approval),)), 'inactive instruction key')
+rejects(lambda: store.revoke('catalogue', {key_type}('Python'), decision=approval,
+                            expected_revision=1), 'inactive instruction key')
+reopened = GoverningStore('rules.sqlite', read_only=True).load('catalogue')
+assert reopened.revision == 1 and reopened.instructions == snapshot.instructions
+""")
+        assert database_snapshot(rules) == before_rules
+    assert database_snapshot(state) == before_chat and len(posts) == 1
+    chat("Next?", "Continued.")
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2 and not replies
+    assert posts[1]["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": role, "content": [{"type": "input_text", "text": text}]}
+                  for role, text in (("user", "First?"), ("assistant", "Saved."), ("user", "Next?"))],
+    }
+    with closing(sqlite3.connect(rules.as_uri() + "?mode=ro", uri=True)) as connection:
+        changes = connection.execute("""
+            SELECT revision, instruction_key, proposal_id, decision FROM plaino_governing_changes
+            WHERE scope='catalogue' ORDER BY revision
+        """).fetchall()
+        assert [row[:3] for row in changes] == (
+            [(1, "python", "python"), (2, "Python", "Python"), (3, "Python", None)] if two_slots
+            else [(1, "python", "python")])
+        if two_slots:
+            assert json.loads(changes[-1][3])["text"] == "Withdraw exactly Python."
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as connection:
+        turns = connection.execute("SELECT request_json, response_json FROM turns ORDER BY rowid").fetchall()
+    assert len(turns) == 2
+    revisions = (2, 3) if two_slots else (1, 1)
+    for index, (request, response) in enumerate(turns):
+        saved = json.loads(request)
+        assert saved["request"] == posts[index]["body"]
+        assert saved["context"]["binding"]["authority_revision"] == revisions[index]
+        assert json.loads(response)["messages"] == [
+            {"role": "user", "content": "Next?" if index else "First?"},
+            {"role": "assistant", "content": "Continued." if index else "Saved."},
+        ]
+    assert json.loads(turns[0][0])["request"]["instructions"] == first_instructions
+    assert json.loads(turns[1][0])["request"]["instructions"] == "Use Python 3.14"
+    print(f"SQLite evidence: {rules} ; {state}")
 
 
 def test_governed_cli_rejects_replaced_history_then_accepts_correction(governed_chat, tmp_path):
