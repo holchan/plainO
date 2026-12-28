@@ -12,6 +12,8 @@ from threading import Thread
 
 import pytest
 
+from test_cli import installed_cli
+
 from plaino.providers import ProviderCapabilities, ResponsesProvider, UnsupportedCapability
 from plaino.response_parent import prepare_parent_turn
 from plaino.responses import (
@@ -40,9 +42,9 @@ def reply(response_id, text):
 
 
 @contextmanager
-def service(route, *, echo_stream=True):
+def service(route, *, echo_stream=True, completion=None):
     requests = []
-    parent = reply("r1", "Old.")
+    parent = reply("r1", "Old.") | (completion or {})
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, value, *, streaming=False):
@@ -94,12 +96,20 @@ def service(route, *, echo_stream=True):
             thread.join()
 
 
-def start_cli(path, url, *options):
+def start_cli(path, url, *options, installed=None):
+    launcher = ["-m", "plaino.cli"]
+    if installed is not None:
+        _, target = installed
+        launcher = ["-I", "-S", "-c", (
+            "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
+            "runpy.run_module('plaino.cli',run_name='__main__')"
+        )]
     process = subprocess.run(
-        [sys.executable, "-B", "-W", "error", "-m", "plaino.cli", "--base-url", url,
+        [sys.executable, "-B", "-W", "error", *launcher, "--base-url", url,
          "--model", "text", "--session-id", "release", "--state", str(path),
          "--api-key-env", "PLAINO_PARENT_TEST", "--instructions", "Use 3.13", *options, "Prior?"],
         env={**os.environ, "PLAINO_PARENT_TEST": "loopback-only-token"},
+        cwd=path.parent if installed is not None else None,
         text=True, capture_output=True, timeout=15,
     )
     assert (process.returncode, process.stdout, process.stderr) == (0, "Old.\n", "")
@@ -182,6 +192,128 @@ def test_continue_cli_parent_on_user_only_endpoint(tmp_path):
         print(history[-1]["content"])
 
 
+def test_continue_cli_parent_with_null_completion(tmp_path):
+    path = tmp_path / "null.sqlite"
+    endpoint = "/parent/v1/responses"
+    with service("parent", completion={"incomplete_details": None}) as (url, requests, parent):
+        turn_id = start_cli(path, url)
+        assert parent == reply("r1", "Old.") | {"stream": False, "incomplete_details": None}
+        provider = provider_for(ResponsesClient(url, api_key="loopback-only-token", timeout=5))
+        before = path.read_bytes()
+        with TurnStore(path, read_only=True) as store:
+            adapter = prepare(store, provider, turn_id)
+            assert adapter.logical_request == LOGICAL
+            assert adapter.native_request == NATIVE
+        assert path.read_bytes() == before
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1")]
+        with TurnStore(path) as store:
+            result = TurnRunner(adapter, store=store).run(
+                "release", "Now?", model="text", instructions="Use 3.14",
+            )
+            assert result.messages == tuple(HISTORY[2:])
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1"),
+                            ("POST", endpoint, NATIVE | {"stream": False})]
+    with closing(sqlite3.connect(path)) as database:
+        rows = database.execute(
+            "SELECT request_json, response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        ).fetchall()
+        assert [json.loads(request) for request, _ in rows] == [PRIOR, LOGICAL]
+        assert [json.loads(response)["responses"] for _, response in rows] == [
+            [parent], [reply("r2", "Python 3.14 applies.")]]
+    with TurnStore(path, read_only=True) as store:
+        assert prepare_conversation_history(store.messages("release")) == HISTORY
+    print(result.messages[-1]["content"])
+
+
+@pytest.mark.parametrize("where", ["saved", "readback"])
+@pytest.mark.parametrize("details", [
+    pytest.param({"reason": "max_output_tokens", "private": "parent-payload-marker"}, id="reason"),
+    pytest.param({}, id="empty-object"), pytest.param(False, id="false"),
+    pytest.param(0, id="zero"), pytest.param("", id="empty-text"), pytest.param([], id="empty-list"),
+])
+def test_installed_cli_refuses_incomplete_parent(installed_cli, tmp_path, where, details):
+    _, target = installed_cli
+    path = tmp_path / "parent.sqlite"
+    endpoint = "/parent/v1/responses"
+    contradiction = {"incomplete_details": details}
+
+    def snapshot():
+        with closing(sqlite3.connect(path)) as database:
+            return {table: database.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                    for table in ("sessions", "turns", "messages", "effects", "events")}
+
+    with service("parent", completion=contradiction if where == "saved" else {}) as (url, requests, parent):
+        turn_id = start_cli(path, url, installed=installed_cli)
+        original = json.loads(json.dumps(parent))
+        before = snapshot()
+        assert len(before["turns"]) == len(before["messages"]) == len(before["effects"]) == 1
+        [(saved_turn, session_id, request, publication)] = before["turns"]
+        assert (saved_turn, session_id, json.loads(request)) == (turn_id, "release", PRIOR)
+        assert json.loads(publication)["responses"] == [original]
+        [(_, effect_turn, call_id, call, observation)] = before["effects"]
+        assert (effect_turn, call_id) == (turn_id, f"{turn_id}:model:0")
+        assert json.loads(call)["arguments"] == PRIOR
+        assert json.loads(observation) == {"type": "model_response", "response": original}
+        if where == "readback":
+            parent.update(contradiction)
+        journal = path.read_bytes()
+        host = r'''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from plaino import response_parent
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.responses import ResponsesClient, ResponsesProtocolError
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+
+assert Path(response_parent.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+client = ResponsesClient(sys.argv[3], api_key="loopback-only-token", timeout=5)
+provider = ResponsesProvider(client, inspect=client.retrieve, capabilities=ProviderCapabilities(
+    message_roles={"user"}, instructions=True, outcome_inspection=True))
+question = dict(session_id="release", user_input="Now?", model="text", instructions="Use 3.14")
+expected = ValueError if sys.argv[5] == "saved" else ResponsesProtocolError
+message = ("Expected the selected completed response with one answer" if sys.argv[5] == "saved"
+           else "Parent readback does not match the saved response")
+with TurnStore(sys.argv[2], read_only=True) as store:
+    [saved] = store.recover("release")
+    assert saved["turn_id"] == sys.argv[4]
+    assert saved["request"]["instructions"] == "Use 3.13"
+    history = [{"role": "user", "content": "Prior?"}, {"role": "assistant", "content": "Old."}]
+    assert prepare_conversation_history(store.messages("release")) == history
+    adapter = None
+    try:
+        adapter = response_parent.prepare_parent_turn(
+            store, provider, turn_id=sys.argv[4], response_id="r1",
+            limit=2, max_effects=2, max_bytes=16_384, **question)
+    except expected as error:
+        assert str(error) == message
+    else:
+        raise AssertionError("Contradictory completion accepted")
+    assert adapter is None
+    assert question == dict(session_id="release", user_input="Now?", model="text", instructions="Use 3.14")
+    assert store.recover("release") == [saved]
+    assert prepare_conversation_history(store.messages("release")) == history
+print("contradictory parent rejected; no follow-up sent")
+'''
+        process = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", host,
+             str(target), str(path), url, turn_id, where],
+            cwd=tmp_path, text=True, capture_output=True, timeout=15,
+        )
+        assert (process.returncode, process.stdout, process.stderr) == (
+            0, "contradictory parent rejected; no follow-up sent\n", "")
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False})] + (
+            [("GET", endpoint + "/r1")] if where == "readback" else [])
+        assert path.read_bytes() == journal
+        assert snapshot() == before
+        with closing(sqlite3.connect(path)) as database:
+            assert database.execute("SELECT count(*) FROM turns WHERE session_id='release'").fetchone() == (1,)
+            assert database.execute("SELECT count(*) FROM messages WHERE session_id='release'").fetchone() == (1,)
+            assert database.execute("SELECT count(*), count(result_json) FROM effects").fetchone() == (1, 1)
+        print(process.stdout, end="")
+
+
 def test_parent_mismatch_and_lost_reply(tmp_path):
     path = tmp_path / "lost.sqlite"
     endpoint = "/lost/v1/responses"
@@ -194,6 +326,7 @@ def test_parent_mismatch_and_lost_reply(tmp_path):
             with pytest.raises(ResponsesProtocolError, match="readback"):
                 prepare(store, provider, turn_id)
             assert store.events("release") == before
+            published = store.recover("release")
             assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1")]
             parent.update(reply("r1", "Old."))
             adapter = prepare(store, provider, turn_id)
@@ -205,7 +338,12 @@ def test_parent_mismatch_and_lost_reply(tmp_path):
                 adapter.create(LOGICAL)
             with pytest.raises(ValueError, match="spent"):
                 alias.create(LOGICAL)
+            uncertain = store.recover("release")
+            assert uncertain[0] == published[0]
+            assert uncertain[-1]["effects"][0]["result"] is None
+        journal = path.read_bytes()
         with TurnStore(path) as store:
+            assert store.recover("release") == uncertain
             with pytest.raises(ValueError, match="latest"):
                 prepare(store, provider, turn_id)
             with pytest.raises(TurnError) as successor:
@@ -213,6 +351,8 @@ def test_parent_mismatch_and_lost_reply(tmp_path):
             assert successor.value.code == "needs_reconciliation"
             print(successor.value.code)
             assert prepare_conversation_history(store.messages("release")) == HISTORY[:2]
+            assert store.recover("release") == uncertain
+        assert path.read_bytes() == journal
         assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1"),
                             ("GET", endpoint + "/r1"), ("POST", endpoint, NATIVE | {"stream": False})]
     with closing(sqlite3.connect(path)) as database:
