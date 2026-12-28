@@ -298,7 +298,66 @@ correction or revocation takes effect. Inspection never restores old rules.
   already revoked keys fail. Revocation never revives a superseded instruction;
   explicitly adopting that key again places it last.
 
-## Resume discovery after restart
+## Find a project within a display allowance
+
+When the complete `scopes()` inventory exceeds the host's allowance, use
+`scope_page(*, limit, max_metadata_bytes, after_scope=None) -> ScopePage` instead.
+It works on writable and read-only stores and returns an immutable tuple of
+exact scope strings in `entries`, `exhausted`, and `next_after_scope`. The cursor
+is the last returned name when more remain, otherwise `None`. Resume exclusively
+after that exact identity, even across reopen; the name need not still exist.
+Do not normalize case or combining sequences, or substitute a display label.
+
+```python
+from plaino.governing_state import GoverningStore
+
+after = None
+while True:
+    page = GoverningStore("rules.sqlite", read_only=True).scope_page(
+        limit=1, max_metadata_bytes=9, after_scope=after)
+    print(page.entries)
+    if page.exhausted:
+        break
+    after = page.next_after_scope
+```
+
+For projects `Alpha`, `Beta`, and `catalogue`, this displays one identity per
+page: `('Alpha',)`, `('Beta',)`, `('catalogue',)`. A host can save `after` after
+each successful page and reopen the file for the next read. The user must then
+select an exact displayed name; browsing does not select, bind, adopt or send.
+With configured provider credentials, pass that selection explicitly to chat:
+
+```powershell
+python -B -m plaino.cli --durable-stream --state governed.sqlite --governing-state rules.sqlite --project-scope catalogue --model $env:PLAINO_MODEL --base-url $env:PLAINO_BASE_URL "Start"
+```
+
+After an authorized correction from `Use Python 3.13` to `Use Python 3.14`, reopen
+with the same flags and `"Which version?"`. Each deliberate submission reloads
+current rules while retaining the published history. Reentry into the saved
+session with `--project-scope Beta` fails before sending or changing its journal.
+The cursor neither freezes authority nor grants permission; library hosts must
+likewise reload `load(chosen)` before preparing new governed work.
+
+The page uses the same distinct proposal/change identities and ascending Unicode
+scalar order as `scopes()`, including unadopted and revoked projects, across
+supported SQLite encodings. `limit` must be a positive integer;
+`max_metadata_bytes` a nonnegative integer. Booleans and invalid cursors are
+rejected before identity reads. The byte budget counts only strict UTF-8 name
+bytes, not the file encoding, tuple overhead or bodies. Exact fits succeed; a
+page stops before the first complete name that cannot fit. If the first name
+cannot fit, it raises `ValueError("scope_page first entry exceeds max_metadata_bytes")`;
+increase the allowance rather than skipping that identity. Empty results are
+exhausted even with zero bytes. Malformed stored identities fail with the same
+payload-free diagnostic as `scopes()`.
+
+Each page reads one current snapshot, without loading bodies, changing state or
+submitting work. Names inserted later in scalar order may appear on subsequent
+pages; inserts at or before the cursor require a fresh traversal. This is not a
+frozen inventory. SQLite may scan/sort identity metadata to establish order;
+the allowances bound retained page results, not database I/O. The all-or-error
+`scopes()` behavior and proposal browsing within a selected scope are unchanged.
+
+## Resume proposal discovery after restart
 
 Save the selected scope, `upper_id` and `next_after_id` in application-owned
 continuation state after a successful page. Reopen the same database read-only
