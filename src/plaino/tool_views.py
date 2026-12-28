@@ -22,7 +22,7 @@ def _fields(value: object, required: set[str], optional: set[str] | frozenset[st
     return type(value) is dict and required <= value.keys() <= required | optional
 
 
-def _call_bytes(envelope: dict, allowance: int) -> None:
+def _envelope_bytes(envelope: dict, allowance: int, label: str) -> int:
     """Count compact ensure_ascii JSON for a validated native envelope.
 
     Its only containers are the envelope and optional function object; every
@@ -34,7 +34,7 @@ def _call_bytes(envelope: dict, allowance: int) -> None:
         nonlocal used
         used += count
         if used > allowance:
-            raise ValueError("native call exceeds byte allowance")
+            raise ValueError(f"{label} exceeds byte allowance")
 
     def visit(value: dict | str) -> None:
         if type(value) is dict:
@@ -46,7 +46,7 @@ def _call_bytes(envelope: dict, allowance: int) -> None:
             return
         consume(2)  # String quotes.
         if len(value) > allowance - used:
-            raise ValueError("native call exceeds byte allowance")
+            raise ValueError(f"{label} exceeds byte allowance")
         for char in value:
             scalar = ord(char)
             if char in '\"\\\b\f\n\r\t':
@@ -59,6 +59,7 @@ def _call_bytes(envelope: dict, allowance: int) -> None:
                 consume(1)
 
     visit(envelope)
+    return used
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +160,11 @@ class ToolView:
         Reject hybrid, partial, textual and unsupported envelopes without dispatch
         or consuming a call ID. Stream assembly belongs to the provider/caller.
         """
-        if self.presentation == "responses":
+        return self._normalize(envelope, self.presentation, self._max_call_bytes)
+
+    def _normalize(self, envelope: dict, presentation: Presentation,
+                   max_call_bytes: int | None) -> NormalizedToolCall:
+        if presentation == "responses":
             if not _fields(envelope, {"type", "call_id", "name", "arguments"}, {"id", "status"}):
                 raise ValueError("unsupported Responses function call envelope")
             if (envelope["type"] != "function_call"
@@ -167,21 +172,23 @@ class ToolView:
                     or ("status" in envelope and envelope["status"] != "completed")):
                 raise ValueError("a complete Responses function call is required")
             call_id, function = envelope["call_id"], envelope
-        else:
+        elif presentation == "chat_completions":
             if (not _fields(envelope, {"id", "type", "function"})
                     or envelope["type"] != "function"
                     or not _fields(envelope["function"], {"name", "arguments"})):
                 raise ValueError("unsupported Chat Completions function call envelope")
             call_id, function = envelope["id"], envelope["function"]
+        else:
+            raise ValueError("unsupported tool presentation")
         name, arguments = function["name"], function["arguments"]
         if not _text(call_id) or not _text(name) or not _text(arguments, nonempty=False):
             raise ValueError("call identity, name and argument text must be scalar strings")
         if name not in self._specifications:
             raise ValueError("proposed tool is outside the active selection")
-        if self._max_call_bytes is not None:
-            _call_bytes(envelope, self._max_call_bytes)
+        if max_call_bytes is not None:
+            _envelope_bytes(envelope, max_call_bytes, "native call")
         return NormalizedToolCall(
-            self.presentation, call_id, name, arguments,
+            presentation, call_id, name, arguments,
             json.dumps(envelope, ensure_ascii=True, separators=(",", ":")),
         )
 
@@ -198,3 +205,58 @@ class ToolView:
         if self.presentation == "responses":
             return dict(result)
         return {"role": "tool", "tool_call_id": result["call_id"], "content": result["output"]}
+
+    def _validate_proposal(self, proposal: NormalizedToolCall) -> None:
+        if (type(proposal) is not NormalizedToolCall or type(proposal._source_json) is not str
+                or type(proposal.presentation) is not str
+                or not all(type(value) is str for value in proposal.call.values())):
+            raise ValueError("a normalized tool call is required")
+        try:
+            original = self._normalize(proposal.source, proposal.presentation, None)
+        except (ValueError, RecursionError):
+            raise ValueError("invalid or inactive native proposal") from None
+        if proposal != original:
+            raise ValueError("tool call does not match its native proposal")
+
+    def format_observed_results(
+        self, calls: tuple[NormalizedToolCall, ...], terminals: tuple[dict, ...], *,
+        max_calls: int, max_bytes: int,
+    ) -> tuple[dict, ...]:
+        """Project a complete registry observation set in proposal order.
+
+        The host owns authorization, operational settlement and submission. The
+        byte limit covers the compact ASCII JSON array in this presentation.
+        """
+        if type(max_calls) is not int or max_calls < 0 or type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_calls and max_bytes must be nonnegative integers")
+        if type(calls) is not tuple or type(terminals) is not tuple:
+            raise ValueError("calls and terminals must be tuples")
+        if not calls or len(calls) > max_calls or len(terminals) != len(calls):
+            raise ValueError("a bounded nonempty set of calls and matching terminals is required")
+
+        proposals = {}
+        for proposal in calls:
+            self._validate_proposal(proposal)
+            if proposal.call_id in proposals:
+                raise ValueError("repeated tool call")
+            proposals[proposal.call_id] = proposal
+
+        remaining = max_bytes - 2 - (len(calls) - 1)
+        results = {}
+        for event in terminals:
+            if (not _fields(event, {"phase", "call", "handler_started", "result"})
+                    or type(event["phase"]) is not str or event["phase"] != "completed"
+                    or event["handler_started"] is not True
+                    or not _fields(event["call"], {"call_id", "name", "arguments"})
+                    or not all(type(value) is str for value in event["call"].values())):
+                raise ValueError("a completed registry terminal is required")
+            call_id = event["call"]["call_id"]
+            proposal = proposals.get(call_id)
+            if proposal is None or call_id in results or event["call"] != proposal.call:
+                raise ValueError("unmatched or repeated registry terminal")
+            projected = self.format_result(event["result"])
+            if type(event["result"]["type"]) is not str or event["result"]["call_id"] != call_id:
+                raise ValueError("result does not match observed call")
+            remaining -= _envelope_bytes(projected, remaining, "observed results")
+            results[call_id] = projected
+        return tuple(results[call_id] for call_id in proposals)
