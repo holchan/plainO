@@ -117,7 +117,7 @@ and `entries_considered`. Status means:
 | --- | --- |
 | `complete` | All selected supported sources were considered within the limits. Binary-file issues explicitly identify sources excluded from text search. |
 | `truncated` | A file, byte, result, entry, depth or context-byte ceiling left work unfinished. Narrow the selection or explicitly raise the relevant limit. |
-| `stale` | A source/root changed, disappeared or disagreed with a supplied revision. Inspect again before selecting fresh evidence. |
+| `stale` | A source/root changed, disappeared, disagreed with a supplied revision or no longer supports the requested match. Inspect again before selecting fresh evidence. |
 | `unavailable` | A source/provider could not be accessed safely. Check permissions, links or provider availability. |
 
 `entries_considered` counts entries admitted for path/metadata validation across
@@ -170,6 +170,63 @@ Search observations do not enter context, execute text or become instructions.
 The caller explicitly selects evidence, retains observations and authorizes any
 subsequent model turn. No model, embedding, global service or installed `rg` is
 required.
+
+## Continue after a live match
+
+Use keyword-only `after_match` to get past an earlier hit without raising
+`max_results`. For example, find the CI entry after the documentation entry
+in the same file, then read the version against its returned revision:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.file_tools import ScopedFiles
+from plaino.search_tools import ScopedSearch
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "versions.txt").write_bytes(b"docs Python 3.13\r\nci Python 3.14\r\n")
+    limits = dict(max_files=1, max_bytes=34, max_results=1)
+    first = ScopedSearch(root, **limits).search_text("Python", **limits)
+    assert first["limits_reached"] == ["max_results"]
+    hit, = first["results"]
+    source = hit["source"]
+    anchor = dict(path=source["path"], revision=source["revision"],
+                  start=hit["start"], end=hit["end"])
+    later = ScopedSearch(root, **limits).search_text(
+        "Python", after_match=anchor, expected_revisions={source["path"]: source["revision"]},
+        **limits,
+    )
+    assert later["status"] == "complete" and later["bytes_read"] == 34
+    ci, = later["results"]
+    assert (ci["start"], ci["end"]) == (21, 27)
+    evidence = ScopedFiles(root).read_file(
+        ci["source"]["path"], ci["source"]["revision"], ci["start"], 32, 11,
+    )
+    assert evidence["text"] == "Python 3.14"
+```
+
+Supply exactly `path`, `revision`, `start` and `end`. The root-relative path
+must be selected by the current subtree and filters and pinned to the same
+whole-file revision in `expected_revisions`. Bounds are integers, not booleans,
+with `0 <= start < end <= 2**31 - 1`. Invalid arguments fail before provider
+entry. Omit `after_match` to start normally. Discovery has no such parameter.
+
+The standard provider traverses the live selection again in lexical path order.
+It reads the complete pinned file and checks the exact half-open range against
+non-overlapping matches from character zero under the **current** query and
+`ignore_case` mode. An overlapping substring or other wrong position returns
+`stale` with `stale_match`; a changed digest returns `stale_revision`. Missing
+pins, inaccessible sources, cancellation and scan limits keep their ordinary
+semantics. An unverified anchor never falls back to the first results.
+
+Only subsequent matches consume result slots and context bytes. Earlier files
+and the anchor still cost traversal, file and read budgets. A verified last hit
+can yield a complete empty result. This is neither a whole-tree snapshot nor a
+filter to pinned files. Other files can change between calls. Each continuation
+is a new request; when using `WorldTools`, approve its exact arguments, including
+the anchor, rather than reusing authority for a different position.
 
 ## Inspect qualifying context
 
@@ -227,10 +284,11 @@ protocol has one synchronous method: `execute(sources: SearchSources,
 request: SearchRequest) -> dict`. `SearchRequest` is immutable and captures the
 operation, query, path, filters, limits and sorted revision pins. Its appended
 `context_chars` and `max_context_bytes` fields default to zero for compatibility;
-the final `ignore_case` field defaults to `False`. Explicit settings reach the
-selected provider in the same single invocation. Providers must honor the requested
-case mode with the Unicode literal semantics above; admission does not substitute
-a provider when a selected provider cannot implement them.
+`ignore_case` defaults to `False` and `after_match` to `None`. A supplied anchor
+is detached as an immutable `(path, revision, start, end)` tuple. Explicit settings
+reach the selected provider in the same single invocation. Providers must honor
+the requested case mode and verify the anchor before returning later matches,
+or raise `ProviderUnavailable`. Admission does not substitute another provider.
 
 Each call receives a fresh `SearchSources`. Providers enumerate `sources.paths()`
 once and call `sources.read(path)` only on yielded candidates. Both enforce the

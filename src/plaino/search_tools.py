@@ -64,6 +64,19 @@ def _integer(value: int, maximum: int) -> None:
         raise ValueError("Limits must be positive integers within configured ceilings.")
 
 
+def _anchor(value: dict | None, pins: dict[str, str]) -> tuple[str, str, int, int] | None:
+    if value is None:
+        return None
+    if type(value) is not dict or value.keys() != {"path", "revision", "start", "end"}:
+        raise ValueError("Supply a pinned match path, revision and character range.")
+    path, revision = value["path"], value["revision"]
+    start, end = value["start"], value["end"]
+    if (type(path) is not str or type(revision) is not str or pins.get(path) != revision
+            or type(start) is not int or type(end) is not int or not 0 <= start < end <= 2**31 - 1):
+        raise ValueError("Use a selected revision pin and nonempty character range.")
+    return path, revision, start, end
+
+
 def _identity(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
@@ -119,6 +132,7 @@ class SearchRequest:
     context_chars: int = 0
     max_context_bytes: int = 0
     ignore_case: bool = False
+    after_match: tuple[str, str, int, int] | None = None
 
 
 class SearchProvider(Protocol):
@@ -316,7 +330,8 @@ class SearchSources:
         return None
 
     def outcome(self, results: list[dict]) -> dict:
-        stale = any(issue["code"] in ("source_changed", "stale_revision") for issue in self.issues)
+        stale = any(issue["code"] in ("source_changed", "stale_revision", "stale_match")
+                    for issue in self.issues)
         unavailable = any(issue["code"] in ("source_unavailable", "unsafe_path", "unsupported_file",
                                             "unsupported_path") for issue in self.issues)
         status = ("stale" if stale else "unavailable" if unavailable else
@@ -348,6 +363,7 @@ class StandardSearchProvider:
         results = []
         seen = set()
         context_bytes = 0
+        pending = request.after_match
         pattern = re.compile(re.escape(request.query), re.IGNORECASE) if request.ignore_case else None
         for candidate in sources.paths():
             sources.checkpoint()
@@ -364,6 +380,12 @@ class StandardSearchProvider:
             if snapshot is None:
                 if "max_bytes" in sources.reasons:
                     break
+                if pending and path == pending[0]:
+                    if {"path": path, "code": "binary_file"} in sources.issues:
+                        sources.issue(path, "stale_match")
+                    break
+                continue
+            if pending and path != pending[0]:
                 continue
             start = 0
             text = snapshot["text"]
@@ -379,6 +401,13 @@ class StandardSearchProvider:
                     if found is None:
                         break
                     start, end = found.span()
+                if pending:
+                    if start > pending[2]:
+                        break
+                    if start == pending[2] and end == pending[3]:
+                        pending = None
+                    start = end
+                    continue
                 if len(results) == request.max_results:
                     sources.reasons.add("max_results")
                     break
@@ -398,6 +427,9 @@ class StandardSearchProvider:
                         context_bytes += charged
                 results.append(match)
                 start = end
+            if pending:
+                sources.issue(path, "stale_match")
+                break
             if "max_results" in sources.reasons:
                 break
         # An absent pinned source is stale only after an otherwise exhaustive scan.
@@ -437,7 +469,7 @@ class ScopedSearch:
 
     def _execute(self, operation, query, path, include, exclude, max_files, max_bytes,
                  max_results, expected_revisions, context_chars=0, max_context_bytes=0,
-                 ignore_case=False) -> dict:
+                 ignore_case=False, after_match=None) -> dict:
         if self._cancellation is not None:
             self._cancellation.checkpoint()
         try:
@@ -461,9 +493,10 @@ class ScopedSearch:
                         or not any(fnmatchcase(pinned_path, p) for p in include)
                         or any(fnmatchcase(pinned_path, p) for p in exclude)):
                     raise ValueError("Pins must belong to the selected search paths.")
+            anchor = _anchor(after_match, expected_revisions)
             request = SearchRequest(operation, query, path, include, exclude, max_files,
                                     max_bytes, max_results, tuple(sorted(expected_revisions.items())),
-                                    context_chars, max_context_bytes, ignore_case)
+                                    context_chars, max_context_bytes, ignore_case, anchor)
         except (ValueError, TypeError):
             return {"error": {"code": "invalid_arguments",
                               "message": "Use valid relative paths, query, filters, revision pins and finite limits."}}
@@ -495,11 +528,11 @@ class ScopedSearch:
     def search_text(self, query: str, max_files: int, max_bytes: int, max_results: int,
                     path: str = "", include=("*",), exclude=(), expected_revisions=None, *,
                     context_chars: int = 0, max_context_bytes: int = 0,
-                    ignore_case: bool = False) -> dict:
+                    ignore_case: bool = False, after_match: dict | None = None) -> dict:
         """Find non-overlapping literal matches in complete revision-pinned snapshots."""
         return self._execute("text_search", query, path, include, exclude, max_files,
                              max_bytes, max_results, {} if expected_revisions is None else expected_revisions,
-                             context_chars, max_context_bytes, ignore_case)
+                             context_chars, max_context_bytes, ignore_case, after_match)
 
 
 def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
@@ -520,6 +553,12 @@ def register_search_tools(registry: "ToolRegistry", *, allowed_root: str | Path,
         ("search_text", "Search scoped UTF-8 sources; return literal ranges and exact content revisions.",
          {"type": "object", "properties": {
              **properties, "expected_revisions": {"type": "object"},
+             "after_match": {
+                 "type": "object", "description": "Resume after this literal match; pin its path in expected_revisions.",
+                 "properties": {"path": {"type": "string"}, "revision": {"type": "string"},
+                                "start": {"type": "integer"}, "end": {"type": "integer"}},
+                 "required": ["path", "revision", "start", "end"], "additionalProperties": False,
+             },
              "ignore_case": {"type": "boolean", "description": "Use Python Unicode case-insensitive literal matching; default false."},
              "context_chars": {"type": "integer", "description": "Nonnegative radius in Unicode characters; default 0."},
              "max_context_bytes": {"type": "integer", "description": "Nonnegative aggregate strict UTF-8 context budget; default 0."},
