@@ -8,6 +8,7 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 from collections.abc import AsyncIterator, Iterable, Iterator
 import inspect
+from typing import Literal
 import unicodedata
 
 from .cancellation import CancellationRequested, CancellationToken
@@ -140,9 +141,24 @@ class FormattedOutput:
 
 
 @dataclass(frozen=True)
+class EventPage:
+    """One traced preview and the absolute interval it displays in the supplied field."""
+
+    output: FormattedOutput
+    source: SourceRange
+    status: Literal["more", "end", "omitted", "blocked"]
+
+    @property
+    def next_start(self) -> int | None:
+        """Continue only when another source character remains after a nonempty page."""
+        return self.source.end if self.status == "more" else None
+
+
+@dataclass(frozen=True)
 class _BodyTrace:
     input_index: int
     field: str
+    source_start: int
     boundaries: tuple[int, ...]
 
 
@@ -164,7 +180,10 @@ class _TracedOutput(FormattedOutput):
         if body.boundaries[first] != start or body.boundaries[last] != end:
             raise ValueError("selection splits a rendered character")
         mapping = self.mappings[body.input_index]
-        return SourceRange(mapping.input_index, mapping.reference, body.field, first, last)
+        return SourceRange(
+            mapping.input_index, mapping.reference, body.field,
+            body.source_start + first, body.source_start + last,
+        )
 
 
 def _checkpoint(cancellation: CancellationToken | None) -> None:
@@ -173,12 +192,12 @@ def _checkpoint(cancellation: CancellationToken | None) -> None:
 
 
 def _characters(
-    text: str, limit: int, cancellation: CancellationToken | None,
+    text: str, start: int, limit: int, cancellation: CancellationToken | None,
 ) -> Iterator[tuple[str, bool]]:
     # Index the original lazily: a tiny output budget must not copy a large
     # source prefix. Clamp to the string length before using arbitrary limits.
-    for index in range(min(len(text), limit)):
-        if index % 4096 == 0:
+    for index in range(start, min(len(text), start + limit)):
+        if (index - start) % 4096 == 0:
             _checkpoint(cancellation)
         char = text[index]
         unsafe = (
@@ -200,18 +219,16 @@ def _asciidoc_text(text: str) -> str:
 
 
 def _body(
-    text: str, budget: int, limit: int, asciidoc: bool,
+    text: str, start: int, budget: int, limit: int, asciidoc: bool,
     cancellation: CancellationToken | None, boundaries: list[int] | None,
 ) -> tuple[str, tuple[str, ...]]:
     parts: list[str] = []
     changes: list[str] = []
     if asciidoc:
         changes.append("asciidoc_escaped")
-    truncated = len(text) > limit
-    for token, escaped in _characters(text, limit, cancellation):
+    for token, escaped in _characters(text, start, min(limit, budget), cancellation):
         rendered = _asciidoc_text(token) if asciidoc else token
         if len(rendered) > budget:
-            truncated = True
             break
         parts.append(rendered)
         if boundaries is not None:
@@ -219,10 +236,63 @@ def _body(
         budget -= len(rendered)
         if escaped and "controls_escaped" not in changes:
             changes.append("controls_escaped")
+        if not budget:
+            break
     _checkpoint(cancellation)
-    if truncated:
+    if len(parts) < len(text) - start:
         changes.append("truncated")
     return "".join(parts), tuple(changes)
+
+
+def _validate_options(view: str, limits: FormatLimits, cancellation: CancellationToken | None) -> None:
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
+    if view not in ("messages", "raw", "asciidoc"):
+        raise ValueError("view must be 'messages', 'raw' or 'asciidoc'")
+    if not isinstance(limits, FormatLimits):
+        raise TypeError("limits must be FormatLimits")
+
+
+def format_event_page(
+    event: FormatEvent,
+    *,
+    start: int = 0,
+    view: str = "messages",
+    limits: FormatLimits = FormatLimits(),
+    cancellation: CancellationToken | None = None,
+) -> EventPage:
+    """Preview one occurrence from a code point offset, always tracing whole units.
+
+    Supply the same event and view with next_start to continue. A blocked page
+    needs a larger budget; an omitted field is unavailable in the selected view.
+    Neither status indicates that the caller has reached the end of the body.
+    """
+    _validate_options(view, limits, cancellation)
+    if not isinstance(event, FormatEvent):
+        raise TypeError("event must be a FormatEvent")
+    if type(start) is not int:
+        raise TypeError("start must be an integer")
+    source_field = "raw" if view == "raw" else "text"
+    content = event.raw if view == "raw" else event.text
+    length = 0 if content is None else len(content)
+    if not 0 <= start <= length:
+        raise ValueError("start must be within the selected field")
+
+    output = _format_iterator(
+        iter((event,)), view=view, kinds=None, limits=limits, cancellation=cancellation,
+        trace_ranges=True, source_start=start,
+    )
+    _checkpoint(cancellation)
+    assert isinstance(output, _TracedOutput)
+    mapping, = output.mappings
+    end = start + (len(output._bodies[0].boundaries) - 1 if output._bodies else 0)
+    source = SourceRange(0, mapping.reference, source_field, start, end)
+    if mapping.omission == "output_limit" or (mapping.omission is None and start == end < length):
+        return EventPage(output, source, "blocked")
+    if mapping.omission is not None:
+        return EventPage(output, source, "omitted")
+    return EventPage(output, source, "more" if end < length else "end")
 
 
 def format_events(
@@ -254,17 +324,11 @@ def format_events(
     or recording stop on the caller-owned token. Blocking reader calls must return
     before a checkpoint can observe cancellation.
     """
-    if cancellation is not None and not isinstance(cancellation, CancellationToken):
-        raise TypeError("cancellation must be a CancellationToken or None")
-    _checkpoint(cancellation)
+    _validate_options(view, limits, cancellation)
     if type(manage_iterator) is not bool:
         raise TypeError("manage_iterator must be a bool")
     if type(trace_ranges) is not bool:
         raise TypeError("trace_ranges must be a bool")
-    if view not in ("messages", "raw", "asciidoc"):
-        raise ValueError("view must be 'messages', 'raw' or 'asciidoc'")
-    if not isinstance(limits, FormatLimits):
-        raise TypeError("limits must be FormatLimits")
     if kinds is not None and (
         not isinstance(kinds, frozenset)
         or len(kinds) > 32
@@ -331,6 +395,7 @@ def _format_iterator(
     limits: FormatLimits,
     cancellation: CancellationToken | None,
     trace_ranges: bool,
+    source_start: int = 0,
 ) -> FormattedOutput:
     parts: list[str] = []
     mappings: list[EventMapping] = []
@@ -384,12 +449,12 @@ def _format_iterator(
                 start = size + len(separator)
                 boundaries = [start + len(header)] if trace_ranges else None
                 body, body_changes = _body(
-                    content, available, limits.max_event_chars, view == "asciidoc", cancellation,
-                    boundaries,
+                    content, source_start, available, limits.max_event_chars,
+                    view == "asciidoc", cancellation, boundaries,
                 )
                 if boundaries is not None and body:
                     source_field = "raw" if view == "raw" else "text"
-                    traces.append(_BodyTrace(index, source_field, tuple(boundaries)))
+                    traces.append(_BodyTrace(index, source_field, source_start, tuple(boundaries)))
                 changes += body_changes
                 parts.extend((separator, header, body))
                 size = end = start + len(header) + len(body)
