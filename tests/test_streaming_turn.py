@@ -414,6 +414,44 @@ def test_output_observer_receives_admitted_preview_before_next_pull():
     assert len(observed) == 5
 
 
+@pytest.mark.parametrize("details", [{"reason": "max_output_tokens"}, {}, False, 0, "", []])
+def test_completed_with_incomplete_details_rejects_terminal_atomically(details):
+    prefix = [created(), delta("Checking notes")]
+    terminal = completed("Unfinished answer: 3.13.")
+    terminal["response"]["incomplete_details"] = details
+    observed = []
+    stream = ProviderStream([*prefix, terminal, completed("Never pull")])
+    turn = StreamingTurn(Client(stream), {"model": "m"}, on_output=observed.append)
+    result = turn.run()
+    assert (result.status, result.error, result.terminal_status) == ("failed", "malformed_event", None)
+    assert result.response_id == "resp-1"
+    assert result.raw_evidence == tuple(prefix)
+    assert tuple(observed) == result.output_events
+    assert not any(output.event.complete for output in observed)
+    assert result.telemetry["status"] == "failed"
+    assert result.telemetry["event_count"] == 2
+    assert result.telemetry["usage"]["input_tokens"] is None
+    assert stream.close_count == 1 and stream.pull_count == 3
+    assert turn.run() is turn.close() is result
+    assert stream.close_count == 1
+
+
+@pytest.mark.parametrize("explicit_null", [False, True])
+def test_completed_with_missing_or_null_incomplete_details_remains_complete(explicit_null):
+    terminal = completed("Current version: 3.14.")
+    if explicit_null:
+        terminal["response"]["incomplete_details"] = None
+    stream = ProviderStream([created(), terminal])
+    result = StreamingTurn(Client(stream), {"model": "m"}).run()
+    assert result.status == result.terminal_status == "completed"
+    assert result.raw_evidence == (created(), terminal)
+    assert result.output_events[-1].event.text == "Current version: 3.14."
+    assert result.output_events[-1].event.complete
+    assert result.telemetry["event_count"] == 2
+    assert result.telemetry["usage"]["input_tokens"] == 7
+    assert stream.close_count == 1
+
+
 def test_output_observer_nested_mutations_do_not_change_retained_evidence():
     values = [created(), delta("Checking notes"), completed("Use Python 3.14")]
     expected = copy.deepcopy(values)
@@ -1938,6 +1976,7 @@ def test_eof_without_validated_terminal_is_partial(events, expected):
 def test_incomplete_terminal_is_the_only_non_success_terminal():
     event = {"type": "response.incomplete", "response": {
         "id": "resp-1", "status": "incomplete", "output": [],
+        "incomplete_details": {"reason": "max_output_tokens"},
     }}
     result = StreamingTurn(Client(ProviderStream([event])), {"model": "m", "input": "x"},
                            clock=iter([0, 1]).__next__).run()

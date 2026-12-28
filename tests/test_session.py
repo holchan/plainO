@@ -27,6 +27,7 @@ from plaino.context_budget import OptionalEvidence
 from plaino.conversation_context import ConversationBinding, prepare_conversation_context
 from plaino.session import MemoryTurnStore, ToolObservations, TurnError, TurnRunner
 from plaino.tools import ToolRegistry
+from test_cli import installed_cli, provider as incomplete_provider, sse_reply, sse_wire
 
 
 def prepared_drafts(session="support", rule="Keep drafts private.", authority=None):
@@ -155,6 +156,27 @@ class Client:
         if isinstance(response, BaseException):
             raise response
         return response
+
+
+@pytest.mark.parametrize("details", [{"reason": "max_output_tokens"}, {}, False, 0, "", []])
+def test_completed_with_incomplete_details_retains_observation_without_dispatch(details):
+    original = response("contradiction", call())
+    original["incomplete_details"] = details
+    client = Client(original, response("should-not-continue", message("Wrong")))
+    entries = []
+    tools = registry(lambda order: entries.append(order))
+    store = MemoryTurnStore()
+    with pytest.raises(TurnError) as caught:
+        TurnRunner(client, tools, store, tool_observations=tools.observations).run(
+            "review", "Compare versions.", model="local")
+    error = caught.value
+    assert error.code == error.result.telemetry["status"] == "invalid_response"
+    assert error.result.responses == (original,)
+    assert not entries and not tools.observations.events()
+    assert len(client.requests) == 1 and store.messages("review") == []
+    retained = deepcopy(error.result.responses)
+    original["output"].clear()
+    assert error.result.responses == retained
 
 
 def response(identifier, *output, status="completed"):
@@ -394,6 +416,204 @@ def _installed_version_lookup():
             turns = DurableStreamingTurnRunner(client, store, tools=world, tool_observations=observations)
             with world.bind_stream(turns):
                 turns.run(session, "Which version?", model="local")
+
+
+def installed_incomplete_process(target, directory, *arguments, program=None):
+    environment = dict(os.environ, PYTHONPATH=str(target), OPENAI_API_KEY="loopback-only-key")
+    command = [sys.executable, "-B", "-P", "-S", "-W", "error"]
+    command += ["-c", program] if program is not None else ["-m", "plaino.cli"]
+    result = subprocess.run([*command, *map(str, arguments)], cwd=directory, env=environment,
+                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+    print(result.stdout, end="")
+    print(result.stderr, end="", file=sys.stderr)
+    return result
+
+
+def _incomplete_archive_host():
+    import hashlib
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    import plaino
+    from plaino import Record, Source
+    from plaino.archive_tool import archive_lines_tool
+    from plaino.evidence_store import EvidenceStore
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTools
+
+    endpoint, mode, operation = sys.argv[1:]
+    assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+    source = Source("old", "discussion", "draft:7", "user")
+    body = "private\nUse Python 3.13\nunrelated tail"
+
+    class CountedArchive(EvidenceStore):
+        def select_lines(self, source, **arguments):
+            with Path("archive-entries").open("a", encoding="utf-8") as entries:
+                print(json.dumps(arguments), file=entries)
+            return super().select_lines(source, **arguments)
+
+    archive = CountedArchive("original.sqlite", allowed_scopes=["old"])
+    if operation == "start":
+        archive.archive([Record(source, body)])
+    tool = archive_lines_tool(archive, source=source, expected_sha256=hashlib.sha256(body.encode()).hexdigest(),
+                              binding="reviewed-history", max_selected_bytes=16)
+    grants = GrantStore("grants.sqlite")
+    observations = ToolObservations()
+    with TurnStore(mode + ".sqlite") as store:
+        if operation == "start":
+            store.create_session("review")
+        world = WorldTools(session_id="review", store=store, grants=grants, tools=[tool],
+                           select_grant=lambda call: GrantSelection("approved", 1),
+                           observations=observations, clock=lambda: 110)
+        if operation == "start":
+            proposal = world.proposal("read_archived_lines", {"start_line": 2, "end_line": 2, "max_bytes": 16})
+            grants.create(grant_permission(proposal, source="user", user_event_id="approve-read",
+                                           grant_id="approved", now=100, expires_at=200, one_use=True))
+        client = ResponsesClient(endpoint, timeout=5)
+        if mode == "direct":
+            runner = TurnRunner(client, world, store, tool_observations=observations)
+            try:
+                result = runner.run("review", "Compare versions.", model="local", instructions="Use Python 3.14.")
+            except TurnError as error:
+                print(json.dumps({"turn_error": error.code, "telemetry": error.result.telemetry}))
+            else:
+                print(json.dumps({"messages": result.messages}))
+        else:
+            runner = DurableStreamingTurnRunner(client, store, tools=world, tool_observations=observations)
+            with world.bind_stream(runner):
+                try:
+                    result = runner.run("review", "Compare versions.", model="local", instructions="Use Python 3.14.")
+                except DurableStreamingTurnError as error:
+                    print(json.dumps({"turn_error": error.code}))
+                else:
+                    print(json.dumps({"messages": result.publication["messages"]}))
+
+
+def incomplete_archive_program():
+    return inspect.getsource(_incomplete_archive_host) + "\n_incomplete_archive_host()\n"
+
+
+def incomplete_database_rows(path):
+    with closing(sqlite3.connect(path)) as database:
+        return {table: database.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table, in database.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+
+
+def exercise_installed_incomplete_archive(tmp_path, installed_cli, peer, *, stream, details="bad"):
+    target = installed_cli[1]
+    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    assert not target.resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    base, requests, replies = peer
+    mode = "stream" if stream else "direct"
+    arguments = {"start_line": 2, "end_line": 2, "max_bytes": 16}
+    first = response("admitted-provider-id", {
+        "type": "function_call", "id": "read-item", "call_id": "read-7", "status": "completed",
+        "name": "read_archived_lines", "arguments": json.dumps(arguments)})
+    if details != "absent":
+        first["incomplete_details"] = {"reason": "max_output_tokens"} if details == "bad" else None
+    answer = "Archived 3.13; use 3.14."
+    final = response("final", {**message(answer), "status": "completed", "id": "answer"})
+    created = {"type": "response.created", "response": {"id": first["id"], "status": "in_progress"}}
+    for value in (first, final):
+        replies.append(sse_reply(sse_wire([created, {"type": "response.completed", "response": value}]))
+                       if stream and value is first else
+                       sse_reply(sse_wire([{"type": "response.completed", "response": value}]))
+                       if stream else value)
+    endpoint = base.replace("/v1", f"/{mode}/v1")
+    result = installed_incomplete_process(target, tmp_path, endpoint, mode, "start",
+                                         program=incomplete_archive_program())
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    database = tmp_path / (mode + ".sqlite")
+    with closing(sqlite3.connect(database)) as turns, closing(sqlite3.connect(tmp_path / "grants.sqlite")) as grants:
+        published, = turns.execute("SELECT count(*) FROM turns WHERE response_json IS NOT NULL").fetchone()
+        calls, = turns.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')='function_call'").fetchone()
+        revision, payload = grants.execute("SELECT revision,payload FROM plaino_grants WHERE grant_id='approved'").fetchone()
+        if details == "bad":
+            assert summary["turn_error"] == ("stream_unknown" if stream else "invalid_response")
+            assert published == calls == 0
+            assert revision == 1 and json.loads(payload)["consumed_at"] is None
+            assert not (tmp_path / "archive-entries").exists()
+            assert len(requests) == 1
+            if not stream:
+                assert summary["telemetry"]["status"] == "invalid_response"
+                observation, = turns.execute("SELECT result_json FROM effects WHERE json_extract(tool_call_json,'$.type')='model_request'").fetchone()
+                assert json.loads(observation)["response"] == first
+        else:
+            assert published == calls == 1
+            assert revision == 2 and json.loads(payload)["consumed_at"] == 110
+            assert [json.loads(line) for line in (tmp_path / "archive-entries").read_text().splitlines()] == [{
+                "start_line": 2, "end_line": 2, "max_selected_bytes": 16,
+                "expected_sha256": "19dc44da75017eca7b52037f2df4bbc2704ce8a7fc989d39d973591007c4f6f1"}]
+            assert len(requests) == 2
+            continuation = requests[1]["body"]
+            assert continuation["previous_response_id"] == first["id"]
+            output, = continuation["input"]
+            assert json.loads(output["output"]) == {
+                "kind": "evidence", "source": {"scope": "old", "key": "discussion", "revision": "draft:7", "role": "user"},
+                "start": 8, "end": 24, "text": "Use Python 3.13\n"}
+            assert summary["messages"] == [{"role": "user", "content": "Compare versions."},
+                                            {"role": "assistant", "content": answer}]
+            publication, = turns.execute("SELECT response_json FROM turns WHERE response_json IS NOT NULL").fetchone()
+            assert json.loads(publication)["messages"] == summary["messages"]
+    assert all(item["path"] == f"/{mode}/v1/responses" for item in requests)
+    assert all(item["body"]["instructions"] == "Use Python 3.14." for item in requests)
+    print(json.dumps({"mode": mode, "wire_posts": len(requests), "published": published,
+                      "function_attempts": calls, "grant_revision": revision,
+                      "grant_consumed_at": json.loads(payload)["consumed_at"],
+                      "archive_entries": len((tmp_path / "archive-entries").read_text().splitlines())
+                      if (tmp_path / "archive-entries").exists() else 0}))
+    return endpoint, database
+
+
+def test_installed_direct_incomplete_completion_keeps_read_grant(tmp_path, installed_cli, incomplete_provider):
+    exercise_installed_incomplete_archive(tmp_path, installed_cli, incomplete_provider, stream=False)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("details", ["absent", "null"])
+def test_installed_completed_compatible_details_finish_approved_read(
+    tmp_path, installed_cli, incomplete_provider, stream, details,
+):
+    exercise_installed_incomplete_archive(tmp_path, installed_cli, incomplete_provider, stream=stream, details=details)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["direct", "durable"])
+def test_installed_cli_refuses_incomplete_completion_and_preserves_history(
+    tmp_path, installed_cli, incomplete_provider, stream,
+):
+    base, requests, replies = incomplete_provider
+    state = tmp_path / "chat.sqlite"
+    target = installed_cli[1]
+    arguments = ["--model", "local", "--base-url", base.replace("/v1", "/cli/v1"),
+                 "--state", state, *(["--durable-stream"] if stream else [])]
+    first = response("earlier", {**message("Current version: 3.14."), "status": "completed", "id": "m1"})
+    second = response("later", {**message("Unfinished answer: 3.13."), "status": "completed", "id": "m2"})
+    second["incomplete_details"] = {"reason": "max_output_tokens"}
+    for snapshot in (first, second):
+        replies.append(sse_reply(sse_wire([{"type": "response.created", "response": {
+            "id": snapshot["id"], "status": "in_progress"}}, {"type": "response.completed", "response": snapshot}]))
+                       if stream else snapshot)
+    seed = installed_incomplete_process(target, tmp_path, *arguments, "Which version?")
+    assert seed.returncode == 0 and seed.stdout == "Current version: 3.14.\n" and seed.stderr == ""
+    with closing(sqlite3.connect(state)) as database:
+        before = database.execute("SELECT response_json FROM turns WHERE response_json IS NOT NULL").fetchall()
+        history = database.execute("SELECT * FROM messages").fetchall()
+    rejected = installed_incomplete_process(target, tmp_path, *arguments, "Repeat?")
+    assert rejected.returncode == 1 and rejected.stdout == ""
+    assert "No automatic retry." in rejected.stderr
+    assert len(requests) == 2 and all(item["path"] == "/cli/v1/responses" for item in requests)
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT response_json FROM turns WHERE response_json IS NOT NULL").fetchall() == before
+        assert database.execute("SELECT * FROM messages").fetchall() == history
+        assert len(before) == len(history) == 1
 
 
 def test_installed_cli_continues_with_verified_tool_answer(tmp_path):

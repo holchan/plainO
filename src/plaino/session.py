@@ -721,6 +721,8 @@ class TurnRunner:
                                       ("incomplete", "queued", "in_progress") else "invalid_response")
                     raise TurnError("provider response is not completed; inspect retained evidence",
                                     code="unfinished_response")
+                if response.get("incomplete_details") is not None:
+                    raise TurnError("completed response declares incomplete details", code="invalid_response")
                 if any(item.get("type") == "custom_tool_call" for item in response["output"]):
                     raise TurnError("custom tool proposals are not supported", code="unsupported_tool")
                 _validate_messages(response["output"])

@@ -442,6 +442,8 @@ class StreamingTurn:
                     or type(response.get("output")) is not list
                     or response.get("error") is not None):
                 raise ValueError("terminal event requires a valid response snapshot")
+            if kind == "response.completed" and response.get("incomplete_details") is not None:
+                raise ValueError("completed response declares incomplete details")
         if len(self._outputs) + len(outputs) > self.limits.max_output_events:
             raise _BudgetExceeded("stream exceeds output event budget")
         output_chars = sum(len(item.event.text or "") for item in outputs)

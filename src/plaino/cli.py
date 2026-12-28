@@ -828,13 +828,23 @@ def _submission_options(args, prompt, secret, store, turns):
 
 
 def _recovery_status(turns, session_id):
+    projected = []
+    for turn in turns:
+        effects = []
+        for effect in turn["effects"]:
+            summary = {key: effect[key] for key in ("effect_id", "call_id", "status")}
+            call = effect["tool_call"]
+            if call.get("type") == "stream_evidence":
+                arguments = call.get("arguments")
+                observation = arguments.get("observation") if isinstance(arguments, dict) else None
+                response_id = observation.get("response_id") if isinstance(observation, dict) else None
+                if isinstance(response_id, str) and response_id:
+                    summary["response_id"] = response_id
+            effects.append(summary)
+        projected.append({"turn_id": turn["turn_id"], "status": turn["status"], "effects": effects})
     return {
         "session_id": session_id,
-        "turns": [{
-            "turn_id": turn["turn_id"], "status": turn["status"],
-            "effects": [{key: effect[key] for key in ("effect_id", "call_id", "status")}
-                        for effect in turn["effects"]],
-        } for turn in turns],
+        "turns": projected,
     }
 
 
