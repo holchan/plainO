@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .authority import Authority
 from .cancellation import CancellationRequested
@@ -543,8 +543,11 @@ class TurnRunner:
             instructions: str | None = None,
             prepared_context: PreparedConversationContext | None = None,
             authority: Authority | None = None, max_context_chars: int = 1_000_000,
-            max_tool_rounds: int = 8, cancel: object | None = None) -> TurnResult:
-        """Run with optional synchronous checkpoint() or is_set() cancellation."""
+            max_tool_rounds: int = 8, cancel: object | None = None,
+            assistant_history: Literal["all_responses", "final_response"] = "all_responses") -> TurnResult:
+        """Select assistant text for publication without filtering response evidence."""
+        if type(assistant_history) is not str or assistant_history not in ("all_responses", "final_response"):
+            raise ValueError("assistant_history must be 'all_responses' or 'final_response'")
         cancel_probe, cancel_checkpoint = _cancellation_probe(cancel)
         if instructions is not None:
             if not isinstance(instructions, str):
@@ -792,7 +795,8 @@ class TurnRunner:
 
             # Provider output stays original evidence; the conversation gets a text view.
             messages.append({"role": "user", "content": user_input})
-            for item in output:
+            history_output = response["output"] if assistant_history == "final_response" else output
+            for item in history_output:
                 if item.get("type") == "message":
                     parts = [part["text"] if part.get("type") == "output_text" else part["refusal"]
                              for part in item["content"] if part.get("type") in ("output_text", "refusal")]
