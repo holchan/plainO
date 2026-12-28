@@ -1,3 +1,5 @@
+from contextlib import closing
+from dataclasses import asdict
 import gc
 import hashlib
 import inspect
@@ -5,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,11 +18,14 @@ import pytest
 
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.file_tools import ScopedFiles
+from plaino.grant_store import GrantStore
 from plaino.search_tools import (
     ProviderUnavailable, ScopedSearch, SearchRequest, SearchSources, StandardSearchProvider,
     register_search_tools,
 )
+from plaino.store import TurnStore
 from plaino.tools import ToolRegistry
+from test_cli import completed, installed_cli, provider as responses_server
 
 
 LIMITS = {"max_files": 100, "max_bytes": 4096, "max_results": 100}
@@ -42,6 +48,7 @@ class RegexFixtureProvider:
     def execute(self, sources, request):
         results = []
         seen = set()
+        anchor = request.after_match
         for candidate in sources.paths():
             path = candidate["path"]
             seen.add(path)
@@ -58,10 +65,17 @@ class RegexFixtureProvider:
                          for match in re.finditer(re.escape(request.query), snapshot["text"],
                                                   re.IGNORECASE if request.ignore_case else 0))
             for result in found:
+                if anchor:
+                    if (path, result["source"]["revision"], result["start"], result["end"]) == anchor:
+                        anchor = None
+                    continue
                 if len(results) >= request.max_results:
                     sources.reasons.add("max_results")
                     break
                 results.append(result)
+            if anchor and path == anchor[0]:
+                sources.issue(path, "stale_match")
+                break
             if "max_results" in sources.reasons:
                 break
         if not sources.reasons and all(issue["code"] == "binary_file" for issue in sources.issues):
@@ -147,6 +161,132 @@ def test_exact_one_entry_completes_with_pinned_evidence(tmp_path, provider, regi
     assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
         before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
     )
+
+
+def test_after_match_rechecks_ordered_nonoverlapping_hits_across_files(tmp_path, invoke):
+    (tmp_path / "a.txt").write_bytes(b"aa aa")
+    raw = "\U0001f642\r\nAaAaAa".encode()
+    file = tmp_path / "b.txt"
+    file.write_bytes(raw)
+    (tmp_path / "c.txt").write_bytes(b"aA")
+    anchor = {"path": file.name, "revision": revision(raw), "start": 5, "end": 7}
+    options = dict(query="aa", ignore_case=True, expected_revisions={file.name: revision(raw)},
+                   after_match=anchor, max_results=1, max_files=3, max_bytes=5 + len(raw) + 2)
+    page = invoke(**options)
+    assert page["status"] == "truncated" and page["limits_reached"] == ["max_results"]
+    assert (page["files_considered"], page["bytes_read"]) == (3, 5 + len(raw) + 2)
+    hit, = page["results"]
+    assert (hit["source"]["path"], hit["start"], hit["end"], hit["text"]) == ("b.txt", 7, 9, "Aa")
+    anchor.update(start=7, end=9)
+    last = invoke(**options)
+    assert last["status"] == "complete" and last["limits_reached"] == []
+    final, = last["results"]
+    assert (final["source"]["path"], final["start"], final["text"]) == ("c.txt", 0, "aA")
+    exhausted = invoke(**{**options, "after_match": dict(path="c.txt", revision=revision(b"aA"), start=0, end=2),
+                          "expected_revisions": {"c.txt": revision(b"aA")}})
+    assert exhausted["status"] == "complete" and exhausted["results"] == []
+    for start, end, mode in [(4, 6, True), (5, 8, True), (5, 7, False), (9, 11, True)]:
+        anchor.update(start=start, end=end)
+        rejected = invoke(**{**options, "ignore_case": mode})
+        assert rejected["status"] == "stale" and rejected["results"] == []
+        assert rejected["issues"] == [{"path": file.name, "code": "stale_match"}]
+    anchor.update(start=5, end=7)
+    file.write_bytes(raw.replace(b"Aa", b"aa"))
+    stale = invoke(**options)
+    assert stale["status"] == "stale" and stale["results"] == []
+    assert stale["issues"] == [{"path": file.name, "code": "stale_revision"}]
+
+
+def test_after_match_validation_and_detached_provider_request(tmp_path):
+    requests = []
+
+    class Capture:
+        def execute(self, sources, request):
+            requests.append(request)
+            return {"custom": True}
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=Capture())
+    anchor = {"path": "src/x", "revision": revision(b"x"), "start": 0, "end": 1}
+    pins = {"src/x": anchor["revision"]}
+    options = dict(query="x", path="src", expected_revisions=pins, after_match=anchor, **LIMITS)
+    changes = [
+        {"expected_revisions": {}}, {"expected_revisions": {"src/x": revision(b"y")}},
+        {"path": "other"}, {"exclude": ["src/*"]}, {"include": ["*.py"]},
+        {"after_match": []}, {"after_match": {"path": "src/x"}},
+        *({"after_match": {**anchor, **fields}} for fields in [
+            {"start": False}, {"end": 1.0}, {"start": -1}, {"end": 0}, {"start": 2},
+            {"path": "../x"}, {"revision": None}, {"text": "x"},
+        ]),
+    ]
+    for index, change in enumerate(changes):
+        invalid = {**options, **change}
+        assert search.search_text(**invalid)["error"]["code"] == "invalid_arguments"
+        assert dispatch(registry, "search_text", str(index), **invalid)["error"]["code"] == "invalid_arguments"
+    assert dispatch(registry, "discover_files", "discovery", query="x", after_match=anchor,
+                    **LIMITS)["error"]["code"] == "invalid_arguments"
+    assert not requests
+    assert search.search_text(**options) == dispatch(registry, "search_text", **options) == {"custom": True}
+    anchor.clear()
+    pins.clear()
+    assert [request.after_match for request in requests] == [("src/x", revision(b"x"), 0, 1)] * 2
+    assert all(request.expected_revisions == (("src/x", revision(b"x")),) for request in requests)
+
+
+def test_after_match_never_restarts_on_incomplete_scan_or_missing_anchor(tmp_path, monkeypatch):
+    for name in ("a", "b", "c"):
+        (tmp_path / name).write_bytes(b"hit")
+    pin = revision(b"hit")
+    anchor = {"path": "b", "revision": pin, "start": 0, "end": 3}
+    options = dict(query="hit", after_match=anchor, expected_revisions={"b": pin},
+                   max_files=3, max_bytes=9, max_results=1)
+    for change, entries, files, charged, reason in [
+        ({"max_files": 1}, 3, 1, 3, "max_files"), ({"max_bytes": 5}, 3, 2, 3, "max_bytes"),
+        ({}, 2, 0, 0, "max_entries"),
+    ]:
+        page = ScopedSearch(tmp_path, max_entries=entries).search_text(**{**options, **change})
+        assert page["status"] == "truncated" and page["limits_reached"] == [reason]
+        assert page["results"] == page["issues"] == []
+        assert (page["entries_considered"], page["files_considered"], page["bytes_read"]) == (entries, files, charged)
+    token = CancellationToken()
+    real_read = os.read
+
+    def interrupt(fd, size):
+        data = real_read(fd, size)
+        token.request("stop before anchor")
+        return data
+
+    def deny(fd, size):
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", interrupt)
+        with pytest.raises(CancellationRequested, match="stop before anchor"):
+            ScopedSearch(tmp_path, cancellation=token).search_text(**options)
+        patch.setattr(os, "read", deny)
+        denied = ScopedSearch(tmp_path).search_text(**options)
+        assert denied["status"] == "unavailable" and denied["results"] == []
+        assert {"path": "b", "code": "source_unavailable"} in denied["issues"]
+    (tmp_path / "b").unlink()
+    missing = ScopedSearch(tmp_path).search_text(**options)
+    assert missing["status"] == "stale" and missing["results"] == []
+    assert missing["issues"] == [{"path": "b", "code": "source_changed"}]
+
+
+def test_after_match_preserves_stale_precedence_and_binary_exclusion(tmp_path):
+    (tmp_path / "a").write_bytes(b"new")
+    (tmp_path / "b").write_bytes(b"hit\x00")
+    (tmp_path / "c").write_bytes(b"hit")
+    pin = revision(b"hit\x00")
+    anchor = dict(path="b", revision=pin, start=0, end=3)
+    search = ScopedSearch(tmp_path)
+    limited = search.search_text("hit", 3, 6, 1, expected_revisions={"a": revision(b"old"), "b": pin},
+                                 after_match=anchor)
+    assert limited["status"] == "stale" and limited["limits_reached"] == ["max_bytes"]
+    assert limited["issues"] == [{"path": "a", "code": "stale_revision"}] and limited["results"] == []
+    binary = search.search_text("hit", 3, 10, 1, expected_revisions={"b": pin}, after_match=anchor)
+    assert binary["status"] == "stale" and binary["results"] == []
+    assert binary["issues"] == [{"path": "b", "code": "binary_file"}, {"path": "b", "code": "stale_match"}]
 
 
 def test_literal_unicode_ranges_order_revisions_and_file_selection(tmp_path, invoke):
@@ -1785,6 +1925,165 @@ def test_documented_example_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     for example in examples:
         exec(compile(example, str(guide), "exec"), {"root": tmp_path})
+
+
+def installed_occurrence_host():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, base, payload = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.search_tools
+    from plaino.file_tools import ScopedFiles
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.search_tools import ScopedSearch, StandardSearchProvider, register_search_tools
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tool_permissions import grant_permission
+    from plaino.tools import ToolRegistry
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    assert Path(plaino.search_tools.__file__).is_relative_to(target)
+    root = Path("project").resolve()
+    limits = dict(max_files=1, max_bytes=34, max_results=1)
+    arguments = json.loads(payload)
+    if "after_match" not in arguments:
+        print(json.dumps(ScopedSearch(root, **limits).search_text(**arguments)))
+        return
+
+    calls = []
+
+    class CountedSearch(StandardSearchProvider):
+        def execute(self, sources, request):
+            calls.append(request.after_match)
+            return super().execute(sources, request)
+
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=root, provider=CountedSearch(), **limits)
+    spec, = [tool for tool in registry.specifications() if tool["name"] == "search_text"]
+
+    def registered(call_id):
+        result = registry.dispatch({"name": "search_text", "call_id": call_id, "arguments": payload})
+        assert result["call_id"] == call_id
+        return json.loads(result["output"])
+
+    direct = search.search_text(**arguments)
+    assert registered("confirm-ci") == direct
+    hit, = direct["results"]
+    source = hit["source"]
+    evidence = ScopedFiles(root).read_file(source["path"], source["revision"], hit["start"], 32, 11)
+    assert evidence["kind"] == "evidence" and evidence["text"] == "Python 3.14"
+    assert len(calls) == 2
+
+    def preflight(**options):
+        assert root.is_dir() and options["max_results"] == 1
+
+    tool = WorldTool(spec["name"], spec["description"], spec["parameters"], "read",
+                     f"literal:{root}:1:34:1", preflight, search.search_text)
+    grants = GrantStore("grants.sqlite")
+    observations = ToolObservations()
+    with TurnStore("chat.sqlite") as journal:
+        journal.create_session("chat")
+        world = WorldTools(session_id="chat", store=journal, grants=grants, tools=[tool],
+                           observations=observations, clock=lambda: 110,
+                           select_grant=lambda call: GrantSelection("approve-ci", 1))
+        proposal = world.proposal(tool.name, arguments)
+        grants.create(grant_permission(proposal, source="user", user_event_id="approve-read",
+                                       grant_id="approve-ci", now=100, expires_at=120))
+        changed = {**arguments, "after_match": {**arguments["after_match"], "start": 21, "end": 27}}
+        denied = grants.claim("approve-ci", world.proposal(tool.name, changed), expected_revision=1,
+                              attempt_id="other", call_id="changed", now=105)
+        assert not denied.allowed and denied.reason == "scope_mismatch"
+        assert grants.get_receipt("other", "changed") is None and len(calls) == 2
+        runner = TurnRunner(ResponsesClient(base, timeout=5), world, journal, tool_observations=observations)
+        turn = runner.run("chat", "Which Python version does CI use?", model="loopback")
+        assert turn.response_ids == ("search", "answer")
+        assert calls == [("versions.txt", source["revision"], 5, 11)] * 3
+
+    file = root / "versions.txt"
+    file.write_bytes(file.read_bytes().replace(b"3.14", b"3.15"))
+    stale = search.search_text(**arguments)
+    assert registered("stale-ci") == stale and len(calls) == 5
+    assert stale["status"] == "stale" and stale["results"] == [] and stale["bytes_read"] == 34
+    assert stale["issues"] == [{"path": "versions.txt", "code": "stale_revision"}]
+    print(json.dumps(direct))
+
+
+def test_installed_granted_search_after_live_hit(tmp_path, installed_cli, responses_server):
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    base = base.removesuffix("/v1") + "/occurrence/v1"
+    project = tmp_path / "project"
+    project.mkdir()
+    file = project / "versions.txt"
+    raw = b"docs Python 3.13\r\nci Python 3.14\r\n"
+    file.write_bytes(raw)
+    probe = inspect.getsource(installed_occurrence_host) + "\ninstalled_occurrence_host()"
+
+    def run(arguments):
+        host = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                               str(target), base, json.dumps(arguments)], cwd=tmp_path,
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert host.returncode == 0 and not host.stderr, (host.stdout, host.stderr)
+        return json.loads(host.stdout)
+
+    limits = dict(query="Python", max_files=1, max_bytes=34, max_results=1)
+    first = run(limits)
+    assert first["status"] == "truncated" and first["limits_reached"] == ["max_results"]
+    earlier, = first["results"]
+    assert (earlier["start"], earlier["end"], earlier["text"]) == (5, 11, "Python")
+    source = earlier["source"]
+    assert (source["path"], source["revision"]) == (file.name, revision(raw))
+    anchor = dict(path=source["path"], revision=source["revision"], start=earlier["start"], end=earlier["end"])
+    arguments = dict(**limits, after_match=anchor, expected_revisions={file.name: source["revision"]},
+                     context_chars=5, max_context_bytes=16)
+    call = {"type": "function_call", "call_id": "find-ci", "name": "search_text",
+            "arguments": json.dumps(arguments)}
+    answer = "CI uses Python 3.14."
+    replies.extend([{"id": "search", "status": "completed", "output": [call]},
+                    completed(answer, response_id="answer")])
+    expected = {"kind": "text_search", "status": "complete", "limits_reached": [], "issues": [],
+                "entries_considered": 1, "files_considered": 1, "bytes_read": 34,
+                "results": [{"source": source, "start": 21, "end": 27, "text": "Python",
+                             "context": {"start": 16, "end": 32, "text": "\r\nci Python 3.14"}}]}
+    assert run(arguments) == expected
+    assert [request["path"] for request in requests] == ["/occurrence/v1/responses"] * 2
+    initial, followup = [request["body"] for request in requests]
+    definition, = initial["tools"]
+    assert definition["name"] == "search_text" and "after_match" in definition["parameters"]["properties"]
+    assert followup["previous_response_id"] == "search"
+    wire, = followup["input"]
+    assert wire["type"] == "function_call_output" and wire["call_id"] == "find-ci"
+    assert json.loads(wire["output"]) == expected
+
+    state = tmp_path / "chat.sqlite"
+    with TurnStore(state) as reopened:
+        turn, = reopened.recover("chat")
+    assert turn["status"] == "published"
+    published = turn["response"]["messages"][-1]
+    assert published == {"role": "assistant", "content": answer}
+    proposal, effect, admission, response = turn["effects"]
+    assert [item["tool_call"]["type"] for item in turn["effects"]] == [
+        "model_request", "function_call", "world_admission", "model_request",
+    ]
+    assert [item["result"]["response"]["id"] for item in (proposal, response)] == ["search", "answer"]
+    assert turn["response"]["telemetry"]["tool_calls"] == 1
+    assert effect["tool_call"] == call and effect["result"] == wire
+    evidence = admission["result"]["evidence"]
+    assert evidence["arguments"] == arguments and evidence["call_id"] == "find-ci"
+    assert evidence["attempt_id"] == effect["effect_id"]
+    receipt = GrantStore(tmp_path / "grants.sqlite").get_receipt(effect["effect_id"], "find-ci")
+    assert receipt.grant.grant_id == "approve-ci" and receipt.grant.consumed_at == 110
+    assert receipt.revision == 2 and evidence["claim"] == asdict(receipt)
+    export = Path(__file__).resolve().parents[1] / ".state" / "atdd-live-occurrence.sqlite"
+    export.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state)) as database, closing(sqlite3.connect(export)) as destination:
+        database.backup(destination)
+    hit, = json.loads(effect["result"]["output"])["results"]
+    print(f"{hit['source']['path']}[{hit['start']}:{hit['end']}] {hit['text']}")
+    print(published["content"])
 
 
 def test_installed_wheel_search_and_registry_survive_process_reopen(tmp_path):
