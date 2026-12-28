@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -32,7 +33,8 @@ from plaino.world_tools import (
     GrantSelection, WorldDispatchError, WorldPreconditionError, WorldTool, WorldTools,
     _capture,
 )
-from test_streaming_store import events, round_provider, tool_call, tool_stream
+from test_cli import installed_cli, provider, sse_reply
+from test_streaming_store import events, round_provider, tool_call, tool_stream, wire
 
 
 def schema(**properties):
@@ -2066,3 +2068,222 @@ def test_stream_binding_requires_shared_owner_and_expires_after_exit(harness):
     assert h.grants.get(grant_id).revision == 1
     assert h.store.recover("chat") == before
     assert h.providers.executed == []
+
+
+_ADMISSION_HOST = r'''
+import hashlib, json, sys, unittest
+from dataclasses import asdict, replace
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plaino.world_tools as world
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner, DurableStreamingTurnError
+from plaino.tool_permissions import grant_permission
+assert Path(world.__file__).resolve().is_relative_to(sys.argv[1]) and not Path.cwd().is_relative_to(sys.argv[2])
+raises = unittest.TestCase().assertRaises
+def forbidden(*args, **kwargs): raise AssertionError("inspection touched execution")
+def permit(book, permission, now, one_use=True):
+    book.create(grant_permission(permission, source="user", user_event_id="yes", grant_id="pin", now=now-10, expires_at=now+1, one_use=one_use))
+def inspect(owner, row=None, turn="turn", effect="fn"):
+    row = row or owner.store.recovery_page("chat", limit=1, max_effects=8, max_bytes=100000)["rows"][0]
+    return owner.inspect_admission(row, turn_id=turn, effect_id=effect, max_effects=8)
+'''
+_ADMISSION_API = r'''
+now, identity = 2**53 + 3, "fn:world-admission"
+definition = world.WorldTool("read", "Read a pin", schema(path="string", line="integer"), "read", "local-v1", forbidden, forbidden)
+item = dict(type="function_call", name="read", call_id="selected", arguments=' { "line": 1, "path" : "version\\u002etxt" } ')
+arguments, grants = json.loads(item["arguments"]), world.GrantStore("api-grants.sqlite")
+with TurnStore("api.sqlite") as store:
+    def compose(book=grants, tool=definition, journal=store):
+        return world.WorldTools(session_id="chat", store=journal, grants=book, tools=[tool],
+                                select_grant=forbidden, observations=world.ToolObservations(), clock=forbidden)
+    tools = compose()
+    store.create_session("chat")
+    store.begin_turn("chat", "turn", {})
+    store.record_attempt("turn", "sibling", dict(item, call_id="other"))
+    store.record_attempt("turn", "fn", item)
+    permission = tools.proposal("read", arguments)
+    permit(grants, permission, now, one_use=False)
+    raises(ValueError, inspect, tools)
+    receipt = grants.claim("pin", permission, expected_revision=1, attempt_id="fn", call_id="selected", now=now).receipt
+    grants.revoke("pin", expected_revision=2, source="user", user_event_id="stop", now=now+1)
+    original, = store.recovery_page("chat", limit=1, max_effects=8, max_bytes=50000)["rows"]
+    report = inspect(tools, original)
+    assert (report.state, report.admission_effect_id, report.action) == ("receipt_only", None, "await_readback")
+    assert (report.session_id, report.turn_id, report.effect_id, report.call_id) == ("chat", "turn", "fn", "selected")
+    assert report.receipt.revision == 2 and report.receipt.grant.revoked_at is None
+    assert report.tool_call == item and report.receipt.claimed_at == float(now + 1) == float(now)
+    report.tool_call.clear()
+    assert original == store.recovery_page("chat", limit=1, max_effects=8, max_bytes=50000)["rows"][0]
+    raises(ValueError, inspect, compose(tool=replace(definition, binding="local-v2")))
+    wrong, different = world.GrantStore("other.sqlite"), tools.proposal("read", dict(arguments, line=2))
+    permit(wrong, different, now)
+    assert wrong.claim("pin", different, expected_revision=1, attempt_id="fn", call_id="selected", now=now).allowed
+    raises(ValueError, inspect, compose(wrong))
+    evidence = dict(schema="plaino.world.admission/1", effect_id="fn", attempt_id="fn", call_id="selected", tool="read",
+                    binding="local-v1", arguments=arguments, permission=asdict(permission), claim=asdict(receipt))
+    admission = dict(type="world_admission", name="world.admission", call_id=identity, arguments=evidence)
+    store.record_attempt("turn", identity, admission)
+    raises(ValueError, inspect, tools, original)
+    for state in ("admission_pending", "admission_observed"):
+        if state == "admission_observed": store.record_observation("turn", identity, dict(type="world_admission", evidence=evidence))
+        report = inspect(tools)
+        assert (report.state, report.admission_effect_id, report.action) == (state, identity, "await_readback")
+    def inconsistent(details=evidence, *, operation=item, result=None, key=identity, extra=None):
+        with TurnStore(":memory:") as other:
+            other.create_session("chat")
+            other.begin_turn("chat", "turn", {})
+            other.record_attempt("turn", "fn", operation)
+            other.record_attempt("turn", key, dict(admission, arguments=details))
+            if key == identity: other.record_observation("turn", key, dict(type="world_admission", evidence=result or details))
+            if extra: other.record_attempt("turn", "other", extra)
+            with raises(ValueError) as error: inspect(compose(journal=other))
+            assert "version.txt" not in str(error.exception)
+    assert float(now+2) == float(now+1) == float(now)
+    for offset in (1, 2): inconsistent(dict(evidence, claim=dict(evidence["claim"], claimed_at=now+offset)))
+    inconsistent(dict(evidence, arguments=dict(arguments, line=True)))
+    inconsistent(dict(evidence, claim=dict(evidence["claim"], revision=3)))
+    inconsistent(dict(evidence, active_publication=dict(turn_id="turn", effect_id="foreign", model_effect_id="model")))
+    inconsistent(result=dict(evidence, binding="different"))
+    inconsistent(operation=dict(item, arguments='{"line":2,"line":1,"path":"version.txt"}'))
+    inconsistent({}, key="other")
+    for extra in (dict(name="other", call_id="extra", arguments=evidence), dict(admission, call_id="extra")): inconsistent(extra=extra)
+    store.record_observation("turn", "fn", {"readback": "settled"})
+    raises(ValueError, inspect, tools)
+    assert tools.observations.events() == []
+'''
+_ADMISSION_STREAM = r'''
+mode, case, url, call_id, revision = sys.argv[3:]
+restart, accesses, entries, selections, checks = mode == "inspect", [], [], [], []
+def audit(event, args):
+    if event == "open" and str(args[0]).endswith("version.txt"): accesses.append(args[0])
+sys.addaudithook(audit)
+def read(path, revision):
+    entries.append(path)
+    raw = Path(path).read_bytes()
+    assert "sha256:" + hashlib.sha256(raw).hexdigest() == revision
+    print("pinned", raw.decode("ascii"))
+    if case == "healthy": return {"version": raw.decode("ascii")}
+    raise TimeoutError("lost acknowledgement")
+def select(call):
+    selections.append(call["call_id"])
+    return world.GrantSelection("pin", 1)
+definition = world.WorldTool("read_file", "Read a pinned version", schema(path="string", revision="string"),
+    "read", "version-v1:" + str(Path.cwd()), lambda path, revision: checks.append(path), read)
+grants = world.GrantStore(case + "-grants.sqlite", read_only=restart)
+with TurnStore(case + ".sqlite", read_only=restart) as store:
+    tools = world.WorldTools(session_id="chat", store=store, grants=grants, tools=[definition],
+                             select_grant=select, observations=world.ToolObservations(), clock=lambda: 110)
+    runner = DurableStreamingTurnRunner(ResponsesClient(url, timeout=5), store, tools=tools, tool_observations=tools.observations)
+    if not restart:
+        store.create_session("chat")
+        permit(grants, tools.proposal("read_file", dict(path="version.txt", revision=revision)), 110)
+        if case == "healthy":
+            with tools.bind_stream(runner): runner.run("chat", "Read the pinned version")
+            assert entries == ["version.txt"] and len(accesses) == 1 and selections == [call_id]
+            assert checks == ["version.txt"] * 2
+            assert store.messages("chat")[-1]["role"] == "assistant"
+            sys.exit()
+        if case == "claim-only":
+            store._connection.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON effects
+                WHEN json_extract(NEW.tool_call_json, '$.type') = 'world_admission'
+                BEGIN SELECT RAISE(ABORT, 'interrupted admission'); END""")
+        with tools.bind_stream(runner), raises(DurableStreamingTurnError) as error: runner.run("chat", "Read the pinned version")
+        assert error.exception.code == "needs_reconciliation" and selections == [call_id]
+        count = int(case == "lost-ack")
+        assert entries == ["version.txt"] * count and len(accesses) == count and checks == ["version.txt"] * (count + 1)
+    else:
+        locators = store.unobserved_page(limit=8, max_metadata_bytes=4096)["rows"]
+        selected, = [entry for entry in locators if entry["call_id"] == call_id]
+        report = inspect(tools, turn=selected["turn_id"], effect=selected["effect_id"])
+        assert report.receipt.revision == 2 and report.receipt.grant.grant_id == "pin"
+        print(report.call_id, report.state, report.action.value)
+        with raises(world.WorldDispatchError) as blocked: tools.dispatch(report.tool_call)
+        assert blocked.exception.code == "needs_reconciliation"
+        with tools.bind_stream(runner), raises(DurableStreamingTurnError) as blocked: runner.run("chat", "Try again")
+        assert blocked.exception.code == "needs_reconciliation" and accesses == entries == selections == checks == tools.observations.events() == []
+'''
+
+
+def test_installed_inspect_interrupted_world_admission(tmp_path, installed_cli, provider):
+    root, target = Path(__file__).resolve().parents[1], installed_cli[1]
+    base, requests, replies = provider
+    def host(script, *args):
+        code = _ADMISSION_HOST + inspect.getsource(schema) + script
+        run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", code, target, root, *args],
+                             cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0 and not run.stderr, run.stdout + run.stderr
+        return run.stdout.strip()
+    host(_ADMISSION_API)
+    revision, version = file_revision(b"3.14"), tmp_path / "version.txt"
+    for case, call_id, state in [("claim-only", "read-1", "receipt_only"), ("lost-ack", "read-2", "admission_observed")]:
+        version.write_bytes(b"3.14")
+        item = tool_call(call_id, "read_file", json.dumps(dict(path="version.txt", revision=revision)))
+        stream = tool_stream(item)
+        if case == "lost-ack": stream[-1]["response_id"] = None
+        payload = wire(stream)
+        if case == "lost-ack":
+            payload = b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in stream)
+        replies.append(sse_reply(payload))
+        args = case, f"{base.removesuffix('/v1')}/{case}/v1", call_id, revision
+        assert host(_ADMISSION_STREAM, "start", *args) == ("pinned 3.14" if case == "lost-ack" else "")
+        turns, grants = tmp_path / f"{case}.sqlite", tmp_path / f"{case}-grants.sqlite"
+        with closing(sqlite3.connect(turns.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("""SELECT effect_id, call_id, json_extract(tool_call_json, '$.type'), result_json
+                                 FROM effects ORDER BY rowid""").fetchall()
+            assert [kind for _, _, kind, result in rows if result is None] == ["stream_publication", "function_call"]
+            effect_id, = [identity for identity, name, kind, _ in rows if kind == "function_call" and name == call_id]
+            assert sum(kind == "world_admission" for _, _, kind, _ in rows) == int(case == "lost-ack")
+            assert db.execute("SELECT response_json FROM turns").fetchall() == [(None,)]
+        with closing(sqlite3.connect(grants.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT attempt_id, call_id, revision FROM plaino_grant_receipts").fetchall() == [
+                (effect_id, call_id, 2)]
+            assert db.execute("SELECT revision FROM plaino_grants").fetchall() == [(2,)]
+        version.write_bytes(b"changed")
+        before = turns.read_bytes(), grants.read_bytes(), len(requests)
+        output = host(_ADMISSION_STREAM, "inspect", *args)
+        assert (turns.read_bytes(), grants.read_bytes(), len(requests)) == before
+        assert output == f"{call_id} {state} await_readback"
+        print(output)
+    assert [request["path"] for request in requests] == ["/claim-only/v1/responses", "/lost-ack/v1/responses"]
+    version.write_bytes(b"3.14")
+    replies.extend([sse_reply(wire(tool_stream(dict(item, call_id="control")))),
+                    sse_reply(wire(events("control", "Healthy answer")))])
+    assert host(_ADMISSION_STREAM, "start", "healthy", base, "control", revision) == "pinned 3.14"
+    assert len(requests) == 4
+    (root / ".state").mkdir(exist_ok=True)
+    for name in ("claim-only.sqlite", "claim-only-grants.sqlite"):
+        shutil.copyfile(tmp_path / name, root / ".state" / f"atdd-{name}")
+
+
+@pytest.mark.parametrize("variant", ["ordinary", "numbered", "diagnostic_pending"])
+def test_opaque_binding_survives_multiround_admission_restart(harness, monkeypatch, variant):
+    definition = replace(harness.providers.tools()[1], binding="b" * 513)
+    monkeypatch.setattr(harness.providers, "tools", lambda: [definition])
+    harness.tools = harness.compose()
+    first, selected = [tool_call(key, "inspect", '{"path":"note.txt"}') for key in ("first", "second")]
+    for item in (first, selected): harness.permit(item)
+    from plaino.streaming_turn import NumberedStreamingTurnLimits
+    streams = [tool_stream(first, identity="prior"), tool_stream(selected)]
+    if variant == "numbered":
+        for stream in streams:
+            for index, event in enumerate(stream): event["sequence_number"] = 7 + index
+    harness.store._connection.executescript(f"""CREATE TRIGGER interrupt BEFORE UPDATE OF result_json ON effects
+        WHEN OLD.call_id='second' OR ('{variant}'='diagnostic_pending' AND
+        json_extract(OLD.tool_call_json,'$.type')='dispatch_observation') BEGIN SELECT RAISE(ABORT, 'lost write'); END;""")
+    with round_provider(*streams) as (base, requests):
+        runner = DurableStreamingTurnRunner(ResponsesClient(base), harness.store, tools=harness.tools,
+            tool_observations=harness.observations, limits=NumberedStreamingTurnLimits(7) if variant == "numbered" else None)
+        with harness.tools.bind_stream(runner), pytest.raises(DurableStreamingTurnError) as failure:
+            runner.run("chat", "Inspect twice", max_tool_rounds=2)
+        harness.reopen()
+        row, = harness.store.recovery_page("chat", limit=1, max_effects=16, max_bytes=500000)["rows"]
+        report = harness.tools.inspect_admission(row, turn_id=failure.value.turn_id,
+                                                effect_id=failure.value.effect_id, max_effects=16)
+        assert (report.call_id, report.state, report.action) == ("second", "admission_observed", "await_readback")
+        assert report.receipt.revision == 2 and harness.providers.executed == ["inspect"] * 2
+        assert report.diagnostic_status == ("unknown" if variant == "diagnostic_pending" else "observed")
+        assert (report.diagnostic is None) == (variant == "diagnostic_pending")
+        with pytest.raises(WorldDispatchError, match="needs_reconciliation"): harness.tools.dispatch(selected)
+        assert len(requests) == 2
