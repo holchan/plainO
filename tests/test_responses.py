@@ -521,6 +521,7 @@ def test_installed_cli_stops_at_http_stream_budget(tmp_path):
     state = tmp_path / "budget.sqlite"
     delta = {"type": "response.output_text.delta", "item_id": "msg-1", "output_index": 0,
              "content_index": 0, "delta": "Hold"}
+    stream_sent = threading.Event()
     disconnected = threading.Event()
 
     def hold_open(handler):
@@ -528,6 +529,7 @@ def test_installed_cli_stops_at_http_stream_budget(tmp_path):
         handler.send_header("Content-Type", "text/event-stream")
         handler.end_headers()
         handler.wfile.write(frame(delta) + b": heartbeat\r\n\r\n" * 50)
+        stream_sent.set()
         observe_disconnect(handler, disconnected)
 
     probe = r'''
@@ -559,6 +561,7 @@ raise SystemExit(code)
                    target, base + "/budget/v1", state, prompt]
         with subprocess.Popen(command, cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, encoding="utf-8") as process:
+            sent = stream_sent.wait(15)
             released = disconnected.wait(5) and process.poll() is None
             try:
                 stdout, stderr = process.communicate(input="", timeout=15)
@@ -569,6 +572,7 @@ raise SystemExit(code)
             sys.stdout.write(stdout)
             sys.stderr.write(stderr)
             assert process.returncode == 1, stderr
+            assert sent, "peer must send the over-budget stream before checking socket release"
             assert released, "peer must observe socket release before the CLI process exits"
             return stdout, stderr
 
