@@ -164,6 +164,60 @@ character range even if the file changed. The file revision identifies the
 whole original; the passage is not a whole-record archive. Unlike
 `trace_position`, this reader needs no in-memory preparation or original items.
 
+## Find published quotes by original source position
+
+If the file has changed, use the saved `Source` (exact scope, key, revision and
+role) and a zero-based Python character position in that revision. For example,
+the governed CLI selected `version.txt:4:20` and `version.txt:15:19` from
+`old Use Python 3.13. private`. Given the page and imports from the passage
+example, choose the shorter quote at the first digit:
+
+```python
+from plaino.context_request import find_submitted_quotes
+
+def select_version(page, saved_source):
+    limits = dict(max_items=32, max_envelope_bytes=4096, max_selected_bytes=512)
+    quotes = find_submitted_quotes(
+        page, session_id="original", source=saved_source, position=15,
+        max_matches=8, **limits,
+    )
+    chosen, = (hit for hit in quotes if (hit.start, hit.end) == (15, 19))
+    row, = (row for row in page["rows"] if row["turn_id"] == chosen.turn_id)
+    passage = read_submitted_passage(
+        row, session_id="original", turn_id=chosen.turn_id,
+        item_index=chosen.item_index, **limits,
+    )
+    return OptionalEvidence(passage)
+```
+
+The tuple contains detached `SubmittedQuote` locators in page then item order.
+Overlaps and duplicates remain separate; only `selected` evidence covering
+`start <= position < end` qualifies. At 19 only the longer quote matches.
+The example requires exactly one short quote; if several match, choose by turn
+and item too. Pass the result as `selected=[select_version(page, saved_source)]`
+to `prepare_conversation_context` under the later session's current authority.
+Only an explicit runner call sends it. Lookup itself never opens files, reads
+an archive, contacts a provider or adopts a rule.
+
+All limits and the position are nonnegative integers, not booleans. `max_items`
+counts all items across published preparations, including nonselections.
+`max_matches` counts matching occurrences; `max_envelope_bytes` and
+`max_selected_bytes` total their strict UTF-8 envelope and decoded text bytes
+respectively. Keep the recovery page's own `max_bytes` bounded: even selections
+outside the filter are checked against their canonical envelopes, without
+spending the matching byte allowances. A contradictory source or range cannot
+hide a quote. Wrong-session rows, invalid claims, failed passage checks or
+excess budgets raise `ValueError` without a partial result. Unpublished and
+unprepared turns are skipped. An empty tuple says nothing about other pages:
+continue with `next_after_id` and the same `upper_id` if needed.
+
+The installed-wheel scenario uses a temporary journal and scripted loopback
+HTTP. To retain its journal, run pytest from a fresh working directory with
+the explicit selector `tests/test_submitted_sources.py::test_installed_reuse_by_original_position`
+(use the absolute test path outside the checkout). This copies the closed
+journal to `.state/source-position.sqlite` and refuses an existing destination.
+Ordinary suite runs keep the journal in pytest's temporary directory.
+
 ## Trace a selected character
 
 Call `prepared.trace_position` with the original assembled items, scope and
