@@ -134,8 +134,16 @@ A UTF-8 BOM at the beginning of the stream is ignored. A `[DONE]` data event
 ends iteration and is not yielded; it indicates stream termination, not a
 successful response. Events received before it remain yielded, and later chunks
 are not requested. Trailing bytes in the chunk containing `[DONE]` are ignored,
-including malformed UTF-8 or JSON. A lone CR is resolved on the next byte or
-EOF so a split CRLF is counted as one line ending.
+including malformed UTF-8 or JSON.
+
+A CR ending a blank line completes the frame immediately if both CR and CRLF
+fit the frame and stream byte limits. For example, `data: {}\r\r` yields `{}`
+without waiting for another read or for the connection to close. If reading
+continues, a following LF counts toward the stream total but belongs to that
+same delimiter, not the next frame. If the CR uses the last allowed byte of
+either budget, the parser waits for the next byte or EOF: LF makes the frame
+over budget before delivery, while any other byte or EOF confirms a lone CR.
+A single CR after a data line does not supply the required blank line.
 
 Use `iter_sse(chunks, max_stream_bytes=8_388_608)` to limit the parser to
 8 MiB across the whole stream, including heartbeat bytes between events.
