@@ -182,15 +182,30 @@ class OllamaChatStream:
 
         if "instructions" in payload:
             append("system", payload["instructions"])
+        messages = []
         for message in inputs:
             if (type(message) is not dict or len(message) > 3 or message.get("type", "message") != "message"
                     or message.keys() - {"type", "role", "content"}):
                 raise UnsupportedCapability("input_type")
-            append(message.get("role"), message.get("content"))
+            content = message.get("content")
+            detached = message.copy()
+            if type(content) is list and content:
+                characters = 0
+                for part in content:
+                    if (type(part) is not dict or part.keys() != {"type", "text"}
+                            or part["type"] != "input_text" or type(part["text"]) is not str):
+                        raise UnsupportedCapability("content_type")
+                    characters += len(part["text"])
+                    if characters > self.max_request_bytes:
+                        raise ValueError("Ollama request exceeds byte limit")
+                detached["content"] = [part.copy() for part in content]
+                content = "".join(part["text"] for part in content)
+            append(message.get("role"), content)
+            messages.append(detached)
         write(b'],"stream":true}')
         request = payload.copy()
         if type(request["input"]) is list:
-            request["input"] = [message.copy() for message in inputs]
+            request["input"] = messages
         return request, bytes(body)
 
     def validate_request(self, payload: dict, *, streaming: bool = True) -> dict:

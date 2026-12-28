@@ -26,13 +26,16 @@ def line(record):
 
 
 @contextmanager
-def peer(*chunks, status=200, drop=False):
+def peer(*chunks, status=200, drop=False, wire_requests=None):
     requests = []
     errors = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            wire = self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(wire)
+            if wire_requests is not None:
+                wire_requests.append(wire)
             requests.append((self.path, request, self.headers.get("Authorization")))
             if self.path == "/responses":
                 reply = {"id": "seed", "status": "completed", "output": [{
@@ -40,9 +43,18 @@ def peer(*chunks, status=200, drop=False):
                     "status": "completed", "content": [{"type": "output_text", "text": "saved"}],
                 }]}
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                streaming = request.get("stream") is True
+                self.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
                 self.end_headers()
-                self.wfile.write(line(reply))
+                if streaming:
+                    for event in (
+                        {"type": "response.output_text.delta", "item_id": "seed-message",
+                         "output_index": 0, "content_index": 0, "delta": "saved"},
+                        {"type": "response.completed", "response": reply},
+                    ):
+                        self.wfile.write(b"data: " + line(event) + b"\n")
+                else:
+                    self.wfile.write(line(reply))
                 return
             self.send_response(status)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -90,10 +102,18 @@ def test_request_validation_has_no_io_and_rejects_unsupported_shapes():
         assert adapter.validate_request(request) == request
         adapter.stream(request).close()
         for extra in ({"tools": []}, {"tools": [{"type": "function"}]}, {"previous_response_id": "remote"},
-                      {"input": [{"role": "developer", "content": "x"}]}, {"stream": False},
-                      {"input": [{"role": "user", "content": [{"type": "input_text", "text": "x"}]}]}):
+                      {"input": [{"role": "developer", "content": "x"}]}, {"stream": False}):
             with pytest.raises(UnsupportedCapability):
                 list(adapter.stream({"model": "m", "input": "x", **extra}))
+        for content in ([], {}, ("text",), ["text"], [{"type": "input_text"}],
+                        [{"type": "output_text", "text": "x"}],
+                        [{"type": "input_text", "text": 1}],
+                        [{"type": "input_text", "text": "x", "extra": True}],
+                        [{"type": "input_text", "text": "valid"}, {"type": "input_image", "text": "x"}]):
+            payload = {"model": "m", "input": [{"role": "user", "content": content}]}
+            for admit in (adapter.validate_request, adapter.stream):
+                with pytest.raises(UnsupportedCapability, match="content_type"):
+                    admit(payload)
         assert requests == []
 
 
@@ -259,11 +279,16 @@ with TurnStore('chat.sqlite') as store:
 
 
 REENTRY = """
+import os
+from pathlib import Path
+import plaino
 from plaino.cli import main
 from plaino.ollama_stream import OllamaChatStream
 from plaino.session import TurnRunner
 from plaino.store import TurnStore
 from plaino.tools import ToolRegistry
+
+assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']))
 
 def local(*, base_url, timeout, api_key):
     return OllamaChatStream(base_url, timeout=timeout)
@@ -274,7 +299,7 @@ raise SystemExit(main(components=lambda state: (local, ToolRegistry, TurnRunner,
 
 def run_installed(target, folder, *args, expected=0):
     env = dict(os.environ, PYTHONPATH=str(target), TEST_CHAT_KEY="loopback-only-key")
-    result = subprocess.run([sys.executable, "-B", "-S", "-P", "-X", "utf8", *args],
+    result = subprocess.run([sys.executable, "-B", "-S", "-P", "-W", "error", "-X", "utf8", *args],
                             cwd=folder, env=env, capture_output=True, encoding="utf-8", timeout=20)
     print(result.stdout, end="", flush=True)
     print(result.stderr, end="", file=sys.stderr, flush=True)
@@ -342,3 +367,223 @@ def test_dropped_local_stream_blocks_reentry(installed, tmp_path):
     observation = effects["stream_evidence"]["tool_call"]["arguments"]["observation"]
     assert observation["status"] == "failed" and observation["terminal_status"] is None
     assert [event["provider_evidence"] for event in observation["raw_evidence"]] == records
+
+
+
+TEXT_PARTS_HOST = r"""
+from copy import deepcopy
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+import plaino
+from plaino.ollama_stream import OllamaChatStream
+
+assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']))
+request = {'model': 'selected', 'instructions': 'Use "3.14"\n雪', 'input': [
+    {'role': 'system', 'content': [{'type': 'input_text', 'text': ''}]},
+    {'role': 'user', 'content': 'prior'},
+    {'type': 'message', 'role': 'assistant', 'content': [
+        {'type': 'input_text', 'text': ' saved'}, {'type': 'input_text', 'text': ' '}]},
+    {'role': 'user', 'content': [{'type': 'input_text', 'text': ' quote: "é"'},
+        {'type': 'input_text', 'text': ''}, {'type': 'input_text', 'text': '\n\\雪 '}]},
+]}
+original = deepcopy(request)
+adapter = OllamaChatStream(sys.argv[1], max_request_bytes=int(sys.argv[2]))
+with patch('http.client.HTTPConnection', side_effect=AssertionError('Premature HTTP')):
+    admitted = adapter.validate_request(request)
+    request['input'][2]['content'][0]['text'] = 'changed caller part'
+    request['input'][2]['content'].append({'type': 'input_text', 'text': 'extra'})
+    request['input'][0]['role'] = 'user'
+    request['input'].append({'role': 'user', 'content': 'extra message'})
+    assert admitted == original
+    too_small = OllamaChatStream(sys.argv[1], max_request_bytes=int(sys.argv[2]) - 1)
+    for operation in (too_small.validate_request, too_small.stream):
+        try:
+            operation(admitted)
+        except ValueError as error:
+            assert 'byte limit' in str(error)
+        else:
+            raise AssertionError('Accepted an oversized native POST')
+    adapter.stream(admitted).close()
+    stream = adapter.stream(admitted)
+    admitted['input'][3]['content'][0]['text'] = 'changed after stream creation'
+events = list(stream)
+assert events[-1]['type'] == 'response.completed'
+print(events[-1]['response']['output'][0]['content'][0]['text'])
+"""
+
+
+def test_installed_text_parts_are_detached_and_native_byte_bounded(installed, tmp_path):
+    expected = {'model': 'selected', 'messages': [
+        {'role': 'system', 'content': 'Use "3.14"\n雪'},
+        {'role': 'system', 'content': ''}, {'role': 'user', 'content': 'prior'},
+        {'role': 'assistant', 'content': ' saved '},
+        {'role': 'user', 'content': ' quote: "é"\n\\雪 '},
+    ], 'stream': True}
+    wire = json.dumps(expected, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    captured = []
+    with peer(line(done('Atomic answer.')), wire_requests=captured) as (endpoint, requests):
+        result = run_installed(installed, tmp_path, '-c', TEXT_PARTS_HOST, endpoint, str(len(wire)))
+        assert result.stdout == 'Atomic answer.\n' and result.stderr == ''
+        assert requests == [('/api/chat', expected, None)]
+        assert captured == [wire]
+    print(f'Native POST: {len(wire)} bytes accepted once; {len(wire) - 1} refused before HTTP.')
+
+
+GOVERNING_HOST = r"""
+import os
+from pathlib import Path
+import sys
+import plaino
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+
+assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']))
+revision = int(sys.argv[1])
+store = GoverningStore('rules.sqlite')
+authority = store.load('release')
+assert authority.revision == revision - 1
+text = 'Use Python 3.13' if revision == 1 else 'Use Python 3.14'
+record = Record(Source('release', 'python', str(revision), 'user'), text)
+decision = Record(Source('release', 'approval', str(revision), 'user'), 'Adopt ' + text)
+store.record_proposal(str(revision), propose(authority, 'python', select(record, start=0, end=len(text))), original_record=record)
+store.adopt('release', str(revision), expected_revision=revision - 1,
+            decision=select(decision, start=0, end=len(decision.text)), current_record=record)
+if revision == 1:
+    EvidenceStore('archive.sqlite', allowed_scopes=['old']).archive([
+        Record(Source('old', 'notes', 'r1', 'user'), 'Use Python 3.13\nUnselected tail.'),
+    ])
+"""
+
+
+QUOTE_SOURCE = {'scope': 'old', 'key': 'notes', 'revision': 'r1', 'role': 'user'}
+QUOTE = ('{"kind":"evidence","source":{"scope":"old","key":"notes",'
+         '"revision":"r1","role":"user"},"start":0,"end":15,"text":"Use Python 3.13"}')
+SEED = [{'role': 'user', 'content': 'Current target?'}, {'role': 'assistant', 'content': 'saved'}]
+ANSWER = 'Archived 3.13; current 3.14.'
+
+
+def seed_governed(target, folder, endpoint):
+    run_installed(target, folder, '-c', GOVERNING_HOST, '1')
+    options = ['--durable-stream', '--state', 'chat.sqlite', '--session-id', 'chat',
+               '--governing-state', 'rules.sqlite', '--project-scope', 'release',
+               '--base-url', endpoint, '--model', 'selected', '--api-key-env', 'TEST_CHAT_KEY', '--timeout', '5']
+    seed = run_installed(target, folder, '-m', 'plaino.cli', *options, 'Current target?')
+    assert seed.stdout == 'saved\n' and seed.stderr == ''
+    run_installed(target, folder, '-c', GOVERNING_HOST, '2')
+    return options
+
+
+def selected_options():
+    return ['--evidence-archive', 'archive.sqlite', '--evidence-scope', 'old', '--archive-evidence',
+            json.dumps({**QUOTE_SOURCE, 'start': 0, 'end': 15})]
+
+
+def governed_request():
+    return {'model': 'selected', 'instructions': 'Use Python 3.14', 'stream': True, 'input': [
+        {'role': message['role'], 'content': [{'type': 'input_text', 'text': message['content']}]}
+        for message in [{'role': 'user', 'content': QUOTE}, *SEED,
+                        {'role': 'user', 'content': 'Historical target?'}]
+    ]}
+
+
+def inspect_governed(folder, *, publications, turns):
+    from plaino.governing_state import GoverningStore
+
+    with closing(sqlite3.connect(folder / 'chat.sqlite')) as database:
+        proposals = [json.loads(row[0]) for row in database.execute(
+            "SELECT request_json FROM turns WHERE session_id='chat' ORDER BY rowid")]
+        assert len(proposals) == turns
+        assert database.execute("SELECT count(*) FROM events WHERE session_id='chat' AND kind='published'").fetchone() == (publications,)
+        assert database.execute("SELECT json_extract(request_json,'$.context.binding.authority_revision') FROM turns WHERE session_id='chat' ORDER BY rowid DESC LIMIT 1").fetchone() == (2,)
+        assert database.execute("SELECT json_extract(request_json,'$.context.provenance[1].source.revision') FROM turns WHERE session_id='chat' ORDER BY rowid LIMIT 1 OFFSET 1").fetchone() == ('r1',)
+    retained = proposals[1]
+    assert retained['request'] == governed_request()
+    context = retained['context']
+    assert context['binding'] == {'project_scope': 'release', 'session_scope': 'chat', 'authority_revision': 2}
+    assert context['request'] == {key: value for key, value in governed_request().items() if key != 'stream'}
+    assert context['origins'] == ['governing', 'selected', 'recent', 'recent', 'current_input']
+    assert context['provenance'][1] == {
+        'item_index': 1, 'kind': 'evidence', 'source': QUOTE_SOURCE, 'start': 0, 'end': 15,
+        'request_path': ['input', 0, 'content', 0, 'text'], 'request_start': 0, 'request_end': len(QUOTE),
+    }
+    with closing(sqlite3.connect(folder / 'archive.sqlite')) as database:
+        assert database.execute('SELECT original_text FROM plaino_evidence_records').fetchall() == [('Use Python 3.13\nUnselected tail.',)]
+    authority = GoverningStore(folder / 'rules.sqlite', read_only=True).load('release')
+    assert authority.revision == 2
+    assert [change.proposal.passage.text for change in authority.history] == ['Use Python 3.13', 'Use Python 3.14']
+    assert [change.decision.text for change in authority.history] == ['Adopt Use Python 3.13', 'Adopt Use Python 3.14']
+    assert [passage.text for passage in authority.instructions] == ['Use Python 3.14']
+    return proposals
+
+
+def test_installed_governed_cli_uses_selected_quote(installed, tmp_path):
+    with peer(line(done(ANSWER))) as (endpoint, requests):
+        options = seed_governed(installed, tmp_path, endpoint)
+        result = run_installed(installed, tmp_path, '-c', REENTRY, *options,
+                               *selected_options(), 'Historical target?')
+        assert result.stdout == ANSWER + '\n' and result.stderr == ''
+        later = run_installed(installed, tmp_path, '-c', REENTRY, *options, 'Still current?')
+        assert later.stdout == ANSWER + '\n' and later.stderr == ''
+        assert [request[0] for request in requests] == ['/responses', '/api/chat', '/api/chat']
+        assert requests[0][1] == {'model': 'selected', 'instructions': 'Use Python 3.13', 'stream': True,
+                                 'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'Current target?'}]}]}
+        assert requests[1] == ('/api/chat', {'model': 'selected', 'stream': True, 'messages': [
+            {'role': 'system', 'content': 'Use Python 3.14'}, {'role': 'user', 'content': QUOTE},
+            *SEED, {'role': 'user', 'content': 'Historical target?'},
+        ]}, None)
+        published = [*SEED, {'role': 'user', 'content': 'Historical target?'},
+                     {'role': 'assistant', 'content': ANSWER}]
+        assert requests[2] == ('/api/chat', {'model': 'selected', 'stream': True, 'messages': [
+            {'role': 'system', 'content': 'Use Python 3.14'}, *published,
+            {'role': 'user', 'content': 'Still current?'},
+        ]}, None)
+    proposals = inspect_governed(tmp_path, publications=3, turns=3)
+    assert proposals[2]['context']['origins'] == ['governing', *(['recent'] * 4), 'current_input']
+    with TurnStore(tmp_path / 'chat.sqlite', read_only=True) as store:
+        assert prepare_conversation_history(store.messages('chat')) == [
+            *published, {'role': 'user', 'content': 'Still current?'}, {'role': 'assistant', 'content': ANSWER},
+        ]
+    print('Observed /responses=1, /api/chat=2, publications=3, authority_revision=2, selected_revision=r1.')
+
+
+def test_installed_governed_local_interruption_preserves_fence(installed, tmp_path):
+    record = done('partial local answer', done=False)
+    with peer(line(record), drop=True) as (endpoint, requests):
+        options = seed_governed(installed, tmp_path, endpoint)
+        failed = run_installed(installed, tmp_path, '-c', REENTRY, *options,
+                               *selected_options(), 'Historical target?', expected=1)
+        assert failed.stdout == 'partial local answer'
+        assert 'displayed text is partial' in failed.stderr and 'No automatic retry' in failed.stderr
+        before = inspect_governed(tmp_path, publications=1, turns=2)
+        status = run_installed(installed, tmp_path, '-c', REENTRY, '--state', 'chat.sqlite',
+                               '--session-id', 'chat', '--durable-stream', '--state-status')
+        assert 'needs_reconciliation' in status.stdout and status.stderr == ''
+        retry = run_installed(installed, tmp_path, '-c', REENTRY, *options, 'retry', expected=1)
+        assert retry.stdout == '' and 'retained outcomes require inspection; no work sent' in retry.stderr
+        assert [request[0] for request in requests] == ['/responses', '/api/chat']
+        assert requests[1] == ('/api/chat', {'model': 'selected', 'stream': True, 'messages': [
+            {'role': 'system', 'content': 'Use Python 3.14'}, {'role': 'user', 'content': QUOTE},
+            *SEED, {'role': 'user', 'content': 'Historical target?'},
+        ]}, None)
+    assert inspect_governed(tmp_path, publications=1, turns=2) == before
+    with closing(sqlite3.connect(tmp_path / 'chat.sqlite')) as database:
+        assert database.execute("SELECT count(*) FROM effects e JOIN turns t USING (turn_id) WHERE t.session_id='chat' AND e.result_json IS NULL AND json_extract(e.tool_call_json,'$.type')='model_request'").fetchone() == (1,)
+    with TurnStore(tmp_path / 'chat.sqlite', read_only=True) as store:
+        assert prepare_conversation_history(store.messages('chat')) == SEED
+        seed, failed = DurableStreamingTurnRunner(OllamaChatStream(endpoint), store).recover('chat')
+    assert seed['status'] == 'published' and failed['status'] == 'needs_reconciliation'
+    assert failed['response'] is None and failed['request'] == before[1]
+    effects = {effect['tool_call']['type']: effect for effect in failed['effects']}
+    assert effects['model_request']['status'] == 'unknown'
+    assert effects['model_request']['tool_call']['arguments'] == governed_request()
+    observation = effects['stream_evidence']['tool_call']['arguments']['observation']
+    assert observation['status'] == 'failed' and observation['terminal_status'] is None
+    assert len(observation['raw_evidence']) == 1
+    preview = observation['raw_evidence'][0]
+    assert preview['type'] == 'response.output_text.delta' and preview['delta'] == 'partial local answer'
+    assert preview['provider_evidence'] == record and preview['response_id'].startswith('local:ollama:')
+    print('Observed /api/chat=1, publications=1, unresolved model attempts=1; retry sent nothing.')
