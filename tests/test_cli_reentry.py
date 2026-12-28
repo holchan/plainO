@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from textwrap import dedent
 
 import pytest
 
@@ -30,10 +31,13 @@ def terminal(installed_cli, provider):
     )
 
     def run(state, *args, prompt=None, rules=None):
-        options = ["--state", state, *args]
+        options = ["--state", state, *args] if state is not None else list(args)
         if prompt is not None:
-            base = provider[0].removesuffix("/v1") + f"/{state.stem}/v1"
-            options.extend(["--durable-stream", "--base-url", base, "--api-key-env", "CHAT_KEY",
+            route = state.stem if state is not None else "independent"
+            base = provider[0].removesuffix("/v1") + f"/{route}/v1"
+            if state is not None:
+                options.append("--durable-stream")
+            options.extend(["--base-url", base, "--api-key-env", "CHAT_KEY",
                             "--model", "fixture-model", prompt])
         if rules is not None:
             options.extend(["--governing-state", rules, "--project-scope", "catalogue"])
@@ -69,9 +73,172 @@ def assert_fenced(terminal, state, rules=None):
     result = terminal(state, prompt="Do not send", rules=rules)
     assert (result.returncode, result.stdout) == (1, "")
     assert "retained outcomes require inspection" in result.stderr
+    assert "retained outcomes require inspection; no work sent" in result.stderr
     assert json.loads(result.stderr.splitlines()[-1]) == {"session_id": "chat", "turns": turns}
     assert saved_state_snapshot(state) == before
     return turns
+
+
+@pytest.fixture
+def installed_host(installed_cli, provider):
+    destination, target = installed_cli
+    setup = """
+import json, os, sys
+from pathlib import Path
+target, origin, state = sys.argv[1:]
+sys.path.insert(0, target)
+from plaino.composition import compose_host
+from plaino.providers import FixtureProvider, ProviderCapabilities, ResponsesProvider, UnsupportedCapability
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError
+
+def client(route):
+    return ResponsesClient(f"{origin}/{route}/v1", api_key=os.environ["CHAT_KEY"], timeout=5)
+
+roles = {"user", "assistant"}
+supported = ResponsesProvider(client(Path(state).stem),
+                              capabilities=ProviderCapabilities(message_roles=roles, streaming=True))
+"""
+
+    def run(state, script):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", setup + dedent(script),
+             target, provider[0].removesuffix("/v1"), state], cwd=destination,
+            env={**os.environ, "CHAT_KEY": KEY}, capture_output=True, encoding="utf-8", timeout=15,
+        )
+        assert KEY not in result.stdout + result.stderr
+        assert (result.returncode, result.stderr) == (0, ""), result.stderr
+        return result.stdout
+
+    return run
+
+
+def first_exchange(terminal, provider, state):
+    provider[2].append(sse_reply(sse_wire(stream_events("Earlier answer."))))
+    first = terminal(state, prompt="First question?")
+    assert (first.returncode, first.stdout, first.stderr) == (0, "Earlier answer.\n", "")
+    assert [post["path"] for post in provider[1]] == [f"/{state.stem}/v1/responses"]
+    assert provider[1][0]["body"]["input"] == [{"role": "user", "content": "First question?"}]
+
+
+def test_declared_stream_mismatch_leaves_cli_chat_resumable(terminal, installed_host, provider, tmp_path):
+    state = tmp_path / "switch.sqlite"
+    _, posts, replies = provider
+    first_exchange(terminal, provider, state)
+    before = saved_state_snapshot(state)
+    installed_host(state, """
+        class DirectOnly:
+            def submit(self, request):
+                raise AssertionError("unexpected submission")
+
+        def rejected(operation):
+            try:
+                operation()
+            except UnsupportedCapability as error:
+                assert error.capability == "streaming"
+            else:
+                raise AssertionError("unavailable stream accepted")
+
+        disabled = ProviderCapabilities(message_roles=roles, streaming=False)
+        rejected(lambda: disabled.require(ProviderCapabilities(streaming=True)))
+        with TurnStore(state) as store:
+            for adapter in (ResponsesProvider(client("disabled"), capabilities=disabled),
+                            FixtureProvider(DirectOnly(), capabilities=disabled)):
+                rejected(lambda: compose_host(adapter, store=store, streaming=True))
+                assert compose_host(adapter, store=store).streams is None
+    """)
+    assert saved_state_snapshot(state) == before
+    first, = inspect_status(terminal, state)
+    assert first["status"] == "published" and len(posts) == 1
+
+    replies.append(sse_reply(sse_wire(stream_events("Second answer."))))
+    installed_host(state, """
+        with TurnStore(state) as store:
+            host = compose_host(supported, store=store, streaming=True)
+            host.streams.run("chat", "Second question?", model="fixture-model")
+    """)
+    replies.append(sse_reply(sse_wire(stream_events("Resumed."))))
+    resumed = terminal(state, prompt="Continue?")
+    assert (resumed.returncode, resumed.stdout, resumed.stderr) == (0, "Resumed.\n", "")
+    assert [post["path"] for post in posts] == ["/switch/v1/responses"] * 3
+    dialogue = [
+        {"role": "user", "content": "First question?"}, {"role": "assistant", "content": "Earlier answer."},
+        {"role": "user", "content": "Second question?"}, {"role": "assistant", "content": "Second answer."},
+        {"role": "user", "content": "Continue?"}, {"role": "assistant", "content": "Resumed."},
+    ]
+    assert [post["body"] for post in posts] == [
+        {"model": "fixture-model", "stream": True, "input": dialogue[:end]} for end in (1, 3, 5)
+    ]
+    with closing(sqlite3.connect(state)) as db:
+        rows = db.execute("SELECT response_json FROM turns WHERE session_id='chat' ORDER BY rowid")
+        assert [json.loads(row[0])["messages"] for row in rows] == [dialogue[:2], dialogue[2:4], dialogue[4:]]
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+
+
+def test_declared_stream_disconnect_still_fences_cli_reentry(terminal, installed_host, provider, tmp_path):
+    state = tmp_path / "lost.sqlite"
+    _, posts, replies = provider
+    first_exchange(terminal, provider, state)
+    replies.append(sse_reply(sse_wire(stream_events("Unfinished preview")[:-1])))
+    stopped = installed_host(state, """
+        with TurnStore(state) as store:
+            host = compose_host(supported, store=store, streaming=True)
+            previews = []
+            try:
+                host.streams.run("chat", "Second question?", model="fixture-model", on_output=previews.append)
+            except DurableStreamingTurnError as error:
+                assert error.code == "stream_unknown" and not error.evidence_write_failed
+                assert [output.event.text for output in previews if output.event.text] == ["Unfinished preview"]
+                print(json.dumps([error.turn_id, error.effect_id]))
+            else:
+                raise AssertionError("published a disconnected stream")
+    """)
+    turn_id, model_id = json.loads(stopped)
+    assert [post["path"] for post in posts] == ["/lost/v1/responses"] * 2
+    assert posts[1]["body"]["input"] == [
+        {"role": "user", "content": "First question?"}, {"role": "assistant", "content": "Earlier answer."},
+        {"role": "user", "content": "Second question?"},
+    ]
+    before = saved_state_snapshot(state)
+    with closing(sqlite3.connect(state)) as db:
+        first, lost = db.execute("SELECT turn_id, response_json FROM turns WHERE session_id='chat' ORDER BY rowid")
+        assert first[1] is not None and lost == (turn_id, None)
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (1,)
+        unknown = db.execute(
+            "SELECT json_extract(tool_call_json, '$.type'), effect_id FROM effects "
+            "WHERE turn_id=? AND result_json IS NULL ORDER BY rowid", (turn_id,),
+        ).fetchall()
+        model, publication = unknown
+        assert model == ("model_request", model_id) and publication[0] == "stream_publication"
+
+    installed_host(state, """
+        with TurnStore(state) as store:
+            replacement = compose_host(client("replacement"), store=store, streaming=True)
+            try:
+                replacement.streams.run("chat", "Continue?")
+            except DurableStreamingTurnError as error:
+                assert error.code == "needs_reconciliation"
+            else:
+                raise AssertionError("switching clients bypassed recovery")
+    """)
+    published, pending = assert_fenced(terminal, state)
+    assert (published["turn_id"], published["status"]) == (first[0], "published")
+    assert (pending["turn_id"], pending["status"]) == (turn_id, "needs_reconciliation")
+    assert [effect["effect_id"] for effect in pending["effects"] if effect["status"] == "unknown"] == [
+        model_id, publication[1],
+    ]
+    assert saved_state_snapshot(state) == before and len(posts) == 2
+
+    replies.append(completed("Independent answer."))
+    independent = terminal(None, "--instructions", "Use Python 3.14", prompt="Independent question?")
+    assert (independent.returncode, independent.stdout, independent.stderr) == (0, "Independent answer.\n", "")
+    assert len(posts) == 3 and posts[-1]["path"] == "/independent/v1/responses"
+    assert posts[-1]["body"] == {
+        "model": "fixture-model", "stream": False, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": "Independent question?"}],
+    }
+    assert saved_state_snapshot(state) == before
 
 
 def failed_publication(state, rules, client):

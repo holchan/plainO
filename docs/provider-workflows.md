@@ -65,6 +65,17 @@ and current `authority` explicitly. The [example](../examples/embedded_compositi
 checks both chat lifetimes and two scripted streams across reopen. `replay=0`
 describes these requests, not remote exactly-once delivery.
 
+If `client.capabilities` is a `ProviderCapabilities` declaration with
+`streaming=False`, `compose_host(..., streaming=True)` raises
+`UnsupportedCapability` with `capability == "streaming"` before recording a
+turn or sending a request. There is no automatic fallback. Choose a compatible
+client with `compose_host(streaming_client, store=store, streaming=True)` on
+the same journal, or choose direct chat with `compose_host(client, store=store)`.
+Only `run` submits the prompt. If a previous stream disconnected after sending,
+switching clients does not clear its unknown effects. Inspect them with
+`python -m plaino.cli --state chat.sqlite --state-status --durable-stream`
+and follow [stream recovery](streaming-store.md) before continuing.
+
 In `tests/test_provider_workflows.py`, `project_search_host` exposes only
 `search_text` via its Chat Completions view. A legacy edit gets `unapproved_tool`
 before launch or publication. Use `host.turns.reconcile` with refusal evidence
