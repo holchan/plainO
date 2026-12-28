@@ -1,8 +1,12 @@
+from contextlib import closing
 from copy import deepcopy
+from dataclasses import FrozenInstanceError
 import inspect
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import sys
 import venv
@@ -14,10 +18,14 @@ from plaino.context import ContextItem, Passage, Record, Source, select
 from plaino.context_budget import OmittedEvidence, OptionalEvidence
 from plaino.context_request import prepare_context_request
 from plaino.context_selection import RecordSelection, StaleSourceError, select_records
-from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.conversation_context import (
+    ConversationBinding, RecentExchanges, prepare_conversation_context, select_recent_exchanges,
+)
 from plaino.governing_state import GoverningStore
 from plaino.messages import MAX_INPUT_BYTES, MAX_TEXT_BYTES
+from plaino.session import prepare_conversation_history
 from plaino.store import TurnStore
+from test_cli import adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
 def record(text, *, scope="project", key="rule", revision="r1", role="user"):
@@ -898,6 +906,242 @@ def test_binding_rejects_invalid_scopes_without_echoing_them(scope):
     assert "private" not in str(caught.value)
 
 
+def test_recent_exchanges_preserve_user_boundaries_and_absolute_published_parts():
+    history = prepare_conversation_history([
+        {"role": "user", "content": "old"}, {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": ""}, {"role": "user", "content": "e\u0301"},
+        {"role": "assistant", "content": "\U0001f680"}, {"role": "assistant", "content": ""},
+    ])
+    limits = dict(session_scope="chat", max_exchanges=2, max_messages=4, max_bytes=7)
+    window = select_recent_exchanges(history, **limits)
+    assert window == RecentExchanges((
+        Passage(Source("chat", "message-2", "published", "user"), 0, 0, ""),
+        Passage(Source("chat", "message-3", "published", "user"), 0, 2, "e\u0301"),
+        Passage(Source("chat", "message-4", "published", "assistant"), 0, 1, "\U0001f680"),
+        Passage(Source("chat", "message-5", "published", "assistant"), 0, 0, ""),
+    ), 1, 2)
+    with pytest.raises(FrozenInstanceError):
+        window.omitted_messages = 0
+    for name, value in (("max_messages", 3), ("max_bytes", 6)):
+        with pytest.raises(ValueError, match=name):
+            select_recent_exchanges(history, **{**limits, name: value})
+    assert select_recent_exchanges(history, session_scope="chat", max_exchanges=0,
+                                   max_messages=0, max_bytes=0) == RecentExchanges((), 3, 6)
+    all_messages = select_recent_exchanges(history, session_scope="chat", max_exchanges=99,
+                                           max_messages=6, max_bytes=20)
+    assert (all_messages.omitted_exchanges, all_messages.omitted_messages) == (0, 0)
+    assert [part.text for part in all_messages.recent] == ["old", "old answer", "", "e\u0301", "\U0001f680", ""]
+    history[3]["content"] = "edited"
+    assert window.recent[1].text == "e\u0301"
+
+
+def test_recent_exchanges_validate_even_omitted_history_and_empty_windows():
+    limits = dict(session_scope="chat", max_exchanges=1, max_messages=1, max_bytes=1)
+    assert select_recent_exchanges([], **limits) == RecentExchanges((), 0, 0)
+    with pytest.raises(TypeError, match="list"):
+        select_recent_exchanges(iter(()), **limits)
+    for invalid in (None, {"role": "assistant", "content": "orphan"}, {"role": "user"},
+                    {"role": "tool", "content": "result"}, {"role": "user", "content": None},
+                    {"role": "user", "content": "\ud800"}, {"role": "user", "content": "", "id": 1}):
+        with pytest.raises(ValueError):
+            select_recent_exchanges([invalid, {"role": "user", "content": "Q"}], **limits)
+    for name, value in (("session_scope", " "), ("session_scope", "bad\ud800"),
+                        ("max_exchanges", -1), ("max_exchanges", True), ("max_messages", True),
+                        ("max_bytes", float("inf"))):
+        with pytest.raises(ValueError, match=name):
+            select_recent_exchanges([], **{**limits, name: value})
+    with pytest.raises(ValueError, match="index 0"):
+        select_recent_exchanges([{"role": "user", "content": "private\udfff"}],
+                                **{**limits, "max_exchanges": 0})
+
+
+def _seed_prepared_exchanges(base_url):
+    from plaino.context import Passage, Source
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.governing_state import GoverningStore
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+
+    authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
+    with TurnStore("chat.sqlite") as journal:
+        runner = DurableStreamingTurnRunner(ResponsesClient(base_url, timeout=5), journal)
+        for number in range(2, 128):
+            prompt = f"Note {number}"
+            prepared = prepare_conversation_context(
+                ConversationBinding("catalogue", "chat", 1), authority=authority,
+                current_input=Passage(Source("chat", "draft", str(number), "user"), 0, len(prompt), prompt),
+                model="history-model", max_items=2, max_bytes=100, max_request_bytes=1000,
+            )
+            runner.run("chat", prompt, model="history-model", prepared_context=prepared, authority=authority)
+
+
+def _continue_installed_history(base_url, state, count):
+    from plaino.context import Passage, Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.conversation_context import (
+        ConversationBinding, prepare_conversation_context, select_recent_exchanges,
+    )
+    from plaino.governing_state import GoverningStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+    authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
+    assert authority.revision == 2
+    with TurnStore(state) as journal:
+        runner = DurableStreamingTurnRunner(ResponsesClient(base_url, timeout=5), journal)
+        turns = runner.recover("chat")
+        saved = turns[-1]["request"]["context"]
+        assert saved["binding"] == {"project_scope": "catalogue", "session_scope": "chat", "authority_revision": 1}
+        entry = saved["provenance"][0]
+        assert saved["origins"][0] == "governing" and entry["request_path"] == ["instructions"]
+        old = Passage(Source(**entry["source"]), entry["start"], entry["end"], saved["request"]["instructions"])
+        authority.verify_instruction_basis(saved["binding"]["authority_revision"], (old,))
+        history = prepare_conversation_history(journal.messages("chat"))
+        prompt = "Which version now?"
+
+        def prepare(window):
+            return prepare_conversation_context(
+                ConversationBinding("catalogue", "chat", authority.revision), authority=authority,
+                recent=window.recent, selected=(OptionalEvidence(old),),
+                current_input=Passage(Source("chat", "draft", "current", "user"), 0, len(prompt), prompt),
+                model="history-model", max_items=256, max_bytes=1_000_000, max_request_bytes=2_000_000,
+            )
+
+        if count:
+            assert len(turns) == 128 and all(turn["status"] == "published" for turn in turns)
+            assert len(history) == 256
+            full = select_recent_exchanges(history, session_scope="chat", max_exchanges=128,
+                                           max_messages=256, max_bytes=1_000_000)
+            try:
+                prepare(full)
+            except ValueError as error:
+                assert "context exceeds max_items" in str(error)
+                print(error)
+            else:
+                raise AssertionError("full history must exceed the 256-item context")
+        else:
+            assert [turn["status"] for turn in turns] == ["published", "needs_reconciliation"]
+            assert len(history) == 2
+
+        window = select_recent_exchanges(history, session_scope="chat", max_exchanges=count,
+                                         max_messages=2 * count, max_bytes=100 * count)
+        prepared = prepare(window)
+        try:
+            result = runner.run("chat", prompt, model="history-model", prepared_context=prepared,
+                                authority=authority)
+        except DurableStreamingTurnError as error:
+            assert not count and error.code == "needs_reconciliation"
+            assert not window.recent and runner.recover("chat") == turns
+            print(error.code)
+            return
+        assert count == 1
+        print(f"omitted {window.omitted_exchanges} earlier turns ({window.omitted_messages} messages)")
+        print(result.publication["messages"][-1]["content"])
+
+
+def test_installed_host_selects_recent_exchanges_from_cli_history(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    endpoint, posts, replies = provider
+    setup = endpoint.removesuffix("/v1") + "/setup/v1"
+    continuation = endpoint.removesuffix("/v1") + "/history/v1"
+    root = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(root)
+    bootstrap = (f"import sys, runpy, pathlib; sys.path.insert(0, {str(target)!r})\n"
+                 "import plaino.conversation_context as module\n"
+                 "assert pathlib.Path(module.__file__).resolve().is_relative_to(sys.path[0])\n")
+
+    def run(program, *args, failure=False):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + program, *args],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": "fixture-history-key"},
+            capture_output=True, encoding="utf-8", timeout=120,
+        )
+        assert result.returncode == (1 if failure else 0), (
+            args, result.returncode, result.stdout, result.stderr,
+        )
+        if failure:
+            assert "stream failed" in result.stderr, result.stderr
+        else:
+            assert not result.stderr, result.stderr
+        return result.stdout
+
+    def cli(prompt, state="chat.sqlite", *, failure=False):
+        return run("runpy.run_module('plaino.cli', run_name='__main__')", "--durable-stream",
+                   "--state", state, "--governing-state", "rules.sqlite", "--project-scope", "catalogue",
+                   "--model", "history-model", "--api-key-env", "CHAT_KEY", "--base-url", setup, prompt,
+                   failure=failure)
+
+    def publications(path):
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
+            return database.execute("SELECT turn_id, request_json, response_json FROM turns "
+                                    "WHERE session_id='chat' ORDER BY rowid").fetchall()
+
+    adopt_rule = inspect.getsource(adopt_cli_rule) + "\nadopt_cli_rule('rules.sqlite', sys.argv[1])"
+    run(adopt_rule, "Use Python 3.13")
+    replies.append(sse_reply(sse_wire(stream_events("First answer"))))
+    assert cli("First question") == "First answer\n"
+    assert posts[0]["body"]["instructions"] == "Use Python 3.13"
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as database:
+        assert database.execute(
+            "SELECT governing_path, project_scope FROM plaino_cli_bindings WHERE session_id='chat'"
+        ).fetchall() == [(str((tmp_path / "rules.sqlite").resolve()), "catalogue")]
+    replies.extend(sse_reply(sse_wire(stream_events(f"Saved {number}"))) for number in range(2, 128))
+    run(inspect.getsource(_seed_prepared_exchanges) + "\n_seed_prepared_exchanges(sys.argv[1])", setup)
+    replies.append(sse_reply(sse_wire(stream_events("Version recorded."))))
+    assert cli("What did we save?") == "Version recorded.\n"
+    assert len(posts) == 128 and len(posts[-1]["body"]["input"]) == 255
+    before = publications(tmp_path / "chat.sqlite")
+    assert len(before) == 128 and all(response is not None for _, _, response in before)
+    assert all(json.loads(request)["context"]["binding"]["authority_revision"] == 1 for _, request, _ in before)
+
+    replies.append(sse_reply(sse_wire(stream_events("Retained."))))
+    assert cli("Remember this", "partial.sqlite") == "Retained.\n"
+    replies.append(sse_reply(sse_wire(stream_events("Interrupted.")[:-1])))
+    assert cli("Another question", "partial.sqlite", failure=True) == "Interrupted."
+    run(adopt_rule, "Use Python 3.14")
+    assert cli("Too much history", failure=True) == ""
+    assert [post["path"] for post in posts] == ["/setup/v1/responses"] * 130
+    assert publications(tmp_path / "chat.sqlite") == before
+
+    host = inspect.getsource(_continue_installed_history) + "\n_continue_installed_history(sys.argv[1], sys.argv[2], int(sys.argv[3]))"
+    replies.append(sse_reply(sse_wire(stream_events("Current version: 3.14"))))
+    outcome = run(host, continuation, "chat.sqlite", "1")
+    assert "omitted 127 earlier turns (254 messages)\nCurrent version: 3.14\n" in outcome
+    print(outcome, end="")
+    final, = posts[130:]
+    assert final["path"] == "/history/v1/responses"
+    quote = ('{"kind":"evidence","source":{"scope":"catalogue","key":"storage","revision":"1","role":"user"},'
+             '"start":0,"end":15,"text":"Use Python 3.13"}')
+    assert final["body"] == {
+        "stream": True, "model": "history-model", "instructions": "Use Python 3.14",
+        "input": [message("user", quote), message("user", "What did we save?"),
+                  message("assistant", "Version recorded."), message("user", "Which version now?")],
+    }
+    stopped = run(host, continuation, "partial.sqlite", "0")
+    assert stopped == "needs_reconciliation\n" and len(posts) == 131
+    print(stopped, end="")
+
+    destination = Path.cwd() / ".state" / "atdd-recent-chat.sqlite"
+    destination.parent.mkdir(exist_ok=True)
+    shutil.copyfile(tmp_path / "chat.sqlite", destination)
+    after = publications(destination)
+    assert len(after) == 129 and after[:-1] == before
+    assert json.loads(after[-1][2])["messages"] == [
+        {"role": "user", "content": "Which version now?"},
+        {"role": "assistant", "content": "Current version: 3.14"},
+    ]
+    context = json.loads(after[-1][1])["context"]
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": "chat", "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    for entry, key, role, text in zip(context["provenance"][2:4], ("message-254", "message-255"),
+                                      ("user", "assistant"), ("What did we save?", "Version recorded."), strict=True):
+        assert entry["source"] == {"scope": "chat", "key": key, "revision": "published", "role": role}
+        assert (entry["start"], entry["end"]) == (0, len(text))
+
+
 def test_installed_wheel_prepares_documented_context_in_isolated_interpreter(tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels = tmp_path / "wheels"
@@ -926,9 +1170,25 @@ from importlib.metadata import metadata
 from pathlib import Path
 import sys
 import plaino.conversation_context as module
+from plaino.session import prepare_conversation_history
+history = prepare_conversation_history([
+    {"role": "assistant", "content": json.dumps({
+        "schema": "plaino.session.turn/1", "messages": [
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "part one"},
+            {"role": "assistant", "content": "part two"},
+        ],
+    })},
+    {"role": "user", "content": "next"},
+])
+window = module.select_recent_exchanges(
+    history, session_scope="other", max_exchanges=1, max_messages=1, max_bytes=4,
+)
 exec(sys.argv[1])
 print(json.dumps({
     "module": str(Path(module.__file__).resolve()),
+    "window": [window.omitted_exchanges, window.omitted_messages,
+               [[part.source.scope, part.source.key, part.text] for part in window.recent]],
     "payload": prepared.request.payload,
     "origins": prepared.origins,
     "sources": [
@@ -943,6 +1203,7 @@ print(json.dumps({
 """
     result = json.loads(run(executable, "-I", "-B", "-X", "utf8", "-c", probe, example))
     assert Path(result["module"]).is_relative_to(environment)
+    assert result["window"] == [1, 3, [["other", "message-3", "next"]]]
     assert result["runtime_dependencies"] == []
     assert result["payload"] == {
         "model": "example-model", "instructions": "Keep drafts private.",
