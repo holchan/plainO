@@ -144,10 +144,56 @@ For a `TurnStore.export_transcript` archive, discovered identities such as
 the expected source session, an existing `EvidenceStore` and explicit selection
 budgets. That separate operation revalidates the whole named file and selected
 message envelopes before acquiring bodies. Browsing does not establish session
-membership or envelope eligibility from metadata alone, and `import_messages`
-does not consume a browsing continuation or enforce its revision. Keep the
-selected export unchanged across discovery and deliberate acquisition when that
-binding matters; no acquisition API is changed by browsing.
+membership or envelope eligibility from metadata alone. To pin acquisition,
+pass both `expected_revision` and `max_selected_record_bytes` to `import_messages`.
+
+## Find a speaker's words before choosing a receipt
+
+CLI publications can contain both sides of a turn inside one outer `assistant`
+record. To find a question in `old.jsonl` without importing every answer:
+
+```python
+from plaino.transcript import Limits, browse_jsonl, find_published_text
+
+limits = Limits(100_000, 67_108_864, 1_048_576)
+page = browse_jsonl("old.jsonl", limits=limits, page_count=1, max_metadata_bytes=4096)
+result = find_published_text(
+    "old.jsonl", limits=limits, expected_revision=page.revision,
+    expected_session_id="old", role="user", literal="Python 3.13",
+    max_hits=10, max_receipt_bytes=1_000_000,
+)
+for hit in result.hits:
+    print(f"{hit.identity} {hit.role}[{hit.index}] {hit.start}:{hit.end}")
+```
+
+`PublishedTextResult.hits` is a tuple of frozen `PublishedTextHit` locators.
+For `Was Python 3.13 required?` at the start of the second receipt, the locator
+could read `message:2 user[0] 4:15`. Offsets are half-open Unicode code-point
+positions in that decoded message. Matches are case-sensitive, non-overlapping
+and ordered by file position, zero-based message index, then offset.
+`result.truncated` means another qualifying match exists, not just a full page.
+
+Use exactly `user` or `assistant`. Both bounds must be positive integers, not
+booleans. The nonempty literal must fit both `limits.max_record_bytes` and
+`max_receipt_bytes` as UTF-8. The latter bounds each candidate object body
+before decoding. Recorded CLI assistant envelopes must agree on message ID,
+identity, order and expected session. Only `plaino.session.turn/1` dialogue
+admitted by `prepare_conversation_history` is searched, never ordinary text,
+serialized JSON, events, instructions, tool data or provider metadata. Even
+after truncation the scanner validates the remaining receipts and entire file.
+An invalid claim, exceeded budget, detected change or observed cancellation
+returns no partial result. A declared speaker is not authenticated identity.
+
+Search creates no index, archive, adoption or send. After choosing a hit,
+pass `hit.session_id`, `(hit.identity,)` and `hit.revision` as the expected
+session, selected identities and export revision to `import_messages` with
+explicit budgets. Even a whitespace edit invalidates that pin. The acquired
+parent source revision should match `hit.parent_sha256`, the SHA-256 of the
+original receipt string encoded as UTF-8, not the envelope hash. Project the
+archived receipt with `select_published_messages(..., indexes=(hit.index,), ...)`
+and take `select(speaker, start=hit.start, end=hit.end)`. For governed CLI chat,
+archive the speaker record and explicitly supply its source and that range via
+`--archive-evidence`. The quote is evidence, not a change to current rules.
 
 ## Read selected originals at a browsed revision
 
@@ -214,7 +260,8 @@ contracts; they do not acquire this revision binding automatically.
 
 ## Cooperative cancellation
 
-`export_jsonl`, `import_jsonl`, `browse_jsonl` and `select_jsonl` accept the optional keyword-only
+`export_jsonl`, `import_jsonl`, `browse_jsonl`, `find_published_text` and
+`select_jsonl` accept the optional keyword-only
 `cancellation=None`. Supply a `plaino.cancellation.CancellationToken` to let the
 host request a stop. Other values raise `TypeError` before path resolution,
 file opening, iterator acquisition or staging. An already requested token raises
