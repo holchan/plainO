@@ -79,6 +79,46 @@ dispatching them. Output text is a preview until the provider's completed
 terminal snapshot marks assistant content complete; deltas are not accumulated
 into a synthetic answer.
 
+## Require consecutive provider events
+
+Use `NumberedStreamingTurnLimits` only when the endpoint promises an integer
+`sequence_number` on **every** decoded event, starting at a known value for
+each response and increasing by one. Ordinary `StreamingTurnLimits` keeps
+arrival order without requiring numbers or continuity.
+
+```python
+from plaino.streaming_turn import NumberedStreamingTurnLimits, StreamingTurn
+
+limits = NumberedStreamingTurnLimits(first_sequence=0, max_events=500)
+result = StreamingTurn(client, payload, limits=limits).run()
+```
+
+`first_sequence` defaults to zero and must be a nonnegative integer, not a
+boolean. Metadata, provider failures and terminal events each count once,
+regardless of how many outputs they produce. A missing, invalid, repeated or
+out-of-order number stops consumption with `status="failed"` and
+`error="sequence_discontinuity"`. Only the accepted prefix contributes to
+response identity, evidence, callbacks and event counts. The stream closes
+without looking ahead, reordering, fetching missing events or retrying.
+Consecutive numbers cannot detect a provider that omits content and renumbers
+the rest, or establish completeness without a valid terminal response.
+
+Pass the same `limits=limits` to `DurableStreamingTurnRunner` to record the
+policy in the turn proposal and restart numbering on each tool continuation.
+A gap before a terminal read proposal prevents dispatch and grant consumption.
+A gap in the next response does not undo a completed read or restore its grant.
+Inspect the session before submitting more work:
+
+```console
+python -m plaino.cli --state stream-gap.sqlite --session-id chat --state-status --durable-stream
+```
+
+`needs_reconciliation` means the interrupted model attempt and publication
+remain unresolved. Inspect `runner.recover("chat")` for the `stream_evidence`
+effect: its `tool_call["arguments"]` links the `observation` to the original
+`model_effect_id`. Reconcile against independent outcome evidence before
+continuing; neither the prefix nor a new prompt authorizes replay.
+
 ## Observe admitted output
 
 Pass `on_output=callback` to `StreamingTurn` (or `compose_streamed_turn`) to
