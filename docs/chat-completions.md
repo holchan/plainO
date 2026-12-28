@@ -87,6 +87,16 @@ exact native ID. The entire admitted decoded reply, including native model,
 creation time, extra fields and finish reason, remains separately under
 `provider_evidence`.
 
+The top-level `error` must be absent or `null`. Any other value, including
+`false`, `0`, an empty string or an empty container, contradicts a choice.
+For example, `finish_reason: "stop"` alongside `error: {"code": "overloaded"}`
+establishes neither completion nor a settled provider failure. After one call
+the adapter raises `ResponsesProtocolError` without a `response` receipt.
+`TurnRunner` leaves the attempt unknown and publishes neither the question nor
+the answer. After restart, `--state FILE --state-status` identifies the attempt.
+The published conversation stays readable, but sending another prompt in that
+session requires [explicit reconciliation with evidence](session.md).
+
 Reported `prompt_tokens`, `completion_tokens` and
 `prompt_tokens_details.cached_tokens` map to input, output and cached counters.
 Only present exact nonnegative integer counters are mapped. Missing counters
@@ -201,6 +211,9 @@ with `ResponsesProvider`, and checks unknown-attempt fencing after native
 acceptance loses its acknowledgement. It builds a wheel, installs into a
 temporary target and repeats two ordinary prompts outside the checkout under
 isolated Python imports, then reopens a detailed-usage turn and collects its
-reported total and reasoning counters. These checks establish deterministic protocol and
+reported total and reasoning counters. A scripted loopback test switches a saved
+CLI conversation to Chat Completions, then verifies that a conflicting reply
+blocks durable CLI reentry without another POST or journal change.
+These checks establish deterministic protocol and
 persistence behavior. They do not establish live-service compatibility, billing,
 remote quiescence or model instruction following.
