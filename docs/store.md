@@ -121,7 +121,7 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
 ```
 
 Read-only stores support `sessions`, `session_page`, `messages`, `events`, `message_page`,
-`event_page`, `publication`, `recovery_page`, `unobserved_page`, `recover` and `export_transcript`
+`event_page`, `publication`, `recovery_page`, `unobserved_page`, `read_unobserved_attempt`, `recover` and `export_transcript`
 with their normal detached return values and ordering. Except for `sessions`,
 `session_page` and `unobserved_page`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
@@ -415,28 +415,45 @@ or message bodies. Each row is an identity-only locator:
 `{id, turn_position, session_id, turn_id, effect_id, call_id}`. `id` is the
 effect insertion position; `turn_position` is the turn insertion position used
 by `recovery_page`. Rows are ordered by effect position, not grouped by session.
-To inspect a selected attempt without loading earlier turns:
+To find the original target of a pending read without loading even the other
+results in its turn, pass the exact locator to `read_unobserved_attempt`:
 
 ```python
+import json
 from plaino.store import TurnStore
 
 with TurnStore("conversation.sqlite", read_only=True) as store:
     page = store.unobserved_page(limit=20, max_metadata_bytes=4096)
-    if page["rows"]:
-        selected = page["rows"][0]
-        position = selected["turn_position"]
-        turns = store.recovery_page(
-            selected["session_id"], after_id=position - 1, upper_id=position,
-            limit=1, max_effects=20, max_bytes=65_536,
-        )["rows"]
-        if turns and turns[0]["turn_id"] == selected["turn_id"]:
-            for effect in turns[0]["effects"]:
-                if (effect["effect_id"], effect["call_id"]) == (selected["effect_id"], selected["call_id"]):
-                    print(effect["status"])
+    for locator in page["rows"]:
+        if locator["session_id"] == "chat" and locator["call_id"] == "settings":
+            attempt = store.read_unobserved_attempt(locator, max_bytes=1024)
+            call = attempt["tool_call"]
+            if call["name"] == "read_pin":
+                target = json.loads(call["arguments"])
+                print(target["path"], target["revision"], attempt["status"])
 ```
 
-The page dictionary contains `rows`, `upper_id`, `next_after_id` and
-`exhausted`. Its cursor and snapshot rules match `session_page`: `limit` is
+This first-page example prints `ci.toml r7 unknown` for a `read_pin` call
+with those JSON-string arguments. The reader returns the six locator fields, `status="unknown"` and
+the detached original `tool_call`, including native fields and unchanged
+argument strings or objects. It reads neither turn bodies nor events, sibling
+calls, results or dispatch diagnostics. `max_bytes` is a required nonnegative
+integer (not `bool`) counting the whole returned object as compact UTF-8 JSON
+without ASCII escaping. An exact fit succeeds. The bound is on the returned
+envelope, not the memory needed to decode the selected call.
+
+On normal and read-only stores the lookup checks both positive positions and
+all four nonblank IDs together in one snapshot. The owner must be unpublished,
+the result SQL `NULL`, and the stored call ID must match. Invalid locators,
+malformed selected evidence and over-budget envelopes raise `ValueError`.
+An existing caller transaction keeps its snapshot; on a fresh read a committed
+observation invalidates the old locator. Restart discovery rather than replaying
+the call. This is attempted input, not evidence of execution or authority to
+retry. Seek independent readback; `inspect_pending_dispatch` still requires a
+complete `recovery_page` row to correlate diagnostics.
+
+The `unobserved_page` dictionary contains `rows`, `upper_id`, `next_after_id`
+and `exhausted`. Its cursor and snapshot rules match `session_page`: `limit` is
 positive, the byte allowance and positions are nonnegative, and an omitted
 `upper_id` captures the maximum position of **all** effects (zero if empty).
 Until exhausted, pass `next_after_id` as the exclusive `after_id` and reuse

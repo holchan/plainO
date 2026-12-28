@@ -1,3 +1,4 @@
+import inspect
 import json
 import math
 import os
@@ -550,6 +551,87 @@ def test_unobserved_page_preserves_caller_changes_and_savepoint(paged_database):
         connection.execute("ROLLBACK TO caller")
         connection.execute("RELEASE caller")
         assert store.unobserved_page(limit=1, max_metadata_bytes=100)["rows"][0]["call_id"] == "pending-call"
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_read_unobserved_attempt_charges_only_detached_compact_envelope(tmp_path, encoding):
+    path = tmp_path / "attempt.sqlite"
+    with closing(sqlite3.connect(path)) as database:
+        database.execute(f"PRAGMA encoding = '{encoding}'")
+    call = {**tool_call("next"), "arguments": '{ "path": "café\\n\\\"🚀" }', "native": [True, {"n": 3}]}
+    with TurnStore(path) as writer:
+        writer.create_session("chat")
+        writer.begin_turn("chat", "turn", {})
+        writer.record_attempt("turn", "first", tool_call())
+        writer.record_observation("turn", "first", {"text": "x" * 70_000})
+        writer.record_attempt("turn", "pending", call)
+        writer.record_attempt("turn", "large", {**tool_call("sibling"), "arguments": "x" * 70_000})
+        writer._connection.execute("UPDATE effects SET tool_call_json = x'ff' WHERE effect_id = 'first'")
+        writer._connection.execute("UPDATE turns SET request_json = 'broken'")
+        writer._connection.execute("UPDATE events SET payload_json = 'broken'")
+    locator = {"id": 2, "turn_position": 1, "session_id": "chat", "turn_id": "turn",
+               "effect_id": "pending", "call_id": "next"}
+    expected = {**locator, "status": "unknown", "tool_call": call}
+    size = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    with TurnStore(path, read_only=True) as reader:
+        reader._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+        with pytest.raises(ValueError, match="no matching"):
+            reader.read_unobserved_attempt({**locator, "id": 3}, max_bytes=size)
+        attempt = reader.read_unobserved_attempt(locator, max_bytes=size)
+        assert attempt == expected
+        attempt["tool_call"]["native"].clear()
+        assert reader.read_unobserved_attempt(locator, max_bytes=size) == expected
+        for budget in (size - 1, 0, -1, True, 1000.0, None):
+            with pytest.raises(ValueError, match="max_bytes"):
+                reader.read_unobserved_attempt(locator, max_bytes=budget)
+
+
+def test_read_unobserved_attempt_requires_current_complete_locator(paged_database):
+    with TurnStore(paged_database) as writer:
+        writer._connection.execute("PRAGMA journal_mode=WAL")
+        writer.record_attempt("other-pending", "other-effect", tool_call("different"))
+        selected, other = writer.unobserved_page(limit=2, max_metadata_bytes=256)["rows"]
+        invalid = [None, {}, {**selected, "status": "unknown"}]
+        for key in selected:
+            wrong = (0, True, 2**63, 3.0) if key in ("id", "turn_position") else (" ", 42, "\ud800")
+            invalid.extend({**selected, key: value} for value in (*wrong, other[key]))
+        for locator in invalid:
+            with pytest.raises(ValueError):
+                writer.read_unobserved_attempt(locator, max_bytes=1024)
+        expected = {**selected, "status": "unknown", "tool_call": tool_call("pending-call")}
+        assert writer.read_unobserved_attempt(selected, max_bytes=1024) == expected
+        with TurnStore(paged_database, read_only=True) as reader:
+            reader._connection.execute("BEGIN")
+            assert reader.read_unobserved_attempt(selected, max_bytes=1024) == expected
+            writer.record_observation("pending", "unknown", {"output": "read back"})
+            with pytest.raises(ValueError, match="max_bytes"):
+                reader.read_unobserved_attempt(selected, max_bytes=0)
+            assert reader.read_unobserved_attempt(selected, max_bytes=1024) == expected
+            reader._connection.rollback()
+            with pytest.raises(ValueError, match="no matching"):
+                reader.read_unobserved_attempt(selected, max_bytes=1024)
+
+
+def test_read_unobserved_attempt_rejects_published_or_damaged_evidence(paged_database):
+    with TurnStore(paged_database) as store:
+        locator, = store.unobserved_page(limit=1, max_metadata_bytes=256)["rows"]
+        connection = store._connection
+        connection.execute("BEGIN")
+        connection.execute("UPDATE turns SET response_json = '{}' WHERE turn_id = 'pending'")
+        with pytest.raises(ValueError, match="no matching"):
+            store.read_unobserved_attempt(locator, max_bytes=1024)
+        connection.rollback()
+        for damaged in (json.dumps(tool_call("private-marker")), json.dumps(tool_call("pending-call")).encode(),
+                        '{"call_id":"pending-call","name":"private-marker","name":"dup","arguments":{}}',
+                        '"private-marker"',
+                        '{"call_id":"pending-call","name":"private-marker","arguments":null}'):
+            connection.execute("UPDATE effects SET tool_call_json = ? WHERE effect_id = 'unknown'", (damaged,))
+            with pytest.raises(ValueError) as error:
+                store.read_unobserved_attempt(locator, max_bytes=1024)
+            assert "private-marker" not in "".join(traceback.format_exception(error.value))
+        connection.execute("UPDATE effects SET tool_call_json = CAST(x'ff' AS TEXT) WHERE effect_id = 'unknown'")
+        with pytest.raises(ValueError, match="invalid stored turn text"):
+            store.read_unobserved_attempt(locator, max_bytes=1024)
 
 
 def test_recovery_page_boundary_fences_membership_but_not_later_observations(recovery_pages_database):
@@ -2029,6 +2111,180 @@ with TurnStore(sys.argv[1], read_only=True) as store:
     assert [json.loads(record["content"]["content"]) for record in records if record["kind"] == "message"] == [
         {"output": "Saved answer."}]
     assert len(posts) == 1 and raw_database_snapshot(database) == before
+
+
+def _run_pin_host(base, mode, phase):
+    import json
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    database = mode + "-pins.sqlite"
+    if phase == "inspect":
+        with TurnStore(database, read_only=True) as store:
+            rows = store.unobserved_page(limit=10, max_metadata_bytes=1024)["rows"]
+            locator, = [row for row in rows if row["call_id"] == "settings"]
+            attempt = store.read_unobserved_attempt(locator, max_bytes=1024)
+            call = attempt["tool_call"]
+            target = json.loads(call["arguments"])
+            print(f"{attempt['call_id']}: {call['name']} {target['path']}@{target['revision']} ({attempt['status']})")
+            print(json.dumps(attempt))
+            try:
+                store.recovery_page("chat", limit=1, max_effects=30, max_bytes=65_536)
+            except ValueError as error:
+                assert "exceeds max_bytes" in str(error)
+            else:
+                raise AssertionError("oversized recovery row was admitted")
+        return
+
+    def read_pin(path, revision):
+        assert revision == "r7" and path in ("manual.txt", "ci.toml")
+        text = Path(path).read_text(encoding="ascii")
+        with Path("reads.log").open("a", encoding="ascii") as log:
+            print(path, revision, len(text), file=log)
+        if path == "ci.toml":
+            raise TimeoutError("lost acknowledgement after read")
+        return text
+
+    definition = WorldTool("read_pin", "Read a pinned file", {
+        "type": "object", "properties": {"path": {"type": "string"}, "revision": {"type": "string"}},
+        "required": ["path", "revision"], "additionalProperties": False,
+    }, "read", "fixture-r7", lambda path, revision: None, read_pin)
+    grants = GrantStore("grants.sqlite")
+    with TurnStore(database) as store:
+        observations = ToolObservations()
+        tools = WorldTools(session_id="chat", store=store, grants=grants, tools=[definition],
+                           observations=observations, clock=lambda: 110,
+                           select_grant=lambda call: GrantSelection(call["call_id"], 1))
+        if phase == "send":
+            store.create_session("chat")
+            for grant, path in (("manual", "manual.txt"), ("settings", "ci.toml")):
+                proposal = tools.proposal("read_pin", {"path": path, "revision": "r7"})
+                grants.create(grant_permission(proposal, source="user", user_event_id="allow-" + grant,
+                                               grant_id=grant, now=100, expires_at=200, one_use=True))
+        runner_type = DurableStreamingTurnRunner if mode == "sse" else TurnRunner
+        runner = runner_type(ResponsesClient(base, timeout=5), store=store, tools=tools,
+                             tool_observations=observations)
+        try:
+            with tools.bind_stream(runner) if mode == "sse" else nullcontext():
+                runner.run("chat", "Read both pins", instructions="Use revision r7.", max_tool_rounds=2)
+        except (TurnError, DurableStreamingTurnError) as error:
+            assert error.code == "needs_reconciliation", error.code
+        else:
+            raise AssertionError("pending read did not fence the turn")
+
+
+@pytest.mark.parametrize("mode", ["direct", "sse"])
+def test_installed_pending_target_after_large_result(tmp_path, installed_store, mode):
+    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    database = tmp_path / (mode + "-pins.sqlite")
+    grants = tmp_path / "grants.sqlite"
+    manual = "x" * 70_000
+    (tmp_path / "manual.txt").write_text(manual, encoding="ascii")
+    (tmp_path / "ci.toml").write_text("ci=true", encoding="ascii")
+    posts = []
+    calls = [{"type": "function_call", "name": "read_pin", "call_id": name, "id": "item-" + name,
+              "status": "completed", "provider": {"trace": [name, 7]},
+              "arguments": '{ "path":"' + path + '", "revision": "r7" }'}
+             for name, path in (("manual", "manual.txt"), ("settings", "ci.toml"))]
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            posts.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            if len(posts) > 2:
+                self.send_error(409)
+                return
+            response = {"id": f"r{len(posts)}", "status": "completed", "output": [calls[len(posts) - 1]]}
+            if mode == "sse":
+                events = [{"type": "response.created", "response": {"id": response["id"], "status": "in_progress"}},
+                          {"type": "response.completed", "response": response}]
+                body = "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode()
+            else:
+                body = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if mode == "sse" else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def run(*args, program=None):
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-S", "-W", "error", *args], cwd=tmp_path, input=program,
+            env={**os.environ, "PYTHONPATH": str(installed_store), "NO_PROXY": "127.0.0.1"},
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    def host(phase):
+        bootstrap = """
+import sys, pathlib, plaino.store
+assert pathlib.Path(plaino.store.__file__).resolve().is_relative_to(sys.argv[1])
+"""
+        program = bootstrap + inspect.getsource(_run_pin_host) + "\n_run_pin_host(*sys.argv[2:])\n"
+        return run("-", installed_store, base, mode, phase, program=program)
+
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/v1"
+            host("send")
+            assert [path for path, body in posts] == ["/v1/responses"] * 2
+            first, second = [body for path, body in posts]
+            assert all(body["stream"] == (mode == "sse") and body["instructions"] == "Use revision r7."
+                       for body in (first, second))
+            assert "previous_response_id" not in first and second["previous_response_id"] == "r1"
+            assert second["input"] == [{"type": "function_call_output", "call_id": "manual",
+                                         "output": json.dumps(manual)}]
+            before = raw_database_snapshot(database), raw_database_snapshot(grants)
+            summary, encoded = host("inspect").splitlines()
+            assert summary == "settings: read_pin ci.toml@r7 (unknown)"
+            print(summary)
+            status = run("-m", "plaino.cli", "--state", database, "--state-status",
+                         *(["--durable-stream"] if mode == "sse" else []))
+            print(status, end="")
+            host("reenter")
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+    assert len(posts) == 2
+    assert before == (raw_database_snapshot(database), raw_database_snapshot(grants))
+    assert (tmp_path / "reads.log").read_text(encoding="ascii").splitlines() == ["manual.txt r7 70000", "ci.toml r7 7"]
+    with closing(sqlite3.connect(database)) as sql:
+        sql.row_factory = sqlite3.Row
+        assert sql.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+        assert sql.execute("SELECT response_json FROM turns").fetchone()[0] is None
+        rows = sql.execute(
+            "SELECT effects.rowid AS id, turns.rowid AS turn_position, session_id, turn_id, effect_id, call_id, "
+            "tool_call_json FROM effects JOIN turns USING (turn_id) WHERE result_json IS NULL ORDER BY effects.rowid"
+        ).fetchall()
+        assert [json.loads(row["tool_call_json"])["type"] for row in rows] == (
+            ["stream_publication", "function_call"] if mode == "sse" else ["function_call"])
+        expected = dict(rows[-1])
+        assert json.loads(expected.pop("tool_call_json")) == calls[1]
+        assert json.loads(encoded) == {**expected, "status": "unknown", "tool_call": calls[1]}
+        assert len(json.dumps(json.loads(encoded), separators=(",", ":")).encode()) <= 1024
+        attempts = sql.execute("SELECT effect_id, call_id FROM effects "
+                               "WHERE call_id IN ('manual', 'settings') ORDER BY rowid").fetchall()
+        assert [row["call_id"] for row in attempts] == ["manual", "settings"]
+        assert sql.execute("SELECT length(result_json) FROM effects WHERE call_id = 'manual'").fetchone()[0] > 65_536
+    with closing(sqlite3.connect(grants)) as sql:
+        claims = sql.execute("SELECT attempt_id, call_id, grant_id FROM plaino_grant_receipts ORDER BY rowid").fetchall()
+        assert claims == [(row["effect_id"], row["call_id"], row["call_id"]) for row in attempts]
+    turn, = json.loads(status)["turns"]
+    assert turn["status"] == "needs_reconciliation" and turn["turn_id"] == expected["turn_id"]
+    assert [item["call_id"] for item in turn["effects"] if item["status"] == "unknown"] == [
+        row["call_id"] for row in rows]
 
 
 def tool_call(call_id="call-1"):

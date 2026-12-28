@@ -45,6 +45,16 @@ def _json_object(name: str, value: Any) -> tuple[str, dict[str, Any]]:
     return encoded, decoded
 
 
+def _validate_tool_call(call: dict[str, Any]) -> None:
+    for name in ("call_id", "name", "arguments"):
+        if name not in call:
+            raise ValueError(f"tool_call requires {name}")
+    _identifier("tool_call.call_id", call["call_id"])
+    _identifier("tool_call.name", call["name"])
+    if not isinstance(call["arguments"], (str, dict)):
+        raise TypeError("tool_call.arguments must be a JSON string or object")
+
+
 def _stored_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     value = {}
     for key, item in pairs:
@@ -133,13 +143,17 @@ _RECOVERY_COLUMNS = (
     "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
 )
 
-_UNOBSERVED_SELECT = (
-    "SELECT e.rowid AS id, t.rowid AS turn_position, "
+_ATTEMPT_IDS = ("session_id", "turn_id", "effect_id", "call_id")
+_ATTEMPT_COLUMNS = (
+    "e.rowid AS id, t.rowid AS turn_position, "
     "CAST(t.session_id AS BLOB) AS session_id, typeof(t.session_id) AS session_id_type, "
     "CAST(t.turn_id AS BLOB) AS turn_id, typeof(t.turn_id) AS turn_id_type, "
     "CAST(e.effect_id AS BLOB) AS effect_id, typeof(e.effect_id) AS effect_id_type, "
-    "CAST(e.call_id AS BLOB) AS call_id, typeof(e.call_id) AS call_id_type "
-    "FROM effects e LEFT JOIN turns t ON t.turn_id = e.turn_id "
+    "CAST(e.call_id AS BLOB) AS call_id, typeof(e.call_id) AS call_id_type"
+)
+
+_UNOBSERVED_SELECT = (
+    f"SELECT {_ATTEMPT_COLUMNS} FROM effects e LEFT JOIN turns t ON t.turn_id = e.turn_id "
     "WHERE e.result_json IS NULL AND e.rowid > ? AND e.rowid <= ? "
     "ORDER BY e.rowid LIMIT ?"
 )
@@ -608,13 +622,7 @@ class TurnStore:
         turn_id = _identifier("turn_id", turn_id)
         effect_id = _identifier("effect_id", effect_id)
         call_json, call_value = _json_object("tool_call", tool_call)
-        for name in ("call_id", "name", "arguments"):
-            if name not in call_value:
-                raise ValueError(f"tool_call requires {name}")
-        _identifier("tool_call.call_id", call_value["call_id"])
-        _identifier("tool_call.name", call_value["name"])
-        if not isinstance(call_value["arguments"], (str, dict)):
-            raise TypeError("tool_call.arguments must be a JSON string or object")
+        _validate_tool_call(call_value)
         self._write()
         try:
             turn = self._connection.execute(
@@ -821,10 +829,7 @@ class TurnStore:
                 exhausted = True
                 size = 0
                 for row in cursor:
-                    identities = {
-                        name: _identifier(name, _stored_text(row, name, self._text_encoding))
-                        for name in ("session_id", "turn_id", "effect_id", "call_id")
-                    }
+                    identities = self._attempt_identities(row)
                     identity_bytes = sum(
                         len(value.encode("utf-8", errors="strict")) for value in identities.values()
                     )
@@ -854,6 +859,56 @@ class TurnStore:
             if owns_snapshot:
                 with closing(self._connection.execute("RELEASE SAVEPOINT plaino_unobserved_page")):
                     pass
+
+    def _attempt_identities(self, row: sqlite3.Row) -> dict[str, str]:
+        return {
+            name: _identifier(name, _stored_text(row, name, self._text_encoding))
+            for name in _ATTEMPT_IDS
+        }
+
+    def read_unobserved_attempt(self, locator: dict[str, Any], *, max_bytes: int) -> dict[str, Any]:
+        """Read only the original call for a still-unobserved effect in this database."""
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a nonnegative integer")
+        if type(locator) is not dict or locator.keys() != {"id", "turn_position", *_ATTEMPT_IDS}:
+            raise ValueError("invalid attempt locator")
+        locator = locator.copy()
+        for name in ("id", "turn_position"):
+            if type(locator[name]) is not int or not 0 < locator[name] < 2**63:
+                raise ValueError("invalid attempt position")
+        for name in _ATTEMPT_IDS:
+            if type(locator[name]) is not str or not locator[name].strip():
+                raise ValueError("invalid attempt identity")
+            try:
+                locator[name].encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("invalid attempt identity") from None
+        with closing(self._connection.execute(
+            f"SELECT {_ATTEMPT_COLUMNS}, CAST(e.tool_call_json AS BLOB) AS tool_call_json, "
+            "typeof(e.tool_call_json) AS tool_call_json_type "
+            "FROM effects e JOIN turns t ON t.turn_id = e.turn_id "
+            "WHERE e.rowid = :id AND t.rowid = :turn_position "
+            "AND t.session_id = :session_id AND t.turn_id = :turn_id "
+            "AND e.effect_id = :effect_id AND e.call_id = :call_id "
+            "AND e.result_json IS NULL AND t.response_json IS NULL", locator,
+        )) as cursor:
+            row = cursor.fetchone()
+        if row is None:
+            raise ValueError("no matching unobserved attempt")
+        stored = {"id": row["id"], "turn_position": row["turn_position"], **self._attempt_identities(row)}
+        if stored != locator:
+            raise ValueError("inconsistent stored attempt identity")
+        call = _stored_json(_stored_text(row, "tool_call_json", self._text_encoding))
+        try:
+            _validate_tool_call(call)
+        except (TypeError, ValueError):
+            raise ValueError("invalid stored tool call") from None
+        if call["call_id"] != stored["call_id"]:
+            raise ValueError("inconsistent stored call identity")
+        attempt = {**stored, "status": "unknown", "tool_call": call}
+        if _compact_json_bytes(attempt) > max_bytes:
+            raise ValueError("unobserved attempt exceeds max_bytes")
+        return attempt
 
     def recover(self, session_id: str | None = None) -> list[dict[str, Any]]:
         """Project turns and effects from one snapshot without replaying effects."""
