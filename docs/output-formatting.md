@@ -152,6 +152,61 @@ After interruption, a host can pass events adapted from retained evidence to
 the same formatter. A delta stays incomplete in the messages view. Looking up
 a range does not select context, reconcile an effect or resend a request.
 
+## Resume inside one saved event
+
+An exhausted reader can still have returned a truncated preview. Keep the
+original `FormatEvent` and use `format_event_page` to read one occurrence at a
+time, without slicing the body or changing its reference:
+
+```python
+from plaino.formatting import FormatEvent, FormatLimits, SourceRef, format_event_page
+
+reply = FormatEvent(SourceRef("archive", "reply"), "assistant", "A\t3.14", True)
+limits = FormatLimits(max_chars=18)
+first = format_event_page(reply, limits=limits)
+assert first.output.text == "Assistant:\nA\\u0009"
+assert (first.source.start, first.source.end, first.next_start) == (0, 2, 2)
+last = format_event_page(reply, start=first.next_start, limits=limits)
+assert last.output.text == "Assistant:\n3.14" and last.status == "end"
+digit = last.output.source_range(14, 15)
+assert (digit.field, digit.start, digit.end) == ("text", 5, 6)
+```
+
+`EventPage.output` is always traced. Its single mapping retains the role,
+completion, changes and omission reason. `source` is a `SourceRange` over the
+original `text` or `raw` field; each call has input index zero. Selections use
+page-local output coordinates and resolve to absolute source offsets. The host
+must keep the same immutable occurrence and view across calls, even when
+references repeat. An offset is neither evidence identity nor permission.
+
+Use `status`, not `output.input_exhausted`, to decide what to do next:
+
+- `more`: pass `next_start` to continue at the first unrendered code point.
+- `end`: no suffix remains. Present empty strings and `start == len(body)`
+  produce just the label when it fits.
+- `omitted`: the view disallows the event or the selected field is absent.
+  Check `output.mappings[0].omission`. A partial delta stays out of messages.
+- `blocked`: the full label or the next whole unit cannot fit. Increase the
+  limiting budget before retrying the same start. For example, at `start=1`
+  above, 16 output characters fit the label but fall one short of the tab
+  escape. The result contains only the label and covers `[1,1)`.
+
+Only `more` supplies a `next_start`; otherwise it is `None`. `start` must be an
+integer (not a boolean) from zero through the field length, or zero for an
+absent field. `max_event_chars` counts original code points from that offset.
+Every page charges the full label and escaped text to `max_chars`, including
+the incomplete marker on every raw diagnostic page. Cancellation stops local
+rendering without returning a partial page.
+
+For a saved stream, open `TurnStore(path, read_only=True)` and bound acquisition
+separately with `recovery_page`. Use `adapt_response_events` on the retained
+`raw_evidence` with the observation's response ID, model effect ID as origin
+and original turn ID. For an unresolved request use the linked `stream_evidence`
+observation, not a new provider request. With `view="raw"` the offsets refer to
+the supplied serialization, not its decoded delta. Paging does not bound initial
+record acquisition or adaptation, fetch a provider tail, publish a message or
+settle an attempted effect.
+
 ## Text safety and limits
 
 Plain/raw output is text for a text widget, not HTML. Use a text API such as DOM
@@ -332,6 +387,7 @@ From the repository root, using the installed environment above:
 ```powershell
 .venv/Scripts/python -m pytest tests/test_formatting.py tests/test_context.py tests/test_package.py -q
 .venv/Scripts/python -m pytest tests/test_formatting.py tests/test_event_output.py tests/test_streaming_turn.py -q -o pythonpath=src
+.venv/Scripts/python -B -m pytest -q -s -W error tests/test_saved_event_pages.py -o pythonpath=src
 ```
 
 Tests use independent expected text and spans, interleaved sources/turns, repeated
