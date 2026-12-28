@@ -13,11 +13,11 @@ import traceback
 import pytest
 
 import plaino
-from plaino.authority import Authority, Change, Proposal, adopt, propose, revoke
+from plaino.authority import Authority, Change, HistoryComparison, Proposal, Transition, adopt, propose, revoke
 from plaino.context import Passage, Record, Source, assemble, select
 from plaino.context_request import RequestProvenance, prepare_context_request
 from plaino.governing_state import GoverningStore
-from test_cli import adopt_cli_rule, provider, sse_reply, sse_wire, stream_events
+from test_cli import adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
 def record(text, *, key="policy", revision="1", role="user", scope="catalogue"):
@@ -102,6 +102,167 @@ def test_verify_ordered_instruction_basis_before_correction_and_revocation():
     assert current.history == history and current.instructions == (whole(second),)
 
 
+def test_compare_history_empty_identical_and_strict_prefixes():
+    empty = Authority("catalogue")
+    assert empty.compare_history(Authority("catalogue")) == HistoryComparison(0, "identical", (), ())
+    reviewed = accept(empty, record("Use Python 3.13"))
+    assert reviewed.compare_history(deepcopy(reviewed)) == HistoryComparison(1, "identical", (), ())
+    assert reviewed.compare_history(empty).common_revision == 0
+    correction = record("Use Python 3.14", revision="2")
+    approval = decision("Upgrade.", revision="2")
+    current = accept(reviewed, correction, user_decision=approval)
+    tail = (Transition(2, "storage", reviewed.current[0], Proposal("catalogue", 1, "storage", whole(correction)),
+                       approval),)
+    report = current.compare_history(reviewed)
+    assert report == HistoryComparison(1, "extended", (), tail)
+    assert reviewed.compare_history(current) == HistoryComparison(1, "behind", tail, ())
+    with pytest.raises(FrozenInstanceError):
+        report.relation = "identical"
+
+
+def test_compare_history_preserves_both_branches_after_rules_reconverge():
+    shared = accept(Authority("catalogue"), record("Use Python 3.13"))
+    correction = record("Use Python 3.14", revision="2", role="assistant")
+    actions = record("Review: upgrade; remove; adopt", key="review")
+    upgrade = select(actions, start=8, end=15)
+    remove = select(actions, start=17, end=23)
+    restore = select(actions, start=25, end=30)
+    corrected = accept(shared, correction, user_decision=upgrade)
+    revoked = revoke(shared, "storage", decision=remove, expected_revision=1)
+    reviewed = accept(corrected, correction, user_decision=restore)
+    current = accept(revoked, correction, user_decision=restore)
+    assert current.current == reviewed.current and current.history[-1] == reviewed.history[-1]
+    report = current.compare_history(reviewed)
+    initial = shared.current[0]
+    updated = Proposal("catalogue", 1, "storage", whole(correction))
+    final = Proposal("catalogue", 2, "storage", whole(correction))
+    assert report == HistoryComparison(1, "diverged", (
+        Transition(2, "storage", initial, updated, upgrade),
+        Transition(3, "storage", updated, final, restore),
+    ), (
+        Transition(2, "storage", initial, None, remove),
+        Transition(3, "storage", None, final, restore),
+    ))
+    assert current.instructions == reviewed.instructions == (whole(correction),)
+
+
+class FoldedKey(str):
+    def __eq__(self, other):
+        return isinstance(other, str) and self.casefold() == other.casefold()
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+
+def test_compare_history_retained_approval_matches_its_reopened_review(tmp_path):
+    reviewed_path, replacement_path = tmp_path / "review.sqlite", tmp_path / "replacement.sqlite"
+    original = record("Use Python 3.13")
+    proposal = propose(Authority("catalogue"), "storage", whole(original))
+
+    def persist(path, key):
+        store = GoverningStore(path)
+        store.record_proposal("first", proposal, original_record=original)
+        approval = select(record("Review: Approved.", key=key), start=8, end=17)
+        return store.adopt("catalogue", "first", expected_revision=0, decision=approval, current_record=original)
+
+    retained = persist(reviewed_path, FoldedKey("approval-a"))
+    persist(replacement_path, "approval-A")
+    reopened = GoverningStore(reviewed_path, read_only=True).load("catalogue")
+    assert reopened.compare_history(retained) == HistoryComparison(1, "identical", (), ())
+    for revision in (1, 2):
+        if revision == 2:
+            adopt_cli_rule(replacement_path, "Use Python 3.14")
+        current = GoverningStore(replacement_path, read_only=True).load("catalogue")
+        report = current.compare_history(retained)
+        assert (report.relation, report.common_revision) == ("diverged", 0)
+        assert report == current.compare_history(reopened)
+        assert [step.revision for step in report.current_tail] == list(range(1, revision + 1))
+        assert report.reviewed_tail[0].decision == Passage(
+            Source("catalogue", "approval-a", "1", "user"), 8, 17, "Approved.",
+        )
+        assert report.current_tail[0].decision.source.key == "approval-A"
+
+
+def test_compare_history_tracks_case_distinct_instruction_keys_in_tails():
+    reviewed = accept(Authority("catalogue"), record("Keep offline."), key="storage")
+    second = accept(reviewed, record("Keep copies.", key="backup"), key=FoldedKey("Storage"))
+    current = accept(second, record("Allow sync.", revision="2"), key="storage")
+    report = current.compare_history(reviewed)
+    added, corrected = report.current_tail
+    assert added.previous is None and added.resulting.passage.text == "Keep copies."
+    assert corrected.previous == reviewed.current[0]
+    assert corrected.resulting.passage.text == "Allow sync."
+
+
+def test_compare_history_validates_literal_scope_key_and_user_role():
+    empty = Authority("catalogue")
+    with pytest.raises(ValueError):
+        empty.compare_history(Authority(FoldedKey("Catalogue")))
+    accepted = accept(empty, record("Use Python 3.13"))
+    change, = accepted.history
+    for invalid in (replace(change, key=FoldedKey("Storage")),
+                    replace(change, decision=decision(role=FoldedKey("USER")))):
+        with pytest.raises(ValueError):
+            accepted.compare_history(Authority("catalogue", (invalid,)))
+
+
+def test_compare_history_includes_each_passage_and_proposal_key():
+    empty = Authority("catalogue")
+    rule = whole(record("Rule", role="assistant"))
+    approval = decision("Okay")
+
+    def snapshot(passage=rule, action=approval, key="storage"):
+        return Authority(empty.scope, (Change(1, key, action, propose(empty, key, passage)),))
+
+    reviewed = snapshot()
+    for changed in (snapshot(key="other"), snapshot(replace(rule, start=2, end=6)),
+                    snapshot(replace(rule, text=FoldedKey("RULE"))),
+                    snapshot(action=replace(approval, start=2, end=6)),
+                    snapshot(action=replace(approval, text=FoldedKey("OKAY"))),
+                    snapshot(action=replace(approval, source=replace(approval.source, key="other"))),
+                    *(snapshot(replace(rule, source=replace(rule.source, **{field: "other"})))
+                      for field in ("key", "revision", "role"))):
+        report = changed.compare_history(reviewed)
+        assert (report.common_revision, report.relation) == (0, "diverged")
+
+
+@pytest.mark.parametrize("filtered_side", ["reviewed", "current"])
+def test_compare_history_rejects_iteration_that_hides_a_revocation(filtered_side):
+    class Adoptions(tuple):
+        def __iter__(self):
+            return (change for change in super().__iter__() if change.proposal is not None)
+
+    active = accept(Authority("catalogue"), record("Publish"))
+    withdrawal = decision("Withdraw private-marker", revision="2")
+    full = revoke(active, "storage", decision=withdrawal, expected_revision=1)
+    retained = Authority(active.scope, Adoptions(full.history))
+    assert retained.revision == 2 and retained.instructions == ()
+    assert active.compare_history(full) == HistoryComparison(1, "behind", (
+        Transition(2, "storage", active.current[0], None, withdrawal),
+    ), ())
+    current, reviewed = (active, retained) if filtered_side == "reviewed" else (retained, active)
+    with pytest.raises(ValueError, match="^invalid authority snapshot$"):
+        current.compare_history(reviewed)
+
+
+def test_compare_history_revalidates_both_snapshots_without_quoting_payloads(corrected_authority):
+    first, last = corrected_authority.history
+    invalid_range = legacy_value(first.decision, start=False)
+    for invalid in (None, Authority("Catalogue"), Authority("catalogue "),
+                    legacy_value(corrected_authority, history=(last,)),
+                    legacy_value(corrected_authority, history=(legacy_value(first, decision=invalid_range), last)),
+                    legacy_value(corrected_authority, history=(legacy_value(first, key="private-marker"), last))):
+        with pytest.raises((TypeError, ValueError)) as rejected:
+            corrected_authority.compare_history(invalid)
+        assert "private-marker" not in str(rejected.value)
+        if isinstance(invalid, Authority):
+            with pytest.raises((TypeError, ValueError)):
+                invalid.compare_history(corrected_authority)
+
+
 @pytest.fixture
 def governed_chat(tmp_path, provider):
     state, rules = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
@@ -126,6 +287,139 @@ def database_snapshot(path):
         rows = {name: connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall()
                 for kind, name, *_ in schema if kind == "table"}
     return schema, rows
+
+
+def test_installed_compare_reviewed_history_before_governed_chat(installed_cli, provider, tmp_path):
+    _, target = installed_cli
+    base, posts, replies = provider
+    endpoint = base.removesuffix("/v1") + "/lineage/v1"
+    state = tmp_path / "atdd-lineage-chat.sqlite"
+    bootstrap = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(target)!r})
+import plaino
+assert Path(plaino.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve())
+"""
+
+    def installed(script, *arguments):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *arguments],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": "test-only-loopback-token"},
+            input="", capture_output=True, encoding="utf-8", timeout=15,
+        )
+        assert (result.returncode, result.stderr) == (0, ""), result.stderr
+        print(result.stdout, end="")
+        return result.stdout
+
+    seed = """
+from plaino.authority import Authority, adopt, propose
+from plaino.context import Record, Source, select
+
+def approval(key):
+    original = Record(Source('catalogue', key, '1', 'user'), 'Review: Approved.')
+    return select(original, start=8, end=17)
+
+def rule(version):
+    return Record(Source('catalogue', 'guide', version, 'assistant'), f'Notes: Use Python {version}!')
+
+def candidate(snapshot, original):
+    return propose(snapshot, 'python', select(original, start=7, end=22))
+
+empty = Authority('catalogue')
+old = rule('3.13')
+draft = candidate(empty, old)
+prior = adopt(empty, draft, decision=approval('approval-A'), current_record=old)
+other = adopt(empty, draft, decision=approval('approval-B'), current_record=old)
+assert other.compare_history(prior).relation == 'diverged'
+assert prior.compare_history(empty).relation == 'extended'
+
+from plaino.governing_state import GoverningStore
+
+def persist(path, original, key):
+    store = GoverningStore(path)
+    snapshot = store.load('catalogue')
+    store.record_proposal(key, candidate(snapshot, original), original_record=original)
+    return store.adopt('catalogue', key, expected_revision=snapshot.revision,
+                       decision=approval(key), current_record=original)
+
+assert persist('reviewed.sqlite', old, 'approval-A') == prior
+assert persist('replacement.sqlite', old, 'approval-B') == other
+assert persist('project.sqlite', old, 'approval-A') == prior
+persist('project.sqlite', rule('3.14'), 'upgrade')
+"""
+    assert installed(seed) == ""
+    projects = [tmp_path / name for name in ("reviewed.sqlite", "replacement.sqlite", "project.sqlite")]
+    before = [database_snapshot(path) for path in projects]
+    (tmp_path / "notes.txt").write_text("Quote: Use Python 3.13! Not selected.", encoding="utf-8")
+    host = """
+from plaino.governing_state import GoverningStore
+
+project, state, endpoint = sys.argv[1:]
+reviewed = GoverningStore('reviewed.sqlite', read_only=True).load('catalogue')
+current = GoverningStore(project, read_only=True).load('catalogue')
+assert current.verify_instruction_basis(reviewed.revision, reviewed.instructions) is None
+report = current.compare_history(reviewed)
+if report.relation == 'diverged':
+    assert current.revision == reviewed.revision == 1 and report.common_revision == 0
+    assert report.reviewed_tail[0].decision.source.key == 'approval-A'
+    assert report.current_tail[0].decision.source.key == 'approval-B'
+    print(f'diverged at revision {report.common_revision + 1}; no send')
+    raise SystemExit(0)
+
+assert report.relation == 'extended' and report.common_revision == 1 and not report.reviewed_tail
+upgrade, = report.current_tail
+assert upgrade.previous.passage.text == 'Use Python 3.13'
+assert upgrade.resulting.passage.text == 'Use Python 3.14' and upgrade.decision.source.key == 'upgrade'
+from plaino.cli import main
+raise SystemExit(main(['--model', 'fixture-model', '--base-url', endpoint, '--api-key-env', 'CHAT_KEY',
+                       '--durable-stream', '--governing-state', project, '--project-scope', 'catalogue',
+                       '--state', state, '--session-id', 'chat', '--evidence-root', '.',
+                       '--evidence', 'notes.txt:7:22', 'Which version?']))
+"""
+    assert not state.exists() and not posts
+    assert installed(host, projects[1], state, endpoint) == "diverged at revision 1; no send\n"
+    assert not state.exists() and not posts
+    assert [database_snapshot(path) for path in projects] == before
+
+    replies.append(sse_reply(sse_wire(stream_events("Confirmed Python 3.14"))))
+    assert installed(host, projects[2], state, endpoint) == "Confirmed Python 3.14\n"
+    assert [post["path"] for post in posts] == ["/lineage/v1/responses"]
+    body = posts[0]["body"]
+    assert body["stream"] is True and body["instructions"] == "Use Python 3.14"
+    quote, question = body["input"]
+    assert quote["role"] == "user" and len(quote["content"]) == 1
+    envelope = json.loads(quote["content"][0]["text"])
+    assert (envelope["kind"], envelope["source"]["key"], envelope["start"], envelope["end"],
+            envelope["text"]) == ("evidence", "notes.txt", 7, 22, "Use Python 3.13")
+    assert question == {"role": "user", "content": [{"type": "input_text", "text": "Which version?"}]}
+    saved = database_snapshot(state)
+    assert installed("""
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+with TurnStore(sys.argv[1], read_only=True) as store:
+    history = prepare_conversation_history(store.messages('chat'))
+    assert history == [{'role': 'user', 'content': 'Which version?'},
+                       {'role': 'assistant', 'content': 'Confirmed Python 3.14'}]
+""", state) == ""
+    assert len(posts) == 1 and database_snapshot(state) == saved
+    assert [database_snapshot(path) for path in projects] == before
+    evidence = Path.cwd() / ".state" / state.name
+    evidence.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state)) as source, closing(sqlite3.connect(evidence)) as destination:
+        source.backup(destination)
+        (request, response), = destination.execute(
+            "SELECT request_json, response_json FROM turns WHERE session_id='chat'")
+        publication = json.loads(response)
+        assert publication["stream"]["status"] == "completed"
+        assert publication["messages"] == [
+            {"role": "user", "content": "Which version?"},
+            {"role": "assistant", "content": "Confirmed Python 3.14"},
+        ]
+        context = json.loads(request)["context"]
+        assert context["binding"] == {"project_scope": "catalogue", "session_scope": "chat", "authority_revision": 2}
+        assert context["origins"] == ["governing", "selected", "current_input"]
+        assert context["request"] == {key: value for key, value in body.items() if key != "stream"}
 
 
 def test_governed_cli_rejects_replaced_history_then_accepts_correction(governed_chat, tmp_path):

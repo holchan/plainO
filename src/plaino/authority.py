@@ -1,8 +1,9 @@
 """Pure, explicit user decisions over revision-pinned instruction proposals."""
 
 from dataclasses import dataclass
+from typing import Literal
 
-from plaino.context import Passage, Record, select
+from plaino.context import Passage, Record, Source, select
 
 
 def _unicode(value: str) -> None:
@@ -95,6 +96,16 @@ class Transition:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryComparison:
+    """Accepted decisions after the last shared revision, relative to a prior review."""
+
+    common_revision: int
+    relation: Literal["identical", "extended", "behind", "diverged"]
+    reviewed_tail: tuple[Transition, ...]
+    current_tail: tuple[Transition, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Authority:
     """One caller-owned scope's immutable decision history; no evidence archive."""
 
@@ -143,6 +154,31 @@ class Authority:
             latest[change.key] = change.proposal
         return tuple(transitions)
 
+    def compare_history(self, reviewed: "Authority") -> HistoryComparison:
+        """Compare accepted decisions, not just the instructions still active."""
+        current = _literal_snapshot(self)
+        reviewed = _literal_snapshot(reviewed)
+        if current.scope != reviewed.scope:
+            raise ValueError("authority scopes must match")
+
+        common_revision = 0
+        for change, prior in zip(current.history, reviewed.history):
+            if change != prior:
+                break
+            common_revision += 1
+
+        reviewed_tail = reviewed.changes_since(common_revision)
+        current_tail = current.changes_since(common_revision)
+        if reviewed_tail and current_tail:
+            relation = "diverged"
+        elif reviewed_tail:
+            relation = "behind"
+        elif current_tail:
+            relation = "extended"
+        else:
+            relation = "identical"
+        return HistoryComparison(common_revision, relation, reviewed_tail, current_tail)
+
     @property
     def current(self) -> tuple[Proposal, ...]:
         """Active proposals in first-adoption order; replacements keep position."""
@@ -174,6 +210,40 @@ class Authority:
 def _authority(authority: Authority) -> None:
     if not isinstance(authority, Authority):
         raise TypeError("expected an Authority")
+
+
+def _literal_passage(passage: Passage) -> Passage:
+    if not isinstance(passage, Passage) or not isinstance(passage.source, Source):
+        raise TypeError("expected a passage with a source")
+    source = passage.source
+    identity = Source(str.__str__(source.scope), str.__str__(source.key),
+                      str.__str__(source.revision), str.__str__(source.role))
+    return Passage(identity, passage.start, passage.end, str.__str__(passage.text))
+
+
+def _literal_change(change: Change) -> Change:
+    if not isinstance(change, Change):
+        raise TypeError("expected a Change")
+    proposal = change.proposal
+    if proposal is not None:
+        if not isinstance(proposal, Proposal):
+            raise TypeError("expected a Proposal")
+        proposal = Proposal(str.__str__(proposal.scope), proposal.revision, str.__str__(proposal.key),
+                            _literal_passage(proposal.passage))
+    return Change(change.revision, str.__str__(change.key), _literal_passage(change.decision), proposal)
+
+
+def _literal_snapshot(snapshot: Authority) -> Authority:
+    """Revalidate using literal strings, never caller-defined equality or hashing."""
+    _authority(snapshot)
+    try:
+        history = snapshot.history
+        if type(history) is not tuple:
+            raise TypeError("expected a plain history tuple")
+        changes = tuple(_literal_change(change) for change in history)
+        return Authority(str.__str__(snapshot.scope), changes)
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("invalid authority snapshot") from None
 
 
 def propose(authority: Authority, key: str, passage: Passage) -> Proposal:
