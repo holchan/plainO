@@ -163,6 +163,55 @@ unbound `assemble` or `prepare_context_request` call. Mutating the wire payload
 does not change the plan, provenance, originals or authority. Provenance refers
 to the payload at preparation time; reprepare after changing inputs.
 
+## Choosing recent exchanges
+
+A host can limit what it submits without trimming the journal or changing CLI
+defaults. With 128 two-message exchanges, one rule and a new question need 258
+items, more than the terminal's 256. First call `runner.recover(session_id)` and
+check for unresolved work. Reload the bound project's current authority and use
+`authority.verify_instruction_basis` to check the saved instruction passages at
+their recorded revision. Do not use those old instructions as today's rules.
+Given a `binding` at the current revision, an open journal and a new
+`current_input` passage, keep the last exchange like this:
+
+```python
+from plaino.session import prepare_conversation_history
+from plaino.conversation_context import prepare_conversation_context, select_recent_exchanges
+
+history = prepare_conversation_history(journal.messages(binding.session_scope))
+window = select_recent_exchanges(
+    history, session_scope=binding.session_scope, max_exchanges=1,
+    max_messages=8, max_bytes=64_000,
+)
+print(window.omitted_exchanges, window.omitted_messages)
+prepared = prepare_conversation_context(
+    binding, authority=authority, recent=window.recent,
+    current_input=current_input, model="example-model",
+    max_items=256, max_bytes=1_000_000, max_request_bytes=2_000_000,
+)
+```
+
+`prepare_conversation_history` validates and expands published receipts. The
+selector checks the entire resulting list of plain `role`/`content` records,
+including omitted entries. Each user starts an exchange, even after another
+user; all assistant parts up to the next user stay with it. An assistant cannot
+start history. Empty text and Unicode are preserved. The frozen `RecentExchanges`
+result holds a `recent` tuple of full passages and prefix counts. In this
+example 127 exchanges (254 messages) are omitted; the retained sources are
+`message-254` and `message-255` at revision `published` in the session scope.
+Indices count expanded messages from zero, not turns or database rows.
+
+All three limits are required nonnegative integers. Zero exchanges selects
+nothing; a count larger than the history selects everything. If the chosen
+suffix exceeds `max_messages` or `max_bytes` (summed UTF-8 content only),
+selection fails instead of dropping parts. The selector does not copy omitted
+bodies or reduce the cost of reading the journal. Current rules, required
+effects, selected evidence and new input stay separate. All `recent` passages
+are required during preparation, which still applies overall context and wire
+limits. To submit, pass `prepared_context=prepared` and `authority=authority`
+to `DurableStreamingTurnRunner.run` with the same session, prompt and model.
+Even an empty window cannot bypass the runner's recovery and reconciliation checks.
+
 ## Budgets and currentness
 
 `max_items` and `max_bytes` go to `plan_context`. Bytes count strict UTF-8 passage

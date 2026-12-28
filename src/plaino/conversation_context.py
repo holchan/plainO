@@ -3,14 +3,23 @@
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 import inspect
+import re
 from typing import Literal
 
 from .authority import Authority
-from .context import ContextItem, Passage, assemble
+from .context import ContextItem, Passage, Source, assemble
 from .context_budget import ContextPlan, OptionalEvidence, plan_context
 from .context_request import PreparedContextRequest, prepare_context_request
 
 _Origin = Literal["governing", "selected", "required_effect", "recent", "current_input"]
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _validate_scope(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+    if _SURROGATE.search(value):
+        raise ValueError(f"{name} must contain only Unicode scalar values")
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,14 +31,77 @@ class ConversationBinding:
     authority_revision: int
 
     def __post_init__(self) -> None:
-        for name in ("project_scope", "session_scope"):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{name} must be a nonempty string")
-            if any("\ud800" <= char <= "\udfff" for char in value):
-                raise ValueError(f"{name} must contain only Unicode scalar values")
+        _validate_scope("project_scope", self.project_scope)
+        _validate_scope("session_scope", self.session_scope)
         if type(self.authority_revision) is not int or self.authority_revision < 0:
             raise ValueError("authority_revision must be a nonnegative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class RecentExchanges:
+    """Whole recent exchanges and the size of the excluded history prefix."""
+
+    recent: tuple[Passage, ...]
+    omitted_exchanges: int
+    omitted_messages: int
+
+
+def select_recent_exchanges(
+    history: list[dict[str, str]],
+    *,
+    session_scope: str,
+    max_exchanges: int,
+    max_messages: int,
+    max_bytes: int,
+) -> RecentExchanges:
+    """Select a user-led suffix of prepare_conversation_history's plain records.
+
+    Validate the entire list, but account only selected messages and their UTF-8
+    text against the two hard limits. Neither limit shortens the chosen window.
+    Each user starts an exchange, including users with no assistant reply.
+    Source keys refer to absolute positions in the expanded history.
+    """
+    _validate_scope("session_scope", session_scope)
+    for name, limit in (
+        ("max_exchanges", max_exchanges), ("max_messages", max_messages), ("max_bytes", max_bytes),
+    ):
+        if type(limit) is not int or limit < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    if type(history) is not list:
+        raise TypeError("history must be a list of published text messages")
+
+    start = len(history)
+    exchanges = 0
+    for index in reversed(range(len(history))):
+        message = history[index]
+        if type(message) is not dict or message.keys() != {"role", "content"}:
+            raise ValueError(f"invalid published message at index {index}")
+        role, text = message["role"], message["content"]
+        if type(role) is not str or role not in ("user", "assistant"):
+            raise ValueError(f"invalid published role at index {index}")
+        if type(text) is not str or _SURROGATE.search(text):
+            raise ValueError(f"invalid published text at index {index}")
+        if role == "user":
+            exchanges += 1
+            if exchanges <= max_exchanges:
+                start = index
+        elif index == 0:
+            raise ValueError("history cannot start with an orphan assistant message")
+
+    if len(history) - start > max_messages:
+        raise ValueError("recent exchanges exceed max_messages")
+    recent: list[Passage] = []
+    remaining = max_bytes
+    for index in range(start, len(history)):
+        message = history[index]
+        text = message["content"]
+        for offset in range(0, len(text), 4096):
+            remaining -= len(text[offset:offset + 4096].encode("utf-8"))
+            if remaining < 0:
+                raise ValueError("recent exchanges exceed max_bytes")
+        source = Source(session_scope, f"message-{index}", "published", message["role"])
+        recent.append(Passage(source, 0, len(text), text))
+    return RecentExchanges(tuple(recent), max(0, exchanges - max_exchanges), start)
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,4 +328,5 @@ def prepare_conversation_context(
 
 __all__ = [
     "ConversationBinding", "PreparedConversationContext", "prepare_conversation_context",
+    "RecentExchanges", "select_recent_exchanges",
 ]
