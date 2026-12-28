@@ -222,6 +222,27 @@ Added items, argument deltas and argument boundaries alone do not require termin
 membership. Terminal-only calls, unsuccessful-terminal evidence and the
 first-terminal policy remain supported.
 
+The same membership rule applies to a completed `custom_tool_call` item
+finalization with concrete item/call identities, position, nonblank `name` and
+full string `input`. Empty input counts; whitespace and Unicode are compared
+literally, not parsed or normalized. A conflicting second finalization raises
+the payload-free `ValueError("finalized custom call changed")` without replacing
+the original. The first accepted `response.completed` must explicitly preserve
+the custom item's type, completed status, IDs, name and input at that position.
+An omitted or changed field rejects the whole occurrence; no terminal field is
+synthesized. Custom input deltas, input-done boundaries and unfinished items
+alone do not require membership. Unsuccessful terminals and late/duplicate
+terminal handling retain the first-terminal policy.
+
+Item finalization is proposal evidence, terminal admission checks the declared
+batch, and execution remains a separate authorized runner decision. In
+particular, a mixed terminal that drops a finalized custom edit cannot expose
+only its surviving approved read for dispatch. The durable runner records
+`stream_unknown` / `malformed_event`, keeps the admitted prefix, and fences
+reentry pending reconciliation without spending the read grant. A consistent
+mixed terminal is admitted as evidence but the enabled runner still rejects it
+as `unsupported_tool` before any dispatch. This adapter adds no custom executor.
+
 Recognized `response.output_text.delta` / `.done`, `response.refusal.delta` /
 `.done` and `response.content_part.added` / `.done` events also establish a
 content kind (`output_text` or `refusal`) for
@@ -244,12 +265,12 @@ assistant content.
 Duplicate IDs within its output list are rejected even when their contents
 match. Distinct items sharing a call ID reject the entire snapshot even when
 their output positions are otherwise valid. Item, index, call ownership,
-function declarations, semantic type and content-kind correlations are staged together and committed
-only after the whole event validates.
+function declarations, finalized custom calls, semantic type and content-kind
+correlations are staged together and committed only after the whole event validates.
 Any correlation conflict raises `ValueError` before
 returning any source or derived occurrence; it consumes no occurrence number,
-character budget, item identity, output index, call ownership, function declaration, semantic type,
-content kind or terminal status.
+character budget, item identity, output index, call ownership, function declaration,
+finalized custom call, semantic type, content kind or terminal status.
 This includes a conflict after valid items and assistant content in the same
 terminal array: no prefix escapes. Valid subsequent events may reuse the rejected event's staged
 identities and exact remaining budget.
