@@ -29,6 +29,61 @@ def pins(original, target):
                 max_source_bytes=16384, max_selected_bytes=128)
 
 
+class CaseInsensitive(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+    def __str__(self):
+        return self.casefold()
+
+
+def test_reviewed_text_is_literal_before_charging_its_bytes():
+    original = Record(Source("notes", "key", "one", "user"), "k")
+    target = Record(replace(original.source, revision="two"), "\u212a")
+    quote = Passage(original.source, 0, 1, CaseInsensitive("\u212a"))
+    with pytest.raises(StaleSourceError):
+        locate_quote_in_revision(quote, original, target,
+                                 **(pins(original, target) | dict(max_selected_bytes=1)))
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "role", "revision"])
+def test_quote_source_identity_uses_literal_labels(field):
+    original = Record(Source("notes", "key", "one", "user"), "ok")
+    target = Record(replace(original.source, revision="two"), "ok")
+    value = getattr(original.source, field)
+    quote = Passage(replace(original.source, **{field: CaseInsensitive(value.upper())}), 0, 2, "ok")
+    with pytest.raises(StaleSourceError):
+        locate_quote_in_revision(quote, original, target, **pins(original, target))
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "role"])
+def test_target_source_identity_uses_literal_labels(field):
+    original = Record(Source("notes", "key", "one", "user"), "ok")
+    value = getattr(original.source, field)
+    target = Record(replace(original.source, revision="two", **{field: CaseInsensitive(value.upper())}), "ok")
+    with pytest.raises(ValueError):
+        locate_quote_in_revision(select(original, start=0, end=2), original, target, **pins(original, target))
+
+
+def test_literal_snapshots_preserve_case_distinct_revisions_and_valid_subclasses():
+    original = Record(Source(*(CaseInsensitive(value) for value in ("NOTES", "KEY", "A", "USER"))),
+                      CaseInsensitive("OK"))
+    target = Record(replace(original.source, revision=CaseInsensitive("a")), CaseInsensitive("!OK"))
+    quote = Passage(original.source, 0, 2, CaseInsensitive("OK"))
+    moved = locate_quote_in_revision(quote, original, target,
+                                     **(pins(original, target) | dict(max_source_bytes=5, max_selected_bytes=2)))
+    assert moved == Passage(Source("NOTES", "KEY", "a", "USER"), 1, 3, "OK")
+    assert all(type(getattr(moved.source, field)) is str for field in ("scope", "key", "revision", "role"))
+    assert type(moved.text) is str
+    assert str.__str__(quote.text) == "OK" and quote.source is original.source
+
+
 def test_literal_unicode_character_offsets_and_exact_utf8_limits():
     words = "\U0001f680\r\n\u00e9"
     original = Record(Source("notes", "key", "9", "assistant"), words + "|" + words)
@@ -183,6 +238,42 @@ archive = EvidenceStore("archive.sqlite", allowed_scopes=("release-notes",))
     rules = tmp_path / "rules.sqlite"
     archive = tmp_path / "archive.sqlite"
     before = (archive.read_bytes(), rules.read_bytes())
+    assert installed(open_archive + REOPEN + '''
+class CaseInsensitive(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+    def __ne__(self, other):
+        return not self == other
+
+bad_quote = Passage(original.source, 0, 1, CaseInsensitive("\\u212a"))
+short_original = replace(original, text="k")
+short_target = replace(target, text="\\u212a")
+from hashlib import sha256
+def digest(text):
+    return sha256(text.encode("utf-8")).hexdigest()
+try:
+    locate_quote_in_revision(bad_quote, short_original, short_target,
+                            original_sha256=digest("k"), target_sha256=digest("\\u212a"),
+                            max_source_bytes=4, max_selected_bytes=1)
+except StaleSourceError:
+    pass
+else:
+    raise AssertionError("nonliteral quotation accepted")
+for field in ("scope", "key", "revision", "role"):
+    wrong_source = replace(original.source, **{field: CaseInsensitive(getattr(original.source, field).upper())})
+    wrong_quote = replace(reviewed, source=wrong_source)
+    try:
+        locate_quote_in_revision(wrong_quote, original, target,
+                                original_sha256=receipts[0]["digest"], target_sha256=receipts[1]["digest"],
+                                max_source_bytes=256, max_selected_bytes=15)
+    except StaleSourceError:
+        pass
+    else:
+        raise AssertionError("nonliteral source accepted")
+print("literal text and source pins rejected")
+''', saved).strip() == "literal text and source pins rejected"
+    assert not posts and not (tmp_path / ".state").exists()
+    assert (archive.read_bytes(), rules.read_bytes()) == before
     moved = json.loads(installed(open_archive + REOPEN + '''
 print(json.dumps(asdict(locate(target, receipts[1]))))
 ''', saved))

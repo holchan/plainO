@@ -269,6 +269,10 @@ The source limit covers both bodies together. The selected limit charges the
 quote once. Both are required nonnegative integer UTF-8 byte limits. Offsets
 are half-open Unicode character indices; CRLF counts as two characters. The
 match is literal: no case folding, newline conversion or Unicode normalization.
+Source labels, bodies, quote text and digest pins use built-in string values,
+including when callers supply string subclasses. Overridden equality, string
+conversion or search cannot change source identity or the text charged to the
+byte limits. The returned passage contains literal strings; inputs stay unchanged.
 
 `StaleSourceError` means the reviewed source or text no longer agrees at the
 retained range, or a whole-body digest differs. Recheck the originals and

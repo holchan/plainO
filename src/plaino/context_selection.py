@@ -9,7 +9,7 @@ import re
 from typing import TypeVar
 
 from .cancellation import CancellationToken
-from .context import Passage, Record, select
+from .context import Passage, Record, Source, select
 
 _Entry = TypeVar("_Entry")
 _CHUNK_CHARS = 4096
@@ -258,6 +258,13 @@ def select_records(
     return result
 
 
+def _literal_source(source: Source) -> Source:
+    identity = Source(*(str.__str__(getattr(source, name)) for name in ("scope", "key", "revision", "role")))
+    for name in ("scope", "key", "revision", "role"):
+        _scalar_text(f"source {name}", getattr(identity, name))
+    return identity
+
+
 def locate_quote_in_revision(
     quote: Passage,
     original: Record,
@@ -277,9 +284,13 @@ def locate_quote_in_revision(
         raise TypeError("quote must be a Passage")
     if not isinstance(original, Record) or not isinstance(target, Record):
         raise TypeError("original and target must be Records")
-    if not quote.text:
+    original = Record(_literal_source(original.source), str.__str__(original.text))
+    target = Record(_literal_source(target.source), str.__str__(target.text))
+    quote_source = _literal_source(quote.source)
+    quote_text = str.__str__(quote.text)
+    if not quote_text:
         raise ValueError("quote must be nonempty")
-    if quote.source != original.source:
+    if quote_source != original.source:
         raise StaleSourceError("quote source does not match the original")
     source = original.source
     destination = target.source
@@ -287,7 +298,6 @@ def locate_quote_in_revision(
         raise ValueError("target must have the same scope, key and role")
     if source.revision == destination.revision:
         raise ValueError("target must be a different revision")
-    _scalar_text("target revision", destination.revision)
     _validate_digest(original_sha256)
     _validate_digest(target_sha256)
     if type(max_source_bytes) is not int or max_source_bytes < 0:
@@ -297,14 +307,14 @@ def locate_quote_in_revision(
 
     pin = RecordSelection(source.scope, source.key, source.revision, quote.start, quote.end)
     reviewed, = select_records((original,), (pin,), max_selected_bytes=max_selected_bytes)
-    if reviewed != quote:
+    if reviewed.text != quote_text:
         raise StaleSourceError("quote does not match the retained range")
-    used = _verify_original(original.text, original_sha256, None, max_source_bytes=max_source_bytes)
-    _verify_original(target.text, target_sha256, None, max_source_bytes=max_source_bytes - used)
+    used = _verify_original(original.text, str.__str__(original_sha256), None, max_source_bytes=max_source_bytes)
+    _verify_original(target.text, str.__str__(target_sha256), None, max_source_bytes=max_source_bytes - used)
 
-    start = target.text.find(quote.text)
+    start = target.text.find(reviewed.text)
     if start < 0:
         raise QuoteNotFoundError("quote is absent from the target revision")
-    if target.text.find(quote.text, start + 1) >= 0:
+    if target.text.find(reviewed.text, start + 1) >= 0:
         raise AmbiguousQuoteError("quote occurs more than once in the target revision")
-    return select(target, start=start, end=start + len(quote.text))
+    return select(target, start=start, end=start + len(reviewed.text))
