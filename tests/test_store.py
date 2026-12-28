@@ -1718,6 +1718,23 @@ def test_publication_preserves_caller_changes_and_rejects_unsettled_turns(paged_
             store.publication("chat", "pending", max_bytes=1000)
 
 
+def test_publication_requires_one_matching_publication_event(paged_database):
+    with closing(sqlite3.connect(paged_database, isolation_level=None)) as writer:
+        writer.execute("UPDATE turns SET session_id='other' WHERE turn_id='t1'")
+        with TurnStore(paged_database, read_only=True) as store:
+            for session in ("other", "chat"):
+                with pytest.raises(KeyError):
+                    store.publication(session, "t1", max_bytes=1000)
+            writer.execute("UPDATE turns SET session_id='chat' WHERE turn_id='t1'")
+            writer.execute("INSERT INTO events(session_id, turn_id, kind, payload_json) "
+                           "VALUES ('chat', 't1', 'published', '{}')")
+            with pytest.raises(KeyError):
+                store.publication("chat", "t1", max_bytes=1000)
+            writer.execute("DELETE FROM events WHERE turn_id='t1' AND kind='published'")
+            with pytest.raises(KeyError):
+                store.publication("chat", "t1", max_bytes=1000)
+
+
 def test_publication_validates_before_read_and_releases_failed_readers(paged_database):
     with TurnStore(paged_database, read_only=True) as store:
         statements = []

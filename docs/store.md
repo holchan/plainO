@@ -99,7 +99,9 @@ committed records.
 
 Each mutating method uses a short `BEGIN IMMEDIATE` SQLite transaction with foreign keys and a busy timeout. A failed insert or constraint rolls back its complete event batch. SQLite provides writer serialization across connections; external I/O must remain between committed store calls. This implementation does not claim remote idempotency, distributed locking, or exactly-once external effects.
 
-The default writable store creates its schema with `CREATE TABLE IF NOT EXISTS`; it has no migration support for an incompatible existing schema. Use a new database or migrate deliberately if the schema is changed in a future version.
+Opening a writable store creates missing tables and indexes effects and publication
+events by turn ID. Older journals remain readable without the indexes; a read-only
+open never adds them. There is no migration for incompatible table layouts.
 
 ## Read-only inspection
 
@@ -174,13 +176,14 @@ the conversation schema and projects the assistant envelope. The store accepts
 host-defined objects too; it adds no schema, speaker or authority.
 
 On writable and read-only stores one SQLite statement selects only the exact
-pair's `response_json` and checks for pending effects. Missing or foreign IDs,
-unpublished turns (including reconciliation without publication) and responses
-with any unobserved effect raise `KeyError`. A later interruption neither hides
-an earlier publication nor becomes resolved by reading it. The lookup never
-decodes requests, separate effect payloads or other receipts, and does not audit
-message or event copies. It closes its cursor and preserves any caller transaction
-and its snapshot, including local changes.
+pair's `response_json`. The turn must have exactly one `published` event for
+the same session with no effect ID, and no pending effects. Missing or foreign
+IDs, inconsistent publication markers and unpublished turns (including
+reconciliation without publication) raise `KeyError`. A later interruption
+neither hides an earlier publication nor becomes resolved by reading it.
+The lookup never decodes requests, separate effect payloads or other receipts,
+and does not compare message or event payloads. It closes its cursor and preserves
+any caller transaction and its snapshot, including local changes.
 
 IDs must be nonblank strings. `max_bytes` must be a positive `int` (not `bool`).
 Only the response object counts, as compact UTF-8 JSON with `ensure_ascii=False`

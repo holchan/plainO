@@ -223,6 +223,8 @@ class TurnStore:
                 FOREIGN KEY (turn_id) REFERENCES turns(turn_id),
                 FOREIGN KEY (effect_id) REFERENCES effects(effect_id)
             );
+            CREATE INDEX IF NOT EXISTS effects_by_turn ON effects(turn_id);
+            CREATE INDEX IF NOT EXISTS publications_by_turn ON events(turn_id) WHERE kind = 'published';
             """
         )
 
@@ -699,7 +701,7 @@ class TurnStore:
     def publication(self, session_id: str, turn_id: str, *, max_bytes: int) -> dict[str, Any]:
         """Read one detached published response within a compact UTF-8 JSON budget.
 
-        Raise KeyError if the pair has no publication free of pending effects.
+        Require one matching publication event and no pending effects, else KeyError.
         The single statement shares the caller's snapshot without ending it.
         """
         session_id = _identifier("session_id", session_id)
@@ -713,6 +715,8 @@ class TurnStore:
                 "typeof(t.response_json) AS response_json_type "
                 "FROM turns t JOIN sessions s ON s.session_id = t.session_id "
                 "WHERE t.session_id = ? AND t.turn_id = ? AND t.response_json IS NOT NULL "
+                "AND (SELECT COUNT(*) = 1 AND MIN(p.session_id) = t.session_id AND COUNT(p.effect_id) = 0 "
+                "FROM events p WHERE p.turn_id = t.turn_id AND p.kind = 'published') "
                 "AND NOT EXISTS (SELECT 1 FROM effects e WHERE e.turn_id = t.turn_id "
                 "AND e.result_json IS NULL)",
                 (session_id, turn_id),
