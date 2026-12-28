@@ -167,6 +167,7 @@ class ResponsesEventAdapter:
         self._item_types: dict[str, str] = {}
         self._functions: dict[str, tuple[str | None, str | None]] = {}
         self._finalized_functions: dict[str, tuple[str, int, str, str]] = {}
+        self._finalized_custom_calls: dict[str, tuple[str, int, str, str]] = {}
         self._content_kinds: dict[tuple[str, int], str] = {}
 
     @property
@@ -230,6 +231,7 @@ class ResponsesEventAdapter:
         pending_item_types: dict[str, str] = {}
         pending_functions: dict[str, tuple[str | None, str | None]] = {}
         pending_finalized_functions: dict[str, tuple[str, int, str, str]] = {}
+        pending_finalized_custom_calls: dict[str, tuple[str, int, str, str]] = {}
         pending_content_kinds: dict[tuple[str, int], str] = {}
 
         def correlate_type(identity: str, item_type: object) -> None:
@@ -343,6 +345,16 @@ class ResponsesEventAdapter:
                 if (complete and call_id is not None and isinstance(name, str) and name.strip()
                         and isinstance(arguments, str)):
                     pending_finalized_functions[item_id] = (call_id, output_index, name, arguments)
+            elif (item.get("type") == "custom_tool_call"
+                  and event_type == "response.output_item.done" and status == "completed"):
+                name, payload = item.get("name"), item.get("input")
+                if (call_id is not None and isinstance(name, str) and name.strip()
+                        and isinstance(payload, str)):
+                    finalized = (call_id, output_index, name, payload)
+                    previous = self._finalized_custom_calls.get(item_id)
+                    if previous is not None and previous != finalized:
+                        raise ValueError("finalized custom call changed") from None
+                    pending_finalized_custom_calls[item_id] = finalized
         elif event_type.startswith(("response.reasoning.", "response.reasoning_text.",
                                     "response.reasoning_summary_")):
             if item_id is not None:
@@ -438,6 +450,14 @@ class ResponsesEventAdapter:
                             or message.get("call_id") != call or message.get("name") != name
                             or message.get("arguments") != arguments):
                         raise ValueError("completed response does not preserve finalized function call") from None
+                for identity, (call, index, name, payload) in (
+                        self._finalized_custom_calls | pending_finalized_custom_calls).items():
+                    message = output[index] if index < len(output) else {}
+                    if (message.get("type") != "custom_tool_call"
+                            or message.get("status") != "completed" or message.get("id") != identity
+                            or message.get("call_id") != call or message.get("name") != name
+                            or message.get("input") != payload):
+                        raise ValueError("completed response does not preserve finalized custom call") from None
 
         # Commit observed correlations even for late source occurrences, without
         # changing the first terminal or deriving another completed snapshot.
@@ -450,6 +470,7 @@ class ResponsesEventAdapter:
         self._item_types.update(pending_item_types)
         self._functions.update(pending_functions)
         self._finalized_functions.update(pending_finalized_functions)
+        self._finalized_custom_calls.update(pending_finalized_custom_calls)
         self._content_kinds.update(pending_content_kinds)
         if terminal and self._terminal is None:
             self._terminal = event_type
