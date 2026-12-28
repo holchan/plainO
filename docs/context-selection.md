@@ -235,3 +235,51 @@ limits do not authorize cross-scope instructions or replace that final budget. A
 `assemble`'s item and UTF-8 byte bounds after selection. The caller remains
 responsible for supplying a current instruction snapshot and intentionally
 choosing any evidence to include.
+
+## Find a reviewed quote in another revision
+
+Reusing old offsets after a line insertion can select different words. Give
+`locate_quote_in_revision` the retained `Passage` and two `Record` values, for
+example from `archive.get(original_pin)` and `archive.get(target_pin)`. Supply
+the separately retained SHA-256 of each complete UTF-8 body, not hashes computed
+from the bodies being checked now. Use 64 lowercase hex digits without a
+`sha256:` prefix. The two source revisions must differ; their scope, key and
+role must agree. Revision labels imply no order.
+
+```python
+from dataclasses import asdict
+import json
+from plaino.context import Passage, Record, Source
+from plaino.context_selection import locate_quote_in_revision
+
+original = Record(Source("archive", "notes.txt", "a", "tool"), "Use Python 3.13")
+target = Record(Source("archive", "notes.txt", "b", "tool"), "Note:\r\nUse Python 3.13")
+reviewed = Passage(original.source, 0, 15, "Use Python 3.13")
+moved = locate_quote_in_revision(
+    reviewed, original, target,
+    original_sha256="b7280aeda60813580c29ff4fb0dd9040cae48d6301b9be2af1f0b9492c9c7854",
+    target_sha256="32adffe3126b50aecda3c13e76ee991b716dc9911330e83cde5a89e74cb276a3",
+    max_source_bytes=37, max_selected_bytes=15,
+)
+assert moved == Passage(target.source, 7, 22, reviewed.text)
+pin = json.dumps({**asdict(moved.source), "start": moved.start, "end": moved.end})
+```
+
+The source limit covers both bodies together. The selected limit charges the
+quote once. Both are required nonnegative integer UTF-8 byte limits. Offsets
+are half-open Unicode character indices; CRLF counts as two characters. The
+match is literal: no case folding, newline conversion or Unicode normalization.
+
+`StaleSourceError` means the reviewed source or text no longer agrees at the
+retained range, or a whole-body digest differs. Recheck the originals and
+receipts, including unquoted text. Empty quotes, invalid ranges, incompatible
+targets, malformed digests and budget overruns raise `ValueError`.
+`QuoteNotFoundError` means no match; `AmbiguousQuoteError` means multiple
+matches, even overlapping ones. Review the target yourself rather than
+falling back to the old range or choosing the nearest occurrence.
+
+Matching words cannot establish equivalent meaning. The operation does not
+read files, change either original, adopt a rule or send a request. Only after
+reviewing the surrounding text and confirming the target, pass `pin` as one
+`--archive-evidence` argument to the [governed CLI](cli.md) with that archive
+and allowed scope. The quote remains historical evidence under current rules.

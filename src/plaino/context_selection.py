@@ -49,6 +49,11 @@ def _scalar_text(name: str, value: str) -> None:
         raise ValueError(f"{name} must contain only Unicode scalar values") from None
 
 
+def _validate_digest(value: str) -> None:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError("expected_sha256 must be a lowercase SHA-256 digest") from None
+
+
 @dataclass(frozen=True, slots=True)
 class RecordSelection:
     """A caller allowlist entry for one exact source revision and text range."""
@@ -72,11 +77,8 @@ class RecordSelection:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if self.end < self.start:
             raise ValueError("end must be at least start")
-        if self.expected_sha256 is not None and (
-            not isinstance(self.expected_sha256, str)
-            or re.fullmatch(r"[0-9a-f]{64}", self.expected_sha256) is None
-        ):
-            raise ValueError("expected_sha256 must be a lowercase SHA-256 digest") from None
+        if self.expected_sha256 is not None:
+            _validate_digest(self.expected_sha256)
 
 
 class MissingSourceError(LookupError):
@@ -87,19 +89,35 @@ class StaleSourceError(LookupError):
     """The requested source exists but fails its revision or original digest pin."""
 
 
-def _verify_original(text: str, expected: str, cancellation: CancellationToken | None) -> None:
+class QuoteNotFoundError(LookupError):
+    """The verified target has no literal occurrence of the reviewed quote."""
+
+
+class AmbiguousQuoteError(LookupError):
+    """The verified target has more than one occurrence, possibly overlapping."""
+
+
+def _verify_original(
+    text: str, expected: str, cancellation: CancellationToken | None, *, max_source_bytes: int | None = None,
+) -> int:
     digest = hashlib.sha256()
+    size = 0
     for offset in range(0, len(text), _CHUNK_CHARS):
         if cancellation is not None:
             cancellation.checkpoint()
         try:
-            digest.update(text[offset:offset + _CHUNK_CHARS].encode("utf-8", errors="strict"))
+            chunk = text[offset:offset + _CHUNK_CHARS].encode("utf-8", errors="strict")
         except UnicodeEncodeError:
             raise ValueError("original text must be valid UTF-8") from None
+        size += len(chunk)
+        if max_source_bytes is not None and size > max_source_bytes:
+            raise ValueError("originals exceed max_source_bytes")
+        digest.update(chunk)
         if cancellation is not None:
             cancellation.checkpoint()
     if digest.hexdigest() != expected:
         raise StaleSourceError("requested original digest does not match") from None
+    return size
 
 
 def select_records(
@@ -238,3 +256,55 @@ def select_records(
     if cancellation is not None:
         cancellation.checkpoint()
     return result
+
+
+def locate_quote_in_revision(
+    quote: Passage,
+    original: Record,
+    target: Record,
+    *,
+    original_sha256: str,
+    target_sha256: str,
+    max_source_bytes: int,
+    max_selected_bytes: int,
+) -> Passage:
+    """Find one literal occurrence in another explicitly pinned revision.
+
+    Charge both complete UTF-8 bodies together and the quote once. A unique
+    occurrence is evidence for review, not a claim of equivalent meaning.
+    """
+    if not isinstance(quote, Passage):
+        raise TypeError("quote must be a Passage")
+    if not isinstance(original, Record) or not isinstance(target, Record):
+        raise TypeError("original and target must be Records")
+    if not quote.text:
+        raise ValueError("quote must be nonempty")
+    if quote.source != original.source:
+        raise StaleSourceError("quote source does not match the original")
+    source = original.source
+    destination = target.source
+    if (source.scope, source.key, source.role) != (destination.scope, destination.key, destination.role):
+        raise ValueError("target must have the same scope, key and role")
+    if source.revision == destination.revision:
+        raise ValueError("target must be a different revision")
+    _scalar_text("target revision", destination.revision)
+    _validate_digest(original_sha256)
+    _validate_digest(target_sha256)
+    if type(max_source_bytes) is not int or max_source_bytes < 0:
+        raise ValueError("max_source_bytes must be a nonnegative integer")
+    if len(original.text) + len(target.text) > max_source_bytes:
+        raise ValueError("originals exceed max_source_bytes")
+
+    pin = RecordSelection(source.scope, source.key, source.revision, quote.start, quote.end)
+    reviewed, = select_records((original,), (pin,), max_selected_bytes=max_selected_bytes)
+    if reviewed != quote:
+        raise StaleSourceError("quote does not match the retained range")
+    used = _verify_original(original.text, original_sha256, None, max_source_bytes=max_source_bytes)
+    _verify_original(target.text, target_sha256, None, max_source_bytes=max_source_bytes - used)
+
+    start = target.text.find(quote.text)
+    if start < 0:
+        raise QuoteNotFoundError("quote is absent from the target revision")
+    if target.text.find(quote.text, start + 1) >= 0:
+        raise AmbiguousQuoteError("quote occurs more than once in the target revision")
+    return select(target, start=start, end=start + len(quote.text))
