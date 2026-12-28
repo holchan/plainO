@@ -27,6 +27,51 @@ Chat requires a model name, a provider API base URL (the prefix before `/respons
 
 The CLI does not execute tools. It offers stateless chat, optional in-memory streaming previews (`--stream`), and optional SQLite-backed conversation, durable-streaming and governed-context modes. See the [CLI guide](docs/cli.md) for state and recovery commands, limits and failure behavior. The [durable chat example](examples/durable_chat.py) shows a public Python composition that previews by default and requires `--send` to submit a request.
 
+### Find a saved conversation's project
+
+A Python host that knows only the journal and exact session ID can inspect the
+CLI's original project association without opening the rules file or sending work:
+
+```python
+from plaino.cli_binding import read_cli_binding
+
+binding = read_cli_binding("chat.db", "notes", max_metadata_bytes=4096)
+if binding is not None:
+    print(binding.governing_path, binding.project_scope)
+```
+
+The frozen result contains `session_id`, `governing_path` and `project_scope`
+exactly as recorded. The read uses one read-only journal snapshot, even before a
+first proposal or during an unresolved reply. It needs no credentials, history
+decoding or project access. A known unbound session returns `None` (also for a
+legacy journal without the binding table); an absent session raises `KeyError`.
+Malformed or ambiguous metadata, unreadable state and overflow raise payload-free
+`ValueError`. The byte budget charges the three exact UTF-8 strings; an exact fit
+is accepted. Missing state is never created and no schema is repaired.
+
+The locator is data, not permission. Only after inspecting it and authorizing a
+deliberate handoff, a host can pass its values as separate CLI arguments:
+
+```python
+import subprocess
+import sys
+
+if binding is not None:
+    subprocess.run([
+        sys.executable, "-m", "plaino.cli", "--state", "chat.db",
+        "--session-id", binding.session_id, "--durable-stream",
+        "--governing-state", binding.governing_path,
+        "--project-scope", binding.project_scope,
+        "--model", "YOUR_MODEL", "--base-url", "https://api.openai.com/v1",
+        "--api-key-env", "OPENAI_API_KEY", "Now?",
+    ], check=True)
+```
+
+Configure the model, provider and credential environment before that explicit send.
+The CLI reloads current rules and published history; a different rules file is
+rejected even with identical project history. Lookup does not settle attempted
+effects: unresolved outcomes still fence reentry until explicit reconciliation.
+
 ## Optional library capabilities
 
 Each capability can be used on its own or composed by an application. Tool-enabled compositions are public Python APIs and do not change the no-tools CLI path.
