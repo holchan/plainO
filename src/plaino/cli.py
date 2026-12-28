@@ -159,8 +159,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--reconciliation", metavar="FILE", help="identified readback and authority JSON")
     parser.add_argument("--instructions", metavar="TEXT",
                         help="current instructions for every prompt in this process (not conversation history)")
-    parser.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
-                        help="environment variable containing the credential (default: OPENAI_API_KEY)")
+    credentials = parser.add_mutually_exclusive_group()
+    credentials.add_argument("--api-key-env", default="OPENAI_API_KEY", metavar="NAME",
+                             help="environment variable containing the credential (default: OPENAI_API_KEY)")
+    credentials.add_argument("--anonymous", action="store_true",
+                             help="explicitly send without credentials to the configured endpoint; no key lookup")
     parser.add_argument("--state", metavar="FILE", help="optional local TurnStore database")
     saved_actions = parser.add_mutually_exclusive_group()
     saved_actions.add_argument("--state-status", action="store_true",
@@ -266,8 +269,10 @@ def _configure_stdio() -> None:
             reconfigure(encoding="utf-8", errors="strict")
 
 
-def _redact(value, secret: str):
+def _redact(value, secret: str | None):
     """Keep an echoed transport credential out of runner-owned evidence too."""
+    if secret is None:
+        return value
     if isinstance(value, str):
         return value.replace(secret, "[redacted]")
     if isinstance(value, list):
@@ -336,9 +341,10 @@ def _redact_assistant_fragments(value, secret: str):
         _redact_assistant_fragments(child, secret)
 
 
-def _safe_redact(value, secret: str):
+def _safe_redact(value, secret: str | None):
     detached = deepcopy(value)
-    _redact_assistant_fragments(detached, secret)
+    if secret is not None:
+        _redact_assistant_fragments(detached, secret)
     return _redact(detached, secret)
 
 
@@ -350,7 +356,7 @@ class _ReplyClient:
     Provider failures retain their category and redacted structured evidence.
     """
 
-    def __init__(self, client, secret: str):
+    def __init__(self, client, secret: str | None):
         self.client = client
         self.secret = secret
         self.response = None
@@ -402,6 +408,8 @@ class _StreamingReplyClient(_ReplyClient):
         self.preview_received = False
 
     def _text(self, text):
+        if self.secret is None:
+            return text
         text = (self.pending + text).replace(self.secret, "[redacted]")
         # Retain only a suffix which could become the credential on the next
         # delta. Ordinary text is flushed immediately, even on a slow stream.
@@ -600,6 +608,8 @@ def _bind_project(path, session_id, governing_path, project_scope):
 
 def _contains_credential(value, secret):
     """Inspect decoded submission strings, including mapping keys and tuples."""
+    if secret is None:
+        return False
     if isinstance(value, str):
         return secret in value
     if isinstance(value, dict):
@@ -1142,12 +1152,12 @@ def main(argv=None, *, components=None) -> int:
             for prompt in _prompts(args.prompt, args.max_prompt_bytes):
                 if runner is None:
                     stage = "configuration"
-                    secret = os.environ.get(args.api_key_env)
-                    if not secret or not secret.strip():
+                    secret = None if args.anonymous else os.environ.get(args.api_key_env)
+                    if not args.anonymous and (not secret or not secret.strip()):
                         print("plaino: set the credential environment variable named by --api-key-env.",
                               file=sys.stderr)
                         return 2
-                    if any(secret in value for value in (
+                    if secret is not None and any(secret in value for value in (
                         args.model, args.base_url, args.session_id, args.state or "", prompt,
                         args.instructions or "", args.governing_state or "", args.project_scope or "",
                         args.evidence_root or "", *(path for path, _, _ in args.evidence),
@@ -1182,7 +1192,7 @@ def main(argv=None, *, components=None) -> int:
                         client = (_StreamingReplyClient(transport, secret, compose) if args.stream
                                   else _ReplyClient(transport, secret))
                         runner = Runner(client, tools=Registry(), store=store)
-                if secret in prompt:
+                if secret is not None and secret in prompt:
                     print("plaino: credential material cannot be sent as a prompt.", file=sys.stderr)
                     return 2
                 stage = "turn"

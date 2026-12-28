@@ -172,6 +172,36 @@ work or offer automatic recovery. After an interrupted or failed saved turn,
 inspect the store's recovery records before deliberately sending further work;
 an interruption does not prove the provider stopped.
 
+## Anonymous local endpoints
+
+For a trusted local or private Responses-compatible endpoint that requires no
+credential, explicitly select `--anonymous` instead of `--api-key-env`:
+
+```console
+python -m plaino.cli --anonymous --model YOUR_LOCAL_MODEL --base-url http://127.0.0.1:8000/v1 "Explain a Python context manager."
+python -m plaino.cli --anonymous --stream --model YOUR_LOCAL_MODEL --base-url http://127.0.0.1:8000/v1 "Compare these labels."
+python -m plaino.cli --anonymous --durable-stream --state local-chat.sqlite3 --session-id notes --model YOUR_LOCAL_MODEL --base-url http://127.0.0.1:8000/v1 "Remember the colour blue."
+python -m plaino.cli --anonymous --durable-stream --state local-chat.sqlite3 --session-id notes --model YOUR_LOCAL_MODEL --base-url http://127.0.0.1:8000/v1 "Which colour?"
+```
+
+This uses the same public `ResponsesClient` with `api_key=None`, without looking
+up a credential environment variable or sending an `Authorization` header.
+`--anonymous` and an explicit `--api-key-env` are mutually exclusive. It does not
+select a model or endpoint automatically, restrict requests to loopback, or
+authenticate the selected endpoint. Use an endpoint you trust with the input.
+Environment credentials are ignored, not scanned or used to redact text in this
+mode; do not include secrets in prompts, governing rules or selected evidence.
+
+Credential-backed chat remains the default, including for loopback URLs. Without
+`--anonymous`, a missing credential fails with exit code 2 before session state
+creation or an HTTP request. Anonymous mode also works with governed durable
+chat and explicit archive pins described below; authority, provenance and
+recovery checks are unchanged. Reopen with the same state, session and governing
+binding. A disconnected stream prints partial output, retains the unknown turn,
+and fences successor submissions across process restart. Inspect it using
+`--durable-stream --state local-chat.sqlite3 --session-id notes --state-status`;
+do not retry until the retained outcome has been explicitly reconciled.
+
 ## Inspect saved recovery state
 
 For the durable streamed composition described below, add `--durable-stream` to
@@ -562,7 +592,8 @@ been written.
 | `--max-evidence-source-bytes BYTES` | Positive whole-source byte limit per selected file; default `1048576`. |
 | `--reconcile-turn ID` | Reconcile an identified streamed turn; requires `--state` and `--reconciliation`. |
 | `--reconciliation FILE` | Identified readback and operator authority JSON; no new chat work. |
-| `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Required and nonblank when a prompt is sent. |
+| `--api-key-env NAME` | Credential environment variable; default `OPENAI_API_KEY`. Its value is required and nonblank for chat unless `--anonymous` is selected. |
+| `--anonymous` | Explicitly omit credential lookup and Authorization at the configured endpoint; mutually exclusive with `--api-key-env`. |
 | `--state FILE` | Optional local `TurnStore` file. |
 | `--state-status` | Inspect recovery metadata only; requires an existing `--state FILE`. |
 | `--list-sessions` | List saved IDs only; requires an existing `--state FILE`. |
@@ -607,7 +638,7 @@ provider availability and local file permissions as appropriate. Provider
 error bodies and exception strings are not printed because they may contain
 credentials. There is no debug mode that dumps requests or headers.
 
-The credential is passed only to the client transport. CLI inputs containing
+In credential-backed mode the credential is passed only to the client transport. CLI inputs containing
 that exact value are rejected before they reach the runner. Exact occurrences,
 including a credential split across assistant text blocks or messages, echoed in a
 successful provider response or structured provider failure
@@ -652,6 +683,14 @@ later delta resolves it. This bounded delay prevents a credential split across
 deltas from reaching stdout. An unresolved suffix is discarded on failure.
 
 ## Component boundary and verification
+
+`tests/test_cli_anonymous.py` covers deliberate credential-free selection and
+unchanged credential-backed redaction in direct and streamed modes. Its isolated
+installed-wheel scenario reopens one governed session, captures exact requests
+and pinned archive provenance over loopback HTTP, independently reads SQLite,
+and checks partial-stream recovery and the no-successor-request fence. Replies
+are scripted protocol fixtures, not authorized live-provider calls or proof of
+model instruction following.
 
 The CLI calls these public module APIs:
 
