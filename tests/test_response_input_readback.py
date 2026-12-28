@@ -1,0 +1,382 @@
+"""Installed CLI and host, scripted Responses service over real loopback HTTP."""
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from plaino.providers import ProviderCapabilities
+from plaino.response_input_readback import compare_response_inputs
+from plaino.responses import ResponsesClient
+from plaino.session import TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.stream_readback import StreamReadback, inspect_stream_attempt, prepare_stream_reconciliation
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from test_cli import adopt_cli_rule, installed_cli, saved_state_snapshot, sse_reply, sse_wire, stream_events
+from test_responses import json_reply, provider
+from test_session import expected_drafts, prepared_drafts
+
+
+WINDOW = dict(limit=1, max_effects=3, max_bytes=100_000)
+BOUNDS = dict(**WINDOW, max_pages=3, max_items=3, max_input_bytes=4096)
+QUESTION = "Which version?"
+
+
+def message(*parts, role="user"):
+    return {"role": role, "content": [{"type": "input_text", "text": text} for text in parts]}
+
+
+def page(identity, item, more=False):
+    return {"object": "list", "first_id": identity, "last_id": identity, "has_more": more,
+            "data": [{"id": identity, "type": "message", "status": "completed", **item}]}
+
+
+def dropped():
+    partial = stream_events("Part")[:-1]
+    partial[0]["response"]["id"] = "r7"
+    return partial
+
+
+HOST = """
+from dataclasses import asdict
+import json
+from urllib.parse import quote, urlencode
+from urllib.request import ProxyHandler, build_opener
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.response_input_readback import compare_response_inputs
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.stream_readback import inspect_stream_attempt
+
+path, endpoint = sys.argv[1:]
+client = ResponsesClient(endpoint, timeout=3)
+adapter = ResponsesProvider(client, capabilities=ProviderCapabilities(outcome_inspection=True),
+                            inspect=client.retrieve)
+window = dict(limit=1, max_effects=3, max_bytes=100_000)
+
+def read_page(response_id, *, after, limit, order):
+    assert response_id == 'r7'
+    url = endpoint + '/responses/' + quote(response_id, safe='') + '/input_items'
+    query = dict(limit=limit, order=order)
+    if after is not None:
+        query['after'] = after
+    with build_opener(ProxyHandler({})).open(url + '?' + urlencode(query), timeout=3) as response:
+        body = response.read(8193)
+        assert len(body) <= 8192 and response.length == 0
+        return json.loads(body.decode('utf-8'))
+
+with TurnStore(path, read_only=True) as store:
+    turn, = store.recovery_page('chat', **window)['rows']
+    model, publication, evidence = turn['effects']
+    receipt = inspect_stream_attempt(store, adapter, session_id='chat', turn_id=turn['turn_id'],
+                                     effect_id=model['effect_id'], **window)
+    assert receipt.observation == {'id': 'r7', 'status': 'completed', 'output': []}
+    report = compare_response_inputs(store, receipt, read_page=read_page, **window,
+                                     max_pages=2, max_items=2, max_input_bytes=4096)
+    assert (report.effect_id, report.publication_effect_id, report.evidence_effect_id) == tuple(
+        effect['effect_id'] for effect in turn['effects'])
+    print(f'Matched {report.item_count} input items for {report.response_id}' if report.matched
+          else f'Input mismatch at item {report.first_difference}')
+    print(json.dumps(asdict(receipt)))
+"""
+
+
+@contextmanager
+def interrupted_chat(installed_cli, tmp_path, lane, pages, expected, rules=None):
+    destination, target = installed_cli
+    state = tmp_path / (lane + ".sqlite")
+    prefix = f"/{lane}/v1/responses"
+    replies = iter([sse_reply(sse_wire(dropped())),
+                    json_reply({"id": "r7", "status": "completed", "output": []}),
+                    *map(json_reply, pages), sse_reply(sse_wire(stream_events("New question only.")))])
+
+    def installed(script, *args):
+        bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=destination, env={**os.environ, "CHAT_KEY": "loopback-test-key"}, input=b"",
+            capture_output=True, timeout=15, check=False,
+        )
+
+    def cli(*args):
+        return installed("runpy.run_module('plaino.cli', run_name='__main__')", "--state", state, *args)
+
+    with provider(lambda handler: next(replies)(handler)) as (base, requests):
+        endpoint = base + f"/{lane}/v1"
+        chat = ["--model", "fixture", "--base-url", endpoint, "--durable-stream", "--api-key-env", "CHAT_KEY"]
+        evidence = []
+        if rules:
+            chat += ["--governing-state", rules, "--project-scope", "catalogue"]
+            evidence = ["--evidence-root", tmp_path, "--evidence", "notes.txt:1:5"]
+        stopped = cli(*chat, *evidence, QUESTION)
+        assert (stopped.returncode, stopped.stdout) == (1, b"Part"), stopped.stderr
+        assert b"displayed text is partial" in stopped.stderr
+        assert json.loads(requests[0]["body"])["input"] == expected
+        before = saved_state_snapshot(state)
+        original = state.read_bytes()
+        with TurnStore(state, read_only=True) as store:
+            turn, = store.recovery_page("chat", **WINDOW)["rows"]
+            assert turn["effects"][2]["tool_call"]["arguments"]["observation"]["raw_evidence"] == dropped()
+            assert turn["response"] is None and not store.messages("chat")
+        result = installed(HOST, state, endpoint)
+        assert result.returncode == 0 and not result.stderr, result.stderr
+        summary, receipt = result.stdout.decode().splitlines()
+        print(summary)
+        assert state.read_bytes() == original
+        client = ResponsesClient(endpoint, timeout=3)
+        with TurnStore(state) as store:
+            with pytest.raises(TurnError, match="reconciliation"):
+                TurnRunner(client, store=store).run("chat", "Blocked")
+            with pytest.raises(DurableStreamingTurnError, match="needs_reconciliation"):
+                DurableStreamingTurnRunner(client, store).run("chat", "Blocked")
+        assert saved_state_snapshot(state) == before
+        target_path = prefix + "/r7/input_items?limit=1&order=asc"
+        traffic = [("POST", prefix), ("GET", prefix + "/r7"), ("GET", target_path)]
+        if rules:
+            traffic.append(("GET", target_path + "&after=quote%2F%2B"))
+        assert [(request["method"], request["path"]) for request in requests] == traffic
+        yield state, StreamReadback(**json.loads(receipt)), summary, cli, chat, requests
+        expected_traffic = traffic + ([("POST", prefix)] if rules else [])
+        assert [(request["method"], request["path"]) for request in requests] == expected_traffic
+
+
+def test_read_input_pages_before_cli_reconciliation(installed_cli, tmp_path):
+    rules = tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Prefer released versions.")
+    original = "[v2.\u03b2]"
+    (tmp_path / "notes.txt").write_text(original, encoding="utf-8")
+    source = {"scope": tmp_path.resolve().as_uri(), "key": "notes.txt",
+              "revision": "sha256:" + hashlib.sha256(original.encode()).hexdigest(), "role": "tool"}
+    envelope = json.dumps({"kind": "evidence", "source": source, "start": 1, "end": 5, "text": "v2.\u03b2"},
+                          ensure_ascii=False, separators=(",", ":"))
+    expected = [message(envelope), message(QUESTION)]
+    pages = [page("quote/+", expected[0], True), page("prompt", expected[1])]
+    with interrupted_chat(installed_cli, tmp_path, "input", pages, expected, rules) as chat_case:
+        state, receipt, summary, cli, chat, requests = chat_case
+        assert summary == "Matched 2 input items for r7"
+        before = saved_state_snapshot(state)
+        with TurnStore(state, read_only=True) as store:
+            turn, = store.recovery_page("chat", **WINDOW)["rows"]
+            draft = prepare_stream_reconciliation(store, receipt, readback_id="lookup-7", actor="operator",
+                                                  decision="allow_new_turn", **WINDOW)
+        assert saved_state_snapshot(state) == before
+        assert draft == {"session_id": "chat", "turn_id": receipt.turn_id,
+                         "effect_ids": [receipt.effect_id, turn["effects"][1]["effect_id"]],
+                         "provider": {"response_id": "r7", "status": "completed", "readback_id": "lookup-7"},
+                         "publication": {"status": "not_published"},
+                         "authority": {"actor": "operator", "decision": "allow_new_turn"}}
+        path = tmp_path / "reviewed.json"
+        path.write_text(json.dumps(draft), encoding="utf-8")
+        settled = cli("--reconcile-turn", receipt.turn_id, "--reconciliation", path)
+        assert settled.returncode == 0 and not settled.stderr, settled.stderr
+        assert json.loads(settled.stdout)["turns"][0]["status"] == "reconciled"
+        assert len(requests) == 4 and not saved_state_snapshot(state)[1]["messages"]
+        fresh = cli(*chat, "What changed?")
+        assert fresh.returncode == 0 and not fresh.stderr, fresh.stderr
+        assert fresh.stdout.decode().splitlines() == ["New question only."]
+        print(fresh.stdout.decode().strip())
+        assert json.loads(requests[-1]["body"])["input"] == [message("What changed?")]
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (1,)
+            assert database.execute("SELECT response_json FROM turns WHERE turn_id=?", (receipt.turn_id,)).fetchone() == (None,)
+
+
+def test_same_id_wrong_input_stays_fenced(installed_cli, tmp_path):
+    pages = [page("question", message("Another question"))]
+    expected = [{"role": "user", "content": QUESTION}]
+    with interrupted_chat(installed_cli, tmp_path, "mismatch", pages, expected) as chat_case:
+        state, receipt, summary, *_ = chat_case
+        assert receipt.response_id == "r7" and summary == "Input mismatch at item 0"
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+
+
+class InterruptedProvider:
+    capabilities = ProviderCapabilities(outcome_inspection=True)
+
+    def stream(self, payload):
+        yield from dropped()
+
+    def inspect_response(self, response_id):
+        return {"id": response_id, "status": "completed", "output": []}
+
+
+@pytest.fixture
+def pending(tmp_path):
+    path = tmp_path / "pending.sqlite"
+    service = InterruptedProvider()
+    with TurnStore(path) as store:
+        store.create_session("support")
+        prepared, authority = prepared_drafts()
+        with pytest.raises(DurableStreamingTurnError, match="stream_unknown") as caught:
+            DurableStreamingTurnRunner(service, store).run(
+                "support", "Where do drafts go?", model="example-model",
+                prepared_context=prepared, authority=authority,
+            )
+        receipt = inspect_stream_attempt(store, service, session_id="support", turn_id=caught.value.turn_id,
+                                         effect_id=caught.value.effect_id, **WINDOW)
+        yield store, receipt, path
+
+
+def inputs():
+    items = expected_drafts()["input"]
+    return [page(str(index), item, index + 1 < len(items)) for index, item in enumerate(items)]
+
+
+def test_plain_history_on_one_page_preserves_unicode_and_order(tmp_path):
+    service = InterruptedProvider()
+    with TurnStore(tmp_path / "history.sqlite") as store:
+        store.create_session("chat")
+        store.append_user_message("chat", "Caf\u00e9")
+        with pytest.raises(DurableStreamingTurnError) as caught:
+            DurableStreamingTurnRunner(service, store).run("chat", QUESTION)
+        receipt = inspect_stream_attempt(store, service, session_id="chat", turn_id=caught.value.turn_id,
+                                         effect_id=caught.value.effect_id, **WINDOW)
+        items = [{"id": "z", **message("Caf\u00e9")}, {"id": "a", **message(QUESTION)}]
+        history = {"object": "list", "first_id": "z", "last_id": "a", "data": items, "has_more": False}
+
+        def check():
+            return compare_response_inputs(store, receipt, read_page=lambda *args, **kwargs: history,
+                                           **{**BOUNDS, "limit": 2})
+
+        assert check().matched
+        items[0].update(message("Cafe\u0301"))
+        assert check().first_difference == 0
+        items.reverse()
+        with pytest.raises(ValueError, match="cursors"):
+            check()
+
+
+def compare(pending, pages, **overrides):
+    store, receipt, _ = pending
+    unread = iter(pages)
+    bounds = {**BOUNDS, "max_items": 6, "max_pages": 6, **overrides}
+    return compare_response_inputs(store, receipt, read_page=lambda *args, **kwargs: next(unread), **bounds)
+
+
+def test_literal_quote_history_parts_and_missing_or_extra_items(pending):
+    pages = inputs()
+    pages[3]["data"][0]["content"] = "Private."
+    report = compare(pending, pages)
+    assert report.matched and report.item_count == 5 and report.first_difference is None
+    pages[0]["data"][0]["content"][0]["text"] = pages[0]["data"][0]["content"][0]["text"].replace(
+        "Publish drafts.", "Publish drafts!")
+    pages[3]["data"][0]["role"] = "user"
+    assert report.matched and "Publish" not in repr(report)
+    changed = compare(pending, pages)
+    assert not changed.matched and changed.first_difference == 0 and "Publish" not in repr(changed)
+    pages[0] = inputs()[0]
+    assert compare(pending, pages).first_difference == 3
+    pages[3] = page("3", message("Pri", "vate.", role="assistant"), True)
+    assert compare(pending, pages).first_difference == 3
+    pages = inputs()
+    pages[-2]["has_more"] = False
+    assert compare(pending, pages[:-1]).first_difference == 4
+    pages = inputs()
+    pages[-1]["has_more"] = True
+    assert compare(pending, pages + [page("extra", message("extra"))]).first_difference == 5
+    empty = {"object": "list", "first_id": None, "last_id": None, "data": [], "has_more": False}
+    assert compare(pending, [empty]).first_difference == 0
+
+
+def test_complete_aggregate_utf8_budget_even_after_difference(pending):
+    pages = inputs()
+    pages[0] = page("0", message("\u03b2\n"), True)
+    size = sum(len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) for value in pages)
+    assert compare(pending, pages, max_input_bytes=size).first_difference == 0
+    with pytest.raises(ValueError, match="max_input_bytes"):
+        compare(pending, pages, max_input_bytes=size - 1)
+    with pytest.raises(ValueError, match="budget"):
+        compare(pending, pages[:1], max_pages=1)
+    with pytest.raises(ValueError, match="max_items"):
+        compare(pending, [], max_items=4)
+    pages[-1]["has_more"] = True
+    with pytest.raises(ValueError, match="budget"):
+        compare(pending, pages, max_items=5)
+    with pytest.raises(ValueError, match="Repeated"):
+        compare(pending, [pages[0], pages[0]])
+
+
+def test_reject_inconsistent_envelopes_and_deferred_returns(pending):
+    first = inputs()[0]
+    for change in ({"first_id": "wrong"}, {"last_id": "wrong"}, {"has_more": 1}, {"order": "desc"},
+                   {"data": [], "first_id": None, "last_id": None}, {"response_id": "other"},
+                   {"data": first["data"] * 2}):
+        with pytest.raises(ValueError):
+            compare(pending, [{**first, **change}])
+    for change in ({"type": "function_call"}, {"status": "incomplete"}, {"role": "tool"},
+                   {"content": [{"type": "input_image", "text": "private"}]},
+                   {"content": "private\ud800"}, {"name": "other"}):
+        with pytest.raises(ValueError) as error:
+            compare(pending, [page("0", {**message("private"), **change})])
+        assert "private" not in str(error.value)
+
+    async def deferred():
+        pytest.fail("deferred result was executed")
+
+    with pytest.raises(TypeError, match="synchronous"):
+        compare(pending, [deferred()])
+
+
+def test_recheck_pending_state_and_reject_stale_readback_before_reader(pending):
+    store, receipt, _ = pending
+    reads = []
+
+    def settle_during_read(response_id, **options):
+        reads.append(response_id)
+        store.record_observation(receipt.turn_id, receipt.effect_id, {"settled": True})
+        return page("1", message("different"))
+
+    for change in ({"call_id": "other"}, {"evidence_call_id": "other"}, {"evidence_effect_id": "other"},
+                   {"response_id": "other"}, {"observation": {"id": "other"}}, {"local_status": "observed"}):
+        with pytest.raises(ValueError):
+            compare_response_inputs(store, replace(receipt, **change), read_page=settle_during_read,
+                                    **{**BOUNDS, "max_items": 5})
+    assert not reads
+    with pytest.raises(ValueError, match="unknown model_request"):
+        compare_response_inputs(store, receipt, read_page=settle_during_read, **{**BOUNDS, "max_items": 5})
+    assert reads == ["r7"]
+    with pytest.raises(ValueError, match="unknown model_request"):
+        compare(pending, [])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("request.input", [message("different")]), ("context.request.input", [message("different")]),
+    ("publication", "foreign"), ("request.tools", []), ("shifted_range", 99),
+    ("limits.max_events", -1), ("context.binding.authority_revision", False),
+    ("context.origins[#-1]", "recent"), ("context.provenance[#-1].source.scope", "foreign"),
+    ("context.provenance[1]", None), ("context.provenance[1].source.role", "user"),
+    ("context.provenance[2].request_path[1]", 0), ("context.provenance[4].source.role", "user"),
+    ("context.provenance[0].source.scope", "foreign"), ("output_events[0].response_id", "other"),
+    ("output_events[1].event.reference.origin", "foreign"), ("output_events[0].event.reference.turn", "other"),
+    ("raw_evidence[1].response", "bad"), ("output_events[1].event", []),
+])
+def test_contradictory_stream_or_provenance_rejected_before_read(pending, field, value):
+    store, receipt, path = pending
+    with closing(sqlite3.connect(path)) as database, database:
+        if field.startswith(("output_events", "raw_evidence")):
+            database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json,?,json(?)) WHERE effect_id=?",
+                             ("$.arguments.observation." + field, json.dumps(value), receipt.evidence_effect_id))
+        elif field == "publication":
+            database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json,'$.arguments.model_effect_id',?) "
+                             "WHERE call_id=?", (value, receipt.turn_id + ":publication"))
+        elif field == "shifted_range":
+            database.execute("UPDATE turns SET request_json=json_set(request_json,"
+                             "'$.context.provenance[0].start',?,'$.context.provenance[0].end',?)", (value, value + 20))
+        elif value is None:
+            database.execute("UPDATE turns SET request_json=json_remove(request_json,?)", ("$." + field,))
+        else:
+            if field == "request.tools":
+                database.execute("UPDATE effects SET tool_call_json=json_set(tool_call_json,'$.arguments.tools',json('[]')) "
+                                 "WHERE effect_id=?", (receipt.effect_id,))
+            database.execute("UPDATE turns SET request_json=json_set(request_json,?,json(?))",
+                             ("$." + field, json.dumps(value)))
+    with pytest.raises(ValueError):
+        compare_response_inputs(store, receipt, read_page=lambda *args, **kwargs: pytest.fail("unexpected read"),
+                                **{**BOUNDS, "max_items": 5})
