@@ -1,6 +1,6 @@
 # Scoped context
 
-This package implements pure selection and assembly operations. It does not run a
+`plaino.context` implements pure selection and assembly operations. It does not run a
 conversation, extract decisions, store memory, read files or call a model.
 
 `Source(scope, key, revision, role)` identifies caller-supplied original evidence.
@@ -15,6 +15,71 @@ grapheme indices or tokens. Both bounds are required. Invalid bounds raise
 The resulting `Passage` retains source identity, origin role and offsets, with only
 the selected text. It does not retain the rest of the record. Selecting an old
 revision uses that old text even when a newer record is also available.
+
+## Quote a hit with its qualification
+
+Use `select_line_window` when you know the exact hit but want the condition
+on the following line. Keep the SHA-256 of the **entire original** at acquisition,
+independently of the record you will check later. No archive or index is required.
+
+```python
+from hashlib import sha256
+from plaino.context import Record, Source, select, select_line_window
+
+text = "Draft only.\r\nUse Python 3.13\r\nUntil Friday.\r\nOther work."
+pin = sha256(text.encode("utf-8")).hexdigest()
+original = Record(Source("past", "note", "1", "user"), text)
+hit = select(original, start=24, end=28)
+quote = select_line_window(original, hit, expected_sha256=pin,
+                           before=0, after=1, max_bytes=32)
+assert (quote.start, quote.end) == (13, 45)
+assert quote.text == "Use Python 3.13\r\nUntil Friday.\r\n"
+```
+
+The nonempty anchor must match all four source fields and the exact text at
+its offsets. Selection never searches for a replacement occurrence. The pin
+must be 64 lowercase hexadecimal digits and match even unquoted text. All
+lines touched by `[start, end)` are included; an end at the next line's start
+does not touch that line. CRLF is one ending, lone CR and LF also end lines,
+and a final terminator creates no extra line. Endings are retained. `before`
+and `after` count available neighboring lines, stopping at the record edges.
+Both counts and `max_bytes` must be nonnegative integers, not booleans.
+The full original is hashed in strict UTF-8 chunks, but only the window is
+charged. At 31 bytes this example raises `ValueError` before copying the
+result; it never drops the condition to fit.
+
+For saved chat, try this in a fresh directory with the same `original` and
+`pin`. Reopen the [archive](evidence-store.md) and use a [literal index](retrieval.md)
+to acquire just the four-byte occurrence before choosing its neighbors:
+
+```python
+from dataclasses import asdict
+import json
+from plaino.evidence_store import EvidenceStore
+from plaino.retrieval import LiteralIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+EvidenceStore("past.sqlite", allowed_scopes=("past",)).archive((original,))
+store = EvidenceStore("past.sqlite", allowed_scopes=("past",))
+records = store.records("past", max_records=1, max_archive_bytes=4096)
+limits = RetrievalLimits(1, 4096, 5, 5, 4)
+query = RetrievalQuery("3.13", ("past",), "pinned", limits, (original.source,), ("user",))
+index = LiteralIndex(unit="occurrence")
+index.rebuild(records, limits=limits)
+hit, = retrieve(records, query, index).hits
+quote = select_line_window(records[0], hit.passage, expected_sha256=pin,
+                           before=0, after=1, max_bytes=32)
+
+selection = {**asdict(quote.source), "start": quote.start, "end": quote.end}
+args = ["--evidence-archive", "past.sqlite", "--evidence-scope", "past",
+        "--archive-evidence", json.dumps(selection), "--max-evidence-bytes", "32"]
+```
+
+After inspecting `quote`, the host can add `args` to a [governed durable CLI](cli.md)
+invocation. The CLI reads the pinned range from the archive, not a caller-written summary.
+The old user's words remain evidence under the current rule `Use Python 3.14`.
+Selection alone neither reads the archive nor submits a turn.
+
+## Assemble context
 
 `assemble(scope, instructions=(), selected=(), messages=(), max_items=...,
 max_bytes=..., cancellation=None)` returns an immutable tuple of
@@ -94,11 +159,11 @@ authenticate an external archive or decide whether a supplied instruction is cur
 
 `kind` and the source's origin `role` serve different purposes. Selecting an old
 assistant statement marks it as evidence while retaining its assistant origin.
-No provider role mapping or text quoting format is universal. A future adapter
+No provider role mapping or text quoting format is universal. An adapter
 must explicitly map these items, keep evidence distinct from instructions, validate
 supported roles and tool-call/result relationships, and account for its own framing
-and token limits. This package does not validate tool exchanges or produce a
-provider-ready request.
+and token limits. This module does not validate tool exchanges or produce a
+provider-ready request on its own.
 
 Both limits are mandatory nonnegative integers. `max_items` bounds the number of
 items; `max_bytes` bounds the sum of selected text encoded as strict UTF-8. Metadata,
@@ -130,6 +195,5 @@ passage, and assembles an independent arithmetic question separately.
 ## Integration limits
 
 These operations are ordinary Python functions with no runtime dependencies.
-They return context values to the caller; persisted context, Responses API model
-turns, tool dispatch, transactional recovery and chat presentation are not
-implemented.
+They return context values to the caller. Persistence, provider requests, tool
+dispatch, recovery and chat presentation belong to [other APIs](../README.md).
