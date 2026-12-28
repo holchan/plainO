@@ -209,6 +209,7 @@ def _parse_sse(
     data_lines: list[str] = []
     frame_bytes = 0
     pending_cr = False
+    skip_lf = False
     at_stream_start = True
     terminated = False
 
@@ -257,7 +258,7 @@ def _parse_sse(
         return None
 
     def consume(decoded: str) -> Iterator[dict[str, Any]]:
-        nonlocal pending_cr, at_stream_start
+        nonlocal pending_cr, skip_lf, at_stream_start
         for character in decoded:
             width = len(character.encode("utf-8"))
             if at_stream_start:
@@ -265,35 +266,26 @@ def _parse_sse(
                 if character == "\ufeff":
                     add_bytes(width)
                     continue
-            if pending_cr:
+            if skip_lf:
+                skip_lf = False
                 if character == "\n":
-                    add_bytes(width)
-                    pending_cr = False
-                    result = finish_line()
-                    if terminated:
-                        return
-                    if result is not None:
-                        yield result
                     continue
-                pending_cr = False
-                result = finish_line()
-                if terminated:
-                    return
-                if result is not None:
-                    yield result
+            add_bytes(width)
             if character == "\r":
-                add_bytes(width)
-                pending_cr = True
+                if line or frame_bytes == MAX_FRAME_BYTES or remaining_bytes == 0:
+                    pending_cr = True
+                    continue
+                skip_lf = True
             elif character == "\n":
-                add_bytes(width)
-                result = finish_line()
-                if terminated:
-                    return
-                if result is not None:
-                    yield result
+                pending_cr = False
             else:
-                add_bytes(width)
                 line.append(character)
+                continue
+            result = finish_line()
+            if terminated:
+                return
+            if result is not None:
+                yield result
 
     while True:
         _checkpoint(cancellation)

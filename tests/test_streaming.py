@@ -1,15 +1,20 @@
+from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from functools import partial
 import http.client
 import inspect
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import traceback
 
 import pytest
+from test_cli import completed, installed_cli, saved_state_snapshot
 
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.responses import ResponsesClient
@@ -912,12 +917,13 @@ def test_every_byte_boundary_preserves_nested_values_and_transport_order():
     assert list(iter_sse(bytes([byte]) for byte in wire)) == expected
 
 
-def test_complete_event_is_available_before_requesting_another_chunk():
+@pytest.mark.parametrize("ending", [b"\n\n", b"\r\r", b"\r\n\r"])
+def test_complete_event_is_available_before_requesting_another_chunk(ending):
     requested = []
 
     def chunks():
         requested.append(1)
-        yield b'data: {"delta":"first"}\n\n'
+        yield b'data: {"delta":"first"}' + ending
         requested.append(2)
         yield b'data: {"delta":"second"}\n\n'
 
@@ -929,6 +935,220 @@ def test_complete_event_is_available_before_requesting_another_chunk():
     assert requested == [1, 2]
     with pytest.raises(StopIteration):
         next(events)
+
+
+@pytest.mark.parametrize("budget", ["frame", "stream"])
+def test_cr_at_byte_limit_waits_for_exactly_one_deciding_pull(file_chunks, budget):
+    frame = b"data: {}\r\r"
+    if budget == "frame":
+        frame = b":" + b"x" * (MAX_FRAME_BYTES - len(frame) - 2) + b"\r" + frame
+        limit, error = None, SSEFrameTooLargeError
+    else:
+        limit, error = len(frame), streaming.SSEStreamTooLargeError
+
+    for tail in ([], [b"\n"], [b"d"]):
+        source = file_chunks([frame, *tail])
+        events = iter_sse(source, max_stream_bytes=limit, close_chunks=True)
+        if tail == [b"\n"]:
+            with pytest.raises(error):
+                next(events)
+        else:
+            assert next(events) == {}
+            events.close()
+        assert source.reader.next_calls == 2
+        assert source.reader.close_calls == 1
+
+
+def test_optional_lf_after_delivery_still_counts_toward_stream_budget(file_chunks):
+    first, second = b"data: {}\r\r", b'data: {"next":true}\n\n'
+    source = file_chunks([first, b"\n", second], failure=AssertionError("read past overflow"))
+    events = iter_sse(source, max_stream_bytes=len(first + second))
+    assert next(events) == {} and source.reader.next_calls == 1
+    with pytest.raises(streaming.SSEStreamTooLargeError):
+        next(events)
+    assert source.reader.next_calls == 3
+
+
+def _installed_python(target, directory, *arguments):
+    return subprocess.run(
+        [sys.executable, "-B", "-P", "-S", "-W", "error", *arguments],
+        cwd=directory, capture_output=True, encoding="utf-8", timeout=20,
+        env={**os.environ, "PYTHONPATH": str(target), "CHAT_KEY": "synthetic-loopback-only"},
+    )
+
+
+def test_installed_sse_delivers_before_throwing_tail(installed_cli, tmp_path):
+    _, target = installed_cli
+    result = _installed_python(target, tmp_path, "-c", r'''
+from plaino.streaming import iter_sse
+
+for parts in ([b'data: {"index":1}\r\r'], [b'data: {"index":1}\r', b'\r']):
+    pulls = []
+    def chunks():
+        for part in [*parts, b'\n', b'data: {"text":"\xc3', b'\xa9"}\r\r', b'data: [DONE]\r\r']:
+            pulls.append(part)
+            yield part
+        raise AssertionError("read past terminator")
+
+    events = iter_sse(chunks())
+    assert next(events) == {"index": 1} and pulls == parts
+    assert next(events) == {"text": "\u00e9"} and len(pulls) == len(parts) + 3
+    assert list(events) == [] and len(pulls) == len(parts) + 4
+''')
+    assert result.returncode == 0, result.stderr
+
+
+_CREATED = {"type": "response.created", "response": {"id": "r-314", "status": "in_progress"}}
+_COMPLETED = {"type": "response.completed", "response": completed("Python 3.14.", response_id="r-314")}
+
+
+@contextmanager
+def _reply_server(ending, *, partial_reply):
+    wire = b"".join(b"data: " + json.dumps(event).encode() + ending * 2
+                    for event in (_CREATED, _COMPLETED))
+    posts, errors = [], []
+    disconnected = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.connection.settimeout(8)
+            posts.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(wire[:-len(ending)] if partial_reply else wire)
+            self.wfile.flush()
+            if not partial_reply:
+                try:
+                    assert self.rfile.read(1) == b""
+                except (ConnectionResetError, ConnectionAbortedError):
+                    pass
+                disconnected.set()
+
+    class Server(HTTPServer):
+        def handle_error(self, request, client_address):
+            errors.append(sys.exception())
+
+    with Server(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", posts
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+            if errors:
+                raise errors[0]
+    assert partial_reply or disconnected.is_set()
+
+
+def _assert_governed_request(root, endpoint, posts, proposal):
+    source = {"scope": root.resolve().as_uri(), "key": "notes.txt",
+              "revision": "sha256:" + sha256((root / "notes.txt").read_bytes()).hexdigest(),
+              "role": "tool"}
+    envelope = {"kind": "evidence", "source": source, "start": 0, "end": 12, "text": "Python 3.13."}
+    expected = {"model": "fixture-model", "instructions": "Use Python 3.14.", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": text}]}
+        for text in (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")), "Which version?")
+    ]}
+    assert posts == [(f"/{endpoint}/responses", {**expected, "stream": True})]
+    assert proposal["request"] == {**expected, "stream": True}
+    context = proposal["context"]
+    assert context["request"] == expected
+    assert context["binding"] == {"project_scope": "ci", "session_scope": "chat", "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", "current_input"]
+    rule, evidence, question = context["provenance"]
+    assert rule["source"] == {"scope": "ci", "key": "python", "revision": "2", "role": "user"}
+    assert (evidence["source"], evidence["start"], evidence["end"]) == (source, 0, 12)
+    assert question["source"] == {"scope": "chat", "key": "current-input", "revision": "current", "role": "user"}
+
+
+@contextmanager
+def _governed_chat(installed_cli, root, endpoint, ending):
+    _, target = installed_cli
+    state = root / f"{endpoint}.sqlite"
+    (root / "notes.txt").write_bytes(b"Python 3.13.\nNot selected.\n")
+    setup = _installed_python(target, root, "-c", '''
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+store = GoverningStore("rules.sqlite")
+for revision, rule in [("1", "Use Python 3.13."), ("2", "Use Python 3.14.")]:
+    authority = store.load("ci")
+    record = Record(Source("ci", "python", revision, "user"), rule)
+    decision = Record(Source("ci", "decision", revision, "user"), "Adopt.")
+    proposal = propose(authority, "python", select(record, start=0, end=len(rule)))
+    store.record_proposal(revision, proposal, original_record=record)
+    store.adopt("ci", revision, expected_revision=authority.revision, current_record=record,
+                decision=select(decision, start=0, end=len(decision.text)))
+''')
+    assert setup.returncode == 0, setup.stderr
+    cli = partial(_installed_python, target, root, "-m", "plaino.cli", "--state", state, "--durable-stream")
+    with _reply_server(ending, partial_reply=endpoint == "partial") as (base, posts):
+        send = partial(cli, "--base-url", f"{base}/{endpoint}", "--model", "fixture-model", "--timeout", "3",
+                       "--api-key-env", "CHAT_KEY", "--governing-state", "rules.sqlite", "--project-scope", "ci",
+                       "--evidence-root", root, "--evidence", "notes.txt:0:12")
+        result = send("Which version?")
+        before = saved_state_snapshot(state)
+        status = cli("--state-status")
+        assert (status.returncode, status.stderr) == (0, ""), status.stderr
+        report = json.loads(status.stdout)
+        assert report["session_id"] == "chat"
+        turn, = report["turns"]
+        yield result, state, turn, send
+        assert saved_state_snapshot(state) == before
+    with closing(sqlite3.connect(state)) as database:
+        (turn_id, request), = database.execute("SELECT turn_id, request_json FROM turns WHERE session_id='chat'")
+        assert turn["turn_id"] == turn_id
+        _assert_governed_request(root, endpoint, posts, json.loads(request))
+
+
+@pytest.mark.parametrize("endpoint,ending", [("lf", b"\n"), ("crlf", b"\r\n"), ("cr", b"\r")])
+def test_installed_cli_publishes_open_cr_stream(installed_cli, tmp_path, endpoint, ending):
+    with _governed_chat(installed_cli, tmp_path, endpoint, ending) as (result, state, turn, _):
+        assert (result.returncode, result.stdout, result.stderr) == (0, "Python 3.14.\n", "")
+        print(result.stdout, end="")
+        assert turn["status"] == "published"
+        assert [effect["status"] for effect in turn["effects"]] == ["observed", "observed"]
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+            assert database.execute("SELECT session_id FROM events WHERE kind='published'").fetchall() == [("chat",)]
+            (response,), = database.execute("SELECT response_json FROM turns")
+            (message,), = database.execute("SELECT content FROM messages WHERE session_id='chat'")
+            publication = json.loads(response)
+            assert json.loads(message) == publication
+            assert publication["stream"]["response_id"] == "r-314"
+            assert publication["stream"]["raw_evidence"] == [_CREATED, _COMPLETED]
+            assert publication["messages"] == [{"role": "user", "content": "Which version?"},
+                                               {"role": "assistant", "content": "Python 3.14."}]
+
+
+def test_installed_cli_keeps_unterminated_cr_reply_fenced(installed_cli, tmp_path):
+    with _governed_chat(installed_cli, tmp_path, "partial", b"\r") as (result, state, turn, send):
+        assert (result.returncode, result.stdout) == (1, "")
+        assert "stream failed" in result.stderr and "Python 3.14." not in result.stderr
+        assert turn["status"] == "needs_reconciliation"
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+            assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+            assert database.execute("SELECT response_json FROM turns").fetchall() == [(None,)]
+            effects = database.execute("SELECT effect_id, tool_call_json, result_json FROM effects").fetchall()
+        unknown = {key: json.loads(call)["type"] for key, call, value in effects if value is None}
+        assert sorted(unknown.values()) == ["model_request", "stream_publication"]
+        assert {item["effect_id"] for item in turn["effects"] if item["status"] == "unknown"} == set(unknown)
+        evidence, = [json.loads(call) for _, call, value in effects if value is not None]
+        assert evidence["type"] == "stream_evidence"
+        assert evidence["arguments"]["observation"]["raw_evidence"] == [_CREATED]
+        blocked = send("Next?")
+        assert (blocked.returncode, blocked.stdout) == (1, "")
+        assert "retained outcomes require inspection; no work sent." in blocked.stderr
+        assert json.loads(blocked.stderr.splitlines()[-1])["turns"] == [turn]
+        print(blocked.stderr, file=sys.stderr, end="")
 
 
 @pytest.mark.parametrize("tail", [
@@ -1069,8 +1289,7 @@ before_failure = earlier + frame
 wire = (before_failure
         + b'data: {"type":"response.completed","response":{"status":"completed"}}' + ending
         + b'data: [DONE]' + ending)
-# A lone CR needs one more byte to distinguish it from a split CRLF.
-failure_boundary = len(before_failure) + (ending == b"\r\r")
+failure_boundary = len(before_failure) - (ending == b"\r\n\r\n")
 
 def check(parts, expected_reads):
     requested = []
@@ -1109,7 +1328,6 @@ for split in sorted(splits):
     check((wire[:split], b"", wire[split:]),
           [0] if split >= failure_boundary else [0, 1, 2])
 # Separate transport chunks for prior text, failing evidence, and terminal.
-# Include only the required lookahead byte in the failing chunk for lone CR.
 check((wire[:len(earlier)], b"", wire[len(earlier):failure_boundary],
        wire[failure_boundary:]), [0, 1, 2])
 assert sys.getrecursionlimit() == recursion_limit
@@ -1151,8 +1369,7 @@ def test_lone_surrogates_fail_without_leaking_or_reading_on_at_every_byte_split(
     wire = (before_failure
             + b'data: {"type":"response.completed","response":{"status":"completed"}}' + ending
             + b'data: [DONE]' + ending)
-    # A lone CR needs the next byte to distinguish it from a split CRLF.
-    failure_boundary = len(before_failure) + (ending == b"\r\r")
+    failure_boundary = len(before_failure) - (ending == b"\r\n\r\n")
 
     def check(parts, expected_reads):
         requested = []
