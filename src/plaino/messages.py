@@ -13,7 +13,11 @@ import inspect
 import json
 import math
 import re
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
+
+if TYPE_CHECKING:
+    from .authority import Authority
+    from .conversation_context import ConversationBinding
 
 
 Role: TypeAlias = Literal["user", "assistant", "tool"]
@@ -498,21 +502,113 @@ def _exchange_effects(row: dict, session_id: str, turn_id: str, call_id: str) ->
     return effects
 
 
+def _governed_exchange(
+    proposal: dict, binding: ConversationBinding | None, authority: Authority | None, session_id: str,
+) -> tuple[dict, dict]:
+    from dataclasses import asdict, replace
+
+    from .authority import Authority
+    from .context import ContextItem, Passage, Source
+    from .context_request import prepare_context_request
+    from .conversation_context import ConversationBinding
+
+    if not isinstance(binding, ConversationBinding) or not isinstance(authority, Authority):
+        raise TypeError("governed exchange requires ConversationBinding and Authority")
+    try:
+        if type(proposal) is not dict:
+            raise ValueError("invalid governed exchange proposal")
+        context, request = proposal["context"], proposal["request"]
+        if type(context) is not dict or type(request) is not dict or type(context["request"]) is not dict:
+            raise ValueError("invalid governed exchange request")
+        captured = context["request"]
+        if (set(proposal) != {"schema", "context", "request"}
+                or proposal["schema"] != "plaino.session.proposal/1"
+                or set(context) != {"schema", "binding", "request", "origins", "provenance"}
+                or context["schema"] != "plaino.conversation.submission/1"
+                or not _same_json(context["binding"], asdict(binding))
+                or binding.session_scope != session_id or authority.scope != binding.project_scope
+                or binding.authority_revision > authority.revision
+                or set(captured) != {"model", "instructions", "input"}
+                or request.keys() - captured.keys() - {"tools"}
+                or not _same_json(captured, {key: request[key] for key in captured})):
+            raise ValueError("mismatched governed exchange binding or request")
+        _bounded_name(request["model"], "model")
+        _bounded_text(captured["instructions"], "instructions", MAX_INPUT_BYTES)
+        tools = request.get("tools", [])
+        origins, entries = context["origins"], context["provenance"]
+        if (type(tools) is not list or any(type(tool) is not dict for tool in tools)
+                or type(origins) is not list or type(entries) is not list
+                or not 0 < len(origins) == len(entries) <= 4096
+                or origins[-1] != "current_input" or origins.count("current_input") != 1
+                or type(captured["input"]) is not list):
+            raise ValueError("invalid governed exchange context")
+        groups = ("governing", "selected", "required_effect", "recent", "current_input")
+        items, passages, governing, recent = [], [], [], []
+        group = input_index = 0
+        for origin, entry in zip(origins, entries, strict=True):
+            group = groups.index(origin, group)
+            source = Source(**entry["source"])
+            if origin == "governing":
+                start, end = entry["request_start"], entry["request_end"]
+                if type(start) is not int or type(end) is not int or source.scope != binding.project_scope:
+                    raise ValueError("invalid historical instruction provenance")
+                text = captured["instructions"][start:end]
+            else:
+                text = captured["input"][input_index]["content"][0]["text"]
+                input_index += 1
+                _bounded_text(text, "context text", MAX_INPUT_BYTES)
+                if origin in ("selected", "required_effect"):
+                    text = json.loads(text)["text"]
+                if origin == "required_effect" and source.scope not in (session_id, binding.project_scope):
+                    raise ValueError("foreign required effect")
+                if origin in ("recent", "current_input") and (
+                        source.scope != session_id or source.role not in (
+                            ("user",) if origin == "current_input" else ("user", "assistant"))):
+                    raise ValueError("foreign session message")
+            passage = Passage(source, entry["start"], entry["end"], text)
+            passages.append(passage)
+            if origin == "governing":
+                governing.append(passage)
+                passage = replace(passage, source=replace(source, scope=session_id))
+            elif origin == "recent":
+                recent.append(passage)
+            items.append(ContextItem(("instruction", "evidence", "evidence", "message", "message")[group], passage))
+        authority.verify_instruction_basis(binding.authority_revision, tuple(governing))
+        if passages[-1] in recent:
+            raise ValueError("repeated current input")
+        rebuilt = prepare_context_request(session_id, items, model=request["model"],
+                                          max_items=4096, max_bytes=MAX_INPUT_BYTES)
+        provenance = [dict(asdict(entry), source=asdict(passage.source), request_path=list(entry.request_path))
+                      for entry, passage in zip(rebuilt.provenance, passages, strict=True)]
+        if not _same_json(rebuilt.payload, captured) or not _same_json(provenance, entries):
+            raise ValueError("misaligned governed exchange provenance")
+        return request, {"role": "user", "content": passages[-1].text}
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError("invalid governed exchange context") from error
+
+
 def published_tool_exchange(
     row: dict, *, session_id: str, turn_id: str, call_id: str,
     max_messages: int, max_bytes: int,
+    binding: ConversationBinding | None = None, authority: Authority | None = None,
 ) -> tuple[Message, ...]:
     """Select one finished direct tool exchange from a recovery row.
 
+    Governed rows require the saved binding and the current authority together.
     References locate journal effects, not authority. This projection neither
     reads a store nor continues a response; the host owns subsequent submission.
     """
     _bounded_name(session_id, "session_id")
     _bounded_name(turn_id, "turn_id")
     _bounded_name(call_id, "call_id", max_chars=MAX_CALL_ID_CHARS)
+    if (binding is None) != (authority is None):
+        raise ValueError("binding and authority must be supplied together")
     first, tool, last = _exchange_effects(row, session_id, turn_id, call_id)
     proposal = row["request"]
-    question = _exchange_question(proposal)
+    if binding is not None or authority is not None:
+        proposal, question = _governed_exchange(proposal, binding, authority, session_id)
+    else:
+        question = _exchange_question(proposal)
     initial = _exchange_response(first, f"{turn_id}:model:0", proposal)
     call = initial["output"][0]
     result = tool["result"]

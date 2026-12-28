@@ -201,3 +201,40 @@ Selection checks the three observed effects, parent, continuation and publicatio
 including JSON types, timing and usage (a missing counter makes its sum unknown).
 Mixed, streamed, reconciled, contradictory or over-budget rows fail without a
 prefix. Inspect the journal; do not replay the tool. Ordinary history is unchanged.
+
+### Select a governed read after a rule correction
+
+For a published `plaino.session.proposal/1`, explicitly supply both the saved
+`ConversationBinding` and a caller-loaded current `Authority` snapshot:
+
+```python
+exchange = published_tool_exchange(
+    row, session_id="versions", turn_id=turn_id, call_id="read-7",
+    binding=saved_binding, authority=current_authority, max_messages=4, max_bytes=4096,
+)
+items = to_responses_input((*exchange, question), max_messages=5, max_bytes=8192)
+reply = fresh.create({"model": "fresh", "instructions": current_authority.instructions[0].text,
+                      "input": items})
+```
+
+The binding must exactly match the saved project, session and authority revision.
+The current snapshot must belong to that project and retain the historical
+instruction basis: ordered passages, source identities and original offsets.
+A later correction is valid; a foreign project, unavailable revision or changed
+historical basis is rejected. Selection does not reactivate yesterday's rule.
+
+The prepared request and every origin/provenance entry are checked against the
+initial model attempt. Exactly one final session-bound `current_input` supplies
+the published question; earlier user-shaped evidence or history cannot replace
+it. Only that question, the call, exact output and completed answer are returned.
+Validation is local: no store reads, file reads, tool execution or network I/O.
+Prepared-context validation admits at most 4,096 occurrences and 1,000,000 compact
+UTF-8 request bytes; returned history obeys the explicit message/byte limits above,
+including equality. No partial history is returned on any mismatch or overflow.
+
+These checks establish consistency with caller-supplied evidence, not permission
+to disclose it or authentication of a journal. The host owns source trust,
+outstanding-effect inspection, current authority loading and explicit sending.
+Unknown/unpublished follow-ups cannot be selected and must be reconciled, not
+retried as another read. Ordinary flat proposals still require neither option;
+the governed options are not a way to reinterpret an ordinary proposal.
