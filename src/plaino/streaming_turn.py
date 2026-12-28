@@ -63,6 +63,10 @@ class _BudgetExceeded(ValueError):
     """A composition admission limit, with a fixed content-free category."""
 
 
+class _SequenceDiscontinuity(ValueError):
+    """The next occurrence did not carry its promised sequence number."""
+
+
 def _is_deferred_probe(probe: object) -> bool:
     """Inspect effective Python invocation without calling or unwrapping wrappers."""
     # Binding descriptors can create temporary bound methods at each step.
@@ -183,6 +187,19 @@ class StreamingTurnLimits:
             object.__setattr__(self, name, value)
 
 
+@dataclass(frozen=True, slots=True, init=False)
+class NumberedStreamingTurnLimits(StreamingTurnLimits):
+    """Require consecutive input events from first_sequence on each response."""
+
+    first_sequence: int
+
+    def __init__(self, first_sequence: int = 0, **budgets: int) -> None:
+        if type(first_sequence) is not int or first_sequence < 0:
+            raise ValueError("first_sequence must be a nonnegative integer")
+        StreamingTurnLimits.__init__(self, **budgets)
+        object.__setattr__(self, "first_sequence", first_sequence)
+
+
 @dataclass(frozen=True, slots=True)
 class StreamingTurnResult:
     """Detached evidence and measurements for one consumed stream.
@@ -244,7 +261,7 @@ def _response_identity(event: Mapping[str, object]) -> str | None:
 
 
 def _error_category(error: BaseException) -> str:
-    if isinstance(error, _BudgetExceeded):
+    if isinstance(error, (_BudgetExceeded, _SequenceDiscontinuity)):
         return str(error)
     if isinstance(error, (CancellationRequested, KeyboardInterrupt, GeneratorExit)):
         return "cancelled"
@@ -401,6 +418,10 @@ class StreamingTurn:
             raise _BudgetExceeded("stream exceeds event budget")
         if type(event) is not dict:
             raise TypeError("stream event must be a JSON object")
+        if isinstance(self.limits, NumberedStreamingTurnLimits):
+            sequence = event.get("sequence_number")
+            if type(sequence) is not int or sequence != self.limits.first_sequence + len(self._raw):
+                raise _SequenceDiscontinuity("sequence_discontinuity")
         # Validate shape, depth, width and size before serializing or copying.
         # The adapter's first output contains the detached canonical JSON.
         adapter, prior_outputs, identity = self._bind_adapter(event)
@@ -621,7 +642,7 @@ run_streaming_turn = compose_streamed_turn
 
 
 __all__ = [
-    "StreamingTurnLimits", "StreamingTurnResult", "StreamingTurnError",
+    "StreamingTurnLimits", "NumberedStreamingTurnLimits", "StreamingTurnResult", "StreamingTurnError",
     "StreamingTurn", "compose_streamed_turn", "stream_turn",
     "run_streaming_turn",
 ]
