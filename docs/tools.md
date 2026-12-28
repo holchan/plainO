@@ -37,6 +37,83 @@ assert effects == [2]
 assert [event["phase"] for event in observations] == ["attempted", "completed"]
 ```
 
+## Keep the same tools through follow-ups
+
+Passing a `ToolRegistry` directly keeps dispatch live: a handler registered after
+the first request can run even though the model never saw its definition. To
+keep one serialized turn's advertised and executable tools together, pass
+`registry.snapshot()` as `tools` to `TurnRunner` or `DurableStreamingTurnRunner`.
+Use the same `ToolObservations` bridge as the parent. To enforce current
+permission before handler entry, **wrap the snapshot**, not the live parent.
+`snapshot()` accepts a base `ToolRegistry` only. It raises `TypeError` for
+subclasses or replaced `dispatch` or `specifications` methods rather than
+copying custom state or silently dropping host policy. The original registry's
+public methods still work.
+
+Here the host allows only the status read for A7 and can withdraw access
+between calls. Call `run_lookup` once with a configured client and a store
+containing an `orders` session to send the request.
+
+```python
+from plaino.session import ToolObservations, TurnRunner
+from plaino.tools import ToolRegistry
+
+allowed_orders = {"A7"}
+
+def read_status(order):
+    if order not in allowed_orders:
+        raise PermissionError("Status read not authorized")
+    return "shipped"
+
+order_schema = {
+    "type": "object", "properties": {"order": {"type": "string", "enum": ["A7"]}},
+    "required": ["order"], "additionalProperties": False,
+}
+observations = ToolObservations()
+registry = ToolRegistry(observe=observations)
+registry.register("lookup", "Read status", order_schema, read_status)
+
+class StatusAccess:
+    def __init__(self, bound):
+        self.bound = bound
+
+    def specifications(self):
+        return self.bound.specifications()
+
+    def dispatch(self, call):
+        if "A7" in allowed_orders:
+            return self.bound.dispatch(call)
+        proposal = {key: call[key] for key in ("call_id", "name", "arguments")}
+        denial = {
+            "type": "function_call_output", "call_id": call["call_id"],
+            "output": '{"error":{"code":"permission_denied","message":"Access withdrawn"}}',
+        }
+        observations({"phase": "attempted", "call": proposal})
+        observations({"phase": "failed", "call": proposal, "result": denial, "handler_started": False})
+        return denial
+
+def run_lookup(client, store):
+    access = StatusAccess(registry.snapshot())
+    runner = TurnRunner(client, tools=access, store=store, tool_observations=observations)
+    return runner.run("orders", "Where is A7?", instructions="Report status only.")
+
+assert [tool["name"] for tool in registry.snapshot().specifications()] == ["lookup"]
+assert observations.events() == []
+```
+
+`bound = registry.snapshot()` executes nothing. It captures the entire published catalogue
+at once, even if empty. `bound.specifications()` returns detached definitions;
+`bound.dispatch(call)` uses only the captured handlers. If the parent registers
+`address` during the lookup, a follow-up reaching the snapshot gets `unknown_tool` with
+`handler_started: false`. The attempt consumes its ID across the parent and all
+snapshots. A host denial before delegation does not reach the registry or claim
+an ID there. Take a fresh snapshot and use a new ID for a later authorized read.
+
+Snapshots share handlers, validation, argument limits and the observer. Serialize
+turns using that bridge. A snapshot neither grants permission nor freezes handler
+state. Check authority at execution and reconcile uncertain effects before retry;
+a fresh binding does not resolve a lost acknowledgement.
+
 ## Definitions and arguments
 
 `register(name, description, parameters, handler)` returns `None`. Names contain
