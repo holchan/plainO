@@ -39,6 +39,11 @@ def _source(value: Source) -> None:
         _name(f"source {name}", getattr(value, name))
 
 
+def _validate_digest(expected_sha256: str) -> None:
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("expected_sha256 must be a lowercase SHA-256 digest")
+
+
 def _check_encoding(db: sqlite3.Connection, strings: Iterable[str]) -> None:
     # SQLite replaces these scalars with U+FFFD when converting UTF-8 bindings
     # to UTF-16. Check before writes AND predicates, which could alias identities.
@@ -307,42 +312,53 @@ class EvidenceStore:
 
     def select(
         self, source: Source, *, start: int, end: int, max_selected_bytes: int | None = None,
+        expected_sha256: str | None = None,
     ) -> Passage:
-        """Copy a pinned character range, optionally bounding retained UTF-8 text.
+        """Copy a pinned character range, optionally verifying the complete UTF-8 text.
 
-        A finite allowance scans and validates the entire original incrementally
-        in one snapshot, retaining only an admitted range. It bounds Python body
-        allocation, not scan time, source metadata or SQLite's native page cache.
+        A finite allowance or digest triggers one incremental snapshot scan.
+        The allowance bounds retained text, not scan time, source metadata or
+        SQLite's native page cache.
         """
-        if max_selected_bytes is None:
+        if max_selected_bytes is None and expected_sha256 is None:
             return select(self.get(source), start=start, end=end)
-        if type(max_selected_bytes) is not int or max_selected_bytes < 0:
+        if max_selected_bytes is not None and (type(max_selected_bytes) is not int or max_selected_bytes < 0):
             raise ValueError("max_selected_bytes must be a nonnegative integer")
-        with self._pinned_text(source) as (stored_source, chunks):
+        digest = None
+        if expected_sha256 is not None:
+            _validate_digest(expected_sha256)
+            digest = sha256()
+        with self._pinned_text(source, read_only=digest is not None) as (stored_source, chunks):
             valid_bounds = (type(start) is int and type(end) is int
                             and 0 <= start <= end)
             parts = []
             offset = size = 0
+            overflow = False
             for text in chunks:
+                if digest is not None:
+                    digest.update(text.encode("utf-8"))
                 next_offset = offset + len(text)
-                if (valid_bounds and start < next_offset and end > offset
-                        and size <= max_selected_bytes):
+                if valid_bounds and start < next_offset and end > offset and not overflow:
                     part = text[max(0, start - offset):end - offset]
-                    size += len(part.encode("utf-8", errors="strict"))
-                    if size <= max_selected_bytes:
-                        parts.append(part)
-                    else:
+                    if max_selected_bytes is not None:
+                        size += len(part.encode("utf-8"))
+                        overflow = size > max_selected_bytes
+                    if overflow:
                         parts.clear()
+                    else:
+                        parts.append(part)
                 offset = next_offset
             # Finish validating even after overflow or after the selected range.
             if stored_source != source:
                 raise SourceConflictError("pinned source role conflicts with original evidence")
+            if digest is not None and digest.hexdigest() != expected_sha256:
+                raise StaleSourceError("archived original does not match expected_sha256")
             for name, bound in (("start", start), ("end", end)):
                 if type(bound) is not int or bound < 0:
                     raise ValueError(f"{name} must be a nonnegative integer")
             if not start <= end <= offset:
                 raise ValueError("selection must satisfy 0 <= start <= end <= text length")
-            if size > max_selected_bytes:
+            if overflow:
                 raise ValueError("selection exceeds max_selected_bytes")
             return Passage(stored_source, start, end, "".join(parts))
 
@@ -355,8 +371,7 @@ class EvidenceStore:
             raise ValueError("selection must satisfy 1 <= start_line <= end_line")
         if type(max_selected_bytes) is not int or max_selected_bytes < 0:
             raise ValueError("max_selected_bytes must be a nonnegative integer")
-        if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise ValueError("expected_sha256 must be a lowercase SHA-256 digest")
+        _validate_digest(expected_sha256)
 
         digest = sha256()
         line = 1
