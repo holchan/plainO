@@ -29,21 +29,91 @@ the session. A successful turn appends the new exchange once. Old invocation
 instructions are not replayed. The ordinary CLI still uses Responses; changing
 its base URL alone does not select this adapter.
 
+## Governed CLI continuation with a selected original
+
+A host can select the same adapter for the existing governed durable CLI. Start
+with plainO installed and a saved session bound to its existing `GoverningStore`
+and project (see [governed CLI chat](cli.md)). Close its previous writer first.
+Keep the same state file, session, governing file and project on reentry. The
+current adopted rules are reloaded for every deliberate prompt; switching
+providers does not adopt a new rule or reset the conversation.
+
+Save this host as `local_chat.py` outside the package checkout:
+
+```python
+from plaino.cli import main
+from plaino.ollama_stream import OllamaChatStream
+from plaino.session import TurnRunner
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
+
+def local(*, base_url, timeout, api_key):
+    return OllamaChatStream(base_url, timeout=timeout)
+
+raise SystemExit(main(components=lambda state: (local, ToolRegistry, TurnRunner, TurnStore)))
+```
+
+For example, after explicitly correcting project `release` from `Use Python
+3.13` to `Use Python 3.14`, select only characters `[0,15)` from an archived
+`old/notes/r1` user original beginning `Use Python 3.13`. The archive must already
+exist; selection is an explicit pin, not a latest-revision lookup. Run in the
+saved conversation's directory using PowerShell:
+
+```powershell
+$env:LOCAL_CHAT_KEY = 'local-endpoint-only'
+$pin = '{"scope":"old","key":"notes","revision":"r1","role":"user","start":0,"end":15}'
+python local_chat.py --durable-stream --state chat.sqlite --session-id chat --governing-state rules.sqlite --project-scope release --base-url http://127.0.0.1:11434 --model local-model --api-key-env LOCAL_CHAT_KEY --evidence-archive archive.sqlite --evidence-scope old --archive-evidence $pin 'Historical target?'
+```
+
+Replace `local-model` with an available text model. This invocation **sends** the
+current rule, selected evidence envelope, published dialogue and new question to
+the chosen endpoint, in the prepared context's order. The CLI still requires its
+credential environment variable for admission; this local-only placeholder is
+not forwarded by OllamaChatStream. Do not supply an unrelated upstream secret.
+
+The leading native system message contains the current `3.14` rule. The `3.13`
+quote stays a literal user-message JSON evidence envelope with its original
+scope, key, revision, role and half-open character coordinates. The journal
+retains the canonical `input_text` parts, binding, authority revision and
+provenance, not flattened native messages. GoverningStore retains both explicit
+adoptions; native presentation does not adopt the quote. A provider's actual
+answer is not guaranteed to follow these instructions.
+
+For a later prompt, reopen this host with the same binding but omit
+`--evidence-archive`, `--evidence-scope` and `--archive-evidence` unless selecting
+again. Published dialogue appears once; the optional evidence envelope is not
+silently replayed as dialogue. Inspection and opening the saved conversation do
+not send work. The CLI, TurnStore and DurableStreamingTurnRunner remain the
+owners of binding, history, publication and recovery; this host only chooses a
+transport.
+
 ## Standalone contract
 
 `OllamaChatStream(endpoint)` accepts an explicit HTTP(S) origin or its
 `/api/chat` URL, without credentials, query or fragment. No key is read or
 forwarded. Default limits are `timeout=60` seconds per socket operation,
 `max_request_bytes=1048576`, `max_line_bytes=262144` and
-`max_response_bytes=8388608`. Body budgets count UTF-8 bytes including line
-terminators, not HTTP framing. The runner independently bounds retained events.
+`max_response_bytes=8388608`. `max_request_bytes` admits the complete encoded
+native POST body: model, system instructions, all history and selected text,
+field names, JSON escaping and UTF-8 bytes. An exact-limit body is admitted;
+one byte less refuses before a connection. It is not a canonical-request size
+estimate. Response limits count NDJSON bytes including line terminators; HTTP
+framing is excluded. The runner independently bounds retained events.
 
 `validate_request(payload)` returns a detached request without I/O. `stream`
 validates eagerly and sends one POST on first iteration; close the iterator if
 stopping early. No redirects or retries. Supply `model` and `input` (a string
-or ordered system/user/assistant messages with string content). Optional
-`instructions` becomes the first system message. The adapter always sends
-`stream: true`; tools, parent IDs and multipart messages are unsupported.
+or ordered system/user/assistant messages). Message content may be a string
+or a nonempty ordered list of exact `{"type":"input_text","text": str}` parts.
+Part texts are concatenated without separators, trimming or envelope rewriting;
+empty strings and whitespace are preserved. Validation detaches the message
+list, message dictionaries, content lists and part dictionaries while retaining
+the original representation. Mutating caller-owned parts after validation does
+not change that admitted request. Creating a stream captures its native bytes
+without submitting them. Unsupported, mixed or extra-field parts are refused
+before HTTP submission. Optional string `instructions` becomes the first
+system message. The adapter always sends `stream: true`; tools, parent IDs,
+multimodal content and non-text parts are unsupported.
 
 The `application/x-ndjson` stream must contain newline-terminated UTF-8 JSON
 objects with a consistent native model, boolean `done` and text-only assistant
@@ -61,7 +131,17 @@ On interruption, displayed text is only a preview. Inspect the retained
 unknown effects with `python -m plaino.cli --state chat.sqlite --state-status
 --durable-stream`. Do not replay or use a local ID as provider proof. The
 adapter cannot establish remote settlement; unresolved work remains fenced.
-Loopback tests prove the declared protocol subset, not live model behavior.
+For a governed interrupted turn, reopening retains the exact prepared request,
+its binding and evidence provenance, admitted native preview records and the
+unresolved model attempt. The failed turn has no publication. An explicit retry
+reports `retained outcomes require inspection; no work sent` without submitting
+another request. Earlier published exchanges remain intact. Provider-independent
+preflight and reconciliation semantics are unchanged.
+
+The installed loopback checks exercise native byte admission, governed provider
+replacement, selected-quote retention, reopened history and interruption fencing
+through real HTTP and SQLite with scripted replies. They do not establish live
+Ollama model behavior, instruction following, remote completion or settlement.
 
 Run the focused checks with:
 
