@@ -41,6 +41,7 @@ def _prior_input(request: dict, model: str) -> list[dict]:
 def _answer(response: dict, response_id: str) -> dict:
     output = response.get("output")
     if (response.get("id") != response_id or response.get("status") != "completed"
+            or response.get("incomplete_details") is not None
             or response.get("error") is not None or type(output) is not list or len(output) != 1):
         raise ValueError("Expected the selected completed response with one answer")
     message = output[0]
@@ -160,6 +161,7 @@ def prepare_parent_turn(
         raise ValueError("Parent does not cover the current conversation history")
     readback = provider.inspect_response(response_id)
     if (readback.get("id") != response_id or readback.get("status") != "completed"
+            or readback.get("incomplete_details") is not None
             or ("stream" in readback and readback["stream"] is not False)
             or readback.get("error") is not None or not _same(readback.get("output"), output)):
         raise ResponsesProtocolError("Parent readback does not match the saved response")

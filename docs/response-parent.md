@@ -15,6 +15,15 @@ in the saved provider observation qualifies. This is a service prerequisite,
 not a general Responses guarantee. The CLI's ordinary and `--stream` preview
 proposals look alike. Without that echo, even a direct exchange cannot be
 verified and preparation stops before GET. Do not patch a saved receipt.
+Completion must be internally consistent in both the saved observation and its
+current readback: `status` is `completed`, `error` is absent or null, and
+`incomplete_details` is absent or null. Any non-null `incomplete_details`, even
+`{}`, `false`, `0`, `""` or `[]`, contradicts completion. A contradictory saved
+receipt raises `ValueError` before GET. A contradictory readback raises a
+payload-free `ResponsesProtocolError` after the single GET. Neither rejection
+changes the journal or current instructions, submits a follow-up, retries or
+falls back to another request.
+
 Keep the session serialized from selection through publication, including
 across processes. The adapter has no lease.
 
