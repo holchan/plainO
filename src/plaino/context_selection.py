@@ -2,11 +2,11 @@
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import inspect
 import re
-from typing import TypeVar
+from typing import Self, TypeVar
 
 from .cancellation import CancellationToken
 from .context import Passage, Record, Source, select
@@ -64,10 +64,23 @@ class RecordSelection:
     start: int
     end: int
     expected_sha256: str | None = None
+    expected_role: str | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def from_source(
+        cls, source: Source, *, start: int, end: int, expected_sha256: str | None = None,
+    ) -> Self:
+        """Retain the complete source identity and an optional original body digest."""
+        if not isinstance(source, Source):
+            raise TypeError("source must be a Source")
+        return cls(source.scope, source.key, source.revision, start, end,
+                   expected_sha256=expected_sha256, expected_role=source.role)
 
     def __post_init__(self) -> None:
-        for name in ("scope", "key", "revision"):
+        for name in ("scope", "key", "revision", "expected_role"):
             value = getattr(self, name)
+            if name == "expected_role" and value is None:
+                continue
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a nonempty string")
             _scalar_text(name, value)
@@ -86,7 +99,7 @@ class MissingSourceError(LookupError):
 
 
 class StaleSourceError(LookupError):
-    """The requested source exists but fails its revision or original digest pin."""
+    """The requested source exists but fails its revision, role or original digest pin."""
 
 
 class QuoteNotFoundError(LookupError):
@@ -225,6 +238,9 @@ def select_records(
                 raise StaleSourceError("requested pinned revision is unavailable")
             for name in ("scope", "key", "revision", "role"):
                 _scalar_text(f"source {name}", getattr(record.source, name))
+            if (selection.expected_role is not None
+                    and str.__eq__(record.source.role, selection.expected_role) is not True):
+                raise StaleSourceError("requested source role does not match") from None
             # Every valid UTF-8 character needs at least one byte. Reject obvious
             # overflow before range validation or encoding allocates bytes.
             remaining = max_selected_bytes - selected_bytes

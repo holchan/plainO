@@ -1828,6 +1828,29 @@ def installed_cli(tmp_path_factory):
     return destination, target
 
 
+@pytest.fixture
+def installed_quote_host(installed_cli, tmp_path):
+    _, target = installed_cli
+    assert not tmp_path.resolve().is_relative_to(ROOT)
+    assert not target.resolve().is_relative_to(ROOT)
+    bootstrap = (
+        f"import sys; from pathlib import Path; sys.path.insert(0,{str(target)!r});"
+        f"import plaino; assert Path(plaino.__file__).resolve().parent == Path({str(target / 'plaino')!r})\n"
+    )
+
+    def run(script, *arguments):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *arguments],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": KEY}, capture_output=True,
+            encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    return run
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_product_installed_cli_runs_outside_checkout_with_utf8_and_state(
     request, installed_cli, provider, stream,

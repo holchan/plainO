@@ -23,7 +23,8 @@ passages = select_records(
 context = assemble("chat", instructions=passages[:1], selected=passages[1:], max_items=2, max_bytes=64)
 ```
 
-`RecordSelection(scope, key, revision, start, end, expected_sha256=None)` pins one source revision
+`RecordSelection(scope, key, revision, start, end, expected_sha256=None, *,
+expected_role=None)` pins one source revision
 and a zero-based, half-open range of Python Unicode character indices. Add a
 cross-scope record only by including a selection that explicitly names its
 scope, key and revision. Output follows the selection entries' order regardless
@@ -46,18 +47,47 @@ original records to choose an available pin. Neither error silently switches to 
 newer record. Repeated revision labels in the same scope and key are ambiguous
 even if their origin roles differ.
 
-To reuse a quote after reopening an archive, retain `RetrievalHit.sha256` from
-the earlier retrieval. For example, `RecordSelection("archive", "runtime",
-"r1", 0, 11, expected_sha256=hit.sha256)` verifies the entire original body
-before returning the first 11 characters. A changed qualifier after the quote
-raises `StaleSourceError` even when the revision and quote still match. Check
-the original against the retained evidence before choosing a new pin.
+To carry a browsed quotation into another conversation, retain both
+`RetrievalHit.passage.source` and `RetrievalHit.sha256`. Use
+`RecordSelection.from_source(source, *, start, end, expected_sha256=None)` to
+pin the exact scope, key, revision and original speaker:
 
-The pin must be exactly 64 lowercase hexadecimal characters representing SHA-256
+```python
+pin = RecordSelection.from_source(
+    hit.passage.source, start=4, end=15, expected_sha256=hit.sha256,
+)
+passage, = select_records(replacement_records, (pin,), max_selected_bytes=11)
+```
+
+For an original user discussion `Use Python 3.13`, this returns `Python 3.13`
+at `[4,15)` in 11 UTF-8 bytes. A replacement assistant record with the same
+scope, key, revision and text raises
+`StaleSourceError("requested source role does not match")`.
+A changed unquoted prefix such as `Not Python 3.13` instead fails the original
+digest. Neither failure returns earlier passages or pulls a later selection.
+Check the original evidence before deliberately choosing a different pin.
+
+An explicit `expected_role` must be nonblank Unicode scalar text. After finding
+a unique triple and validating its source labels, selection compares the role
+literally, without normalization or caller-defined string comparison, before
+any body access, even for empty ranges. Diagnostics contain no supplied labels
+or body. Omitting the role or passing `None` preserves legacy role-agnostic
+selection; all six original positional arguments remain valid. Duplicate
+triples remain ambiguous even when a role pin could distinguish them.
+
+A host can convert only a verified passage into the existing CLI
+`--archive-evidence` JSON: its source's `scope`, `key`, `revision`, `role`, plus
+`start` and `end`. The digest remains a host-side check, not a new CLI field.
+Use `--evidence-archive`, `--evidence-scope` and governed `--durable-stream`
+options to submit it as historical evidence, not current instructions. This
+handoff is not atomic with a later replacement of the archive before CLI use.
+
+`expected_sha256` must be exactly 64 lowercase hexadecimal characters representing SHA-256
 of the original text encoded as strict UTF-8, with no normalization. Malformed
 pins raise `ValueError` at construction. The digest excludes source metadata,
-including the role. It checks equality with a caller-retained digest and cannot
-authenticate a source or establish instruction authority.
+including the role; `expected_role` is a separate pin. The digest checks equality
+with caller-retained evidence and cannot authenticate a source or establish
+instruction authority.
 
 After the character precheck and range validation, each pinned occurrence scans
 the whole body in chunks of at most 4096 characters, even for an empty quote.

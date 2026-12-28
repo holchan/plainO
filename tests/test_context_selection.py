@@ -1,8 +1,10 @@
 from dataclasses import FrozenInstanceError, asdict
+from contextlib import closing
 import hashlib
 import inspect
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -22,6 +24,9 @@ from plaino.context_selection import (
 )
 from plaino.evidence_store import EvidenceStore
 from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
+from test_cli import (
+    installed_cli, installed_quote_host, provider, sse_reply, sse_wire, stream_events,
+)
 
 
 def record(scope, key, revision, text, role="document"):
@@ -30,6 +35,199 @@ def record(scope, key, revision, text, role="document"):
 
 def pin(source, start, end):
     return RecordSelection(source.scope, source.key, source.revision, start, end)
+
+
+def test_source_pin_preserves_positional_and_omitted_role_contracts():
+    source = Source("archive", "runtime", "r1", "user")
+    digest = hashlib.sha256(b"quote").hexdigest()
+    pinned = RecordSelection.from_source(source, start=0, end=5, expected_sha256=digest)
+    assert pinned == RecordSelection("archive", "runtime", "r1", 0, 5, digest, expected_role="user")
+    assert RecordSelection.from_source(source, start=0, end=0).expected_sha256 is None
+    assert RecordSelection("archive", "runtime", "r1", 0, 5, digest).expected_role is None
+    with pytest.raises(TypeError):
+        RecordSelection("archive", "runtime", "r1", 0, 5, digest, "user")
+    with pytest.raises(TypeError, match="source must be a Source"):
+        RecordSelection.from_source(object(), start=0, end=0)
+
+
+@pytest.mark.parametrize("role", ["", " \t", 7, False, "\ud800", "\ud800\udfff"])
+def test_explicit_role_must_be_nonblank_scalar_text(role):
+    with pytest.raises(ValueError):
+        RecordSelection("archive", "runtime", "r1", 0, 0, expected_role=role)
+
+
+@pytest.mark.parametrize("end", [0, 5])
+@pytest.mark.parametrize("alias_side", [None, "record", "pin"])
+def test_role_mismatch_stops_before_body_and_later_selection(end, alias_side):
+    class CaseInsensitiveRole(str):
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+        def __ne__(self, other):
+            return not self == other
+
+    class UnreadableBody(str):
+        def __len__(self):
+            raise AssertionError("mismatched source body was touched")
+
+        def __getitem__(self, key):
+            raise AssertionError("mismatched source body was sliced")
+
+        def encode(self, *args, **kwargs):
+            raise AssertionError("mismatched source body was encoded")
+
+    actual = CaseInsensitiveRole("User") if alias_side == "record" else "PRIVATE_ASSISTANT"
+    expected = CaseInsensitiveRole("private_assistant") if alias_side == "pin" else "user"
+    original = record("archive", "PRIVATE_KEY", "r1", UnreadableBody("PRIVATE_BODY"), actual)
+    first = record("archive", "first", "r1", "ok", "user")
+    criterion = RecordSelection.from_source(
+        Source("archive", "PRIVATE_KEY", "r1", expected), start=0, end=end,
+        expected_sha256=hashlib.sha256(b"PRIVATE_BODY").hexdigest(),
+    )
+
+    def criteria():
+        yield RecordSelection.from_source(first.source, start=0, end=2)
+        yield criterion
+        raise AssertionError("later selection was pulled")
+
+    records = ObservedIterator(iter((first, original)))
+    selections = ObservedIterator(criteria())
+    published = []
+    with pytest.raises(StaleSourceError) as caught:
+        published.append(select_records(records, selections, max_selected_bytes=2))
+    assert str(caught.value) == "requested source role does not match"
+    assert "PRIVATE" not in "".join(traceback.format_exception(caught.value))
+    assert published == []
+    assert records.close_calls == selections.close_calls == 1
+    assert selections.next_calls == 2
+
+
+def test_installed_browsed_speaker_survives_archive_switch_and_chat(
+    tmp_path, installed_quote_host, provider,
+):
+    base_url, posts, replies = provider
+    output = installed_quote_host(dedent('''
+        from dataclasses import asdict
+        import hashlib, json
+        from pathlib import Path
+        from plaino.authority import propose
+        from plaino.context import Passage, Record, Source, select
+        from plaino.context_selection import RecordSelection, StaleSourceError, select_records
+        from plaino.evidence_store import EvidenceStore
+        from plaino.governing_state import GoverningStore
+        from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery, retrieve
+
+        def archive(path, role, body):
+            source = Source("chat-1", "runtime", "r1", role)
+            assert EvidenceStore(path, allowed_scopes=("chat-1",)).archive([Record(source, body)]) == 1
+
+        def reopen(path):
+            return EvidenceStore(path, allowed_scopes=("chat-1",)).records(
+                "chat-1", max_records=1, max_archive_bytes=256)
+
+        archive("browsed.sqlite", "user", "Use Python 3.13")
+        records = reopen("browsed.sqlite")
+        limits = RetrievalLimits(1, 256, 4, 1, 128)
+        index = LexicalIndex()
+        index.rebuild(records, limits=limits)
+        hit, = retrieve(records, RetrievalQuery("Python", ("chat-1",), "all", limits), index).hits
+        source = hit.passage.source
+        digest = hashlib.sha256(b"Use Python 3.13").hexdigest()
+        assert hit.sha256 == digest
+        assert source == Source("chat-1", "runtime", "r1", "user")
+        pin = RecordSelection.from_source(source, start=4, end=15, expected_sha256=hit.sha256)
+        archive("substitute.sqlite", "assistant", "Use Python 3.13")
+        archive("changed.sqlite", "user", "Not Python 3.13")
+        archive("exact.sqlite", "user", "Use Python 3.13")
+        for path, diagnostic in [("substitute.sqlite", "requested source role does not match"),
+                                 ("changed.sqlite", "requested original digest does not match")]:
+            try:
+                select_records(reopen(path), [pin], max_selected_bytes=11)
+            except StaleSourceError as error:
+                assert str(error) == diagnostic
+            else:
+                raise AssertionError("replacement passed the retained pin")
+        legacy = RecordSelection(source.scope, source.key, source.revision, 4, 15, digest,
+                                 expected_role=None)
+        assert select_records(reopen("substitute.sqlite"), [legacy])[0].source.role == "assistant"
+        for duplicates in [(records[0], records[0]), (*records, *reopen("substitute.sqlite"))]:
+            try:
+                select_records(duplicates, [pin])
+            except ValueError as error:
+                assert "duplicate record identity" in str(error)
+            else:
+                raise AssertionError("duplicate triple was accepted")
+        for pins, budget in [([pin], 10), ([pin, pin], 21)]:
+            try:
+                select_records(reopen("exact.sqlite"), pins, max_selected_bytes=budget)
+            except ValueError as error:
+                assert "max_selected_bytes" in str(error)
+            else:
+                raise AssertionError("byte exhaustion was accepted")
+        passage, = select_records(reopen("exact.sqlite"), [pin], max_selected_bytes=11)
+        assert passage == Passage(source, 4, 15, "Python 3.13")
+        assert len(passage.text.encode("utf-8")) == 11
+        Path("selection.json").write_text(json.dumps(
+            {**asdict(passage.source), "start": passage.start, "end": passage.end}), encoding="utf-8")
+        store = GoverningStore("rules.sqlite")
+        authority = store.load("project")
+        current = Record(Source("project", "runtime", "r2", "user"), "Use Python 3.14")
+        decision = Record(Source("project", "approval", "r2", "user"), "Adopt this rule.")
+        store.record_proposal("rule", propose(authority, "runtime", select(current, start=0, end=15)),
+                              original_record=current)
+        store.adopt("project", "rule", expected_revision=authority.revision,
+                    decision=select(decision, start=0, end=len(decision.text)), current_record=current)
+        assert not Path("quotes.sqlite").exists()
+        print("assistant and unquoted edit rejected; verified user quote: 11 bytes")
+    '''))
+    assert "assistant and unquoted edit rejected" in output
+    assert posts == [] and not (tmp_path / "quotes.sqlite").exists()
+    replies.append(sse_reply(sse_wire(stream_events("Quoted Python 3.13"))))
+    answer = installed_quote_host(dedent('''
+        import json, runpy
+        from pathlib import Path
+        sys.argv = ["plaino.cli", *sys.argv[1:], "--archive-evidence",
+                    Path("selection.json").read_text(encoding="utf-8"), "Which version did I mention?"]
+        runpy.run_module("plaino.cli", run_name="__main__")
+    '''), "--model", "fixture-model", "--base-url", base_url.replace("/v1", "/quotes/v1"),
+        "--api-key-env", "CHAT_KEY", "--durable-stream", "--state", "quotes.sqlite",
+        "--session-id", "chat-2", "--governing-state", "rules.sqlite", "--project-scope", "project",
+        "--evidence-archive", "exact.sqlite", "--evidence-scope", "chat-1", "--max-evidence-bytes", "11")
+    assert answer == "Quoted Python 3.13\n"
+    assert len(posts) == 1 and posts[0]["path"] == "/quotes/v1/responses"
+    body = posts[0]["body"]
+    source = {"scope": "chat-1", "key": "runtime", "revision": "r1", "role": "user"}
+    envelope = {"kind": "evidence", "source": source, "start": 4, "end": 15, "text": "Python 3.13"}
+    assert body == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": json.dumps(
+            envelope, ensure_ascii=False, separators=(",", ":"))}]},
+                  {"role": "user", "content": [{"type": "input_text", "text": "Which version did I mention?"}]}],
+    }
+    with closing(sqlite3.connect((tmp_path / "quotes.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT request_json,response_json FROM turns WHERE session_id='chat-2'").fetchall()
+    assert len(rows) == 1 and rows[0][1] is not None
+    context = json.loads(rows[0][0])["context"]
+    provenance = {"item_index": 1, "kind": "evidence", "source": source, "start": 4, "end": 15,
+                  "request_path": ["input", 0, "content", 0, "text"], "request_start": 0,
+                  "request_end": len(body["input"][0]["content"][0]["text"])}
+    assert context["provenance"][1] == provenance
+    assert context["origins"] == ["governing", "selected", "current_input"]
+    reopened = installed_quote_host(dedent('''
+        import json
+        from plaino.store import TurnStore
+        with TurnStore("quotes.sqlite", read_only=True) as store:
+            proposal, = [event for event in store.events("chat-2") if event["type"] == "proposal"]
+            print(json.dumps(proposal["data"]["context"]["provenance"][1]))
+    '''))
+    assert json.loads(reopened) == provenance
+    for name, role, text in [("browsed", "user", "Use Python 3.13"),
+                             ("substitute", "assistant", "Use Python 3.13"),
+                             ("changed", "user", "Not Python 3.13"), ("exact", "user", "Use Python 3.13")]:
+        with closing(sqlite3.connect((tmp_path / f"{name}.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT role,original_text FROM plaino_evidence_records").fetchall() == [(role, text)]
+    assert len(posts) == 1
+    print(f"{answer.strip()}; scripted SSE POSTs=1; user [4,15); durable reopen matched; scratch={tmp_path}")
 
 
 def test_verify_original_digest_on_quote_selection(tmp_path):
