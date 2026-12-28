@@ -1,7 +1,7 @@
 """Pure priority-based planning for bounded context evidence."""
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import inspect
 from typing import Literal
@@ -21,16 +21,24 @@ def _limit(name: str, value: int) -> None:
 
 @dataclass(frozen=True, slots=True)
 class OptionalEvidence:
-    """A caller-selected passage and its stable selection priority."""
+    """A ranked passage, optionally linked to others for this plan only."""
 
     passage: Passage
     priority: int = 0
+    group: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.passage, Passage):
             raise TypeError("optional evidence passage must be a Passage")
         if type(self.priority) is not int:
             raise TypeError("priority must be an integer")
+        if self.group is not None:
+            if not isinstance(self.group, str):
+                raise TypeError("group must be a string or None")
+            if not self.group.strip():
+                raise ValueError("group must be a nonblank string")
+            if any("\ud800" <= char <= "\udfff" for char in self.group):
+                raise ValueError("group must contain only Unicode scalar values")
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +148,9 @@ def plan_context(
 ) -> ContextPlan:
     """Reserve required instructions and messages, then fit optional evidence.
 
-    Optional evidence is considered by descending priority, with input order as
-    the tie breaker. Accepted evidence is emitted in the original caller order.
+    Equal group labels link occurrences into one choice of equal priority.
+    Choices rank by descending priority, then first occurrence. Each passage
+    consumes a candidate and an item; output retains original caller order.
     Instructions and local messages cannot be dropped or truncated. They are
     validated together before scanning evidence. Output order is instructions,
     admitted evidence, then messages. ``max_candidates`` bounds only the optional
@@ -230,7 +239,7 @@ def plan_context(
     selected_iterator = iter(selected)
     primary_error = None
     try:
-        candidates: list[tuple[int, OptionalEvidence]] = []
+        choices: dict[str | int, list[tuple[int, OptionalEvidence]]] = {}
         for index in range(scan_limit + 1):
             try:
                 candidate = next(selected_iterator)
@@ -241,39 +250,40 @@ def plan_context(
                 raise ValueError(f"selected evidence exceeds {name} scan bound")
             if not isinstance(candidate, OptionalEvidence):
                 raise TypeError("selected inputs must contain OptionalEvidence values")
-            candidates.append((index, candidate))
+            key = index if candidate.group is None else candidate.group
+            members = choices.setdefault(key, [])
+            if members and members[0][1].priority != candidate.priority:
+                raise ValueError("members of an evidence group must have equal priorities")
+            members.append((index, candidate))
 
         accepted: dict[int, OptionalEvidence] = {}
         omitted: dict[int, OmittedEvidence] = {}
-        ranked = sorted(candidates, key=lambda pair: (-pair[1].priority, pair[0]))
-        for index, candidate in ranked:
-            if len(required) + len(accepted) >= max_items:
-                omitted[index] = OmittedEvidence(candidate, "item_limit")
+        ranked_choices = sorted(
+            choices.values(), key=lambda members: (-members[0][1].priority, members[0][0]),
+        )
+        for members in ranked_choices:
+            if len(required) + len(accepted) + len(members) > max_items:
+                for index, candidate in members:
+                    omitted[index] = OmittedEvidence(candidate, "item_limit")
                 continue
-            for name in ("scope", "key", "revision", "role"):
-                # Scan labels locally without encoding or chaining payload-bearing
-                # exceptions, including a caller exception currently being handled.
-                value = getattr(candidate.passage.source, name)
-                if any("\ud800" <= char <= "\udfff" for char in value):
-                    raise ValueError(f"source {name} must contain only Unicode scalar values") from None
-            passage_bytes = _text_bytes(candidate.passage.text)
-            if used_bytes + passage_bytes > max_bytes:
-                omitted[index] = OmittedEvidence(candidate, "byte_limit")
-                continue
-            if max_tokens is not None or max_request_bytes is not None:
-                # Adjacent text can affect tokenization. Measure the output's
-                # caller order, even though priority controls admission.
-                prospective_indices = sorted((*accepted, index))
-                prospective_evidence = tuple(
-                    candidate.passage if key == index else accepted[key].passage
-                    for key in prospective_indices
-                )
+            for _, candidate in members:
+                for name in ("scope", "key", "revision", "role"):
+                    value = getattr(candidate.passage.source, name)
+                    if any("\ud800" <= char <= "\udfff" for char in value):
+                        raise ValueError(f"source {name} must contain only Unicode scalar values") from None
+            choice_bytes = sum(_text_bytes(candidate.passage.text) for _, candidate in members)
+            reason: _OmissionReason | None = None
+            if used_bytes + choice_bytes > max_bytes:
+                reason = "byte_limit"
+            elif max_tokens is not None or max_request_bytes is not None:
+                combined = accepted.copy()
+                combined.update(members)
+                prospective_evidence = tuple(combined[index].passage for index in sorted(combined))
                 prospective = instruction_passages + prospective_evidence + message_passages
                 if (max_tokens is not None and tokenizer is not None
                         and _count_tokens(tokenizer, prospective) > max_tokens):
-                    omitted[index] = OmittedEvidence(candidate, "token_limit")
-                    continue
-                if max_request_bytes is not None:
+                    reason = "token_limit"
+                elif max_request_bytes is not None:
                     prospective_items = (
                         tuple(ContextItem("instruction", passage) for passage in instruction_passages)
                         + tuple(ContextItem("evidence", passage) for passage in prospective_evidence)
@@ -285,22 +295,23 @@ def plan_context(
                             max_items=max_items, max_bytes=max_request_bytes,
                         )
                     except ValueError as error:
-                        # Only the public builder's complete-request capacity error
-                        # is an omission. Structural and message safety errors fail.
                         if str(error) != "request exceeds max_bytes":
                             raise
-                        omitted[index] = OmittedEvidence(candidate, "request_byte_limit")
-                        continue
-                    if request_token_counter is not None:
+                        reason = "request_byte_limit"
+                    if reason is None and request_token_counter is not None:
                         prospective_tokens = _count_request_tokens(
                             request_token_counter, prospective_request.payload,
                         )
                         if max_request_tokens is not None and prospective_tokens > max_request_tokens:
-                            omitted[index] = OmittedEvidence(candidate, "request_token_limit")
-                            continue
-                        request_token_count = prospective_tokens
-            accepted[index] = candidate
-            used_bytes += passage_bytes
+                            reason = "request_token_limit"
+                        else:
+                            request_token_count = prospective_tokens
+            if reason is not None:
+                for index, candidate in members:
+                    omitted[index] = OmittedEvidence(candidate, reason)
+                continue
+            accepted.update(members)
+            used_bytes += choice_bytes
 
         ordered = tuple(accepted[index] for index in sorted(accepted))
         final_passages = instruction_passages + tuple(item.passage for item in ordered) + message_passages

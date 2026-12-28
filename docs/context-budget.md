@@ -60,13 +60,35 @@ scope and their combined item and strict UTF-8 text-byte limits; otherwise
 planning raises `ValueError`. Instructions and messages are never truncated,
 omitted or relabeled. Their combined capacity is reserved before considering
 optional evidence by descending `priority`, with input order breaking ties.
-Priorities must be integers (excluding booleans); negative
-priorities are supported. Accepted evidence is emitted in the original caller
-order, between instructions and messages. Each group retains caller order, so
-priority affects admission without rewriting provenance order. This is
-a greedy whole-passage policy, not a search for the largest possible context:
-rejected candidates are not reconsidered or split, and a smaller later candidate
-can still fit.
+Priorities must be integers (excluding booleans); negative priorities are supported.
+Accepted evidence appears in caller order between instructions and messages.
+
+### Keep a quote with its qualifier
+
+Pass the same keyword-only `group` to `OptionalEvidence` for passages that
+only make sense together. For example, using the records above:
+
+```python
+note = Record(Source("archive", "limits", "r7", "user"), "Legacy only.")
+pair = (OptionalEvidence(older_quote, 2, group="legacy"),
+        OptionalEvidence(select(note, start=0, end=12), 2, group="legacy"))
+preview = plan_context("chat", instructions=(current_instruction,), selected=pair,
+                       messages=(current_question,), max_items=3, max_bytes=100)
+assert [entry.reason for entry in preview.omitted] == ["item_limit", "item_limit"]
+```
+
+The label is a nonblank Unicode scalar string, local to one plan. `None` (the
+default) leaves each occurrence independent. Members must have equal priority
+or planning raises `ValueError`. Choices rank by priority then first occurrence.
+Every occurrence counts separately against `max_candidates` and item capacity.
+The planner measures the complete choice in final order, even for interleaved
+groups. A failed limit omits every member with the same first reason in caller
+order. Smaller later choices can still fit; rejected choices are not revisited.
+
+Pass the same `selected=pair` to `prepare_conversation_context` for governed
+chat. Grouping neither selects recent history nor changes authority. It keeps
+separate evidence envelopes, roles, revisions, ranges and repetitions. Labels
+never enter instructions, wire JSON or request provenance.
 
 `plan.items` contains immutable `ContextItem` values. Each selected passage keeps
 its original source identity, role, character offsets and exact text.
@@ -82,8 +104,8 @@ included. Repeated passages retain their separate positions and are counted each
 time; empty text still uses one item. No role, revision or evidence contents can
 promote an optional passage into an instruction.
 
-After scanning and ranking the bounded pool, each optional candidate with an
-available output slot must have Unicode scalar text in all four source fields:
+After scanning and ranking the bounded pool, each member of a choice with
+enough output slots must have Unicode scalar text in all four source fields:
 `scope`, `key`, `revision` and `role`. This local admission check precedes body
 byte validation and candidate tokenization, even if the body would subsequently
 be omitted for bytes or tokens. It also applies to empty selected text at zero
@@ -305,13 +327,13 @@ The counter first measures empty framing before opening any caller input, then
 the complete required request before opening optional evidence. An overflow
 raises `ValueError` naming `max_request_tokens`, preserving all required
 instructions/messages. Instruction separators and empty messages count exactly
-as prepared. Each candidate passing item, text-byte, passage-token and complete
+as prepared. Each choice passing item, text-byte, passage-token and complete
 wire-byte checks is measured in its prospective **caller order**, even when
-priority admits it earlier. A request-token overflow omits that whole candidate
-as `"request_token_limit"` and continues to smaller candidates. This precedence
+priority admits it earlier. A request-token overflow omits that whole choice
+as `"request_token_limit"` and continues to smaller choices. This precedence
 also determines which callbacks run: a failed earlier capacity check never
-invokes the request counter for that candidate. Other preparation failures
-propagate. Measurement-only mode counts every candidate reaching this boundary.
+invokes the request counter for that choice. Other preparation failures
+propagate. Measurement-only mode counts every choice reaching this boundary.
 The result retains the most recent accepted request count (or required/empty
 count when no evidence is accepted); rejected measurements never replace it.
 
@@ -384,11 +406,11 @@ required recounting and optional byte accounting use bounded slices and
 encodings; neither required nor admitted optional passages are encoded in full
 when constructing the final plan. Omission retains the caller's original passage,
 so its input storage is not released by the planner. Token admission can
-construct and tokenize the growing context once per candidate; without a token
+construct and tokenize the growing context once per choice; without a token
 limit it only measures required and final text when a
 callback is supplied. Text-byte-only planning does not construct combined candidate
 text. Opt-in request fitting prepares the growing prospective payload once per
-candidate reaching the request check; the builder's bounded encoding scratch
+choice reaching the request check; the builder's bounded encoding scratch
 does not bound these admitted payload allocations or total execution time.
 This API neither resolves source revisions nor authenticates provenance;
 manually supplied passages must describe their originals truthfully.
@@ -398,7 +420,7 @@ manually supplied passages must describe their originals truthfully.
 Run the focused checks from the repository root with the project source visible:
 
 ```powershell
-python -B -m pytest tests/test_context_budget.py tests/test_context_request.py -q -o pythonpath=src
+python -B -m pytest tests/test_context_budget.py tests/test_context_request.py tests/test_linked_evidence.py -q -o pythonpath=src
 ```
 
 Use the configured Python environment with pytest installed. A successful check
