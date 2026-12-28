@@ -2,24 +2,14 @@
 
 ## Check a queued prepared direct response
 
-A prepared `TurnRunner` request may retain an observed `queued` or `in_progress`
-receipt while its answer remains unpublished. It still fences governed chat.
-Use `inspect_prepared_response` for that exact job, not the stream inspector or
-the previous published response. Supply local IDs from a bounded
-`TurnStore.recovery_page`; neither lookup nor drafting searches other pages.
+A prepared `TurnRunner` queue receipt is observed, not published: it still fences
+governed chat. Supply exact local IDs from `TurnStore.recovery_page`, not a previous
+answer or streamed attempt. Each helper reads one bounded page, never searches.
 
 ```python
-from plaino.providers import ProviderCapabilities, ResponsesProvider
-from plaino.responses import ResponsesClient
-from plaino.session import TurnRunner
 from plaino.store import TurnStore
 from plaino.stream_readback import inspect_prepared_response, prepare_direct_reconciliation
 
-client = ResponsesClient("http://127.0.0.1:8080/v1", timeout=10)
-provider = ResponsesProvider(
-    client, capabilities=ProviderCapabilities(outcome_inspection=True),
-    inspect=lambda identity: client.retrieve(identity, include_failed_response=True),
-)
 bounds = dict(limit=10, max_effects=100, max_bytes=1_000_000, after_id=0, upper_id=None)
 with TurnStore("turns.sqlite", read_only=True) as store:
     receipt = inspect_prepared_response(
@@ -27,48 +17,32 @@ with TurnStore("turns.sqlite", read_only=True) as store:
     )
 print(receipt.response_id, receipt.local_status, receipt.observation["status"])
 
-# After reviewing the observation and deliberately allowing a new turn:
+# After operator review, in a fresh serialized host:
 with TurnStore("turns.sqlite", read_only=True) as store:
     draft = prepare_direct_reconciliation(
         store, receipt, readback_id="operator-lookup-7", actor="local-operator",
         decision="allow_new_turn", **bounds,
     )
-# Separately and explicitly apply the reviewed evidence:
-with TurnStore("turns.sqlite") as store:
-    TurnRunner(client, store=store).reconcile(session_id, turn_id, draft)
 ```
 
-Both helpers are read-only: no writes, polling, publication, resubmission or
-resumption. Inspection performs exactly one `inspect_response` after checking the
-unpublished direct proposal, session binding, single observed model request,
-matching arguments/call ID and empty pending receipt. Tools, parent requests,
-extra effects (including reconciliation markers), foreign IDs and exceeded bounds
-fail before lookup. The detached readback separates original local status from
-remote evidence. Invalid identities, unsupported statuses, calls or conflicting
-remote fields fail without drafting. Assistant messages and reasoning summaries
-remain evidence, never instructions or published text; tool output is rejected.
-
-Only `completed`, `failed` (with structured error) or `cancelled` can support a
-draft; still-running results never authorize one. Preparation rechecks the whole
-local row fingerprint and identities on one fresh page. The text-free, at-most
-64-KiB draft contains no remote answer, and its unknown-effect list is empty:
-the original queue acknowledgement was already observed. Reconciliation adds the
-existing direct marker without replacing that receipt or publishing its answer.
-Drafting again after reconciliation fails. Then deliberately reenter governed
-CLI chat; it reloads current rules and only published history.
-
-Serialize inspection, review, preparation, explicit reconciliation and all other
-session work in the caller. There is no lock or lease spanning these operations;
-never apply a stale draft. Local correlation cannot authenticate the provider,
-endpoint, account, operator or lookup time. Trust and preserve those externally;
-caller-supplied evidence is not proof of remote quiescence or exactly-once effects.
-
-The installed-wheel loopback scenario uses real SQLite and fresh Python hosts,
-not live model calls:
-
-```console
-python -B -m pytest -q -s -W error -p no:cacheprovider tests/test_stream_readback.py::test_installed_queued_direct_readback_and_cli_reentry
-```
+Configure `client` and `provider` as in the inspection example below, using
+`inspect=lambda identity: client.retrieve(identity, include_failed_response=True)`
+to retain failures. Neither helper writes, polls, publishes or resumes. One lookup
+follows validation of the unpublished single request, binding, provenance/ranges,
+layout and empty pending receipt. Tools, parents, extra effects/markers, foreign
+links and overflow fail before lookup; selected cross-scope evidence remains valid.
+Message/reasoning content/statuses, response links, unique item IDs and standard
+usage are rechecked offline. Opaque metadata is evidence; `auto`/`none` tool choices
+are compatible. Calls, forced choices and unfinished terminal content are rejected.
+Running partial text stays inspectable but never permits a draft. Only `completed`,
+structured `failed` or `cancelled` support text-free drafts (64 KiB maximum, no
+unknown effects) after a fresh row fingerprint check. Apply reviewed evidence
+explicitly through `TurnRunner(client, store=store).reconcile(session_id, turn_id,
+draft)` with a writable store. The original remains unpublished; drafting again
+fails. Deliberate CLI reentry reloads current rules and published history only.
+Serialize all session work, review and reconciliation: no spanning lease exists;
+never apply stale drafts. Trust provider/endpoint/account/operator/time externally.
+Correlation authenticates none and proves neither quiescence nor exactly-once effects.
 
 ## Find local attempts by response ID
 

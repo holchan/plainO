@@ -1,10 +1,12 @@
 """Inspect saved direct responses and unresolved streamed model attempts explicitly."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 from typing import Protocol
 
+from .context import ContextItem, Passage, Source
+from .context_request import prepare_context_request
 from .providers import ProviderCapabilities, UnsupportedCapability
 from .responses import ResponsesProtocolError
 from .store import TurnStore
@@ -69,10 +71,49 @@ class PreparedResponseReadback:
     observation: dict
 
 
-def _fingerprint(turn: dict) -> str:
+def _fingerprint(turn: object) -> str:
     encoded = json.dumps(turn, ensure_ascii=False, sort_keys=True, allow_nan=False,
                          separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _prepared_provenance(context: dict, max_bytes: int) -> None:
+    try:
+        origins, provenance, request = context["origins"], context["provenance"], context["request"]
+        groups = ("governing", "selected", "required_effect", "recent", "current_input")
+        if (type(origins) is not list or type(provenance) is not list
+                or not 0 < len(origins) == len(provenance) <= 4096 or origins[-1] != "current_input"):
+            raise ValueError("Missing preparation provenance")
+        items, projected, group = [], [], 0
+        for index, (origin, entry) in enumerate(zip(origins, provenance, strict=True)):
+            group = groups.index(origin, group)
+            kind = ("instruction", "evidence", "evidence", "message", "message")[group]
+            source = Source(**entry["source"])
+            text = request
+            for part in entry["request_path"]:
+                text = text[part]
+            text = text[entry["request_start"]:entry["request_end"]]
+            text = json.loads(text)["text"] if kind == "evidence" else text
+            passage = Passage(source, entry["start"], entry["end"], text)
+            scope = context["binding"]["session_scope"]
+            if ((origin == "governing" and source.scope != context["binding"]["project_scope"])
+                    or (origin == "required_effect" and source.scope not in (scope, context["binding"]["project_scope"]))
+                    or (origin in ("recent", "current_input") and source.scope != scope)
+                    or (origin == "current_input" and (index != len(origins) - 1 or source.role != "user"
+                        or any(item.passage.source == source and item.passage.start == passage.start
+                               and item.passage.end == passage.end for item in items)))):
+                raise ValueError("Invalid preparation source binding")
+            items.append(ContextItem(kind, passage))
+            projected.append(ContextItem(kind, replace(passage, source=replace(source, scope=scope)))
+                             if kind == "instruction" else items[-1])
+        rebuilt = prepare_context_request(scope, projected, model=request["model"],
+                                           max_items=4096, max_bytes=max_bytes)
+        expected = [asdict(replace(entry, source=item.passage.source, request_path=list(entry.request_path)))
+                    for entry, item in zip(rebuilt.provenance, items, strict=True)]
+        if _fingerprint(expected) != _fingerprint(provenance) or rebuilt.payload != request:
+            raise ValueError("Preparation differs from captured request")
+    except (KeyError, IndexError, TypeError, ValueError, UnicodeError) as error:
+        raise ValueError("Invalid saved preparation provenance") from error
 
 
 def _prepared_attempt(store: TurnStore, *, session_id: str, turn_id: str, effect_id: str,
@@ -106,6 +147,7 @@ def _prepared_attempt(store: TurnStore, *, session_id: str, turn_id: str, effect
     revision = context["binding"].get("authority_revision")
     if type(revision) is not int or revision < 0:
         raise ValueError("Expected a valid prepared authority revision")
+    _prepared_provenance(context, max_bytes)
     model = effects[0]
     call, result = model["tool_call"], model["result"]
     if (model["effect_id"] != effect_id or model["status"] != "observed"
@@ -122,7 +164,22 @@ def _prepared_attempt(store: TurnStore, *, session_id: str, turn_id: str, effect
             or response.get("error") is not None or response.get("incomplete_details") is not None):
         raise ValueError("Expected an empty queued or in_progress model_response")
     _identifier("response_id", response.get("id"))
+    try:
+        _direct_observation(response, response["id"])
+    except ResponsesProtocolError as error:
+        raise ValueError("Invalid saved queue acknowledgement") from error
     return turn, model, response
+
+
+def _response_links(value: object, response_id: str) -> None:
+    if type(value) is list:
+        for part in value:
+            _response_links(part, response_id)
+    elif type(value) is dict:
+        if "response_id" in value and value["response_id"] != response_id:
+            raise ValueError("Conflicting response link")
+        for field in ("error", "output", "content", "summary"):
+            _response_links(value.get(field), response_id)
 
 
 def _direct_observation(value: object, response_id: str) -> dict:
@@ -131,25 +188,47 @@ def _direct_observation(value: object, response_id: str) -> dict:
     status, output, error = value.get("status"), value.get("output"), value.get("error")
     if (type(status) is not str or status not in ("queued", "in_progress", "completed", "failed", "cancelled")
             or type(output) is not list or value.get("incomplete_details") is not None
-            or (status in ("queued", "in_progress") and output)
             or (status != "failed" and error is not None)
             or (status == "failed" and (type(error) is not dict or any(
                 type(error.get(key)) is not str or not error[key].strip() for key in ("code", "message"))))):
         raise ResponsesProtocolError("Unusable direct inspection status or conflicting fields")
+    try:
+        _response_links(value, response_id)
+        if (value.get("tools") not in (None, []) or value.get("tool_choice") not in (None, "auto", "none")
+                or any(value.get(field) is not None for field in ("previous_response_id", "conversation", "parent_response_id"))):
+            raise ValueError("Conflicting tool or parent fields")
+        usage = value.get("usage")
+        if usage is not None:
+            if type(usage) is not dict or type(usage.get("input_tokens_details", {})) not in (dict, type(None)):
+                raise ValueError("Invalid usage containers")
+            counters = [usage.get("input_tokens"), usage.get("output_tokens"),
+                        (usage.get("input_tokens_details") or {}).get("cached_tokens")]
+            if any(counter is not None and (type(counter) is not int or counter < 0) for counter in counters):
+                raise ValueError("Invalid usage counters")
+        identifiers = [_identifier("item id", item["id"]) for item in output if type(item) is dict and "id" in item]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("Duplicate output identity")
+    except (ValueError, RecursionError) as error:
+        raise ResponsesProtocolError("Conflicting direct response evidence") from error
+    allowed_states = ("completed", "in_progress", "incomplete") if status in ("queued", "in_progress") else ("completed",)
     for item in output:
+        if type(item) is not dict or item.get("status", "completed") not in allowed_states:
+            raise ResponsesProtocolError("Unfinished or invalid direct output item")
         if type(item) is dict and item.get("type") == "reasoning":
-            summary = item.get("summary")
-            if (type(summary) is not list or any(
-                    type(part) is not dict or part.get("type") != "summary_text"
-                    or type(part.get("text")) is not str for part in summary)):
-                raise ResponsesProtocolError("Unusable direct inspection reasoning summary")
+            for field, kind in (("summary", "summary_text"), ("content", "reasoning_text")):
+                parts = item.get(field, [] if field == "content" else None)
+                if (type(parts) is not list or any(type(part) is not dict or part.get("type") != kind
+                        or type(part.get("text")) is not str or part.get("status", "completed") not in allowed_states
+                        for part in parts)):
+                    raise ResponsesProtocolError("Unusable direct inspection reasoning content")
             continue
         if (type(item) is not dict or item.get("type") != "message"
-                or item.get("role") != "assistant" or item.get("status", "completed") != "completed"
+                or item.get("role") != "assistant"
                 or type(item.get("content")) is not list):
             raise ResponsesProtocolError("Direct inspection requires assistant messages without calls")
         for part in item["content"]:
             if (type(part) is not dict or part.get("type") not in ("output_text", "refusal")
+                    or part.get("status", "completed") not in allowed_states
                     or type(part.get("text" if part["type"] == "output_text" else "refusal")) is not str):
                 raise ResponsesProtocolError("Unusable direct inspection message content")
     try:

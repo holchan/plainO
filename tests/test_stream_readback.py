@@ -1,7 +1,7 @@
 """Scripted provider replies over real loopback HTTP, with durable local effects."""
 
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,9 @@ import sys
 
 import pytest
 
-from plaino.providers import ProviderCapabilities, ResponsesProvider, UnsupportedCapability
+from plaino.context import ContextItem, Passage, Source
+from plaino.context_request import prepare_context_request
+from plaino.providers import FixtureProvider, ProviderCapabilities, ResponsesProvider, UnsupportedCapability
 from plaino.responses import ResponsesClient, ResponsesProtocolError
 from plaino.store import TurnStore
 from plaino.session import TurnError, TurnRunner
@@ -42,9 +44,14 @@ class DirectInspector:
 @pytest.fixture
 def queued_direct(tmp_path):
     path = tmp_path / "queued.sqlite"
-    request = {"model": "fixture-model", "input": [{"role": "user", "content": "Queued question?"}]}
+    current = Passage(Source("release", "question", "1", "user"), 0, 16, "Queued question?")
+    selected = Passage(Source("archive", "quote", "1", "document"), 2, 7, "3.13.")
+    prepared = prepare_context_request("release", [ContextItem("evidence", selected), ContextItem("message", current)],
+                                       model="fixture-model", max_items=2, max_bytes=10_000)
+    request = prepared.payload
     proposal = {"schema": "plaino.session.proposal/1", "request": request, "context": {
         "schema": "plaino.conversation.submission/1", "request": request,
+        "origins": ["selected", "current_input"], "provenance": [asdict(entry) for entry in prepared.provenance],
         "binding": {"session_scope": "release", "project_scope": "catalogue", "authority_revision": 1}}}
     with TurnStore(path) as store:
         store.create_session("release")
@@ -63,7 +70,15 @@ def test_direct_readback_is_detached_and_never_settles(queued_direct, local_stat
     with closing(sqlite3.connect(path)) as database, database:
         database.execute("UPDATE effects SET result_json=json_set(result_json,'$.response.status',?)",
                          (local_status,))
-    remote = DirectInspector({"id": "job-7", "status": status, "output": [],
+    remote = DirectInspector({"id": "job-7", "response_id": "job-7", "status": status, "tool_choice": "auto",
+        "usage": {"input_tokens": 0, "output_tokens": None, "input_tokens_details": {"cached_tokens": 0}},
+        "metadata": {"response_id": "opaque"}, "output": [
+            {"type": "reasoning", "id": "reason", "summary": [{"type": "summary_text", "text": "Summary"}],
+             "content": [{"type": "reasoning_text", "text": "Evidence", "response_id": "job-7"}]},
+            {"type": "message", "id": "answer", "role": "assistant", "response_id": "job-7",
+             "status": "in_progress" if status in ("queued", "in_progress") else "completed",
+             "content": [{"type": "output_text", "text": "A", "response_id": "job-7"}]}
+        ],
                               **({"error": {"code": "failed", "message": "Stopped"}} if status == "failed" else {})})
     with TurnStore(path, read_only=True) as store:
         before = store.recover("release"), store.events("release")
@@ -90,6 +105,13 @@ def test_direct_readback_is_detached_and_never_settles(queued_direct, local_stat
     ("request_json", "$.context.binding.authority_revision", True),
     ("request_json", "$.context.binding.project_scope", []),
     ("request_json", "$.context.request", []),
+    ("request_json", "$.context.origins", []),
+    ("request_json", "$.context.provenance[1].source.scope", "foreign"),
+    ("request_json", "$.context.provenance[1].source.role", "assistant"),
+    ("request_json", "$.context.provenance[1].request_path", ["input", 0, "content", 0, "text"]),
+    ("request_json", "$.context.provenance[0].source", {"scope": "release", "key": "question", "revision": "1", "role": "user"}),
+    ("request_json", "$.context.provenance[0].end", True),
+    ("request_json", "$.context.provenance[0].request_end", 1),
     ("request_json", "$.request.tools", []),
     ("request_json", "$.request.previous_response_id", "parent"),
     ("request_json", "$.request.stream", True),
@@ -104,6 +126,9 @@ def test_direct_readback_is_detached_and_never_settles(queued_direct, local_stat
     ("result_json", "$.response.output", {}),
     ("result_json", "$.response.output", [{"type": "function_call"}]),
     ("result_json", "$.response.error", {"code": "failed"}),
+    ("result_json", "$.response.response_id", "foreign"),
+    ("result_json", "$.response.tool_choice", "required"),
+    ("result_json", "$.response.usage", {"input_tokens": True}),
 ])
 def test_direct_invalid_local_links_never_lookup(queued_direct, column, location, value):
     path, selection = queued_direct
@@ -153,13 +178,51 @@ def test_direct_rejects_unrelated_work_before_lookup(queued_direct, change):
     {"error": {"code": "conflict"}}, {"incomplete_details": {"reason": "limit"}},
     {"output": [{"type": "message", "role": "user", "content": []}]},
     {"status": "failed"}, {"status": "queued", "output": [{"type": "message"}]},
+    {"response_id": "foreign"}, {"previous_response_id": "parent"},
+    {"tool_choice": {"type": "function", "name": "read_file"}}, {"tool_choice": "required"},
+    {"status": "failed", "error": {"code": "failed", "message": "Stopped", "response_id": "foreign"}},
+    {"usage": {"input_tokens": True}}, {"usage": {"input_tokens_details": []}},
+    {"usage": {"input_tokens_details": {"cached_tokens": -1}}},
+    *({"output": [{"type": "reasoning", "summary": [], **item}]} for item in [
+        {"response_id": "foreign"}, {"status": "in_progress"}, {"id": " "}, {"id": "\ud800"},
+        {"content": [{"type": "function_call", "call_id": "other"}]},
+        {"summary": [{"type": "summary_text", "text": "A", "response_id": "foreign"}]},
+        {"content": [{"type": "reasoning_text", "text": "A", "response_id": "foreign"}]},
+    ]),
+    {"output": [{"type": "message", "id": "duplicate", "role": "assistant", "content": []},
+                {"type": "reasoning", "id": "duplicate", "summary": []}]},
+    {"output": [{"type": "message", "role": "assistant", "status": "incomplete", "content": []}]},
 ])
-def test_direct_unusable_observation_is_not_a_draft(queued_direct, patch):
+def test_direct_conflicts_fail_inspection_and_offline_drafting(queued_direct, patch):
     path, selection = queued_direct
-    remote = DirectInspector({"id": "job-7", "status": "completed", "output": [], **patch})
-    with TurnStore(path, read_only=True) as store, pytest.raises(ResponsesProtocolError):
-        inspect_prepared_response(store, remote, **selection)
-    assert remote.calls == ["job-7"]
+    remote = DirectInspector()
+    with TurnStore(path, read_only=True) as store:
+        receipt = inspect_prepared_response(store, remote, **selection)
+        changed = replace(receipt, observation={**receipt.observation, **patch})
+        with pytest.raises(ResponsesProtocolError):
+            prepare_direct_reconciliation(store, changed, **DECISION, **WINDOW)
+        remote.observation = changed.observation
+        with pytest.raises(ResponsesProtocolError):
+            inspect_prepared_response(store, remote, **selection)
+    assert remote.calls == ["job-7", "job-7"]
+
+
+def test_direct_pending_fixture_working_text_remains_inspectable(queued_direct):
+    class Working:
+        def submit(self, request):
+            pytest.fail("Inspection must not submit")
+
+        def inspect(self, identity):
+            assert identity == "job-7"
+            return {"turn": identity, "state": "working", "segments": [
+                {"kind": "text", "key": "partial", "value": "Still checking"}]}
+    path, selection = queued_direct
+    with TurnStore(path, read_only=True) as store:
+        receipt = inspect_prepared_response(store, FixtureProvider(
+            Working(), capabilities=ProviderCapabilities(outcome_inspection=True)), **selection)
+        assert receipt.observation["output"][0]["content"][0]["text"] == "Still checking"
+        with pytest.raises(ValueError, match="terminal"):
+            prepare_direct_reconciliation(store, receipt, **DECISION, **WINDOW)
 
 
 @pytest.mark.parametrize("change", ["identity", "decision", "missing", "request", "receipt", "marker", "overflow"])
@@ -189,19 +252,6 @@ def test_direct_draft_rechecks_current_record(queued_direct, change):
                 database.execute("UPDATE effects SET result_json=json_set(result_json,'$.response.status','in_progress')")
     with TurnStore(path, read_only=True) as store, pytest.raises(ValueError):
         prepare_direct_reconciliation(store, receipt, **options)
-    assert remote.calls == ["job-7"]
-
-
-@pytest.mark.parametrize("patch", [{"id": "foreign"}, {"status": "in_progress"},
-                                  {"output": [{"type": "function_call"}]}])
-def test_direct_draft_revalidates_remote_evidence(queued_direct, patch):
-    path, selection = queued_direct
-    remote = DirectInspector()
-    with TurnStore(path, read_only=True) as store:
-        receipt = inspect_prepared_response(store, remote, **selection)
-        changed = replace(receipt, observation={**receipt.observation, **patch})
-        with pytest.raises((ValueError, ResponsesProtocolError)):
-            prepare_direct_reconciliation(store, changed, **DECISION, **WINDOW)
     assert remote.calls == ["job-7"]
 
 
