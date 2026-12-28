@@ -1636,3 +1636,329 @@ def test_installed_transfer_published_read_to_another_endpoint(installed_cli, tm
     assert export.read_bytes() == before
     assert unrelated.read_bytes() == caller_state
     print(returned)
+
+
+@pytest.fixture
+def governed_read(tmp_path):
+    from plaino.authority import Authority, adopt, propose
+    from plaino.context import Passage, Record, Source
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+    from test_session import prepared_drafts
+
+    authority = Authority("project")
+    for key, text in (("storage", "Keep drafts private."), ("language", "Use café 🚀.")):
+        source = Source("project", key, "r1", "user")
+        record = Record(source, "prefix:" + text)
+        passage = Passage(source, 7, 7 + len(text), text)
+        authority = adopt(authority, propose(authority, key, passage), decision=passage, current_record=record)
+    prepared, authority = prepared_drafts(session="source", authority=authority)
+    responses = deepcopy([FIRST_RESPONSE, FINAL_RESPONSE])
+    responses[-1]["output"][0]["content"][-1]["text"] = "completed café 🚀."
+    replies = iter(responses)
+
+    class Client:
+        def create(self, request):
+            return next(replies)
+
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("read_file", "Read version", READ_SCHEMA, lambda path: "3.13")
+    with TurnStore(tmp_path / "governed.sqlite") as store:
+        store.create_session("source")
+        turn = TurnRunner(Client(), tools, store, tool_observations=observations).run(
+            "source", "Where do drafts go?", model="example-model", prepared_context=prepared, authority=authority)
+        row, = store.recovery_page("source", limit=1, max_effects=3, max_bytes=16384)["rows"]
+    return row, dict(session_id="source", turn_id=turn.turn_id, call_id="read-7", max_messages=4,
+                     max_bytes=4096, binding=prepared.binding, authority=authority)
+
+
+def test_governed_exchange_checks_historical_basis_and_exact_limits(governed_read):
+    from plaino.authority import adopt, propose
+    from plaino.context import Passage, Record, Source
+
+    row, selection = governed_read
+    source = Source("project", "storage", "r2", "user")
+    text = "Keep drafts local."
+    passage = Passage(source, 0, len(text), text)
+    authority = selection["authority"]
+    corrected = adopt(authority, propose(authority, "storage", passage),
+                      decision=passage, current_record=Record(source, text))
+    selection = {**selection, "authority": corrected}
+    before = deepcopy(row)
+    history = published_tool_exchange(row, **selection)
+    payload = to_responses_input(history)
+    assert len(payload) == 4 and payload[0] == {
+        "role": "user", "content": [{"type": "input_text", "text": "Where do drafts go?"}]}
+    assert payload[1]["arguments"] == READ_ARGUMENTS and payload[2]["output"] == '"3.13"'
+    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert published_tool_exchange(row, **{**selection, "max_bytes": size}) == history
+    for override in ({"max_bytes": size - 1}, {"max_messages": 3}, {"binding": None}, {"authority": None}):
+        with pytest.raises((ValueError, TypeError)):
+            published_tool_exchange(row, **{**selection, **override})
+    assert row == before
+    for message, effect, role in zip(history, [row["effects"][index] for index in (0, 0, 1, 2)],
+                                     ("user", "assistant", "tool", "assistant"), strict=True):
+        assert message.source_references == (SourceReference("source", row["turn_id"], effect["effect_id"], role),)
+    row["effects"][1]["result"]["output"] = "changed"
+    assert to_responses_input(history) == payload
+
+
+def test_governed_exchange_rejects_contradictory_context(governed_read):
+    from dataclasses import replace
+    from plaino.authority import Authority
+
+    row, selection = governed_read
+    authority = selection["authority"]
+    change = authority.history[0]
+    passage = change.proposal.passage
+    changed = replace(change, proposal=replace(change.proposal, passage=replace(
+        passage, source=replace(passage.source, revision="changed"))))
+    changed_history = Authority("project", (changed, *authority.history[1:]))
+    for change in (
+        lambda ctx: ctx["binding"].update(authority_revision=True),
+        lambda ctx: ctx["origins"].__setitem__(-2, "current_input"),
+        lambda ctx: ctx["origins"].__setitem__(-1, "recent"),
+        lambda ctx: ctx["provenance"][-1]["source"].update(scope="foreign"),
+        lambda ctx: ctx["provenance"][-1]["source"].update(role="assistant"),
+        lambda ctx: ctx["provenance"][-1].update(start=True),
+        lambda ctx: ctx["provenance"][-1].update(request_start=False),
+        lambda ctx: ctx["provenance"][-1]["request_path"].__setitem__(3, False),
+        lambda ctx: ctx["provenance"][-1].update(request_path=["input", 0, "content", 0, "text"]),
+        lambda ctx: ctx["provenance"][0].update(start=0, end=20),
+        lambda ctx: ctx["provenance"][0]["source"].update(revision="changed"),
+        lambda ctx: ctx["provenance"].reverse(),
+        lambda ctx: ctx["request"].update(instructions="Changed historical rule"),
+        lambda ctx: ctx["request"]["input"][-1]["content"][0].update(text="Earlier?"),
+    ):
+        candidate = deepcopy(row)
+        change(candidate["request"]["context"])
+        with pytest.raises(ValueError):
+            published_tool_exchange(candidate, **selection)
+    for override in ({"authority": Authority("foreign")}, {"authority": Authority("project")},
+                     {"authority": changed_history},
+                     {"binding": replace(selection["binding"], session_scope="other")},
+                     {"binding": replace(selection["binding"], authority_revision=1)}):
+        with pytest.raises(ValueError):
+            published_tool_exchange(row, **{**selection, **override})
+    with pytest.raises(ValueError):
+        published_tool_exchange(row, **{key: value for key, value in selection.items()
+                                       if key not in ("binding", "authority")})
+
+
+def _governed_transfer_host():
+    from contextlib import redirect_stdout
+    from copy import deepcopy
+    from dataclasses import asdict, replace
+    import io
+    import json
+    from pathlib import Path
+    import sys
+    from unittest import TestCase
+    from plaino.authority import propose
+    from plaino.cli import main
+    from plaino.context import Passage, Record, Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.file_tools import ScopedFiles
+    from plaino.governing_state import GoverningStore
+    from plaino.messages import Message, TextPart, published_tool_exchange, to_responses_input
+    from plaino.providers import ProviderCapabilities, ResponsesProvider
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    config = json.load(sys.stdin)
+    mode, endpoint, journal = sys.argv[1:]
+    governing = GoverningStore("project.sqlite")
+    prior = governing.load("project")
+    rule = "Use Python 3.13" if mode == "record" else "Use Python 3.14"
+    source = Source("project", "python", str(prior.revision + 1), "user")
+    passage = Passage(source, 7, 7 + len(rule), rule)
+    proposal = propose(prior, "python", passage)
+    governing.record_proposal(source.revision, proposal, original_record=Record(source, "prefix:" + rule))
+    authority = governing.adopt("project", source.revision, expected_revision=prior.revision,
+                                decision=passage, current_record=Record(source, "prefix:" + rule))
+    binding = ConversationBinding("project", "versions", authority.revision)
+    question = Passage(Source("versions", "draft", "r1", "user"), 5, 22, "Read the version.")
+    prepared = prepare_conversation_context(
+        binding, authority=authority, current_input=question, model="original",
+        selected=(OptionalEvidence(Passage(Source("archive", "private", "r1", "user"), 0, 14, "PRIVATE choice")),),
+        recent=(Passage(Source("versions", "earlier", "r1", "user"), 0, 8, "Earlier?"),
+                Passage(Source("versions", "reply", "r1", "assistant"), 0, 8, "Earlier.")),
+        max_items=10, max_bytes=4096, max_request_bytes=16384)
+    if mode == "record":
+        Path("binding.json").write_text(json.dumps(asdict(binding)), encoding="utf-8")
+        files = ScopedFiles(Path.cwd())
+        revision = files.inspect_file("version.txt")["source"]["revision"]
+
+        def read_file(path):
+            assert path == "version.txt"
+            with Path("entries").open("a", encoding="utf-8") as entries:
+                entries.write(path + "\n")
+            return files.read_file(path, revision, 0, 4, 4)
+
+        observations = ToolObservations()
+        tools = ToolRegistry(observe=observations)
+        tools.register("read_file", "Read pinned version", config["schema"], read_file)
+        with TurnStore(journal) as store:
+            store.create_session("versions")
+            store.append_user_message("versions", "Unselected stored history")
+            runner = TurnRunner(ResponsesClient(endpoint, timeout=3), tools, store, tool_observations=observations)
+            if config["lost"]:
+                with TestCase().assertRaises(TurnError) as failure:
+                    runner.run("versions", question.text, model="original", prepared_context=prepared, authority=authority)
+                assert failure.exception.__cause__.__class__.__name__ == "ResponsesTransportError"
+            else:
+                runner.run("versions", question.text, model="original", prepared_context=prepared, authority=authority)
+            row, = store.recovery_page("versions", limit=1, max_effects=3, max_bytes=65536)["rows"]
+        assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+        print(row["turn_id"])
+        return
+    saved = ConversationBinding(**json.loads(Path("binding.json").read_text(encoding="utf-8")))
+    with TurnStore(journal, read_only=True) as store:
+        row, = store.recovery_page("versions", limit=1, max_effects=3, max_bytes=65536)["rows"]
+        pending = store.unobserved_page(limit=1, max_metadata_bytes=4096)
+    selection = dict(session_id="versions", turn_id=row["turn_id"], call_id="read-7", max_messages=4,
+                     max_bytes=8192, binding=saved, authority=authority)
+    fresh = ResponsesProvider(ResponsesClient(endpoint, timeout=3), capabilities=ProviderCapabilities(
+        message_roles=frozenset({"user", "assistant"}), instructions=True, function_calls=True))
+    accesses = []
+
+    def audit(event, args):
+        if (event in ("socket.connect", "sqlite3.connect")
+                or event == "open" and isinstance(args[0], str) and Path(args[0]).name == "version.txt"):
+            accesses.append(event)
+
+    sys.addaudithook(audit)
+    if config["lost"]:
+        assert pending["rows"] and row["status"] == "needs_reconciliation" and row["response"] is None
+        with TestCase().assertRaises(ValueError):
+            published_tool_exchange(row, **selection)
+        assert not accesses
+        with TurnStore(journal) as store, TestCase().assertRaises(TurnError) as failure:
+            TurnRunner(ResponsesClient(endpoint), store=store).run(
+                "versions", question.text, model="original", prepared_context=prepared, authority=authority)
+        assert failure.exception.code == "needs_reconciliation"
+        status = io.StringIO()
+        with redirect_stdout(status):
+            assert main(["--state-status", "--durable-stream", "--state", journal, "--session-id", "versions"]) == 0
+        inspected, = json.loads(status.getvalue())["turns"]
+        assert inspected["turn_id"] == row["turn_id"] and inspected["status"] == "needs_reconciliation"
+        assert [(effect["effect_id"], effect["call_id"], effect["status"]) for effect in inspected["effects"]] == [
+            (effect["effect_id"], effect["call_id"], effect["status"]) for effect in row["effects"]]
+        assert "socket.connect" not in accesses and "open" not in accesses
+        print(status.getvalue().strip())
+        return
+    assert pending["exhausted"] and not pending["rows"]
+    for change in (
+        lambda item: item["request"]["context"]["provenance"][-1]["source"].update(scope="foreign"),
+        lambda item: item["effects"][1]["result"].update(output="3.14"),
+        lambda item: item["effects"][2]["tool_call"]["arguments"].update(previous_response_id="foreign"),
+    ):
+        candidate = deepcopy(row)
+        change(candidate)
+        with TestCase().assertRaises(ValueError):
+            published_tool_exchange(candidate, **selection)
+    with TestCase().assertRaises(ValueError):
+        published_tool_exchange(row, **{**selection, "binding": replace(saved, authority_revision=2)})
+    history = published_tool_exchange(row, **selection)
+    payload = to_responses_input(history)
+    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert published_tool_exchange(row, **{**selection, "max_bytes": size}) == history
+    with TestCase().assertRaises(ValueError):
+        published_tool_exchange(row, **{**selection, "max_bytes": size - 1})
+    assert not accesses
+    next_question = Message("user", (TextPart("Which version was recorded?"),))
+    reply = fresh.create({"model": "fresh", "instructions": authority.instructions[0].text,
+                          "input": to_responses_input((*history, next_question))})
+    assert accesses == ["socket.connect"]
+    print(reply["output"][0]["content"][0]["text"])
+
+
+def _check_installed_governed_transfer(installed_cli, tmp_path, lost):
+    _, target = installed_cli
+    name = "atdd-governed-lost.sqlite" if lost else "atdd-governed-transfer.sqlite"
+    journal = tmp_path / ".state" / name
+    journal.parent.mkdir()
+    version = tmp_path / "version.txt"
+    version.write_bytes(b"3.13")
+    replies = iter([FIRST_RESPONSE, None if lost else FINAL_RESPONSE])
+
+    def respond(handler):
+        response = next(replies)
+        if response is None:
+            handler.close_connection = True
+        else:
+            json_reply(response)(handler)
+
+    answer = "Recorded 3.13; current 3.14"
+    response = {"id": "fresh-1", "status": "completed", "output": [{"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": answer}]}]}
+    config = {"schema": READ_SCHEMA, "lost": lost}
+    with provider(respond) as (old, original_posts), provider(json_reply(response)) as (new, fresh_posts):
+        turn = _installed_host(target, tmp_path, _governed_transfer_host, "record", old + "/original/v1",
+                               str(journal), data=config)
+        assert [post["path"] for post in original_posts] == ["/original/v1/responses"] * 2 and not fresh_posts
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as database:
+            saved, = database.execute("SELECT session_id, turn_id, request_json, response_json FROM turns")
+            assert saved[:2] == ("versions", turn)
+            proposal = json.loads(saved[2])
+            assert proposal["schema"] == "plaino.session.proposal/1"
+            assert proposal["context"]["binding"] == {
+                "project_scope": "project", "session_scope": "versions", "authority_revision": 1}
+            initial = proposal["request"]
+            assert initial["instructions"] == "Use Python 3.13" and initial["model"] == "original"
+            assert [item["content"][0]["text"] for item in initial["input"]][1:] == [
+                "Earlier?", "Earlier.", "Read the version."]
+            assert json.loads(initial["input"][0]["content"][0]["text"])["text"] == "PRIVATE choice"
+            effects = database.execute("SELECT call_id,tool_call_json,result_json FROM effects ORDER BY rowid").fetchall()
+            assert [item[0] for item in effects] == [turn + ":model:0", "read-7", turn + ":model:1"]
+            assert [item[2] is not None for item in effects] == [True, True, not lost]
+            assert json.loads(effects[1][1]) == READ_CALL
+            output = json.loads(effects[1][2])
+            evidence = json.loads(output["output"])
+            assert evidence["text"] == "3.13" and evidence["source"]["revision"] == (
+                "sha256:" + hashlib.sha256(b"3.13").hexdigest())
+            continuation = {**initial, "previous_response_id": "original-1", "input": [output]}
+            assert json.loads(effects[2][1])["arguments"] == continuation
+            assert (saved[3] is None) is lost
+        assert [json.loads(post["body"]) for post in original_posts] == [
+            {**initial, "stream": False}, {**continuation, "stream": False}]
+        before = journal.read_bytes()
+        version.write_bytes(b"3.14")
+        returned = _installed_host(target, tmp_path, _governed_transfer_host, "fresh", new + "/fresh/v1",
+                                   str(journal), data=config)
+    assert len(original_posts) == 2 and len(fresh_posts) == (0 if lost else 1)
+    if lost:
+        status = json.loads(returned)
+        effects = status["turns"][0]["effects"]
+        assert [(item["call_id"], item["status"]) for item in effects] == [
+            (turn + ":model:0", "observed"), ("read-7", "observed"), (turn + ":model:1", "unknown")]
+    else:
+        assert returned == answer and fresh_posts[0]["path"] == "/fresh/v1/responses"
+        assert json.loads(fresh_posts[0]["body"]) == {
+            "model": "fresh", "instructions": "Use Python 3.14", "stream": False, "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Read the version."}]},
+                {"type": "function_call", "name": "read_file", "call_id": "read-7", "arguments": READ_ARGUMENTS},
+                output, {"role": "assistant", "content": [{"type": "input_text", "text": "Read completed."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Which version was recorded?"}]}]}
+    assert (tmp_path / "entries").read_text(encoding="utf-8").splitlines() == ["version.txt"]
+    assert version.read_bytes() == b"3.14" and journal.read_bytes() == before
+    export = Path(__file__).resolve().parents[1] / ".state" / name
+    export.parent.mkdir(exist_ok=True)
+    shutil.copyfile(journal, export)
+    (tmp_path / "posts.json").write_text(json.dumps({
+        "original": [json.loads(post["body"]) for post in original_posts],
+        "fresh": [json.loads(post["body"]) for post in fresh_posts]}, indent=2), encoding="utf-8")
+    print(returned)
+
+
+def test_installed_transfer_governed_read_after_rule_correction(installed_cli, tmp_path):
+    _check_installed_governed_transfer(installed_cli, tmp_path, False)
+
+
+def test_installed_lost_governed_followup_is_not_transferable(installed_cli, tmp_path):
+    _check_installed_governed_transfer(installed_cli, tmp_path, True)
