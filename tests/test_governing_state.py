@@ -607,6 +607,24 @@ def test_scopes_rediscovers_exact_projects_before_explicit_inspection(tmp_path, 
     for reader in (GoverningStore(path), GoverningStore(path, read_only=True)):
         assert reader.load("unseen") == Authority("unseen")
         assert reader.scopes(max_scopes=len(expected), max_metadata_bytes=allowance) == expected
+        found, after = [], None
+        while True:
+            page = reader.scope_page(limit=2, max_metadata_bytes=100, after_scope=after)
+            found.extend(page.entries)
+            assert page.next_after_scope == (None if page.exhausted else page.entries[-1])
+            if page.exhausted:
+                break
+            after = page.next_after_scope
+        assert tuple(found) == expected
+        previous = None
+        for scope in expected:
+            exact = reader.scope_page(limit=1, max_metadata_bytes=len(scope.encode("utf-8")),
+                                      after_scope=previous)
+            assert exact.entries == (scope,)
+            with pytest.raises(ValueError, match="^scope_page first entry exceeds max_metadata_bytes$"):
+                reader.scope_page(limit=1, max_metadata_bytes=len(scope.encode("utf-8")) - 1,
+                                  after_scope=previous)
+            previous = scope
         assert reader.load("pending") == Authority("pending")
         assert reader.proposal("pending", "suggestion-1").original_record == pending
         project = reader.load("project")
@@ -693,6 +711,11 @@ def test_scopes_reads_only_identity_metadata_even_with_large_malformed_bodies(
     assert ("plaino_governing_proposals", "scope") in reads
     assert ("plaino_governing_changes", "scope") in reads
     assert transactions.count("BEGIN") == transactions.count("COMMIT") == 2
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", metadata_connection)
+        for reader in readers:
+            assert reader.scope_page(limit=2, max_metadata_bytes=20).entries == ("changes-only", "pending")
+    assert transactions.count("BEGIN") == transactions.count("COMMIT") == 4
     for reader in readers:
         assert_json_rejection(lambda: reader.proposal("pending", "candidate"), capsys)
         assert_json_rejection(lambda: reader.load("changes-only"), capsys)
@@ -724,6 +747,10 @@ def test_scopes_rejects_invalid_stored_identities_without_payloads_or_repairs(
             for target in (store, reader):
                 assert_payload_free_rejection(
                     lambda: target.scopes(max_scopes=10, max_metadata_bytes=1000),
+                    "invalid stored governing scope",
+                )
+                assert_payload_free_rejection(
+                    lambda: target.scope_page(limit=1, max_metadata_bytes=1000, after_scope="valid"),
                     "invalid stored governing scope",
                 )
             assert (stored_text_snapshot(path), path.read_bytes()) == before
@@ -775,6 +802,97 @@ def test_scopes_uses_one_snapshot_when_a_writer_commits_during_enumeration(
         assert reader.scopes(max_scopes=3, max_metadata_bytes=100) == (
             "first", "late-change", "late-proposal",
         )
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_scope_page_uses_one_snapshot_when_a_writer_commits_during_enumeration(
+    tmp_path, monkeypatch, read_only,
+):
+    path = encoded_database(tmp_path, "UTF-8")
+    store = GoverningStore(path)
+    archive(store, record("Original.", scope="first"))
+    reader = GoverningStore(path, read_only=read_only)
+    connect = sqlite3.connect
+    with closing(connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        committed = []
+
+        class InterleavingCursor(sqlite3.Cursor):
+            def __next__(self):
+                row = super().__next__()
+                if not committed:
+                    assert self.connection.in_transaction
+                    with writer:
+                        writer.execute("INSERT INTO plaino_governing_proposals "
+                                       "SELECT 'late-proposal', proposal_id, authority_revision, "
+                                       "instruction_key, passage, original_record "
+                                       "FROM plaino_governing_proposals")
+                        writer.execute("INSERT INTO plaino_governing_changes "
+                                       "VALUES ('late-change', 1, 'storage', '{}', NULL)")
+                    committed.append(True)
+                return row
+
+        class InterleavingConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                return self.cursor(factory=InterleavingCursor).execute(sql, parameters)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(
+                *args, **kwargs, factory=InterleavingConnection,
+            ))
+            assert reader.scope_page(limit=3, max_metadata_bytes=100).entries == ("first",)
+        assert committed == [True]
+        assert reader.scope_page(limit=3, max_metadata_bytes=100).entries == (
+            "first", "late-change", "late-proposal",
+        )
+
+
+def test_scope_pages_bound_bytes_and_resume_current_names_after_reopen(tmp_path):
+    path = tmp_path / "rules.sqlite"
+    store = GoverningStore(path)
+    assert asdict(store.scope_page(limit=1, max_metadata_bytes=0)) == {
+        "entries": (), "exhausted": True, "next_after_scope": None,
+    }
+    for scope in ("Alpha", "Beta", "catalogue"):
+        archive(store, record("Unaccepted.", scope=scope))
+    page = store.scope_page(limit=2**100, max_metadata_bytes=9)
+    assert asdict(page) == {"entries": ("Alpha", "Beta"), "exhausted": False,
+                            "next_after_scope": "Beta"}
+    with pytest.raises(FrozenInstanceError):
+        page.exhausted = True
+    for budget in (0, 4):
+        with pytest.raises(ValueError, match="^scope_page first entry exceeds max_metadata_bytes$"):
+            store.scope_page(limit=1, max_metadata_bytes=budget)
+    reopened = GoverningStore(path, read_only=True)
+    assert asdict(reopened.scope_page(limit=100, max_metadata_bytes=9,
+                                     after_scope=page.next_after_scope)) == {
+        "entries": ("catalogue",), "exhausted": True, "next_after_scope": None,
+    }
+    assert reopened.scope_page(limit=1, max_metadata_bytes=4, after_scope="B").entries == ("Beta",)
+    assert reopened.scope_page(limit=1, max_metadata_bytes=0, after_scope="z").exhausted
+    for scope in ("Aardvark", "Delta"):
+        archive(store, record("New draft.", scope=scope))
+    assert reopened.scope_page(limit=3, max_metadata_bytes=14,
+                               after_scope="Beta").entries == ("Delta", "catalogue")
+    assert reopened.scope_page(limit=1, max_metadata_bytes=8).entries == ("Aardvark",)
+
+
+def test_scope_page_validates_limits_and_cursor_before_reading(tmp_path, monkeypatch):
+    store = GoverningStore(tmp_path / "rules.sqlite")
+
+    def forbidden_connection(*args, **kwargs):
+        pytest.fail("invalid scope page arguments accessed SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden_connection)
+    for missing in ({}, {"limit": 1}, {"max_metadata_bytes": 0}):
+        with pytest.raises(TypeError):
+            store.scope_page(**missing)
+    for name, values in (("limit", (True, False, 0, -1, 1.0, "1", None)),
+                         ("max_metadata_bytes", (True, False, -1, 1.0, "1", None)),
+                         ("after_scope", (True, 1, b"Alpha", "", " \t", "private\ud800"))):
+        for value in values:
+            with pytest.raises(ValueError):
+                store.scope_page(**{"limit": 1, "max_metadata_bytes": 9, name: value})
 
 
 def encoded_database(tmp_path, encoding):
@@ -3750,6 +3868,192 @@ print(json.dumps({
     assert result["revision"] == 2
     assert result["instructions"] == ["Use Python 3.14"]
     assert result["page_sizes"] == [2, 2, 1]
+
+
+def test_installed_scope_pages_select_current_cli_project(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels, environment = tmp_path / "wheels", tmp_path / "environment"
+
+    def run(executable, *arguments, env=None, expected=0):
+        result = subprocess.run(
+            [str(executable), *map(str, arguments)], cwd=tmp_path, env=env,
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        return result.stdout, result.stderr
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    venv.EnvBuilder(with_pip=False).create(environment)
+    executable = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-B", "-m", "pip", "--python", executable, "install",
+        "--no-index", "--no-deps", wheel)
+    python = (executable, "-I", "-B", "-W", "error", "-X", "utf8")
+    requests, replies = [], []
+    answers = ("Ready.", "Current Python 3.14")
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            if len(requests) > 2:
+                self.send_error(409)
+                return
+            answer, response_id = answers[len(requests) - 1], f"resp_{len(requests)}"
+            events = [
+                {"type": "response.created", "response": {"id": response_id, "status": "in_progress"}},
+                {"type": "response.output_text.delta", "item_id": "msg", "output_index": 0,
+                 "content_index": 0, "delta": answer},
+                {"type": "response.completed", "response": {
+                    "id": response_id, "object": "response", "status": "completed", "output": [{
+                        "id": "msg", "type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": answer, "annotations": []}],
+                    }],
+                }},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for event in events:
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+
+    adopt_rule = """
+import sys
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+revision = int(sys.argv[1])
+store = GoverningStore('rules.sqlite')
+if revision == 0:
+    for scope in ('Alpha', 'Beta'):
+        original = Record(Source(scope, 'draft', '1', 'assistant'), 'PRIVATE DRAFT')
+        store.record_proposal('draft', propose(store.load(scope), 'python',
+                              select(original, start=0, end=len(original.text))), original_record=original)
+original = Record(Source('catalogue', 'python', str(revision), 'assistant'),
+                  'Use Python ' + ('3.13', '3.14')[revision])
+store.record_proposal(str(revision), propose(store.load('catalogue'), 'python',
+                      select(original, start=0, end=len(original.text))), original_record=original)
+approval = Record(Source('catalogue', 'approval', str(revision), 'user'), 'Adopt this rule.')
+store.adopt('catalogue', str(revision), expected_revision=revision, current_record=original,
+            decision=select(approval, start=0, end=len(approval.text)))
+"""
+    discover = """
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+import plaino.governing_state as governing
+pages, exhausted, cursors, after = [], [], [], None
+before = Path('rules.sqlite').read_bytes()
+while True:
+    page = governing.GoverningStore('rules.sqlite', read_only=True).scope_page(
+        limit=1, max_metadata_bytes=9, after_scope=after)
+    pages.append(page.entries)
+    exhausted.append(page.exhausted)
+    cursors.append(page.next_after_scope)
+    if page.exhausted:
+        break
+    after = page.next_after_scope
+reader = governing.GoverningStore('rules.sqlite', read_only=True)
+assert reader.scope_page(limit=10, max_metadata_bytes=9).entries == ('Alpha', 'Beta')
+assert reader.scope_page(limit=10, max_metadata_bytes=9, after_scope='Beta').entries == ('catalogue',)
+assert reader.scope_page(limit=1, max_metadata_bytes=0, after_scope='catalogue').entries == ()
+try:
+    reader.scope_page(limit=1, max_metadata_bytes=4)
+except ValueError as failure:
+    assert str(failure) == 'scope_page first entry exceeds max_metadata_bytes'
+else:
+    raise AssertionError('oversized first scope was accepted')
+assert Path('rules.sqlite').read_bytes() == before
+for encoding in ('UTF-8', 'UTF-16le', 'UTF-16be'):
+    path = Path(encoding + '.sqlite')
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA encoding = '" + encoding + "'")
+        connection.execute('CREATE TABLE unrelated(value)')
+    writer = governing.GoverningStore(path)
+    expected = ('A', 'a', 'e\\u0301', '\\u00e9', '\\ue000', '\\U00010000')
+    for scope in reversed(expected):
+        original = Record(Source(scope, 'draft', '1', 'assistant'), 'Not adopted.')
+        writer.record_proposal('draft', propose(writer.load(scope), 'rule',
+                               select(original, start=0, end=len(original.text))), original_record=original)
+    reader = governing.GoverningStore(path, read_only=True)
+    assert reader.scope_page(limit=6, max_metadata_bytes=14).entries == expected
+    assert reader.scope_page(limit=6, max_metadata_bytes=5).entries == expected[:3]
+    assert reader.scope_page(limit=6, max_metadata_bytes=9, after_scope=expected[2]).entries == expected[3:]
+print(json.dumps({'pages': pages, 'exhausted': exhausted, 'cursors': cursors,
+                  'module': str(Path(governing.__file__).resolve())}))
+"""
+    rules, state = tmp_path / "rules.sqlite", tmp_path / "governed.sqlite"
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            run(*python, "-c", adopt_rule, 0)
+            pages = json.loads(run(*python, "-c", discover)[0])
+            assert requests == [] and not state.exists()
+            assert pages["pages"] == [["Alpha"], ["Beta"], ["catalogue"]]
+            assert pages["exhausted"] == [False, False, True]
+            assert pages["cursors"] == ["Alpha", "Beta", None]
+            assert Path(pages["module"]).is_relative_to(environment)
+            chosen = pages["pages"][-1][0]
+            options = ("-m", "plaino.cli", "--model", "fixture-model", "--base-url",
+                       f"http://127.0.0.1:{server.server_port}/v1", "--durable-stream",
+                       "--state", "governed.sqlite", "--governing-state", "rules.sqlite", "--project-scope")
+            env = {**os.environ, "OPENAI_API_KEY": "offline-scope-fixture", "NO_PROXY": "127.0.0.1"}
+            replies.append(run(*python, *options, chosen, "Start", env=env))
+            with closing(sqlite3.connect(state)) as connection:
+                first_turn = connection.execute("SELECT * FROM turns").fetchall()
+            with closing(sqlite3.connect(rules)) as connection:
+                first_proposal = connection.execute(
+                    "SELECT * FROM plaino_governing_proposals WHERE scope='catalogue'").fetchall()
+            run(*python, "-c", adopt_rule, 1)
+            before = state.read_bytes(), rules.read_bytes()
+            with closing(sqlite3.connect(state)) as connection:
+                journal = list(connection.iterdump())
+            rejected = run(*python, *options, "Beta", "Do not send", env=env, expected=1)
+            assert rejected[0] == "" and rejected[1]
+            assert len(requests) == 1 and (state.read_bytes(), rules.read_bytes()) == before
+            with closing(sqlite3.connect(state)) as connection:
+                assert list(connection.iterdump()) == journal
+            replies.append(run(*python, *options, chosen, "Which version?", env=env))
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    assert replies == [("Ready.\n", ""), ("Current Python 3.14\n", "")]
+    history = [{"role": role, "content": [{"type": "input_text", "text": text}]}
+               for role, text in (("user", "Start"), ("assistant", "Ready."), ("user", "Which version?"))]
+    assert requests == [("/v1/responses", {
+        "model": "fixture-model", "stream": True, "instructions": f"Use Python {version}",
+        "input": history[:count],
+    }) for version, count in (("3.13", 1), ("3.14", 3))]
+    with closing(sqlite3.connect(state)) as connection:
+        assert connection.execute("SELECT * FROM turns ORDER BY rowid LIMIT 1").fetchall() == first_turn
+        assert connection.execute("SELECT project_scope FROM plaino_cli_bindings WHERE session_id='chat'").fetchall() == [(chosen,)]
+        turns = connection.execute("SELECT request_json, response_json FROM turns WHERE session_id='chat' ORDER BY rowid").fetchall()
+        assert len(turns) == 2 and all(response is not None for _, response in turns)
+        for revision, (request, _) in enumerate(turns, start=1):
+            request = json.loads(request)
+            assert request["context"]["binding"] == {
+                "project_scope": chosen, "session_scope": "chat", "authority_revision": revision,
+            }
+            assert request["request"] == requests[revision - 1][1]
+        publications = connection.execute(
+            "SELECT role, content FROM messages WHERE session_id='chat' ORDER BY rowid").fetchall()
+        assert [role for role, _ in publications] == ["assistant", "assistant"]
+        envelopes = [json.loads(content) for _, content in publications]
+        assert all(envelope["schema"] == "plaino.session.turn/1" for envelope in envelopes)
+        assert [message for envelope in envelopes for message in envelope["messages"]] == [
+            {"role": "user", "content": "Start"}, {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Which version?"},
+            {"role": "assistant", "content": "Current Python 3.14"},
+        ]
+    with closing(sqlite3.connect(rules)) as connection:
+        assert connection.execute("SELECT * FROM plaino_governing_proposals WHERE scope='catalogue' AND proposal_id='0'").fetchall() == first_proposal
+    print(json.dumps({**pages, "cli_stdout": [reply[0] for reply in replies],
+                      "rejected_stderr": rejected[1], "rules": str(rules), "state": str(state)}))
 
 
 def test_installed_chat_recovers_adopted_proposal_identity(tmp_path):

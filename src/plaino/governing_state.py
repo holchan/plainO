@@ -59,6 +59,15 @@ class ProposalPage:
 
 
 @dataclass(frozen=True, slots=True)
+class ScopePage:
+    """Exact project identities and an exclusive name continuation."""
+
+    entries: tuple[str, ...]
+    exhausted: bool
+    next_after_scope: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class InstructionOrigin:
     """The exact archived adoption that governed one key at a saved revision."""
 
@@ -515,6 +524,62 @@ class GoverningStore:
                     scopes.append(scope)
         # SQLite BINARY ordering uses the file encoding, not scalar order.
         return tuple(sorted(scopes))
+
+    def scope_page(
+        self, *, limit: int, max_metadata_bytes: int, after_scope: str | None = None,
+    ) -> ScopePage:
+        """Read bounded identities in scalar order, exclusively after a saved name.
+
+        Each page has a current snapshot, not a frozen inventory or authority.
+        Later names can appear; earlier inserts require a fresh traversal.
+        """
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if type(max_metadata_bytes) is not int or max_metadata_bytes < 0:
+            raise ValueError("max_metadata_bytes must be a nonnegative integer")
+        if after_scope is not None:
+            _name("after_scope", after_scope)
+        entries = []
+        size = 0
+        with self._transaction() as connection:
+            _check_encoding(connection, () if after_scope is None else (after_scope,))
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[
+                            connection.execute("PRAGMA encoding").fetchone()[0]]
+
+            def identity(storage, encoded):
+                if storage != "text":
+                    return None
+                try:
+                    scope = encoded.decode(encoding, errors="strict")
+                except UnicodeDecodeError:
+                    return None
+                if not scope.strip() or (encoding != "utf-8" and
+                                        ("\ufffe" in scope or "\uffff" in scope)):
+                    return None
+                return scope.encode("utf-8", errors="strict")
+
+            connection.create_function("plaino_scope_identity", 2, identity, deterministic=True)
+            after = b"" if after_scope is None else after_scope.encode("utf-8", errors="strict")
+            with closing(connection.execute("""
+                SELECT identity FROM (
+                    SELECT plaino_scope_identity(typeof(scope), CAST(scope AS BLOB)) AS identity
+                    FROM plaino_governing_proposals
+                    UNION
+                    SELECT plaino_scope_identity(typeof(scope), CAST(scope AS BLOB))
+                    FROM plaino_governing_changes
+                ) WHERE identity IS NULL OR identity > ? ORDER BY identity LIMIT ?
+            """, (after, min(limit + 1, 2**63 - 1)))) as rows:
+                for (encoded,) in rows:
+                    if encoded is None:
+                        raise ValueError("invalid stored governing scope") from None
+                    if len(entries) >= limit or size + len(encoded) > max_metadata_bytes:
+                        if not entries:
+                            raise ValueError("scope_page first entry exceeds max_metadata_bytes")
+                        return ScopePage(tuple(entries), False, entries[-1])
+                    entries.append(encoded.decode("utf-8", errors="strict"))
+                    size += len(encoded)
+        return ScopePage(tuple(entries), True, None)
 
     def record_proposal(
         self, proposal_id: str, proposal: Proposal, *, original_record: Record,
