@@ -80,6 +80,52 @@ passage's source fields and `start`/`end` as the [CLI archive selection](cli.md)
 for one prompt. The line ending counts toward the byte budget. Prefer the default
 paragraph when adjacent lines qualify the statement; line mode omits them.
 
+## Offer a historical line on demand
+
+Use `ScopedFiles.read_lines` to check a **live** file. If the file changed, the
+old revision is stale. To let a model request a quote from the **saved** file
+instead, select `archived_line_world_tool` for [WorldTools](world-tools.md).
+Neither choice falls back to the other. Unlike preparing a quote up front,
+presenting this definition exposes the pin and limits but no file contents.
+
+For example, given `archive` and a `pin` returned by `acquire_files` for
+`old/release.txt` (scope `old`, key `release.txt`):
+
+```python
+from dataclasses import asdict
+from plaino.file_memory import archived_line_world_tool
+
+tool = archived_line_world_tool(
+    archive, source=pin, binding="old-releases-v1", max_selected_bytes=15,
+)
+arguments = {"source": asdict(pin), "start_line": 3, "end_line": 3, "max_bytes": 15}
+```
+
+Supply `tools=[tool]` to `WorldTools`. Review `world.proposal(tool.name, arguments)`
+and issue a one-use grant only after user approval. Select that grant in the host,
+not in the call. Pass the same world and `ToolObservations` to `TurnRunner` or
+use `with world.bind_stream(runner):` around `DurableStreamingTurnRunner.run`.
+Calling the trusted handler directly bypasses world admission. The host owns a
+stable, non-secret archive/configuration `binding`; change it when switching
+archives or policy. The effective binding includes that label, the whole pin and
+the ceiling. A live read grant, another binding or different arguments cannot
+authorize this read.
+
+`read_archived_lines` requires the exact `scope`, `key`, `revision` and `role`
+inside `source`, positive inclusive line numbers and a nonnegative integer
+`max_bytes` no greater than the ceiling. Invalid calls do not consume approval.
+After admission, `EvidenceStore.select_lines` checks the entire original against
+the file revision in one snapshot. The `historical_evidence` result carries
+`source`, `start_line`, `end_line`, half-open character offsets `start` and `end`,
+literal `text` and `selected_bytes` (UTF-8, including any line endings). For
+`Python draft only.\n\nUse Python 3.13`, line 3 is `Use Python 3.13` at `[20,35)`.
+Today's instruction `Use Python 3.14` stays separate on both requests.
+
+A missing or changed original returns `archive_unavailable`; absent lines or
+an insufficient byte allowance return `selection_unavailable`. Both omit all
+content and leave the one-use grant spent. An unexpected handler failure or
+lost continuation acknowledgement requires reconciliation, not another read.
+
 ## Public contract and limits
 
 ```python
@@ -196,7 +242,12 @@ From the repository root, with the declared test/build dependencies installed:
 
 ```powershell
 python -B -m pytest tests/test_file_memory.py -q -o pythonpath=src
+python -B -m pytest -q -s -W error tests/test_archived_line_tool.py -o pythonpath=src
 ```
+
+The installed historical-read scenario uses real HTTP JSON and SSE with scripted
+loopback replies, not a live provider. It retains the closed test journal in
+`.state/archive-world.sqlite` for inspection of admissions and publications.
 
 Tests use actual temporary files, archive readback, atomic SQLite conflict
 rollback and a deterministic HTTP Responses fixture. They also build an offline

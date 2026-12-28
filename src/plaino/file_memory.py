@@ -1,13 +1,19 @@
-"""Explicit, bounded capture of selected live files into the original archive."""
+"""Explicit file capture and bounded historical reads from the original archive."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
+import json
 import re
+from typing import TYPE_CHECKING
 
 from .cancellation import CancellationToken
 from .context import Record, Source
-from .evidence_store import EvidenceStore, ScopeDeniedError
+from .context_selection import MissingSourceError, StaleSourceError
+from .evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
 from .file_tools import ScopedFiles, _FileError, _parts
+
+if TYPE_CHECKING:
+    from .world_tools import WorldTool
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,4 +187,84 @@ def acquire_files(
     return tuple(pins)
 
 
-__all__ = ["FileAcquisitionError", "FileSelection", "acquire_files"]
+def archived_line_world_tool(
+    archive: EvidenceStore, *, source: Source, binding: str, max_selected_bytes: int,
+) -> "WorldTool":
+    """Offer one file pin to WorldTools without reading or authorizing it.
+
+    The host must change binding when the archive or its configuration changes.
+    Only WorldTools dispatch enforces a grant; the handler itself is trusted code.
+    """
+    from .world_tools import WorldPreconditionError, WorldTool
+
+    if not isinstance(archive, EvidenceStore):
+        raise TypeError("archive must be EvidenceStore")
+    if not isinstance(source, Source):
+        raise TypeError("source must be a Source")
+    if source.scope not in archive.allowed_scopes:
+        raise ScopeDeniedError("source scope is not allowed")
+    if source.role != "tool":
+        raise ValueError("a captured file must have the tool role")
+    FileSelection(source.key, source.revision)
+    if (type(binding) is not str or not binding.strip()
+            or any("\ud800" <= char <= "\udfff" for char in binding)):
+        raise ValueError("binding must be a nonempty Unicode scalar string")
+    if type(max_selected_bytes) is not int or max_selected_bytes < 0:
+        raise ValueError("max_selected_bytes must be a nonnegative integer")
+
+    pin = source
+    identity = asdict(pin)
+    configuration = json.dumps({
+        "archive": binding, "source": identity, "max_selected_bytes": max_selected_bytes,
+    }, sort_keys=True, separators=(",", ":"))
+    properties = {
+        "source": {
+            "type": "object", "additionalProperties": False, "required": list(identity),
+            "properties": {name: {"type": "string", "enum": [value]}
+                           for name, value in identity.items()},
+        },
+        "start_line": {"type": "integer"},
+        "end_line": {"type": "integer"},
+        "max_bytes": {"type": "integer", "description": f"UTF-8 allowance: 0 to {max_selected_bytes}."},
+    }
+
+    def preflight(*, source: dict, start_line: int, end_line: int, max_bytes: int) -> None:
+        if source != identity:
+            raise WorldPreconditionError("foreign_source")
+        if type(start_line) is not int or type(end_line) is not int or not 1 <= start_line <= end_line:
+            raise WorldPreconditionError("invalid_range")
+        if type(max_bytes) is not int or not 0 <= max_bytes <= max_selected_bytes:
+            raise WorldPreconditionError("invalid_allowance")
+
+    def execute(*, source: dict, start_line: int, end_line: int, max_bytes: int) -> dict:
+        preflight(source=source, start_line=start_line, end_line=end_line, max_bytes=max_bytes)
+        try:
+            passage = archive.select_lines(
+                pin, start_line=start_line, end_line=end_line, max_selected_bytes=max_bytes,
+                expected_sha256=pin.revision.removeprefix("sha256:"),
+            )
+        except (MissingSourceError, StaleSourceError, SourceConflictError, ScopeDeniedError):
+            return {"error": {"code": "archive_unavailable"}}
+        except ValueError as error:
+            if error.args == ("invalid stored evidence record",):
+                return {"error": {"code": "archive_unavailable"}}
+            if error.args not in (("selection exceeds stored line count",),
+                                  ("selection exceeds max_selected_bytes",)):
+                raise
+            return {"error": {"code": "selection_unavailable"}}
+        return {
+            "kind": "historical_evidence", "source": asdict(passage.source),
+            "start": passage.start, "end": passage.end, "start_line": start_line,
+            "end_line": end_line, "selected_bytes": len(passage.text.encode("utf-8")),
+            "text": passage.text,
+        }
+
+    return WorldTool(
+        "read_archived_lines", "Read historical file evidence by inclusive, one-based physical lines.",
+        {"type": "object", "properties": properties, "required": list(properties),
+         "additionalProperties": False},
+        "read", configuration, preflight, execute,
+    )
+
+
+__all__ = ["FileAcquisitionError", "FileSelection", "acquire_files", "archived_line_world_tool"]
