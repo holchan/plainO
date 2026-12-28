@@ -785,6 +785,7 @@ class PendingDispatch:
     handler_started: bool | None = None
     output: JSONMapping | None = None
     action: RecoveryAction = RecoveryAction.AWAIT_READBACK
+    diagnostic_status: Literal["unknown", "observed"] | None = None
 
 
 def _dispatch_terminal(evidence: dict, call: dict) -> tuple[dict, dict]:
@@ -861,11 +862,12 @@ def inspect_pending_dispatch(
             kind == "dispatch_observation" or call.get("name") == "tools.dispatch.observation"
         )
         if call_id == diagnostic_call_id or (is_dispatch_observation and linked_effect_id == effect_id):
-            if (diagnostic is not None or unknown
+            if (diagnostic is not None
                     or kind != "dispatch_observation" or call_id != diagnostic_call_id
                     or call.get("name") != "tools.dispatch.observation" or not isinstance(arguments, dict)
                     or arguments.get("effect_id") != effect_id
-                    or not _same_json(arguments.get("observation"), result)):
+                    or not isinstance(arguments.get("observation"), dict)
+                    or (not unknown and not _same_json(arguments["observation"], result))):
                 raise ValueError("invalid or mismatched dispatch observation")
             diagnostic = effect
     if selected is None:
@@ -873,8 +875,11 @@ def inspect_pending_dispatch(
     report = PendingDispatch(session_id, turn_id, effect_id, selected["call_id"], selected)
     if diagnostic is None:
         return report
-    terminal, output = _dispatch_terminal(diagnostic["result"], selected)
-    return replace(report, diagnostic_effect_id=diagnostic["effect_id"], diagnostic=diagnostic["result"],
+    terminal, output = _dispatch_terminal(diagnostic["tool_call"]["arguments"]["observation"], selected)
+    report = replace(report, diagnostic_effect_id=diagnostic["effect_id"], diagnostic_status=diagnostic["status"])
+    if diagnostic["status"] == "unknown":
+        return report
+    return replace(report, diagnostic=diagnostic["result"],
                    phase=terminal["phase"], handler_started=terminal["handler_started"], output=deepcopy(output))
 
 
