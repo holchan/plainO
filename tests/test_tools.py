@@ -1,9 +1,12 @@
+import inspect
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from functools import partial
 from threading import Event
@@ -13,6 +16,7 @@ import pytest
 import plaino.tools
 from plaino.tools import ObservationError, ToolRegistry
 from plaino.session import MemoryTurnStore, ToolObservations, TurnRunner
+from test_cli import installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
 
 
 def parameters():
@@ -34,6 +38,289 @@ def error_code(result):
 def invalid_arguments_output(call_id):
     return {"type": "function_call_output", "call_id": call_id, "output":
         '{"error":{"code":"invalid_arguments","message":"Arguments must be finite JSON matching the schema and handler signature."}}'}
+
+
+def test_snapshot_pins_whole_batches_and_shares_dispatch_checks():
+    entries, observations, during = [], [], []
+    registry = ToolRegistry(observe=observations.append, max_argument_bytes=14)
+    registry.__getstate__ = lambda: pytest.fail("binding must not serialize host state")
+
+    def batch():
+        yield "increment", "Increment", parameters(), lambda amount: entries.append(amount)
+        during.append(registry.snapshot())
+        yield "other", "Other", parameters(), lambda value: entries.append(value)
+
+    registry.register_many(batch())
+    empty, = during
+    bound = registry.snapshot()
+    exported = bound.specifications()
+    exported[0]["parameters"]["properties"]["amount"]["type"] = "boolean"
+    exported.append({"name": "later"})
+    registry.register_many([("later", "Later", parameters(), lambda amount: entries.append(amount)),
+                            ("last", "Last", parameters(), lambda amount: entries.append(amount))])
+    assert empty.specifications() == []
+    assert [item["name"] for item in bound.specifications()] == ["increment", "other"]
+    assert bound.specifications()[0]["parameters"] == parameters()
+    assert [item["name"] for item in registry.snapshot().specifications()] == [
+        "increment", "other", "later", "last"]
+    assert entries == observations == []
+    assert error_code(empty.dispatch(call("empty"))) == "unknown_tool"
+    assert error_code(bound.dispatch(call("late", "last"))) == "unknown_tool"
+    assert error_code(bound.dispatch(call("size", arguments='   {"amount":2}'))) == "invalid_arguments"
+    assert error_code(bound.dispatch(call("schema", arguments='{"amount":0.5}'))) == "invalid_arguments"
+    assert error_code(bound.dispatch(call("signature", "other"))) == "invalid_arguments"
+    assert entries == []
+    assert [event["phase"] for event in observations] == ["attempted", "failed"] * 5
+    assert all(event["handler_started"] is False for event in observations[1::2])
+    assert registry.dispatch(call("live", "last"))["output"] == "null"
+    assert error_code(bound.dispatch(call("live"))) == "duplicate_call"
+    assert entries == [2]
+
+
+def test_snapshot_refuses_to_bypass_current_host_approval_before_submission():
+    approved = {2}
+    checks, entries, observations = [], [], []
+
+    class ApprovedRegistry(ToolRegistry):
+        def dispatch(self, call):
+            checks.append(call["call_id"])
+            if json.loads(call["arguments"])["amount"] not in approved:
+                raise PermissionError("approval withdrawn")
+            return super().dispatch(call)
+
+    registry = ApprovedRegistry(observe=observations.append)
+    registry.register("increment", "Increment", parameters(), lambda amount: entries.append(amount))
+    with pytest.raises(TypeError, match="dispatch"):
+        registry.snapshot()
+    assert [tool["name"] for tool in registry.specifications()] == ["increment"]
+    assert checks == entries == observations == []
+    registry.dispatch(call("first"))
+    approved.clear()
+    with pytest.raises(PermissionError, match="approval withdrawn"):
+        registry.dispatch(call("later"))
+    assert checks == ["first", "later"] and entries == [2]
+    assert [event["phase"] for event in observations] == ["attempted", "completed"]
+
+
+def test_snapshot_refuses_filtered_specifications_without_revealing_hidden_tools():
+    class FilteredRegistry(ToolRegistry):
+        def specifications(self):
+            return [tool for tool in super().specifications() if tool["name"] == "increment"]
+
+    registry = FilteredRegistry()
+    registry.register("increment", "Increment", parameters(), lambda amount: amount + 1)
+    registry.register("hidden", "Hidden", parameters(), lambda amount: amount)
+    with pytest.raises(TypeError, match="specifications"):
+        registry.snapshot()
+    assert [tool["name"] for tool in registry.specifications()] == ["increment"]
+
+
+def test_snapshot_refuses_instance_admission_override():
+    registry = ToolRegistry()
+    registry.dispatch = lambda call: pytest.fail("binding must not invoke admission")
+    with pytest.raises(TypeError, match="dispatch"):
+        registry.snapshot()
+    assert registry.specifications() == []
+
+
+def test_snapshot_claim_excludes_parent_and_sibling_while_handler_runs():
+    entered, release = Event(), Event()
+    entries, observations = [], []
+
+    def increment(amount):
+        entries.append(amount)
+        entered.set()
+        assert release.wait(5)
+        return amount
+
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("increment", "Increment", parameters(), increment)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(registry.snapshot().dispatch, call())
+        try:
+            assert entered.wait(5)
+            for tools in (registry, registry.snapshot()):
+                assert error_code(tools.dispatch(call())) == "duplicate_call"
+        finally:
+            release.set()
+        assert first.result(timeout=5)["output"] == "2"
+    assert entries == [2]
+    assert [event["phase"] for event in observations] == ["attempted", "completed"]
+
+
+def installed_lookup_host():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, base, mode = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.tools
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tools import ToolRegistry
+
+    assert Path(plaino.tools.__file__).is_relative_to(target)
+    schema = {"type": "object", "properties": {"order": {"type": "string"}},
+              "required": ["order"], "additionalProperties": False}
+    authorized = {("lookup", "A7")}
+    observations = ToolObservations()
+
+    def record_entry(name, order):
+        with open("entries.txt", "a", encoding="utf-8") as log:
+            print(name, order, file=log)
+        if (name, order) not in authorized:
+            raise PermissionError("read not authorized")
+
+    def lookup(order):
+        record_entry("lookup", order)
+        if mode == "loss":
+            raise OSError("lookup acknowledgement lost")
+        return "shipped"
+
+    def address(order):
+        record_entry("address", order)
+        return "OTHER-SCOPE"
+
+    def observe(event):
+        observations(event)
+        if event["phase"] == "completed" and event["call"]["call_id"] == "first":
+            registry.register("address", "Read address", schema, address)
+
+    registry = ToolRegistry(observe=observe)
+    registry.register("lookup", "Read status", schema, lookup)
+    bound = registry.snapshot()
+    owner = TurnRunner if mode == "direct" else DurableStreamingTurnRunner
+    with TurnStore("orders.sqlite") as store:
+        if mode != "reopen":
+            store.create_session("orders")
+        runner = owner(ResponsesClient(base, timeout=5), store=store, tools=bound,
+                       tool_observations=observations)
+        try:
+            result = runner.run("orders", "Where is A7?", instructions="Report status only.")
+        except DurableStreamingTurnError as error:
+            assert mode in ("loss", "reopen") and error.code == "needs_reconciliation"
+            assert store.messages("orders") == []
+            if mode == "loss":
+                attempted, failed = observations.events()
+                assert attempted["phase"] == "attempted" and failed["phase"] == "failed"
+                assert failed["handler_started"] is True
+                assert json.loads(failed["result"]["output"])["error"]["code"] == "handler_error"
+            else:
+                assert observations.events() == []
+            print(error.code)
+            return
+        assert mode in ("direct", "stream")
+        messages = result.messages if mode == "direct" else result.publication["messages"]
+        print(messages[-1]["content"])
+
+    events = observations.events()
+    assert [event["phase"] for event in events] == ["attempted", "completed", "attempted", "failed"]
+    denied = {"call_id": "later", "name": "address", "arguments": '{"order":"A7"}'}
+    assert events[2]["call"] == events[3]["call"] == denied
+    assert events[3]["handler_started"] is False and events[3]["result"]["call_id"] == "later"
+    assert json.loads(events[3]["result"]["output"])["error"]["code"] == "unknown_tool"
+    assert "OTHER-SCOPE" not in json.dumps(events)
+    assert Path("entries.txt").read_text().splitlines() == ["lookup A7"]
+    fresh = registry.snapshot()
+    assert [tool["name"] for tool in fresh.specifications()] == ["lookup", "address"]
+    for tools in (registry, fresh):
+        assert json.loads(tools.dispatch(denied)["output"])["error"]["code"] == "duplicate_call"
+    assert observations.events() == events
+    authorized.add(("address", "A7"))
+    assert json.loads(fresh.dispatch(dict(denied, call_id="new"))["output"]) == "OTHER-SCOPE"
+
+
+def exercise_installed_lookup(tmp_path, installed_cli, responses_server, mode):
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    base = base.removesuffix("/v1")
+    answer = "Order shipped. Address unavailable."
+    for identity, name, call_id in [("one", "lookup", "first"), ("two", "address", "later"),
+                                    ("three", None, None)]:
+        events = stream_events() if name else stream_events(answer)
+        response = events[-1]["response"]
+        events[0]["response"]["id"] = response["id"] = identity
+        if name:
+            response["output"] = [{"type": "function_call", "id": "item-" + identity,
+                                   "name": name, "call_id": call_id, "status": "completed",
+                                   "arguments": '{"order":"A7"}'}]
+        replies.append(response if mode == "direct" else sse_reply(sse_wire(events)))
+
+    def run(script, *args):
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script, *args],
+                                cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=30)
+        assert "OTHER-SCOPE" not in result.stdout + result.stderr
+        assert result.returncode == 0 and not result.stderr, (result.stdout, result.stderr)
+        return result.stdout.strip()
+
+    host = inspect.getsource(installed_lookup_host) + "\ninstalled_lookup_host()"
+    output = run(host, target, base, mode)
+    print(output)
+    state = tmp_path / "orders.sqlite"
+    lost = mode == "loss"
+    if lost:
+        assert output == "needs_reconciliation" and len(requests) == 1
+        cli = (f"import sys, runpy; sys.path.insert(0, {str(target)!r});"
+               "runpy.run_module('plaino.cli', run_name='__main__')")
+        status = json.loads(run(cli, "--state", state, "--session-id", "orders", "--durable-stream",
+                                "--state-status"))
+        turn, = status["turns"]
+        assert status["session_id"] == "orders" and turn["status"] == "needs_reconciliation"
+        assert [effect["status"] for effect in turn["effects"] if effect["call_id"] == "first"] == ["unknown"]
+        assert run(host, target, base, "reopen") == "needs_reconciliation"
+    else:
+        assert output == answer
+    assert (tmp_path / "entries.txt").read_text().splitlines() == (
+        ["lookup A7"] if lost else ["lookup A7", "address A7"])
+    assert [request["path"] for request in requests] == ["/responses"] * (1 if lost else 3)
+    assert "OTHER-SCOPE" not in json.dumps(requests)
+    bodies = [request["body"] for request in requests]
+    assert "previous_response_id" not in bodies[0]
+    assert bodies[0]["input"] == [{"role": "user", "content": "Where is A7?"}]
+    for body in bodies:
+        assert body["instructions"] == "Report status only."
+        assert body.get("stream", False) is (mode != "direct")
+        assert [tool["name"] for tool in body["tools"]] == ["lookup"]
+        assert body["tools"] == bodies[0]["tools"]
+    with closing(sqlite3.connect(state)) as database:
+        assert "OTHER-SCOPE" not in "".join(database.iterdump())
+        (session_id, publication), = database.execute("SELECT session_id, response_json FROM turns")
+        assert session_id == "orders"
+        history = database.execute("SELECT role, content FROM messages ORDER BY message_id").fetchall()
+        if lost:
+            assert publication is None and history == []
+            assert database.execute("SELECT result_json FROM effects WHERE call_id='first'").fetchall() == [(None,)]
+            return
+        assert history == [("assistant", publication)]
+        assert json.loads(publication)["messages"] == [
+            {"role": "user", "content": "Where is A7?"}, {"role": "assistant", "content": answer}]
+        assert [body["previous_response_id"] for body in bodies[1:]] == ["one", "two"]
+        assert bodies[1]["input"] == [{"type": "function_call_output", "call_id": "first", "output": '"shipped"'}]
+        refusal, = bodies[2]["input"]
+        assert refusal["type"] == "function_call_output" and refusal["call_id"] == "later"
+        assert error_code(refusal) == "unknown_tool"
+        saved, = database.execute("SELECT result_json FROM effects WHERE call_id='later'").fetchall()
+        fact = json.loads(saved[0])
+        if mode == "stream":
+            assert fact["dispatch"]["handler_started"] is False
+            assert fact["dispatch"]["result"] == refusal
+            fact = fact["result"]
+        assert fact == refusal
+
+
+def test_installed_bound_lookup_direct_continuation(tmp_path, installed_cli, responses_server):
+    exercise_installed_lookup(tmp_path, installed_cli, responses_server, "direct")
+
+
+def test_installed_bound_lookup_stream_continuation(tmp_path, installed_cli, responses_server):
+    exercise_installed_lookup(tmp_path, installed_cli, responses_server, "stream")
+
+
+def test_installed_bound_lookup_reopen_after_handler_loss(tmp_path, installed_cli, responses_server):
+    exercise_installed_lookup(tmp_path, installed_cli, responses_server, "loss")
 
 
 @pytest.mark.parametrize("invalid", [

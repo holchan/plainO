@@ -182,6 +182,17 @@ class _Tool:
     signature: inspect.Signature
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _ToolSnapshot:
+    _bound: "ToolRegistry"
+
+    def specifications(self) -> list[dict]:
+        return self._bound.specifications()
+
+    def dispatch(self, call: dict) -> dict:
+        return self._bound.dispatch(call)
+
+
 class ObservationError(RuntimeError):
     """An observer failed; observation retains the fact that could not be delivered."""
 
@@ -284,6 +295,27 @@ class ToolRegistry:
         }
         return _Tool(specification, handler, signature)
 
+    def snapshot(self) -> _ToolSnapshot:
+        """Pin the published map while sharing the lock, consumed IDs and observer.
+
+        Registration replaces the map. Share only the dispatch dependencies,
+        without copying host state or invoking serialization hooks.
+        """
+        if (type(self) is not ToolRegistry
+                or inspect.getattr_static(self, "dispatch") is not _BASE_DISPATCH
+                or inspect.getattr_static(self, "specifications") is not _BASE_SPECIFICATIONS
+                or type(self).__getattribute__ is not object.__getattribute__):
+            raise TypeError("snapshot requires a base ToolRegistry; wrap its snapshot "
+                            "for custom dispatch or specifications")
+        bound = ToolRegistry()
+        with self._lock:
+            bound._tools = self._tools
+            bound._lock = self._lock
+            bound._call_ids = self._call_ids
+            bound._observe = self._observe
+            bound._max_argument_bytes = self._max_argument_bytes
+        return _ToolSnapshot(bound)
+
     def specifications(self) -> list[dict]:
         """Return independent Responses function-tool definitions in registration order."""
         with self._lock:
@@ -361,3 +393,7 @@ class ToolRegistry:
                         return result
         self._notify({"phase": "failed", "call": captured, "result": result, "handler_started": handler_started})
         return result
+
+
+_BASE_DISPATCH = ToolRegistry.dispatch
+_BASE_SPECIFICATIONS = ToolRegistry.specifications
