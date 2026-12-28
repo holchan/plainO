@@ -115,6 +115,43 @@ This is a local continuity check, not file authentication or a comparison of
 every decision. Two histories with the same ordered active passages at the
 checked revision are indistinguishable, even if earlier decisions differ.
 
+## Compare with a retained review
+
+When the decisions themselves matter, keep the `Authority` you reviewed
+independently of the project file. On return, compare before deciding whether
+to send anything:
+
+```python
+current = GoverningStore(path, read_only=True).load(scope)
+report = current.compare_history(reviewed)
+if report.relation == "diverged":
+    print("First different decision:", report.common_revision + 1)
+```
+
+The frozen `HistoryComparison` reports the longest matching prefix of accepted
+changes as `common_revision` (zero if none). Relative to `reviewed`, `current`
+is `identical` for equal histories, `extended` if it adds decisions to that
+prefix without losing any reviewed decisions, `behind` if it is a strict
+prefix of the review, or `diverged` if both sides have changes after the split.
+`reviewed_tail` and `current_tail` are each snapshot's `changes_since` tuple
+at the common revision, preserving original positions and before/after proposals.
+
+Comparison includes instruction keys, revisions, adoption versus revocation,
+and exact proposal and user decision passages (source identity, role, offsets
+and literal text). All strings are compared case-sensitively by their exact
+contents, even when a caller's string subclass defines custom equality.
+Both histories must be plain tuples: a tuple subclass could hide a revocation
+when iterated while still counting it in the snapshot's revision.
+Different approvals for the same Python 3.13 rule diverge
+even if both projects later adopt the same Python 3.14 correction. Malformed
+snapshots or different literal scopes raise `TypeError` or `ValueError`.
+
+This pure query does not authenticate files, verify whole original records or
+storage IDs, merge branches, adopt rules, infer consent or authorize a send.
+Reloading both sides from a replaced file, even with `load_revision`, cannot
+recover the prior lineage. The CLI still checks only the saved instruction
+basis; the host owns any additional review and the decision to continue.
+
 ## Explain changes since a saved turn
 
 Save the project's authority revision with the turn. On return, reload the same
