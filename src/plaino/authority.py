@@ -76,7 +76,7 @@ class Change:
             if not isinstance(self.proposal, Proposal):
                 raise TypeError("proposal must be a Proposal or None")
             Proposal.__post_init__(self.proposal)
-            if self.proposal.key != self.key:
+            if str.__str__(self.proposal.key) != str.__str__(self.key):
                 raise ValueError("proposal key must match change key")
             if self.proposal.scope != self.decision.source.scope:
                 raise ValueError("proposal scope must match decision scope")
@@ -125,12 +125,13 @@ class Authority:
             if change.revision != revision:
                 raise ValueError("history revisions must be contiguous starting at 1")
             _user_decision(self.scope, change.decision)
+            key = str.__str__(change.key)
             if change.proposal is None:
-                if change.key not in active:
+                if key not in active:
                     raise ValueError("cannot revoke an inactive instruction key")
-                active.remove(change.key)
+                active.remove(key)
             else:
-                active.add(change.key)
+                active.add(key)
 
     @property
     def revision(self) -> int:
@@ -147,11 +148,12 @@ class Authority:
         latest: dict[str, Proposal | None] = {}
         transitions = []
         for change in self.history:
+            key = str.__str__(change.key)
             if change.revision > revision:
                 transitions.append(Transition(
-                    change.revision, change.key, latest.get(change.key), change.proposal, change.decision,
+                    change.revision, key, latest.get(key), change.proposal, change.decision,
                 ))
-            latest[change.key] = change.proposal
+            latest[key] = change.proposal
         return tuple(transitions)
 
     def compare_history(self, reviewed: "Authority") -> HistoryComparison:
@@ -187,10 +189,11 @@ class Authority:
     def _active_at(self, revision: int) -> tuple[Proposal, ...]:
         active: dict[str, Proposal] = {}
         for change in self.history[:revision]:
+            key = str.__str__(change.key)
             if change.proposal is None:
-                del active[change.key]
+                del active[key]
             else:
-                active[change.key] = change.proposal
+                active[key] = change.proposal
         return tuple(active.values())
 
     def verify_instruction_basis(self, revision: int, passages: tuple[Passage, ...]) -> None:

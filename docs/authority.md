@@ -62,6 +62,14 @@ assert originals[0].text == "Publish drafts."
 - `propose(authority, key, passage)` returns
   `Proposal(scope, revision, key, passage)` pinned to that authority revision.
   The key names an instruction slot, independent of the original source key.
+  Slots use literal Unicode text, even when a Python host supplies a `str`
+  subclass with custom equality or hashing. `python` and `Python` are distinct;
+  no case folding or Unicode normalization merges slots. Proposal/change
+  consistency, history validation, active instructions and transitions all use
+  that exact spelling. With only `python` active, withdrawing `Python` rejects
+  an inactive key without advancing the revision or writing store history. With
+  both active, withdrawing `Python` keeps `python`, including after reopening
+  the governing store or continuing a saved CLI conversation.
   The passage must be nonblank and local to the authority's scope. Any origin
   role can supply a candidate. A proposal changes neither history nor instructions.
 - `adopt(authority, proposal, decision=..., current_record=...)` returns a new
