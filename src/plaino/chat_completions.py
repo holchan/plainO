@@ -216,6 +216,8 @@ class ChatCompletionsProvider:
             raise ResponsesProtocolError("Invalid Chat Completions response") from None
 
     def _decode(self, raw):
+        if raw.get("error") is not None:
+            raise ValueError
         if not _identity(raw.get("id")) or ("model" in raw and not _identity(raw["model"])):
             raise ValueError
         choices = raw.get("choices")
