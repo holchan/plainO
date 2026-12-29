@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import warnings
 
 import pytest
 
+from plaino.cancellation import CancellationToken
+from plaino.grant_store import GrantStore
 from plaino.providers import (
     FixtureProvider, ProviderCapabilities, ProviderOutcomeUnknown, ResponsesProvider, SnapshotLimits,
     UnsupportedCapability,
@@ -25,11 +28,14 @@ from plaino.providers import (
 from plaino.responses import (
     ResponsesClient, ResponsesProtocolError, ResponsesProviderError, ResponsesTransportError,
 )
+from plaino.stream_readback import inspect_stream_attempt
 from plaino.session import ToolObservations, TurnError, TurnRunner, prepare_conversation_history
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.streaming_turn import StreamingTurn, compose_streamed_turn
+from plaino.tool_permissions import grant_permission
 from plaino.tools import ToolRegistry
+from plaino.world_tools import GrantSelection, WorldTool, WorldTools
 
 
 CAPABILITIES = ProviderCapabilities(
@@ -322,6 +328,18 @@ CAPABILITIES = ProviderCapabilities(message_roles={"user", "assistant"},
     assert run(sys.executable, "-I", "-S", "-c", probe, target, root).strip() == (
         "Installed fixture/tool continuation passed")
 
+
+@pytest.fixture(scope="module")
+def installed_providers(tmp_path_factory):
+    scratch = tmp_path_factory.mktemp("providers-wheel")
+    wheels, target = scratch / "wheels", scratch / "installed"
+    subprocess.check_output([sys.executable, "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
+                             "--wheel-dir", wheels, Path(__file__).resolve().parents[1]],
+                            cwd=scratch, timeout=120)
+    wheel, = wheels.glob("*.whl")
+    subprocess.check_output([sys.executable, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps",
+                             "--target", target, wheel], cwd=scratch, timeout=120)
+    return target
 
 class CountedFixtureEvents:
     """Count actual native pulls and close calls, including duplicate closes."""
@@ -881,7 +899,7 @@ def test_fixture_native_outcome_evidence_survives_cleanup_failure(state):
 
 
 @contextmanager
-def http_service(replies=(), events=()):
+def http_service(replies=(), events=(), client_type=ResponsesClient):
     """Use the real Responses HTTP/SSE transport on an ephemeral loopback port."""
     requests, errors = [], []
     remaining = iter(replies)
@@ -896,7 +914,8 @@ def http_service(replies=(), events=()):
             try:
                 assert self.path == "/v1/responses"
                 if request["stream"]:
-                    body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+                    batch = events(len(requests) - 1) if callable(events) else events
+                    body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in batch)
                     content_type = "text/event-stream"
                 else:
                     reply = next(remaining)
@@ -917,7 +936,7 @@ def http_service(replies=(), events=()):
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
     thread.start()
     try:
-        client = ResponsesClient(f"http://127.0.0.1:{server.server_port}/v1", timeout=3)
+        client = client_type(f"http://127.0.0.1:{server.server_port}/v1", timeout=3)
         yield ResponsesProvider(client, capabilities=CAPABILITIES), requests
     finally:
         server.shutdown()
@@ -925,6 +944,370 @@ def http_service(replies=(), events=()):
         thread.join(timeout=5)
         assert not thread.is_alive()
         assert not errors, errors
+
+
+def run_installed_probe(tmp_path, target, probe, *args):
+    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    shutil.copyfile(__file__, tmp_path / "probe.py")
+    script = """
+import json, sys
+from pathlib import Path
+target = Path(sys.argv[1]).resolve()
+sys.path[:0] = [str(target), str(Path.cwd())]
+import plaino.providers, probe
+assert Path(plaino.providers.__file__).resolve().is_relative_to(target)
+getattr(probe, sys.argv[2])(*json.loads(sys.argv[3]))
+"""
+    completed = subprocess.run([sys.executable, "-I", "-B", "-W", "error", "-c", script,
+                                target, probe.__name__, json.dumps(args)], cwd=tmp_path,
+                               capture_output=True, text=True, timeout=60)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    print(completed.stdout, end="")
+
+
+@contextmanager
+def rejected_parent():
+    with pytest.raises(ResponsesProtocolError) as caught:
+        yield
+    assert not hasattr(caught.value, "response") and not hasattr(caught.value, "event")
+    assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
+def injected_parent_probe():
+    request = {"model": "orders", "input": "Follow up", "previous_response_id": "private-r1"}
+    matching = {**responses_reply(), "previous_response_id": "private-r1"}
+    terminal = {"type": "response.completed", "response": matching}
+    prefix = {"type": "response.created", "response": {"id": "turn-2", "status": "in_progress"}}
+    sent = []
+
+    class Client:
+        def create(self, payload):
+            sent.append(payload.pop("previous_response_id"))
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        def stream(self, payload):
+            sent.append(payload.pop("previous_response_id", None))
+            return reader
+
+    provider = ResponsesProvider(Client(), capabilities=CAPABILITIES)
+    with pytest.raises(ResponsesProtocolError):
+        provider.stream({**request, "previous_response_id": " "})
+    assert sent == []
+    invalid = (None, 42, [], {}, "", "private-r1 ", "private-R1")
+    for echo in invalid:
+        reply = {**matching, "previous_response_id": echo}
+        with rejected_parent():
+            provider.create(request)
+        conflict = {"type": "response.in_progress", "response": reply}
+        reader = CountedFixtureEvents([prefix, conflict, terminal], stop_before=2)
+        stream = provider.stream(request)
+        assert next(stream) is prefix
+        with rejected_parent():
+            next(stream)
+        assert (reader.pulls, reader.closes) == (2, 1)
+    assert sent == ["private-r1"] * (2 * len(invalid))
+    reply = ResponsesProviderError(response=matching, event={"type": "error", "response": reply})
+    with rejected_parent():
+        provider.create(request)
+    reply = ResponsesProviderError(response=matching)
+    with pytest.raises(ResponsesProviderError) as original:
+        provider.create(request)
+    assert original.value is reply
+    reply = matching
+    assert provider.create(request) is matching
+    reader = CountedFixtureEvents([prefix, terminal])
+    stream = provider.stream(request)
+    assert next(stream) is prefix
+    stream.close()
+    assert (reader.pulls, reader.closes) == (1, 1)
+
+    class BrokenReader(CountedFixtureEvents):
+        def __next__(self):
+            if failure:
+                raise failure
+            return super().__next__()
+
+        def close(self):
+            super().close()
+            if cleanup is not None:
+                return cleanup()
+            raise OSError("release failed")
+
+    cleanup = failure = None
+    reader = BrokenReader([conflict, terminal], stop_before=1)
+    stream = provider.stream(request)
+    with rejected_parent():
+        next(stream)
+    assert reader.closes == 1
+    with pytest.raises(OSError, match="release failed"):
+        stream.close()
+    stream.close()
+    assert list(stream) == [] and reader.closes == 1
+    for parent in ({}, {"previous_response_id": "private-r1"}):
+        for kind in ("generator", "coroutine"):
+            entries = []
+            cleanup = deferred_cleanup(kind, entries)
+            failed = {"type": "response.failed", "response": {**matching, "status": "failed"}}
+            for failure in (None, ResponsesProviderError(response=failed["response"], event=failed)):
+                reader = BrokenReader([terminal])
+                turn = StreamingTurn(provider, {"model": "orders", "input": "Follow up", **parent})
+                with pytest.raises(ResponsesProviderError if failure else TypeError) as caught:
+                    turn.run(raise_errors=True)
+                assert caught.value is failure if failure else str(caught.value) == "stream close must complete synchronously"
+                assert turn.result.error == ("provider_error" if failure else "stream_close_failure")
+                assert turn.result.cleanup_error == "stream_close_failure" and reader.closes == 1
+                assert not entries and turn.run() is turn.close() is turn.result
+
+
+def loopback_parent_probe():
+    request = {"model": "orders", "input": "Follow up", "previous_response_id": "private-r1"}
+    failure = {**responses_reply(state="failed"), "previous_response_id": "private-other"}
+    event = {"type": "response.failed", "response": failure}
+    with http_service([failure], [event]) as (provider, requests):
+        stream = provider.stream(request)
+        assert not requests
+        with rejected_parent():
+            next(stream)
+        with rejected_parent():
+            provider.create(request)
+        assert requests == [{**request, "stream": True}, {**request, "stream": False}]
+
+    reply = {**responses_reply(text="Hello."), "previous_response_id": None}
+    with http_service([reply], [{"type": "response.completed", "response": reply}]) as (provider, requests):
+        chat = {"model": "orders", "input": "Hello"}
+        assert provider.create(chat) == reply
+        assert compose_streamed_turn(provider, chat).status == "completed"
+        assert requests == [{**chat, "stream": False}, {**chat, "stream": True}]
+
+
+def order_turn(provider, store, grants, reads, streaming, *, approve, cancellation=None):
+    def lookup(order):
+        reads.append(order)
+        return {"order": order, "status": "shipped"}
+
+    observations = ToolObservations()
+    selected = {"c1": GrantSelection("g1", 1), "c2": GrantSelection("g2", 1)}
+    lookup_tool = WorldTool("lookup", "Look up an order", FUNCTIONS[0]["parameters"],
+                            "read", "orders@7", lambda order: None, lookup)
+    tools = WorldTools(session_id="chat", store=store, grants=grants, tools=[lookup_tool],
+                       select_grant=lambda call: selected[call["call_id"]],
+                       observations=observations, clock=lambda: 110)
+    if approve:
+        for grant_id, order in (("g1", 42), ("g2", 43)):
+            proposal = tools.proposal("lookup", {"order": order})
+            grants.create(grant_permission(proposal, source="user", user_event_id="approve-" + grant_id,
+                                           grant_id=grant_id, now=100, expires_at=200, one_use=True))
+    if streaming:
+        runner = DurableStreamingTurnRunner(provider, store, tools=tools, tool_observations=observations)
+        with tools.bind_stream(runner):
+            return runner.run("chat", "Check both", model="orders", instructions=INSTRUCTIONS,
+                              cancellation=cancellation)
+    runner = TurnRunner(provider, tools, store, tool_observations=observations)
+    return runner.run("chat", "Check both", model="orders", instructions=INSTRUCTIONS)
+
+
+def order_chain(streaming, echo, answer_only=False, fault=None):
+    replies = [responses_reply("r1"), responses_reply("r2", text="Rejected answer."),
+               responses_reply("r3", text="Orders checked.")]
+    for index, order in enumerate((42, 43), 1):
+        if index == 2 and answer_only:
+            break
+        replies[index - 1]["output"] = [{"type": "function_call", "id": f"item-{index}",
+                                        "status": "completed", "name": "lookup", "call_id": f"c{index}",
+                                        "arguments": json.dumps({"order": order})}]
+    if echo != "omitted":
+        replies[1]["previous_response_id"] = echo
+        replies[2]["previous_response_id"] = "r2"
+    prefix = {"type": "response.created", "response": {"id": "r2", "status": "in_progress"}}
+    failed = {"type": "response.failed", "response": {"id": "r2", "previous_response_id": "r1",
+                                                     "status": "failed", "output": []}}
+
+    def events(index):
+        if index == 1 and fault == "cleanup":
+            return [prefix]
+        if index == 1 and fault in ("interrupt", "clear", "reuse"):
+            return [prefix, failed]
+        terminal = {"type": "response.completed", "response": replies[index]}
+        return [prefix, terminal] if index == 1 else [terminal]
+
+    token, closes = CancellationToken(), []
+    buffers = []
+
+    class InterruptedClient(ResponsesClient):
+        def stream(self, payload):
+            lazy = super().stream(payload)
+            if "previous_response_id" not in payload:
+                return lazy
+            if fault == "cancel":
+                token.request()
+            if fault == "uncloseable":
+                return map(dict, lazy)
+
+            class Reader(map):
+                def __next__(self):
+                    try:
+                        return super().__next__()
+                    except ResponsesProviderError as error:
+                        buffers.append((error, error.event))
+                        raise
+
+                def close(self):
+                    closes.append("reader")
+                    lazy.close()
+                    for failure, live_buffer in buffers if fault in ("clear", "reuse") else ():
+                        failure.event.clear()
+                        if fault == "reuse":
+                            failure.event.update({"type": "response.failed", "response": {
+                                "id": "foreign-id", "previous_response_id": "foreign-parent",
+                                "status": "failed", "output": []}})
+                    if fault == "cleanup":
+                        raise OSError("release failed")
+                    if fault == "interrupt":
+                        raise KeyboardInterrupt("reader release")
+
+            class Source:
+                def __iter__(self):
+                    return Reader(dict, lazy)
+
+                def close(self):
+                    closes.append("source")
+                    if fault == "interrupt":
+                        raise SystemExit("owner release")
+
+            return Source()
+
+    stopped = echo == "other" or fault is not None
+    before_post = fault in ("cancel", "uncloseable")
+    admitted = ([] if before_post else [prefix, failed]
+                if fault in ("interrupt", "clear", "reuse") else [prefix])
+    category = {"cancel": "cancelled", "interrupt": "provider_error", "clear": "provider_error",
+                "reuse": "provider_error"}.get(fault, "malformed_event")
+    cleanup = "stream_close_failure" if fault in ("cleanup", "interrupt") else None
+    reads = []
+    with http_service(replies, events, InterruptedClient if fault else ResponsesClient) as (provider, requests):
+        with TurnStore("turns.sqlite") as store:
+            store.create_session("chat")
+            grants = GrantStore("grants.sqlite")
+            if stopped:
+                error = DurableStreamingTurnError if streaming else TurnError
+                with pytest.raises(KeyboardInterrupt if fault == "interrupt" else error) as caught:
+                    order_turn(provider, store, grants, reads, streaming, approve=True, cancellation=token)
+                if fault == "interrupt":
+                    assert str(caught.value) == "reader release" and closes == ["reader", "source"]
+                elif fault == "uncloseable":
+                    assert isinstance(caught.value.__cause__, TypeError) and caught.value.stream_result is None
+                elif streaming:
+                    assert caught.value.code == "stream_unknown"
+                    assert closes == (["reader", "source"] if fault else [])
+                else:
+                    assert isinstance(caught.value.__cause__, ResponsesProtocolError)
+            else:
+                order_turn(provider, store, grants, reads, streaming, approve=True)
+            original, = store.recover("chat")
+            journal = store.events("chat")
+
+        status = subprocess.run([sys.executable, "-B", "-W", "error", "-m", "plaino.cli",
+                                 "--state", "turns.sqlite", "--state-status"],
+                                env={**os.environ, "PYTHONPATH": sys.path[0]},
+                                capture_output=True, text=True, timeout=15)
+        assert status.returncode == 0, status.stderr
+        print(status.stdout, end="")
+        reported, = json.loads(status.stdout)["turns"]
+        assert reported["turn_id"] == original["turn_id"]
+        assert reported["status"] == ("needs_reconciliation" if stopped else "published")
+        with TurnStore("turns.sqlite") as reopened:
+            grants = GrantStore("grants.sqlite")
+            turn, = reopened.recover("chat")
+            assert turn == original
+            effects = turn["effects"]
+            models = [effect for effect in effects if effect["tool_call"]["type"] == "model_request"]
+            calls = [effect for effect in effects if effect["tool_call"]["type"] == "function_call"]
+            publications = [event for event in journal if event["type"] == "published"]
+            if stopped:
+                assert not publications and not reopened.messages("chat") and turn["response"] is None
+                assert "Rejected answer." not in json.dumps(journal)
+                assert models[1]["result"] is None
+                assert {"effect_id": models[1]["effect_id"], "call_id": models[1]["call_id"],
+                        "status": "unknown"} in reported["effects"]
+                if streaming:
+                    marker, = [item for item in effects if item["tool_call"]["type"] == "stream_publication"]
+                    assert marker["result"] is None
+                    if fault != "interrupt":
+                        assert caught.value.effect_id == models[1]["effect_id"]
+                if streaming and fault != "uncloseable":
+                    partial, = [item for item in effects if item["tool_call"]["type"] == "stream_evidence"]
+                    retained = partial["tool_call"]["arguments"]
+                    assert retained["model_effect_id"] == models[1]["effect_id"]
+                    assert retained["observation"]["raw_evidence"] == admitted
+                    assert retained["observation"]["error"] == category
+                    assert retained["observation"]["cleanup_error"] == cleanup
+                with pytest.raises(TurnError if streaming else DurableStreamingTurnError) as fenced:
+                    order_turn(provider, reopened, grants, reads, not streaming, approve=False)
+                assert fenced.value.code == "needs_reconciliation"
+            else:
+                assert len(publications) == 1 and turn["response"]["responses"] == replies
+                assert turn["response"]["messages"] == [{"role": "user", "content": "Check both"},
+                                                         {"role": "assistant", "content": "Orders checked."}]
+                assert all(item["status"] == "observed" for item in effects)
+            assert reopened.events("chat") == journal
+            assert reopened.recover("chat") == [original]
+            assert reads == ([42] if stopped else [42, 43])
+            assert len(models) == len(requests) + int(before_post) == len(reads) + 1
+            assert [item["call_id"] for item in calls] == (["c1"] if stopped else ["c1", "c2"])
+            assert grants.get("g2").revision == (1 if stopped else 2)
+            receipts = grants.list_receipts("chat", max_receipts=2, max_bytes=65536)
+            assert len(receipts) == len(calls)
+            common = {"model": "orders", "instructions": INSTRUCTIONS, "tools": FUNCTIONS, "stream": streaming}
+            assert requests[0] == {**common, "input": [{"role": "user", "content": "Check both"}]}
+            for index, effect in enumerate(calls, 1):
+                call_id = f"c{index}"
+                receipt = grants.get_receipt(effect["effect_id"], call_id)
+                assert receipt in receipts and receipt.grant.grant_id == f"g{index}" and receipt.revision == 2
+                output = {"type": "function_call_output", "call_id": call_id,
+                          "output": '{"order":%d,"status":"shipped"}' % (41 + index)}
+                assert effect["status"] == "observed"
+                assert (effect["result"]["result"] if streaming else effect["result"]) == output
+                expected = {**common, "previous_response_id": f"r{index}", "input": [output]}
+                if not before_post:
+                    assert requests[index] == expected
+                assert {"stream": False, **models[index]["tool_call"]["arguments"]} == expected
+            print("POSTs:", len(requests), "orders:", reads, "receipts:", len(receipts))
+            if fault in ("clear", "reuse"):
+                assert buffers[0][1] != failed
+                lookups = []
+
+                def inspect_response(response_id):
+                    lookups.append(response_id)
+                    return deepcopy(failed["response"])
+                inspector = ResponsesProvider(provider, capabilities=replace(
+                    CAPABILITIES, outcome_inspection=True), inspect=inspect_response)
+                readback = inspect_stream_attempt(reopened, inspector, session_id="chat",
+                    turn_id=turn["turn_id"], effect_id=models[1]["effect_id"],
+                    limit=10, max_effects=20, max_bytes=1000000)
+                assert lookups == ["r2"] and readback.observation["previous_response_id"] == "r1"
+                assert reopened.events("chat") == journal and len(requests) == 2 and reads == [42]
+
+
+@pytest.mark.parametrize("streaming,echo", [(False, "other"), (True, "other"), (True, "r1")])
+def test_installed_response_chain_controls_second_read(tmp_path, installed_providers, streaming, echo):
+    run_installed_probe(tmp_path, installed_providers, order_chain, streaming, echo)
+
+
+@pytest.mark.parametrize("fault", ["cancel", "cleanup", "uncloseable", "interrupt", "clear", "reuse"])
+def test_installed_linked_stream_lifecycle(tmp_path, installed_providers, fault):
+    run_installed_probe(tmp_path, installed_providers, order_chain, True, "r1", False, fault)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_installed_parent_conflict_rejects_answer(tmp_path, installed_providers, streaming):
+    run_installed_probe(tmp_path, installed_providers, order_chain, streaming, "other", True)
+
+
+@pytest.mark.parametrize("streaming,echo", [(False, "r1"), (False, "omitted"), (True, "omitted")])
+def test_installed_compatible_parent_chain(tmp_path, installed_providers, streaming, echo):
+    run_installed_probe(tmp_path, installed_providers, order_chain, streaming, echo)
 
 
 @contextmanager
@@ -2305,6 +2688,12 @@ def test_responses_return_values_remain_pass_through_under_snapshot_limits():
     assert provider.create({"model": "m", "input": "Q"}) is reply
     assert provider.stream({"model": "m", "input": "Q"}) is events
     assert requests == [{"model": "m", "input": "Q"}] * 2
+
+
+@pytest.mark.parametrize("probe", [injected_parent_probe, loopback_parent_probe,
+                                   test_responses_return_values_remain_pass_through_under_snapshot_limits])
+def test_installed_provider_parent_boundary(tmp_path, installed_providers, probe):
+    run_installed_probe(tmp_path, installed_providers, probe)
 
 
 def test_chunked_json_byte_count_matches_exact_wire_across_escape_boundaries():
