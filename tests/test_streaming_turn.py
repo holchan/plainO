@@ -15,12 +15,17 @@ import subprocess
 import sys
 import threading
 import traceback
-from types import MethodType
+from types import MethodType, SimpleNamespace, coroutine
 import warnings
 
 import pytest
 
+from plaino.cancellation import CancellationRequested, CancellationToken
+from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.tools import ToolRegistry
 from plaino.streaming_turn import (
+    StreamedResponsesClient, StreamingTurnError,
     StreamingTurn, StreamingTurnLimits, compose_streamed_turn,
     run_streaming_turn, stream_turn,
 )
@@ -3163,3 +3168,521 @@ print(json.dumps(result.telemetry, allow_nan=False))
         assert peer_closed.wait(timeout=3)
         assert requests == [{"model": "installed", "input": "labels", "stream": True}]
 
+
+def proposed_read():
+    return {"id": "item-1", "type": "function_call", "call_id": "read-1", "name": "read_file",
+            "arguments": '{ "path" : "version.txt" }', "status": "completed"}
+
+
+def test_streamed_create_preserves_terminal_instead_of_rebuilding_previews():
+    event = detailed_completed("Final")
+    response = event["response"]
+    response["extension"] = {"routing": ["blue"]}
+    response["output"][0]["content"].append({"type": "refusal", "refusal": "No details"})
+    response["output"].append(proposed_read())
+    response["output"].append({"type": "reasoning", "id": "note", "summary": []})
+    stream = ProviderStream([delta("Draft"), event])
+    client, outputs = Client(stream), []
+    adapter = StreamedResponsesClient(client, on_output=outputs.append)
+    payload = {"model": "test", "input": [{"role": "user", "content": "version?"}],
+               "previous_response_id": "parent", "metadata": {"key": "value"}}
+    for conflict in (False, None, 1, "true"):
+        with pytest.raises(ValueError, match="stream"):
+            adapter.create({**payload, "stream": conflict})
+    assert client.stream_constructions == 0 and outputs == []
+    result = adapter.create(payload)
+    assert client.payloads == [{**payload, "stream": True}] and "stream" not in payload
+    assert result == response and outputs[0].event.text == "Draft"
+    result["extension"]["routing"].clear()
+    client.payloads[0]["metadata"].clear()
+    assert response["extension"] == {"routing": ["blue"]} and payload["metadata"] == {"key": "value"}
+    assert client.stream_constructions == stream.close_count == 1
+
+
+@pytest.mark.parametrize("kind, field, value", [
+    ("message", "status", "in_progress"), ("message", "role", "user"),
+    ("message", "status", ...), ("function_call", "status", ...),
+    ("function_call", "status", None), ("function_call", "status", "in_progress"),
+    ("function_call", "call_id", " "),
+])
+def test_streamed_create_rejects_unfinished_or_invalid_terminal_items(kind, field, value):
+    event = completed()
+    item = proposed_read() if kind == "function_call" else event["response"]["output"][0]
+    if value is ...:
+        del item[field]
+    else:
+        item[field] = value
+    event["response"]["output"] = [item]
+    with pytest.raises(StreamingTurnError) as caught:
+        StreamedResponsesClient(Client(ProviderStream([event]))).create({"stream": True})
+    assert not hasattr(caught.value, "response")
+    assert caught.value.result.raw_evidence == (event,)
+
+
+def test_streamed_create_does_not_settle_an_eager_stream_exception_as_a_response():
+    from plaino.responses import ResponsesProviderError
+
+    class EagerClient:
+        def stream(self, payload):
+            raise ResponsesProviderError(response=completed()["response"])
+
+    runner = TurnRunner(StreamedResponsesClient(EagerClient()))
+    with pytest.raises(TurnError) as stopped:
+        runner.run("test", "version?")
+    failure = stopped.value.__cause__
+    assert isinstance(failure, StreamingTurnError) and failure.result is None
+    assert not hasattr(failure, "response")
+    assert [event["type"] for event in runner.store.events("test")] == ["proposal", "attempt"]
+
+
+@pytest.mark.parametrize("path", ["checkpoint", "is_set", "predicate"])
+def test_streamed_create_checks_cancellation_before_eager_entry(path):
+    token = CancellationToken(turn_id="prompt")
+    event = threading.Event()
+    probe = {"checkpoint": token, "is_set": event, "predicate": event.is_set}[path]
+    client = Client(ProviderStream([completed()]))
+    adapter = StreamedResponsesClient(client, cancellation=probe)
+    token.request()
+    event.set()
+    with pytest.raises(StreamingTurnError) as stopped:
+        adapter.create({"input": "version?"})
+    assert client.payloads == []
+    assert isinstance(stopped.value.cause, CancellationRequested)
+    assert stopped.value.result is None and not hasattr(stopped.value, "response")
+
+
+def test_streamed_create_rechecks_cancellation_after_request_preparation():
+    token = CancellationToken(turn_id="prompt")
+
+    class History(list):
+        def __iter__(self):
+            token.request()
+            return super().__iter__()
+
+    client = Client(ProviderStream([completed()]))
+    adapter = StreamedResponsesClient(client, cancellation=token)
+    with pytest.raises(StreamingTurnError) as stopped:
+        adapter.create({"input": History([{"role": "user", "content": "version?"}])})
+    assert client.payloads == [] and isinstance(stopped.value.cause, CancellationRequested)
+    assert stopped.value.result is None and not hasattr(stopped.value, "response")
+
+
+def test_streamed_create_rejects_async_callables_at_assembly():
+    operations = [probe_form(deferred_probe(kind, []), "callable") for kind in ("coroutine", "async-generator")]
+    if hasattr(inspect, "markcoroutinefunction"):
+        class Marked:
+            def __call__(self, payload):
+                return operations[0](payload)
+
+        class Proxy:
+            __call__ = inspect.markcoroutinefunction(Marked())
+
+        operations.append(Proxy())
+
+    for operation in operations:
+        for stream in (operation, operation.__call__):
+            with pytest.raises(TypeError, match="synchronous stream"):
+                StreamedResponsesClient(SimpleNamespace(stream=stream))
+
+    def stream(payload):
+        yield completed()
+
+    assert StreamedResponsesClient(SimpleNamespace(stream=stream)).create({}) == completed()["response"]
+
+
+def test_streamed_create_rejects_generator_coroutines_before_attempt(tmp_path):
+    visits = []
+
+    class Operation:
+        @coroutine
+        def __call__(self, payload):
+            visits.append(payload)
+            yield completed()
+
+    operation = Operation()
+    with TurnStore(tmp_path / "turns.sqlite") as store:
+        store.create_session("test")
+        for stream in (operation, operation.__call__, partial(operation), Operation.__call__):
+            with pytest.raises(TypeError, match="synchronous stream"):
+                StreamedResponsesClient(SimpleNamespace(stream=stream))
+        assert visits == store.events("test") == []
+
+
+@pytest.mark.parametrize("boundary", ["stream", "reader"])
+@pytest.mark.parametrize("kind", ["generator-coroutine", "coroutine", "async-generator", "sync"])
+def test_streamed_create_runtime_awaitables_before_tool_dispatch(boundary, kind):
+    visits, releases, reads, requests = [], [], [], []
+
+    def events():
+        visits.append("entered")
+        proposal = completed()
+        proposal["response"]["output"] = [proposed_read()]
+        yield proposal
+
+    if kind == "generator-coroutine":
+        reader = coroutine(events)()
+    elif kind == "sync":
+        reader = events()
+    else:
+        reader = deferred_probe(kind, visits)()
+
+    def stream(payload):
+        requests.append(payload)
+        if len(requests) == 2:
+            return ProviderStream([completed("3.14")])
+        return ReaderStream(reader, releases) if boundary == "reader" else reader
+
+    runner = read_runner(stream, lambda path: reads.append(path) or "3.14")
+    try:
+        if kind == "sync":
+            result = runner.run("test", "version?", max_tool_rounds=1)
+            assert result.messages[-1]["content"] == "3.14" and reads == ["version.txt"]
+            assert len(requests) == 2 and runner.store.events("test")[-1]["type"] == "published"
+        else:
+            with pytest.raises(TurnError) as stopped:
+                runner.run("test", "version?", max_tool_rounds=1)
+            failure = stopped.value.__cause__
+            assert isinstance(failure, StreamingTurnError) and not hasattr(failure, "response")
+            assert visits == reads == [] and len(requests) == 1
+            assert [event["type"] for event in runner.store.events("test")] == ["proposal", "attempt"]
+            if boundary == "reader":
+                assert failure.result.status == "failed" and not failure.result.raw_evidence
+            else:
+                assert failure.result is None
+        assert releases == (["wrapper"] if boundary == "reader" else [])
+        if inspect.isgenerator(reader) or (kind == "coroutine" and boundary == "stream"):
+            assert (reader.gi_frame if inspect.isgenerator(reader) else reader.cr_frame) is None
+    finally:
+        if inspect.iscoroutine(reader) and boundary == "reader":
+            reader.close()
+
+
+def test_streamed_create_preserves_interrupt_before_eager_entry():
+    def interrupt():
+        raise KeyboardInterrupt
+
+    client = Client(ProviderStream([completed()]))
+    adapter = StreamedResponsesClient(client, cancellation=interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        adapter.create({"input": "version?"})
+    assert client.payloads == []
+
+
+def read_runner(stream, read, cancellation=None):
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("read_file", "Read the version", {
+        "type": "object", "properties": {"path": {"type": "string"}},
+        "required": ["path"], "additionalProperties": False,
+    }, read)
+    client = StreamedResponsesClient(SimpleNamespace(stream=stream), cancellation=cancellation)
+    return TurnRunner(client, tools, tool_observations=observations)
+
+
+def test_streamed_create_does_not_send_tool_output_after_cancellation(tmp_path):
+    token = CancellationToken(turn_id="read")
+    version = tmp_path / "version.txt"
+    version.write_text("3.14", encoding="utf-8")
+    reads = []
+
+    def read(path):
+        if path != version.name:
+            raise PermissionError(path)
+        reads.append(version.read_text(encoding="utf-8"))
+        token.request()
+        return reads[-1]
+
+    proposal = completed()
+    proposal["response"]["output"] = [proposed_read()]
+    client = Client(ProviderStream([proposal]))
+    runner = read_runner(client.stream, read, token)
+    with pytest.raises(TurnError) as stopped:
+        runner.run("test", "version?", max_tool_rounds=1)
+    assert reads == ["3.14"] and len(client.payloads) == 1
+    failure = stopped.value.__cause__
+    assert isinstance(failure, StreamingTurnError) and isinstance(failure.cause, CancellationRequested)
+    assert failure.result is None and not hasattr(failure, "response")
+    assert [event["type"] for event in runner.store.events("test")] == [
+        "proposal", "attempt", "observation", "attempt", "observation", "attempt",
+    ]
+
+
+@pytest.mark.parametrize("output", [
+    [], [{"type": "reasoning", "id": "note", "summary": []}],
+    [dict(completed()["response"]["output"][0], content=[])],
+    [dict(completed()["response"]["output"][0], content=[{"type": "future_part"}])],
+])
+def test_streamed_create_requires_an_answer_or_tool_before_publication(output, tmp_path):
+    terminal = completed()
+    terminal["response"]["output"] = output
+    events = [terminal] if output and output[0]["type"] == "reasoning" else [delta("preview"), terminal]
+    with TurnStore(tmp_path / "turns.sqlite") as store:
+        store.create_session("test")
+        runner = TurnRunner(StreamedResponsesClient(Client(ProviderStream(events))), store=store)
+        with pytest.raises(TurnError) as stopped:
+            runner.run("test", "Which version?")
+    failure = stopped.value.__cause__
+    assert isinstance(failure, StreamingTurnError) and not hasattr(failure, "response")
+    assert failure.result.raw_evidence == tuple(events) and failure.result.terminal_status == "completed"
+    with TurnStore(tmp_path / "turns.sqlite") as reopened:
+        assert [event["type"] for event in reopened.events("test")] == ["proposal", "attempt"]
+        assert not reopened.messages("test")
+
+
+@pytest.mark.parametrize("part", [{"type": "output_text", "text": ""}, {"type": "refusal", "refusal": "No"}])
+def test_streamed_create_accepts_recognized_content_alongside_extensions(part):
+    terminal = completed()
+    terminal["response"]["output"][0]["content"] = [{"type": "future_part"}, part]
+    assert StreamedResponsesClient(Client(ProviderStream([terminal]))).create({}) == terminal["response"]
+
+
+def test_streamed_create_incomplete_is_observed_without_dispatch_or_publication():
+    response = {"id": "unfinished", "status": "incomplete", "output": [proposed_read()],
+                "incomplete_details": {"reason": "max_output_tokens"}}
+    client = Client(ProviderStream([{"type": "response.incomplete", "response": response}]))
+    observations = ToolObservations()
+    runner = TurnRunner(StreamedResponsesClient(client), ToolRegistry(observe=observations),
+                        tool_observations=observations)
+    with pytest.raises(TurnError) as stopped:
+        runner.run("test", "version?")
+    assert stopped.value.code == "unfinished_response"
+    assert stopped.value.result.telemetry["status"] == "incomplete"
+    assert stopped.value.result.responses == (response,)
+    assert [event["type"] for event in runner.store.events("test")] == ["proposal", "attempt", "observation"]
+    assert observations.events() == [] and client.stream_constructions == 1
+
+
+@pytest.mark.parametrize("failure", ["eof", "budget", "cancel", "callback", "close", "interrupt"])
+def test_streamed_create_retains_failure_without_settling_attempt(failure):
+    preview = delta("Draft")
+    events = [preview] if failure == "eof" else [preview, completed()]
+    stream = TrackedReader(events, [], close_error=OSError() if failure == "close" else None)
+    client = Client(stream)
+    cancelled = threading.Event()
+
+    def observe(output):
+        if failure == "cancel":
+            cancelled.set()
+        if output.event.complete:
+            if failure == "callback":
+                raise RuntimeError("presentation failed")
+            if failure == "interrupt":
+                raise KeyboardInterrupt
+
+    adapter = StreamedResponsesClient(client, on_output=observe, cancellation=cancelled,
+                                      limits=StreamingTurnLimits(max_events=1 if failure == "budget" else 2))
+    with pytest.raises(KeyboardInterrupt if failure == "interrupt" else StreamingTurnError) as caught:
+        adapter.create({"stream": True})
+    assert client.stream_constructions == stream.close_count == 1
+    assert not hasattr(caught.value, "response")
+    if failure != "interrupt":
+        result = caught.value.result
+        assert result.raw_evidence == (tuple(events) if failure in ("callback", "close") else (preview,))
+        assert result.status == {"eof": "partial", "cancel": "cancelled"}.get(failure, "failed")
+        assert result.cleanup_error == ("stream_close_failure" if failure == "close" else None)
+
+
+def installed_probe(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(root)
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+
+    def run(*args):
+        result = subprocess.run([str(arg) for arg in args], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps",
+        "--target", target, wheel)
+    return partial(run, sys.executable, "-I", "-S", "-B", "-W", "error", "-c"), target
+
+
+def _installed_read_host():
+    import json
+    from pathlib import Path
+    import sys
+    from types import SimpleNamespace
+
+    target, base = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.streaming_turn
+    from plaino.file_tools import ScopedFiles
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_turn import StreamedResponsesClient, StreamingTurnError
+    from plaino.tools import ToolRegistry
+
+    assert Path(plaino.streaming_turn.__file__).resolve().is_relative_to(Path(target))
+    root = Path("project")
+    root.mkdir()
+    (root / "version.txt").write_bytes(b"3.14")
+    files = ScopedFiles(root)
+    revision = files.inspect_file("version.txt")["source"]["revision"]
+    approved = dict(path="version.txt", revision=revision, start=0, end=4, max_bytes=4)
+    prompt = "Which version?"
+    options = dict(model="reader", instructions="Use only the approved read.", max_tool_rounds=1)
+
+    def prepare(prefix):
+        reads, outputs = [], []
+        observations = ToolObservations()
+        tools = ToolRegistry(observe=observations)
+
+        def read(**arguments):
+            if arguments != approved or reads:
+                raise PermissionError("Only one pinned read was approved")
+            reads.append(arguments)
+            return files.read_file(**arguments)
+
+        tools.register("read_file", "Read the approved version", {
+            "type": "object", "required": list(approved), "additionalProperties": False,
+            "properties": {key: {"type": "string" if isinstance(value, str) else "integer"}
+                           for key, value in approved.items()},
+        }, read)
+        http = ResponsesClient(f"{base}/{prefix}/v1", timeout=5)
+        client = http if prefix == "read-json" else StreamedResponsesClient(
+            SimpleNamespace(stream=http.stream), on_output=outputs.append)
+        assert not reads and not outputs and not observations.events()
+        return client, tools, observations, reads, outputs
+
+    def ready(prefix, tools):
+        Path(prefix + ".ready").write_text(json.dumps(tools.specifications()), encoding="utf-8")
+
+    standalone, tools, observations, reads, outputs = prepare("adapter")
+    ready("adapter", tools)
+    terminal = standalone.create({"model": "reader", "input": prompt, "stream": True,
+                                  "tools": tools.specifications()})
+    call, = terminal["output"]
+    assert call["call_id"] == "read-1" and call["arguments"] == json.dumps(approved)
+    assert outputs and not reads and not observations.events()
+
+    def assemble(prefix, store=None):
+        client, tools, observations, reads, outputs = prepare(prefix)
+        runner = TurnRunner(client, tools, store, tool_observations=observations)
+        ready(prefix, tools)
+        return runner, reads, outputs
+
+    def run_read(prefix, store=None):
+        runner, reads, outputs = assemble(prefix, store)
+        result = runner.run("read", prompt, **options)
+        assert reads == [approved]
+        assert [event["phase"] for event in runner.tool_observations.events()] == ["attempted", "completed"]
+        publication, = [event["data"] for event in runner.store.events("read") if event["type"] == "published"]
+        saved, = runner.store.messages("read")
+        assert json.loads(saved["content"]) == publication
+        assert publication["responses"] == list(result.responses)
+        assert publication["messages"] == list(result.messages) == [
+            {"role": "user", "content": prompt}, {"role": "assistant", "content": "Selected version: 3.14"}]
+        if prefix != "read-json":
+            assert any(output.event.text == "preview only" for output in outputs)
+        return result.messages[-1]["content"]
+
+    answer = run_read("read-json")
+    assert run_read("memory-stream") == answer
+    with TurnStore("turns.sqlite") as store:
+        store.create_session("read")
+        assert run_read("read-stream", store) == answer
+        store.create_session("lost")
+        runner, reads, outputs = assemble("lost-stream", store)
+        try:
+            runner.run("lost", prompt, **options)
+        except TurnError as error:
+            failure = error.__cause__
+            assert isinstance(failure, StreamingTurnError) and not hasattr(failure, "response")
+            assert failure.result.terminal_status is None
+            assert failure.result.raw_evidence[-1]["delta"] == outputs[-1].event.text == "preview only"
+        else:
+            raise AssertionError("lost continuation returned an answer")
+
+    with TurnStore("turns.sqlite") as reopened:
+        turn, = reopened.recover("lost")
+        first, read, second = turn["effects"]
+        assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+        assert first["status"] == read["status"] == "observed"
+        assert read["tool_call"]["type"] == "function_call" and read["call_id"] == "lost-read-1"
+        assert json.loads(read["result"]["output"])["source"]["revision"] == revision
+        assert second["status"] == "unknown" and second["tool_call"]["type"] == "model_request"
+        assert second["tool_call"]["arguments"]["input"] == [read["result"]]
+        before = reopened.events("lost")
+        assert not reopened.messages("lost") and not any(event["type"] == "published" for event in before)
+        successor, later_reads, _ = assemble("successor", reopened)
+        try:
+            successor.run("lost", "Try again", **options)
+        except TurnError as error:
+            fence = error.code
+            assert fence == "needs_reconciliation"
+        else:
+            raise AssertionError("successor bypassed the unknown request")
+        assert reopened.events("lost") == before and not later_reads and reads == [approved]
+    print(answer)
+    print(f"interrupted: reads={len(reads)} successor={fence}")
+
+
+def test_installed_stream_only_read_turn(tmp_path):
+    import hashlib
+    import shutil
+    from uuid import uuid4
+
+    from test_streaming_store import provider
+
+    run, target = installed_probe(tmp_path)
+    revision = "sha256:" + hashlib.sha256(b"3.14").hexdigest()
+    selection = dict(path="version.txt", revision=revision, start=0, end=4, max_bytes=4)
+    evidence = {"kind": "evidence", "source": {"path": "version.txt", "revision": revision,
+                "encoding": "utf-8", "bytes": 4, "characters": 4}, "start": 0, "end": 4,
+                "text": "3.14", "selected_bytes": 4}
+    paths, proposals = [], {}
+
+    def respond(handler, request):
+        paths.append(handler.path)
+        prefix = handler.path.split("/")[1]
+        selected = json.loads((tmp_path / (prefix + ".ready")).read_text(encoding="utf-8"))
+        assert [tool["name"] for tool in selected] == ["read_file"]
+        streamed = prefix != "read-json"
+        media = "text/event-stream" if streamed else "application/json"
+        assert handler.headers["Accept"] == media and request["stream"] is streamed
+        common = {"stream": streamed, "model": "reader", "tools": selected}
+        if prefix != "adapter":
+            common["instructions"] = "Use only the approved read."
+        if prefix not in proposals:
+            prompt = "Which version?"
+            initial = prompt if prefix == "adapter" else [{"role": "user", "content": prompt}]
+            assert request == {**common, "input": initial}
+            call_id = "lost-read-1" if prefix == "lost-stream" else "read-1"
+            call = {**proposed_read(), "call_id": call_id, "arguments": json.dumps(selection)}
+            response = {"id": uuid4().hex, "status": "completed", "output": [call]}
+            proposals[prefix] = response
+            events = [{"type": "response.completed", "response": response}]
+        else:
+            first = proposals[prefix]
+            expected = {"type": "function_call_output", "call_id": first["output"][0]["call_id"],
+                        "output": json.dumps(evidence, separators=(",", ":"))}
+            assert request == {**common, "previous_response_id": first["id"], "input": [expected]}
+            version = json.loads(request["input"][0]["output"])["text"]
+            terminal = completed("Selected version: " + version)
+            response = terminal["response"]
+            events = [delta("preview only")]
+            if prefix != "lost-stream":
+                events.append(terminal)
+        body = b"".join(map(sse_frame, events)) if streamed else json.dumps(response).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", media)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.wfile.flush()
+
+    with provider(respond=respond) as (base, requests):
+        report = run(inspect.getsource(_installed_read_host) + "\n_installed_read_host()", target, base)
+    assert paths == [f"/{prefix}/v1/responses" for prefix in (
+        "adapter", "read-json", "read-json", "memory-stream", "memory-stream",
+        "read-stream", "read-stream", "lost-stream", "lost-stream")]
+    assert len(requests) == len(paths)
+    journal = Path(__file__).resolve().parents[1] / ".state" / "atdd-stream-only.sqlite"
+    journal.parent.mkdir(exist_ok=True)
+    shutil.copyfile(tmp_path / "turns.sqlite", journal)
+    print(report, end="")

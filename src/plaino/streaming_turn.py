@@ -67,7 +67,16 @@ class _SequenceDiscontinuity(ValueError):
     """The next occurrence did not carry its promised sequence number."""
 
 
-def _is_deferred_probe(probe: object) -> bool:
+def _synchronous_stream(value: Any) -> Any:
+    if inspect.isawaitable(value) or inspect.isasyncgen(value):
+        if ((inspect.iscoroutine(value) and inspect.getcoroutinestate(value) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(value) and inspect.getgeneratorstate(value) == inspect.GEN_CREATED)):
+            value.close()
+        raise TypeError("stream and reader must be synchronous")
+    return value
+
+
+def _is_deferred_probe(probe: object, *, allow_generator: bool = False) -> bool:
     """Inspect effective Python invocation without calling or unwrapping wrappers."""
     # Binding descriptors can create temporary bound methods at each step.
     # Retain them so a later binding cannot reuse an earlier object's identity
@@ -75,11 +84,15 @@ def _is_deferred_probe(probe: object) -> bool:
     seen: list[object] = []
     while not any(probe is visited for visited in seen):
         seen.append(probe)
+        if allow_generator and (inspect.iscoroutinefunction(probe) or inspect.isasyncgenfunction(probe)):
+            return True
         if inspect.ismethod(probe):
             # Descriptors can bind callable instances as well as functions.
             # Continue through their effective invocation implementation.
             probe = probe.__func__
         elif inspect.isfunction(probe) or inspect.isbuiltin(probe):
+            if allow_generator:
+                return inspect.isfunction(probe) and bool(probe.__code__.co_flags & inspect.CO_ITERABLE_COROUTINE)
             return (inspect.iscoroutinefunction(probe)
                     or inspect.isasyncgenfunction(probe)
                     or inspect.isgeneratorfunction(probe))
@@ -244,7 +257,7 @@ class StreamingTurnResult:
 class StreamingTurnError(RuntimeError):
     """Optional wrapper for callers that request exception-based failures."""
 
-    def __init__(self, message: str, *, result: StreamingTurnResult,
+    def __init__(self, message: str, *, result: StreamingTurnResult | None,
                  cause: BaseException | None = None) -> None:
         super().__init__(message)
         self.result = result
@@ -355,11 +368,13 @@ class StreamingTurn:
     def result(self) -> StreamingTurnResult | None:
         return self._result
 
-    def _probe(self, probe: Callable[[], object]) -> object:
+    @staticmethod
+    def _probe(probe: Callable[[], object], turn: StreamingTurn | None) -> object:
         value = probe()
         if (inspect.isawaitable(value) or inspect.isgenerator(value)
                 or inspect.isasyncgen(value)):
-            self._invalid_cancellation = True
+            if turn is not None:
+                turn._invalid_cancellation = True
             # Only unstarted native objects can be closed without entering
             # caller code. Started resources stay caller-owned: closing a
             # suspended one runs its finally blocks; a running one cannot close.
@@ -372,18 +387,18 @@ class StreamingTurn:
             raise TypeError("cancellation probes must be synchronous") from None
         return value
 
-    def _check_cancelled(self) -> None:
-        token = self.cancellation
+    @classmethod
+    def _check_cancelled(cls, token: object | None, turn: StreamingTurn | None = None) -> None:
         if token is None:
             return
         checkpoint = getattr(token, "checkpoint", None)
         if callable(checkpoint):
-            self._probe(checkpoint)
+            cls._probe(checkpoint, turn)
             return
         is_set = getattr(token, "is_set", None)
-        if callable(is_set) and self._probe(is_set):
+        if callable(is_set) and cls._probe(is_set, turn):
             raise CancellationRequested("cancelled")
-        if callable(token) and self._probe(token):
+        if callable(token) and cls._probe(token, turn):
             raise CancellationRequested("cancelled")
 
     def _make_adapter(self, identity: str | None) -> ResponsesEventAdapter:
@@ -576,14 +591,14 @@ class StreamingTurn:
         original_error: BaseException | None = None
         status, category = "partial", None
         try:
-            self._iterator = iter(self._stream)
+            self._iterator = _synchronous_stream(iter(self._stream))
             while True:
-                self._check_cancelled()
+                self._check_cancelled(self.cancellation, self)
                 try:
                     event = next(self._iterator)
                 except StopIteration:
                     break
-                self._check_cancelled()
+                self._check_cancelled(self.cancellation, self)
                 self._accept(event)
                 if self._terminal_status or self._provider_failure:
                     break
@@ -643,8 +658,84 @@ stream_turn = compose_streamed_turn
 run_streaming_turn = compose_streamed_turn
 
 
+@dataclass(frozen=True)
+class _CheckedStream:
+    open_stream: Callable[[dict], object]
+    cancellation: object | None
+
+    def stream(self, payload: dict) -> object:
+        StreamingTurn._check_cancelled(self.cancellation)
+        return _synchronous_stream(self.open_stream(payload))
+
+
+class StreamedResponsesClient:
+    """Expose one bounded synchronous stream per create, without owning continuation."""
+
+    def __init__(
+        self,
+        client: object,
+        *,
+        limits: StreamingTurnLimits = StreamingTurnLimits(),
+        on_output: Callable[[OutputEvent], object] | None = None,
+        cancellation: object | None = None,
+    ) -> None:
+        stream = getattr(client, "stream", None)
+        if not callable(stream) or _is_deferred_probe(stream, allow_generator=True):
+            raise TypeError("client must provide synchronous stream(payload)")
+        if not isinstance(limits, StreamingTurnLimits):
+            raise TypeError("limits must be StreamingTurnLimits")
+        _validate_on_output(on_output)
+        _validate_cancellation(cancellation)
+        self._client = _CheckedStream(stream, cancellation)
+        self._limits = limits
+        self._on_output = on_output
+
+    def create(self, payload: dict) -> dict:
+        """Return the admitted terminal snapshot only after successful stream cleanup."""
+        if type(payload) is not dict:
+            raise TypeError("payload must be a dict")
+        if payload.get("stream", True) is not True:
+            raise ValueError("stream must be true when supplied")
+        turn = None
+        try:
+            StreamingTurn._check_cancelled(self._client.cancellation)
+            turn = StreamingTurn(
+                self._client, {**payload, "stream": True}, limits=self._limits,
+                on_output=self._on_output, cancellation=self._client.cancellation,
+            )
+            result = turn.run(raise_errors=True)
+        except Exception as error:
+            result = turn.result if turn is not None else None
+            raise StreamingTurnError("stream did not finish cleanly", result=result, cause=error) from error
+
+        if (result.status not in ("completed", "incomplete") or result.terminal_status != result.status
+                or result.error is not None or result.cleanup_error is not None):
+            raise StreamingTurnError("stream has no clean terminal response", result=result)
+        response = result.raw_evidence[-1]["response"]
+        if not response["id"].strip():
+            raise StreamingTurnError("terminal response requires a nonblank id", result=result)
+        if result.status == "completed":
+            has_answer = any(output.event.complete and output.event.kind == "assistant"
+                             for output in result.output_events)
+            if not has_answer and not any(item.get("type") == "function_call" for item in response["output"]):
+                raise StreamingTurnError("expected assistant text, refusal or function call", result=result)
+            for item in response["output"]:
+                if item.get("type") == "message" and (
+                    item.get("role") != "assistant" or item.get("status") != "completed"
+                ):
+                    raise StreamingTurnError("expected completed assistant message", result=result)
+                if item.get("type") == "function_call" and (
+                    item.get("status") != "completed"
+                    or not isinstance(item.get("arguments"), str)
+                    or any(not isinstance(item.get(key), str) or not item[key].strip()
+                           for key in ("call_id", "name"))
+                ):
+                    raise StreamingTurnError("expected completed function call", result=result)
+        return copy.deepcopy(response)
+
+
 __all__ = [
     "StreamingTurnLimits", "NumberedStreamingTurnLimits", "StreamingTurnResult", "StreamingTurnError",
-    "StreamingTurn", "compose_streamed_turn", "stream_turn",
+    "StreamingTurn", "StreamedResponsesClient", "compose_streamed_turn", "stream_turn",
     "run_streaming_turn",
 ]

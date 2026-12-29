@@ -144,6 +144,42 @@ effect: its `tool_call["arguments"]` links the `observation` to the original
 `model_effect_id`. Reconcile against independent outcome evidence before
 continuing; neither the prefix nor a new prompt authorizes replay.
 
+## Use SSE with the ordinary Python runner
+
+Given a synchronous `stream(payload)` client and a `ToolRegistry` wired with
+`observe=observations`, switch transports without changing tool ownership:
+
+```python
+from plaino.session import TurnRunner
+from plaino.streaming_turn import StreamedResponsesClient
+
+client = StreamedResponsesClient(stream_client)
+runner = TurnRunner(client, tools, tool_observations=observations)
+result = runner.run("versions", "Which version?", model="YOUR_MODEL",
+                    instructions="Use only the approved read.", max_tool_rounds=1)
+print(result.messages[-1]["content"])
+```
+
+Assembly sends nothing and rejects declared async callables, including marked
+proxies and generator-based coroutines. Awaitable or async-generator streams and
+readers are rejected before pulling events. Only unstarted native coroutines and
+generator-coroutines are closed on rejection; deferred work stays caller-owned.
+Ordinary synchronous generators work. Omit `stream` or pass `True`. Each
+`create(payload)` opens one stream without fallback or retry. Only the detached
+terminal survives clean closure: completed calls or assistant text/refusals,
+never previews alone. [TurnRunner](session.md) owns dispatch and continuation;
+it observes clean `incomplete` replies without dispatching or publishing.
+
+`limits`, `on_output` and `cancellation` apply per stream. Cancellation is checked
+before preparation and entry; pass the token to `run(cancel=token)` for tools too.
+Cancellation, EOF without a terminal, callback, budget and close failures raise
+`StreamingTurnError` with `result` when available, never `.response`. Interrupts propagate.
+
+Events are ephemeral. Direct receipts live in memory unless a `TurnStore` journals
+attempts, observations and publication. A lost continuation fences new work on
+reopen (`needs_reconciliation`) without replay. For persistent stream events use
+[DurableStreamingTurnRunner](streaming-store.md).
+
 ## Observe admitted output
 
 Pass `on_output=callback` to `StreamingTurn` (or `compose_streamed_turn`) to
