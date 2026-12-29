@@ -8,7 +8,7 @@ from plaino.response_input_readback import compare_response_inputs
 from plaino.store import TurnStore
 from plaino.stream_readback import inspect_stream_attempt
 
-window = dict(limit=10, max_effects=40, max_bytes=2_000_000)
+window = dict(limit=1, max_effects=3, max_bytes=100_000, after_id=1)
 with TurnStore("chat.sqlite", read_only=True) as store:
     receipt = inspect_stream_attempt(store, provider, session_id="chat", turn_id=turn_id,
                                      effect_id=model_effect_id, **window)
@@ -20,7 +20,21 @@ print("Matched" if report.matched else f"Input mismatch at item {report.first_di
 Serialize session work; use a fresh connection and consistent recovery cursors.
 Before fetching and returning, plainO checks the pending attempt and diagnostic IDs,
 then compares the proposal, including source ranges, with its original journal event.
-`max_bytes` bounds the recovery page and, separately, the full session event log.
+`max_bytes` bounds the selected recovery page and, separately, all original event
+envelopes for that exact session/turn, both before the input reader and on the
+final recheck. Exactly one original proposal must match the retained request,
+including prepared source/provenance bindings. Other turns' payloads are not
+decoded or charged; an older reconciled large answer need not consume this allowance.
+The selected attempt and events must still fit completely. Missing, duplicate,
+conflicting, stale or over-budget selected evidence fails without a partial report.
+
+The example deliberately skips recovery row 1 with exclusive `after_id=1` to select
+a later interrupted question. Use the actual recovery cursor for your journal,
+not an event ID or a provider response ID; retain an optional captured `upper_id`
+when continuing that recovery traversal. Event selection uses the receipt's exact
+turn ID internally and keeps its own event boundary. A first-turn comparison uses
+`after_id=0`. These reads never load settled history into the current prompt or
+change current rules. They preserve original model, publication and diagnostic IDs.
 
 Synchronous `read_page(response_id, *, after, limit, order="asc")` makes one GET to
 `/responses/{encoded_id}/input_items`. Encode the path segment and query separately;

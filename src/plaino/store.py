@@ -433,23 +433,30 @@ class TurnStore:
 
     def event_page(
         self, session_id: str, *, limit: int, max_bytes: int,
-        after_id: int = 0, upper_id: int | None = None,
+        after_id: int = 0, upper_id: int | None = None, turn_id: str | None = None,
     ) -> dict[str, Any]:
         """Read bounded original events, without deriving effect outcomes.
 
         Arguments and page envelopes match :meth:`message_page`. Only selected
         rows undergo text/JSON admission; continuation reads identities alone.
+        An optional literal turn_id selects only that session's turn events.
         """
         return self._page(
             "events", session_id, limit=limit, max_bytes=max_bytes,
-            after_id=after_id, upper_id=upper_id,
+            after_id=after_id, upper_id=upper_id, turn_id=turn_id,
         )
 
     def _page(
         self, table: str, session_id: str, *, limit: int, max_bytes: int,
-        after_id: int, upper_id: int | None,
+        after_id: int, upper_id: int | None, turn_id: str | None = None,
     ) -> dict[str, Any]:
         session_id = _identifier("session_id", session_id)
+        selection = "session_id = ?"
+        parameters = (session_id,)
+        if turn_id is not None:
+            turn_id = _identifier("turn_id", turn_id)
+            selection += " AND turn_id = ?"
+            parameters += (turn_id,)
         for name, value, minimum in (
             ("limit", limit, 1), ("max_bytes", max_bytes, 0), ("after_id", after_id, 0),
             ("upper_id", 0 if upper_id is None else upper_id, 0),
@@ -481,8 +488,8 @@ class TurnStore:
             with closing(self._connection.cursor()) as cursor:
                 if upper_id is None:
                     cursor.execute(
-                        f"SELECT COALESCE(MAX({identity}), 0) FROM {table} WHERE session_id = ?",
-                        (session_id,),
+                        f"SELECT COALESCE(MAX({identity}), 0) FROM {table} WHERE {selection}",
+                        parameters,
                     )
                     upper_id = cursor.fetchone()[0]
                 # SQLite integer bindings are signed 64-bit; larger caller
@@ -490,9 +497,9 @@ class TurnStore:
                 sqlite_max = 2**63 - 1
                 cursor.execute(
                     f"SELECT {columns} FROM {table} "
-                    f"WHERE session_id = ? AND {identity} > ? AND {identity} <= ? "
+                    f"WHERE {selection} AND {identity} > ? AND {identity} <= ? "
                     f"ORDER BY {identity} LIMIT ?",
-                    (session_id, min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
+                    (*parameters, min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
                 )
                 result = []
                 size = 0
@@ -517,9 +524,9 @@ class TurnStore:
                 last_id = result[-1]["id"] if result else after_id
                 cursor.execute(
                     f"SELECT {identity} FROM {table} "
-                    f"WHERE session_id = ? AND {identity} > ? AND {identity} <= ? "
+                    f"WHERE {selection} AND {identity} > ? AND {identity} <= ? "
                     f"ORDER BY {identity} LIMIT 1",
-                    (session_id, min(last_id, sqlite_max), min(upper_id, sqlite_max)),
+                    (*parameters, min(last_id, sqlite_max), min(upper_id, sqlite_max)),
                 )
                 exhausted = cursor.fetchone() is None
                 return {
