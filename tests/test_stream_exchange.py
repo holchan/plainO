@@ -121,8 +121,13 @@ def test_reject_persisted_completed_terminal_with_incomplete_details(tmp_path, m
     details = {"reason": "max_output_tokens"}
     observation = published_row["effects"][(0, 3)[round_index]]["result"]
     observation["raw_evidence"][-1]["response"]["incomplete_details"] = details
+    for output in observation["output_events"]:
+        if output["event_type"] == "response.completed" and output["event"]["raw"] is not None:
+            output["event"]["raw"] = json.dumps(observation["raw_evidence"][-1],
+                ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     published_row["response"]["responses"][round_index] = deepcopy(observation["raw_evidence"][-1]["response"])
     published_row["response"]["rounds"][round_index]["stream"] = deepcopy(observation)
+    published_row["response"]["stream"] = deepcopy(published_row["effects"][3]["result"])
     journal = tmp_path / "incomplete.sqlite"
     with TurnStore(journal) as store:
         store.create_session("versions")
@@ -139,6 +144,11 @@ def test_reject_persisted_completed_terminal_with_incomplete_details(tmp_path, m
     assert terminal["incomplete_details"] == details
     assert row["response"]["responses"][round_index] == terminal
     assert row["response"]["rounds"][round_index]["stream"]["raw_evidence"][-1]["response"] == terminal
+    assert row["response"]["stream"] == row["effects"][3]["result"]
+    retained = row["effects"][(0, 3)[round_index]]["result"]
+    serialized, = [output["event"]["raw"] for output in retained["output_events"]
+                   if output["event_type"] == "response.completed" and output["event"]["raw"] is not None]
+    assert json.loads(serialized) == retained["raw_evidence"][-1]
     detached = deepcopy(row)
     def forbidden(*args, **kwargs):
         pytest.fail("selection performed I/O")
