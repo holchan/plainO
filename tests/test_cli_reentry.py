@@ -55,14 +55,33 @@ def terminal(installed_cli, provider):
 
 
 def inspect_status(terminal, state, *, durable=True):
+    """Validate admitted identities and the closed base schema; return the original report."""
     before = saved_state_snapshot(state)
     result = terminal(state, "--state-status", *(["--durable-stream"] if durable else []))
     assert (result.returncode, result.stderr) == (0, "")
     assert saved_state_snapshot(state) == before
     status = json.loads(result.stdout)
     assert status.keys() == {"session_id", "turns"} and status["session_id"] == "chat"
+    with closing(sqlite3.connect(state)) as db:
+        identities = {
+            (turn_id, effect_id): response_id for turn_id, effect_id, response_id in db.execute(
+                "SELECT turn_id, effect_id, json_extract(tool_call_json, '$.arguments.observation.response_id') "
+                "FROM effects WHERE json_extract(tool_call_json, '$.type')='stream_evidence' "
+                "AND json_type(tool_call_json, '$.arguments.observation.response_id')='text' "
+                "AND length(json_extract(tool_call_json, '$.arguments.observation.response_id'))>0"
+            )
+        }
     for turn in status["turns"]:
         assert turn.keys() == {"turn_id", "effects", "status"}
+        base_effects = []
+        for effect in turn["effects"]:
+            base_effect = effect.copy()
+            response_id = identities.get((turn["turn_id"], effect["effect_id"]))
+            if response_id is not None:
+                assert base_effect.get("response_id") == response_id
+                del base_effect["response_id"]
+            base_effects.append(base_effect)
+        turn = {**turn, "effects": base_effects}
         assert all(effect.keys() == {"effect_id", "call_id", "status"} for effect in turn["effects"])
     return status["turns"]
 
@@ -77,6 +96,40 @@ def assert_fenced(terminal, state, rules=None):
     assert json.loads(result.stderr.splitlines()[-1]) == {"session_id": "chat", "turns": turns}
     assert saved_state_snapshot(state) == before
     return turns
+
+
+def test_status_schema_rejects_unretained_identity_and_extra_fields(terminal, provider, tmp_path):
+    state = tmp_path / "schema.sqlite"
+    provider[2].append(sse_reply(sse_wire(stream_events("Preview")[:-1])))
+    stopped = terminal(state, prompt="Question?")
+    assert (stopped.returncode, stopped.stdout) == (1, "Preview")
+    assert "displayed text is partial" in stopped.stderr
+    before = saved_state_snapshot(state)
+    turns = inspect_status(terminal, state)
+    turn, = turns
+    model, publication, diagnostic = turn["effects"]
+    assert model["status"] == publication["status"] == "unknown"
+    assert diagnostic["status"] == "observed" and diagnostic["response_id"] == "resp_fixture"
+
+    for change in ("missing_identity", "wrong_identity", "extra_field", "model_identity"):
+        status = json.loads(json.dumps({"session_id": "chat", "turns": turns}))
+        effects = status["turns"][0]["effects"]
+        if change == "missing_identity":
+            del effects[2]["response_id"]
+        elif change == "wrong_identity":
+            effects[2]["response_id"] = "resp_other"
+        elif change == "extra_field":
+            effects[2]["preview"] = "must not appear"
+        else:
+            effects[0]["response_id"] = diagnostic["response_id"]
+
+        def altered_status(*args):
+            return subprocess.CompletedProcess(args, 0, json.dumps(status), "")
+
+        with pytest.raises(AssertionError):
+            inspect_status(altered_status, state)
+
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
 
 
 @pytest.fixture
