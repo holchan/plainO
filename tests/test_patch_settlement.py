@@ -8,13 +8,356 @@ import sys
 
 import pytest
 
-from plaino.patch_tools import LocalPatchProvider, patch_turn_observer, register_patch_tools
+from plaino.patch_tools import LocalPatchProvider, patch_turn_observer, patch_world_tool, register_patch_tools
 from plaino.responses import ResponsesClient
 from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tools import ToolRegistry
 from test_cli import installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
+
+
+def reviewed_substitute():
+    provider = SubstitutePatch()
+    request = json.loads(edit_call({"identity": "opaque:file", "revision": "opaque:r1"})["arguments"])
+    preview = {"status": "preview", "operation_id": request["operation_id"], "path": request["path"],
+               "identity": request["identity"], "old_revision": request["revision"],
+               "new_revision": "opaque:r2", "edits": deepcopy(request["edits"]),
+               "applied_edits": [], "requires_readback": False, "text": "blue\n"}
+
+    def current_preview(**arguments):
+        provider.calls.append("preview")
+        assert arguments == request
+        arguments["edits"].clear()
+        return deepcopy(preview)
+
+    provider.preview_edit = current_preview
+    return provider, request, preview
+
+
+def test_patch_world_definition_captures_review_without_provider_access():
+    provider, request, preview = reviewed_substitute()
+    original = deepcopy(request)
+    definition = patch_world_tool(provider, binding="chosen-root-v1", request=request, preview=preview)
+    registry = ToolRegistry()
+    register_patch_tools(registry, provider)
+    assert registry.specifications()[2] == dict(
+        type="function", name=definition.name, description=definition.description,
+        parameters=definition.parameters, strict=False)
+    assert (definition.name, definition.effect, definition.binding) == ("apply_edit", "write", "chosen-root-v1")
+    assert provider.calls == []
+    definition.preflight(**request)
+    definition.preflight(**request)
+    provider.preview_edit = lambda **arguments: deepcopy(retained_preview)
+    retained_preview = deepcopy(preview)
+    request["edits"][0]["expected"] = "different"
+    preview["new_revision"] = "changed-after-review"
+    definition.preflight(**original)
+    native = definition.execute(**original)
+    call = edit_call({"identity": "opaque:file", "revision": "opaque:r1"})
+    result = {"type": "function_call_output", "call_id": call["call_id"], "output": json.dumps(native)}
+    assert definition.settled(call, result) is True
+    assert provider.calls == ["preview", "preview", "apply"]
+    for change in ({"new_revision": "opaque:unexpected"}, {"requires_readback": True},
+                   {"operation_id": "other"}, {"status": "unknown"}):
+        assert definition.settled(call, dict(result, output=json.dumps(dict(native, **change)))) is False
+    rejected = {"status": "rejected", "operation_id": original["operation_id"],
+                "applied_edits": [], "requires_readback": False, "error": {"code": "stale_revision"}}
+    assert definition.settled(call, dict(result, output=json.dumps(rejected))) is True
+
+
+@pytest.mark.parametrize("change", [
+    {"operation_id": "other"}, {"path": "other.txt"}, {"identity": "other"}, {"revision": "other"},
+    {"edits": [{"start": 0, "end": 3, "expected": "tan", "replacement": "blue"}]},
+    {"edits": [{"start": False, "end": 3, "expected": "red", "replacement": "blue"}]},
+    {"extra": "not reviewed"},
+])
+def test_patch_world_refuses_different_arguments_before_provider(change):
+    from plaino.world_tools import WorldPreconditionError
+
+    provider, request, preview = reviewed_substitute()
+    definition = patch_world_tool(provider, binding="root-v1", request=request, preview=preview)
+    for operation in (definition.preflight, definition.execute):
+        with pytest.raises(WorldPreconditionError, match="^unreviewed_patch$"):
+            operation(**dict(request, **change))
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "rejected"}, {"operation_id": "other"}, {"path": "other.txt"},
+    {"identity": "other"}, {"old_revision": "other"}, {"new_revision": ""},
+    {"requires_readback": 0}, {"applied_edits": [{}]}, {"edits": []}, {"text": "wrong"},
+    {"error": {"code": "source_changed"}},
+])
+def test_patch_world_rejects_unrelated_review_without_io(change):
+    provider, request, preview = reviewed_substitute()
+    with pytest.raises(ValueError, match="invalid reviewed patch"):
+        patch_world_tool(provider, binding="root-v1", request=request, preview=dict(preview, **change))
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize("change", [
+    {"identity": " "}, {"path": "../outside.txt"},
+    {"edits": [{"start": True, "end": 3, "expected": "red", "replacement": "blue"}]},
+    {"edits": [{"start": 0, "end": 3, "expected": "red", "replacement": "blue"}] * 2},
+])
+def test_patch_world_rejects_invalid_reviewed_request_without_io(change):
+    provider, request, preview = reviewed_substitute()
+    request.update(change)
+    preview.update({key: value for key, value in change.items() if key in preview})
+    with pytest.raises(ValueError, match="invalid reviewed patch"):
+        patch_world_tool(provider, binding="root-v1", request=request, preview=preview)
+    assert provider.calls == []
+
+
+def test_patch_world_rechecks_substituted_preview_without_publication():
+    from plaino.world_tools import WorldPreconditionError
+
+    provider, request, preview = reviewed_substitute()
+    definition = patch_world_tool(provider, binding="root-v1", request=request, preview=preview)
+    provider.preview_edit = lambda **arguments: dict(preview, new_revision="opaque:contradiction")
+    with pytest.raises(WorldPreconditionError, match="^stale_patch_preview$"):
+        definition.preflight(**request)
+    assert provider.calls == []
+
+
+def installed_granted_patch_probe():
+    from contextlib import closing
+    import hashlib
+    import json
+    from pathlib import Path
+    import sqlite3
+    import sys
+
+    base, target, mode, wire_call = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.patch_tools
+    from plaino.grant_store import GrantStore
+    from plaino.patch_tools import LocalPatchProvider, patch_world_tool
+    from plaino.responses import ResponsesClient
+    from plaino.search_tools import ScopedSearch
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import PermissionGrant
+    from plaino.world_tools import GrantSelection, WorldTools
+
+    assert Path(plaino.patch_tools.__file__).is_relative_to(target)
+    root = Path.cwd()
+    note = root / "version.txt"
+    unrelated = root / "unrelated.bin"
+    original_unrelated = unrelated.read_bytes()
+    state = root / ".state"
+    state.mkdir()
+    turn_path = state / ("atdd-edit-lost.sqlite" if mode == "lost" else "edit.sqlite")
+    grant_path = state / "atdd-edit-grants.sqlite"
+    replacements, entries, previews, selections = [], [], [], []
+    call = json.loads(wire_call)
+    approved = json.loads(call["arguments"])
+    search = ScopedSearch(root).search_text(
+        "3.13", max_files=2, max_bytes=16, max_results=1, include=["version.txt"])
+    assert search["files_considered"] == 2 and search["bytes_read"] == 5 and search["issues"] == []
+    hit, = search["results"]
+    assert (hit["source"]["path"], hit["start"], hit["end"], hit["text"]) == ("version.txt", 0, 4, "3.13")
+
+    class CountedPatch(LocalPatchProvider):
+        def preview_edit(self, **arguments):
+            previews.append(arguments)
+            return super().preview_edit(**arguments)
+
+        def apply_edit(self, **arguments):
+            entries.append(arguments)
+            if mode == "native-refusal":
+                note.write_bytes(b"9.99\n")
+            result = super().apply_edit(**arguments)
+            if mode == "mismatch":
+                result["new_revision"] = "opaque:contradictory"
+                result["observed_source"]["revision"] = result["new_revision"]
+            return result
+
+        def _replace(self, directory, stage, target):
+            assert target == "version.txt" and not replacements
+            with closing(sqlite3.connect(grant_path)) as database:
+                assert database.execute(
+                    "SELECT grant_id,call_id FROM plaino_grant_receipts").fetchall() == [("edit-once", "patch-1")]
+            super()._replace(directory, stage, target)
+            replacements.append(target)
+            if mode == "lost":
+                raise OSError("lost acknowledgement just after real replacement")
+
+    class ClaimRace(GrantStore):
+        def claim(self, *arguments, **options):
+            result = super().claim(*arguments, **options)
+            if mode == "after-claim" and result.allowed:
+                note.write_bytes(b"9.99\n")
+            return result
+
+    provider = CountedPatch(root)
+    source = provider.inspect_edit_file(hit["source"]["path"])["source"]
+    assert source["revision"] == hit["source"]["revision"] == approved["revision"]
+    assert source["identity"] == approved["identity"]
+    assert approved == dict(operation_id="change-1", path="version.txt", identity=source["identity"],
+                            revision=source["revision"], edits=[dict(start=0, end=4, expected="3.13", replacement="3.14")])
+    preview = provider.preview_edit(**approved)
+    projected = "sha256:" + hashlib.sha256(b"3.14\n").hexdigest()
+    assert preview["text"] == "3.14\n" and preview["new_revision"] == projected
+    definition = patch_world_tool(provider, binding="reviewed-root-v1:" + str(root), request=approved, preview=preview)
+    assert len(previews) == 1 and not entries and not replacements and note.read_bytes() == b"3.13\n"
+
+    def select(current):
+        assert current == call
+        selections.append(current["call_id"])
+        return GrantSelection("edit-once", 1)
+
+    def compose(store, grants, definition):
+        observations = ToolObservations()
+        tools = WorldTools(session_id="chat", store=store, grants=grants, tools=[definition],
+                           select_grant=select, observations=observations, clock=lambda: 110)
+        assert [item["name"] for item in tools.specifications()] == ["apply_edit"]
+        runner = DurableStreamingTurnRunner(ResponsesClient(base, timeout=5), store=store,
+                                           tools=tools, tool_observations=observations)
+        return tools, runner, observations
+
+    unknown = mode in ("lost", "mismatch")
+    grants = ClaimRace(grant_path)
+    with TurnStore(turn_path) as store:
+        store.create_session("chat")
+        tools, runner, observations = compose(store, grants, definition)
+        proposal = tools.proposal("apply_edit", approved)
+        grants.create(PermissionGrant("edit-once", proposal, "user", "reviewed-edit", 100, 200))
+        if mode == "before-claim":
+            note.write_bytes(b"9.99\n")
+        with tools.bind_stream(runner):
+            try:
+                outcome = runner.run("chat", "Apply only this separately reviewed version update", max_tool_rounds=1)
+            except DurableStreamingTurnError as error:
+                assert unknown and error.code == "needs_reconciliation", error
+            else:
+                assert not unknown
+                print(outcome.publication["messages"][-1]["content"])
+        attempted, terminal = observations.events()
+        assert attempted["call"] == terminal["call"] == {
+            key: call[key] for key in ("call_id", "name", "arguments")}
+        native_output = terminal["result"]
+        native = json.loads(native_output["output"])
+        saved, = store.recover("chat")
+        edit, = [effect for effect in saved["effects"] if effect["call_id"] == "patch-1"]
+        assert edit["tool_call"] == call
+        receipt = grants.get_receipt(edit["effect_id"], "patch-1")
+        spent = mode != "before-claim"
+        assert (receipt is not None) is spent
+        assert selections == (["patch-1"] if spent else [])
+        assert (grants.get("edit-once").grant.consumed_at is not None) is spent
+        if spent:
+            assert receipt.grant.grant_id == "edit-once" and receipt.attempt_id == edit["effect_id"]
+        if mode in ("before-claim", "after-claim"):
+            assert native["error"]["code"] == "stale_patch_preview" and not entries and not replacements
+        elif mode == "native-refusal":
+            assert native["status"] == "rejected" and native["error"]["code"] == "stale_revision"
+            assert len(entries) == 1 and not replacements
+        else:
+            assert len(entries) == len(replacements) == 1
+        assert len(previews) == (2 if mode == "before-claim" else 3)
+        if unknown:
+            assert saved["status"] == "needs_reconciliation" and saved["response"] is None
+            assert edit["status"] == "unknown" and edit["result"] is None and store.messages("chat") == []
+            diagnostic, = [effect for effect in saved["effects"] if effect["tool_call"]["type"] == "dispatch_observation"]
+            assert diagnostic["tool_call"]["arguments"]["effect_id"] == edit["effect_id"]
+            assert diagnostic["result"]["result"] == native_output
+            assert terminal["phase"] == "failed"
+            assert terminal["registry_observation"]["phase"] == "completed"
+            if mode == "lost":
+                assert native["status"] == "unknown" and native["requires_readback"] is True
+                assert native["error"]["code"] == "publication_unknown"
+            else:
+                assert native["status"] == "applied" and native["new_revision"] != projected
+        else:
+            assert saved["status"] == "published" and edit["status"] == "observed"
+            assert terminal["phase"] == "completed"
+            if mode == "ok":
+                assert native["status"] == "applied" and native["new_revision"] == projected
+                assert native["applied_edits"] == approved["edits"]
+                assert outcome.publication["messages"][-1] == {"role": "assistant", "content": "Version changed to 3.14."}
+    expected_bytes = b"3.14\n" if mode in ("ok", "lost", "mismatch") else b"9.99\n"
+    assert note.read_bytes() == expected_bytes and unrelated.read_bytes() == original_unrelated
+    with closing(sqlite3.connect(turn_path)) as database:
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (int(not unknown),)
+    if unknown:
+        fresh = LocalPatchProvider(root)
+        fresh_grants = GrantStore(grant_path)
+        fresh_definition = patch_world_tool(fresh, binding=definition.binding, request=approved, preview=preview)
+        with TurnStore(turn_path) as store:
+            assert store.recover("chat") == [saved]
+            tools, runner, observations = compose(store, fresh_grants, fresh_definition)
+            assert fresh.compare_edit(approved, preview)["observed_state"] == "expected"
+            for active in (runner, TurnRunner(ResponsesClient(base, timeout=5), store=store,
+                                              tools=tools, tool_observations=observations)):
+                with tools.bind_stream(runner):
+                    try:
+                        active.run("chat", "Do not replay this uncertain edit", max_tool_rounds=1)
+                    except (TurnError, DurableStreamingTurnError) as error:
+                        assert error.code == "needs_reconciliation"
+                    else:
+                        raise AssertionError("unknown replacement allowed continuation")
+            assert observations.events() == [] and store.recover("chat") == [saved]
+        with closing(sqlite3.connect(turn_path)) as database:
+            assert database.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.name')='apply_edit' AND result_json IS NULL").fetchone() == (1,)
+            assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert note.read_bytes() == b"3.14\n" and len(replacements) == 1
+    with closing(sqlite3.connect(grant_path)) as database:
+        count, = database.execute("SELECT count(*) FROM plaino_grant_receipts WHERE grant_id='edit-once' AND call_id='patch-1'").fetchone()
+        assert count == int(spent)
+    print(f"{mode}: replacements={len(replacements)} receipts={count} unresolved={int(unknown)}")
+    print(json.dumps(native_output))
+
+
+def test_installed_granted_reviewed_patch_turn(tmp_path, installed_cli, responses_server):
+    from pathlib import Path
+    import shutil
+
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    for mode in ("ok", "lost", "before-claim", "after-claim", "native-refusal", "mismatch"):
+        root = tmp_path / mode
+        root.mkdir()
+        (root / "version.txt").write_bytes(b"3.13\n")
+        (root / "unrelated.bin").write_bytes(b"untouched\x00\xff\r\n")
+        source = LocalPatchProvider(root).inspect_edit_file("version.txt")["source"]
+        approved = dict(operation_id="change-1", path="version.txt", identity=source["identity"],
+                        revision=source["revision"], edits=[dict(start=0, end=4, expected="3.13", replacement="3.14")])
+        call = dict(type="function_call", id="patch-item", status="completed", name="apply_edit",
+                    call_id="patch-1", arguments=json.dumps(approved))
+        created, terminal = stream_events()
+        created["response"]["id"] = terminal["response"]["id"] = "edit-offer"
+        terminal["response"]["output"] = [call]
+        replies.append(sse_reply(sse_wire([created, terminal])))
+        unknown = mode in ("lost", "mismatch")
+        if not unknown:
+            successor = stream_events("Version changed to 3.14." if mode == "ok" else "Edit refused.")
+            successor[0]["response"]["id"] = successor[-1]["response"]["id"] = "edit-answer"
+            replies.append(sse_reply(sse_wire(successor)))
+        url = base.removesuffix("/v1") + f"/edit-{mode}/v1"
+        start = len(requests)
+        probe = inspect.getsource(installed_granted_patch_probe) + "\ninstalled_granted_patch_probe()"
+        run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                              url, str(target), mode, json.dumps(call)], cwd=root,
+                             capture_output=True, text=True, encoding="utf-8", timeout=45)
+        print(run.stdout, end="")
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert run.stderr == ""
+        observed = requests[start:]
+        assert len(observed) == (1 if unknown else 2) and not replies
+        assert all(request["path"] == f"/edit-{mode}/v1/responses" for request in observed)
+        assert observed[0]["body"]["stream"] is True and "previous_response_id" not in observed[0]["body"]
+        assert [tool["name"] for tool in observed[0]["body"]["tools"]] == ["apply_edit"]
+        if not unknown:
+            assert observed[1]["body"]["previous_response_id"] == "edit-offer"
+            assert observed[1]["body"]["input"] == [json.loads(run.stdout.splitlines()[-1])]
+        if mode == "lost":
+            retained = Path(__file__).resolve().parents[1] / ".state"
+            retained.mkdir(exist_ok=True)
+            for name in ("atdd-edit-lost.sqlite", "atdd-edit-grants.sqlite"):
+                shutil.copyfile(root / ".state" / name, retained / name)
 
 
 def edit_call(source, edits=None):

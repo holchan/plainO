@@ -18,6 +18,7 @@ from plaino.cancellation import CancellationRequested, CancellationToken
 if TYPE_CHECKING:
     from plaino.session import ToolObservations
     from plaino.tools import ToolRegistry
+    from plaino.world_tools import WorldTool
 
 
 class PatchProvider(Protocol):
@@ -770,8 +771,87 @@ def patch_turn_observer(observations: "ToolObservations") -> Callable[[dict], No
     return observe
 
 
-def register_patch_tools(registry: "ToolRegistry", provider: PatchProvider) -> None:
-    """Register an interchangeable provider atomically; do not call its operations."""
+def patch_world_tool(provider: PatchProvider, *, binding: str,
+                     request: dict, preview: dict) -> "WorldTool":
+    """Select one reviewed replacement; current authority still belongs to the host."""
+    from plaino.world_tools import WorldPreconditionError, WorldTool, _capture
+
+    if type(binding) is not str or not binding.strip():
+        raise ValueError("select a trusted patch binding revision")
+    request, preview = _capture(request), _capture(preview)
+    def encoded(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+
+    try:
+        if (type(request) is not dict
+                or set(request) != {"operation_id", "path", "identity", "revision", "edits"}
+                or not all(_nonempty_text(request[key]) for key in
+                           ("operation_id", "path", "identity", "revision"))):
+            raise ValueError("invalid reviewed request")
+        _parts(request["path"])
+        edits = _ordered_edits(request["edits"])
+        if (type(preview) is not dict or preview["status"] != "preview" or preview.get("error") is not None
+                or preview["requires_readback"] is not False
+                or type(preview["applied_edits"]) is not list or preview["applied_edits"]
+                or any(preview[key] != request[key] for key in ("operation_id", "path", "identity"))
+                or preview["old_revision"] != request["revision"]
+                or not _nonempty_text(preview["new_revision"])
+                or _ordered_edits(preview["edits"]) != edits
+                or not _consistent_application(edits, {}, same_revision=(
+                    preview["new_revision"] == request["revision"]))):
+            raise ValueError("invalid reviewed preview")
+        for edit in edits:
+            edit["expected"].encode("utf-8")
+        if "text" in preview:
+            text, shift = preview["text"], 0
+            if type(text) is not str:
+                raise ValueError("invalid reviewed text")
+            text.encode("utf-8")
+            for edit in edits:
+                start = edit["start"] + shift
+                end = start + len(edit["replacement"])
+                if end > len(text) or text[start:end] != edit["replacement"]:
+                    raise ValueError("contradictory reviewed text")
+                shift += len(edit["replacement"]) - len(edit["expected"])
+    except (KeyError, TypeError, ValueError, _Rejected):
+        raise ValueError("invalid reviewed patch") from None
+    pinned_request, pinned_preview = encoded(request), encoded(preview)
+
+    def exact(arguments):
+        try:
+            if encoded(_capture(arguments)) == pinned_request:
+                return
+        except (TypeError, ValueError, RecursionError):
+            pass
+        raise WorldPreconditionError("unreviewed_patch") from None
+
+    def preflight(**arguments):
+        exact(arguments)
+        current = provider.preview_edit(**deepcopy(request))
+        try:
+            if encoded(_capture(current)) == pinned_preview:
+                return
+        except (TypeError, ValueError, RecursionError):
+            pass
+        raise WorldPreconditionError("stale_patch_preview") from None
+
+    def execute(**arguments):
+        exact(arguments)
+        return provider.apply_edit(**deepcopy(request))
+
+    def settled(call, result):
+        if not _patch_settled(call, result):
+            return False
+        arguments = json.loads(call["arguments"], object_pairs_hook=_unique_fields)
+        native = json.loads(result["output"], object_pairs_hook=_unique_fields)
+        return (encoded(arguments) == pinned_request and
+                (native["status"] == "rejected" or native["new_revision"] == preview["new_revision"]))
+
+    name, description, parameters, _ = _patch_definitions(provider)[2]
+    return WorldTool(name, description, parameters, "write", binding, preflight, execute, settled=settled)
+
+
+def _patch_definitions(provider: PatchProvider) -> list:
     string = {"type": "string"}
     edit = {"type": "object", "properties": {
         "start": {"type": "integer"}, "end": {"type": "integer"},
@@ -781,7 +861,7 @@ def register_patch_tools(registry: "ToolRegistry", provider: PatchProvider) -> N
         "operation_id": string, "path": string, "identity": string, "revision": string,
         "edits": {"type": "array", "items": edit},
     }, "required": ["operation_id", "path", "identity", "revision", "edits"], "additionalProperties": False}
-    registry.register_many([
+    return [
         ("inspect_edit_file", "Inspect one bounded UTF-8 file's identity and byte revision.", {
             "type": "object", "properties": {"path": string}, "required": ["path"],
             "additionalProperties": False,
@@ -794,4 +874,9 @@ def register_patch_tools(registry: "ToolRegistry", provider: PatchProvider) -> N
             "type": "object", "properties": {"operation_id": string}, "required": ["operation_id"],
             "additionalProperties": False,
         }, provider.readback_edit),
-    ])
+    ]
+
+
+def register_patch_tools(registry: "ToolRegistry", provider: PatchProvider) -> None:
+    """Register an interchangeable provider atomically; do not call its operations."""
+    registry.register_many(_patch_definitions(provider))
