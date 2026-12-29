@@ -118,11 +118,12 @@ this synchronous check/copy boundary; the adapter does not lock external objects
 
 The owning adapter applies these per-value allowances to the incoming request,
 each fixture-native reply/event, fixture cancellation/inspection evidence, and
-configured Responses cancellation/inspection observations. They are separate
+configured Responses cancellation/inspection observations and linked failure fields
+(`response`, `event`), detached together before cleanup. These limits are separate
 from cumulative stream, output and durable-storage budgets. A fixture terminal
 event includes its nested native result in the event budget; result decoding
-also uses the same limits. Responses replies and iterators remain pass-through:
-their transport limits and validation stay in `ResponsesClient` and the runner.
+also uses the same limits. Other Responses reply/event budgets remain with the
+transport and runner; unparented replies/iterators retain identity.
 
 Request overflow raises a payload-free `ValueError` before create/stream or
 submit/events; no cancel or inspect operation is triggered. Incoming evidence
@@ -154,6 +155,14 @@ its original source role is data, not a new governing message. Instruction
 omission, null, and empty text remain distinct. The caller supplies current
 instructions again on each continuation and later turn, as the existing runners
 already do.
+
+`ResponsesProvider` captures `previous_response_id` before delegation. Present
+direct/SSE echoes (including failures) must match exactly; null/malformed/foreign
+echoes raise payload-free `ResponsesProtocolError` without `.response` or later repair.
+Omitted echoes are compatible, not proof of lineage. Always close linked streams after rejection.
+Cleanup preserves primary errors, bounded prefixes, separate cleanup errors and the diagnostic
+`stream close must complete synchronously`. Failure snapshots preserve exception identity;
+overflow raises `ResponsesProtocolError`. Reconcile, never replay.
 
 Response IDs, output item IDs and call IDs come from provider evidence. Fixture
 conversion rejects missing identities and duplicate item/call IDs. Inspection
@@ -261,8 +270,7 @@ output evidence, and provider-reported usage. Existing terminal telemetry is
 retained. `run(raise_errors=True)` raises the cleanup error after recording the
 result; later run/close calls return that result without repeating cleanup.
 A wrapper returning is no proof of local resource release or remote quiescence.
-Local close never requests remote cancellation or inspection. Responses adapter
-delegation and HTTP ownership are unchanged.
+Local close never requests remote cancellation or inspection.
 
 A request has `model` and `dialogue`. Each ordinary input message becomes
 `{"speaker": "user", "parts": CONTENT}` (using its exact role). `CONTENT` is

@@ -7,6 +7,7 @@ stream validation, telemetry and recovery; ResponsesClient owns HTTP and SSE.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import inspect
 import json
@@ -292,8 +293,117 @@ class _CapabilityBoundary:
         return payload
 
 
+def _check_parent(expected: str, response) -> None:
+    if isinstance(response, dict) and "previous_response_id" in response:
+        actual = response["previous_response_id"]
+        if type(actual) is not str or actual != expected:
+            raise ResponsesProtocolError("Response previous_response_id mismatch") from None
+
+
+@contextmanager
+def _check_failure_parent(expected: str):
+    try:
+        yield
+    except Exception as error:
+        _check_parent(expected, getattr(error, "response", None))
+        event = getattr(error, "event", None)
+        if isinstance(event, dict):
+            _check_parent(expected, event.get("response"))
+        raise
+
+
+def _check_cleanup(work, message):
+    if inspect.isawaitable(work) or inspect.isgenerator(work) or inspect.isasyncgen(work):
+        if ((inspect.iscoroutine(work) and inspect.getcoroutinestate(work) == inspect.CORO_CREATED)
+                or (inspect.isgenerator(work) and inspect.getgeneratorstate(work) == inspect.GEN_CREATED)):
+            work.close()
+        raise TypeError(message) from None
+
+
+class _LinkedEvents(Iterator[dict]):
+    """Acquire before the owner's cancellation checkpoint; never prefetch."""
+
+    def __init__(self, stream, parent: str, snapshot_limits: SnapshotLimits):
+        if not callable(getattr(stream, "close", None)):
+            raise TypeError("client.stream(payload) must return a closeable stream")
+        self._parent = parent
+        self._snapshot_limits = snapshot_limits
+        self._resources = [stream]
+        self._reader = None
+        self._cleanup_error = None
+
+    @contextmanager
+    def _guard(self):
+        try:
+            with _check_failure_parent(self._parent):
+                yield
+        except BaseException as error:
+            primary, evidence = error, None
+            try:
+                if isinstance(error, ResponsesProviderError):
+                    try:
+                        evidence = _snapshot({"response": error.response, "event": error.event}, self._snapshot_limits)
+                    except ValueError:
+                        primary = ResponsesProtocolError("Invalid linked failure evidence")
+                        raise primary from None
+            finally:
+                try:
+                    self._release()
+                except BaseException as cleanup_error:
+                    raise primary from cleanup_error
+                finally:
+                    if evidence is not None:
+                        error.response, error.event = evidence["response"], evidence["event"]
+            raise
+
+    def __iter__(self):
+        if self._resources and self._reader is None:
+            with self._guard():
+                stream = self._resources[0]
+                self._reader = iter(stream)
+                if self._reader is not stream:
+                    self._resources.append(self._reader)
+        return self
+
+    def __next__(self):
+        if not self._resources:
+            raise StopIteration
+        iter(self)
+        with self._guard():
+            event = next(self._reader)
+            if isinstance(event, dict):
+                _check_parent(self._parent, event.get("response"))
+            return event
+
+    def _release(self):
+        if not self._resources:
+            return
+        resource = self._resources.pop()
+        try:
+            with _check_failure_parent(self._parent):
+                close = getattr(resource, "close", None)
+                if not self._resources or callable(close):
+                    _check_cleanup(close(), "stream close must complete synchronously")
+        except BaseException as error:
+            if self._cleanup_error is None or (isinstance(self._cleanup_error, Exception)
+                                               and not isinstance(error, Exception)):
+                self._cleanup_error = error
+            raise self._cleanup_error
+        finally:
+            self._reader = None
+            self._release()
+
+    def close(self):
+        try:
+            self._release()
+            if self._cleanup_error is not None:
+                raise self._cleanup_error
+        finally:
+            self._cleanup_error = None
+
+
 class ResponsesProvider(_CapabilityBoundary):
-    """Admit capabilities, then delegate unchanged to an existing client.
+    """Admit capabilities and correlate supplied continuation parent echoes.
 
     Optional remote operations are injected deliberately. ResponsesClient itself
     implements neither cancellation nor outcome retrieval.
@@ -317,12 +427,23 @@ class ResponsesProvider(_CapabilityBoundary):
         self._inspect = inspect
 
     def create(self, payload: dict) -> dict:
-        return self._client.create(self.validate_request(payload))
+        request = self.validate_request(payload)
+        parent = request.get("previous_response_id")
+        if parent is None:
+            return self._client.create(request)
+        with _check_failure_parent(parent):
+            response = self._client.create(request)
+        _check_parent(parent, response)
+        return response
 
     def stream(self, payload: dict) -> Iterator[dict]:
         # Validate eagerly, even though the underlying transport may be lazy.
         request = self.validate_request(payload, streaming=True)
-        return self._client.stream(request)
+        parent = request.get("previous_response_id")
+        if parent is None:
+            return self._client.stream(request)
+        with _check_failure_parent(parent):
+            return _LinkedEvents(self._client.stream(request), parent, self.snapshot_limits)
 
     def cancel_response(self, response_id: str) -> dict:
         """Return detached acknowledgement evidence; do not assert quiescence."""
