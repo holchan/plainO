@@ -4,7 +4,8 @@ The local handlers below are explicit fixture bindings, not production search,
 editing or process adapters and not evidence of real-model competence.
 """
 
-from contextlib import closing
+import asyncio
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -23,6 +24,8 @@ import pytest
 from plaino.cancellation import CancellationToken
 from plaino.file_tools import ScopedFiles
 from plaino.grant_store import GrantStore
+from plaino.process_tools import LocalProcessProvider, ProcessWorld, process_world_tool
+from plaino.recovery import inspect_pending_dispatch
 from plaino.responses import ResponsesClient
 from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
@@ -33,7 +36,7 @@ from plaino.world_tools import (
     GrantSelection, WorldDispatchError, WorldPreconditionError, WorldTool, WorldTools,
     _capture,
 )
-from test_cli import installed_cli, provider, sse_reply
+from test_cli import installed_cli, provider, provider as responses_server, sse_reply, sse_wire
 from test_streaming_store import events, round_provider, tool_call, tool_stream, wire
 
 
@@ -214,6 +217,529 @@ def harness(tmp_path):
     finally:
         value.store.close()
 
+
+@pytest.mark.parametrize("case", ["absent", "true", "false", "truthy", "deferred", "throws",
+                                  "invalid_result", "no_grant", "native_refusal"])
+def test_world_settlement_only_after_serialized_provider_result(harness, case):
+    entered, evaluated = [], []
+    def execute():
+        entered.append(case)
+        if case == "native_refusal":
+            raise WorldPreconditionError("stale_revision")
+        return object() if case == "invalid_result" else {"state": "unknown"}
+    async def deferred():
+        pytest.fail("a verdict must never be awaited")
+    def settled(proposal, result):
+        evaluated.append((dict(proposal), dict(result)))
+        proposal.clear()
+        result.clear()
+        if case == "throws":
+            raise ValueError("no terminal readback")
+        if case == "deferred":
+            return deferred()
+        return 1 if case == "truthy" else case in ("true", "invalid_result")
+    definition = WorldTool("probe", "Inspect state", schema(), "external", "probe:3", lambda: None, execute)
+    if case != "absent":
+        definition = replace(definition, settled=settled)
+    other = replace(definition, name="other", settled=lambda call, result: pytest.fail("wrong policy"))
+    harness.tools = WorldTools(session_id="chat", store=harness.store, grants=harness.grants,
+                               tools=[definition, other], observations=harness.observations,
+                               select_grant=lambda item: harness.selected.get(item["call_id"]), clock=lambda: 110)
+    item = call("probe", {})
+    if case != "no_grant":
+        harness.permit(item)
+    model = FixtureModel(item)
+    failed = case in ("false", "truthy", "deferred", "throws", "invalid_result")
+    if failed:
+        with pytest.raises(TurnError) as caught:
+            harness.runner(model).run("chat", "Observe")
+        assert caught.value.code == ("boundary_error" if case == "throws" else "needs_reconciliation") and len(model.requests) == 1
+        assert not harness.store.messages("chat")
+    else:
+        harness.runner(model).run("chat", "Observe")
+        assert len(model.requests) == 2
+    attempted, terminal = harness.observations.events()
+    assert attempted == {"phase": "attempted", "call": {key: item[key] for key in ("call_id", "name", "arguments")}}
+    assert terminal["call"] == attempted["call"] and terminal["handler_started"] is True
+    assert terminal["phase"] == ("failed" if failed else "completed")
+    assert entered == ([] if case == "no_grant" else [case])
+    if case in ("no_grant", "native_refusal"):
+        assert json.loads(terminal["result"]["output"]) == refusal("no_grant" if case == "no_grant" else "stale_revision")
+    elif case == "invalid_result":
+        assert json.loads(terminal["result"]["output"])["error"]["code"] == "invalid_result"
+    else:
+        assert terminal["result"] == {"type": "function_call_output", "call_id": "call-1",
+                                      "output": '{"state":"unknown"}'}
+    if case in ("absent", "invalid_result", "no_grant", "native_refusal"):
+        assert not evaluated and "registry_observation" not in terminal
+    else:
+        assert evaluated == [(attempted["call"], terminal["result"])]
+        if failed:
+            assert terminal["registry_observation"] == {**attempted, "phase": "completed", "handler_started": True,
+                                                        "result": terminal["result"]}
+    if case == "false":
+        harness.reopen()
+        inspect_settlement_diagnostic(harness, definition)
+
+
+def inspect_settlement_diagnostic(harness, definition):
+    def forbidden(*args, **kwargs):
+        pytest.fail("inspection touched execution")
+    tools = WorldTools(session_id="chat", store=harness.store, grants=harness.grants,
+                       tools=[replace(definition, execute=forbidden, preflight=forbidden, settled=forbidden)],
+                       observations=ToolObservations(), select_grant=forbidden, clock=forbidden)
+    row, = harness.store.recovery_page("chat", limit=1, max_effects=16, max_bytes=100000)["rows"]
+    original = deepcopy(row)
+    effect, = [item for item in row["effects"] if item["tool_call"]["type"] == "function_call"]
+    report = tools.inspect_admission(row, turn_id=row["turn_id"], effect_id=effect["effect_id"], max_effects=16)
+    assert (report.state, report.action, report.phase, report.handler_started) == (
+        "admission_observed", "await_readback", "failed", True)
+    receipt, = harness.grants.list_receipts("chat", max_receipts=1, max_bytes=4096)
+    assert report.receipt == receipt and (receipt.attempt_id, receipt.call_id, receipt.revision) == (
+        effect["effect_id"], effect["call_id"], 2)
+    for value in (report.tool_call, report.output, report.diagnostic):
+        value.clear()
+    for defect in ("phase", "handler_started", "nested", "call_id", "name", "arguments", "output", "shape"):
+        candidate = deepcopy(row)
+        diagnostic, = [item for item in candidate["effects"] if item["tool_call"]["type"] == "dispatch_observation"]
+        evidence = diagnostic["result"]
+        terminal = evidence.get("dispatch", evidence.get("observations", [evidence])[-1])
+        registry = terminal["registry_observation"]
+        if defect in ("phase", "handler_started"):
+            registry[defect] = "failed" if defect == "phase" else False
+        elif defect == "nested":
+            registry["registry_observation"] = deepcopy(registry)
+        elif defect in ("call_id", "name", "arguments"):
+            registry["call"][defect] = "mismatched"
+        elif defect == "output":
+            registry["result"]["output"] = "mismatched"
+        else:
+            terminal["registry_observation"] = []
+        diagnostic["tool_call"]["arguments"]["observation"] = deepcopy(evidence)
+        with pytest.raises(ValueError):
+            inspect_pending_dispatch(candidate, session_id="chat", turn_id=row["turn_id"],
+                                     effect_id=effect["effect_id"], max_effects=16)
+    assert row == original == harness.store.recovery_page("chat", limit=1, max_effects=16, max_bytes=100000)["rows"][0]
+    assert effect["status"] == "unknown" and not harness.store.messages("chat")
+
+
+@pytest.mark.parametrize("direct,verdict,lost_delivery_ack,appended,interrupted_delivery", [
+    (False, "cancelled", False, True, False), (False, "cancelled", True, True, False),
+    (False, "false", True, True, False), (False, "throws", True, True, False),
+    (False, "throws", True, False, False), (False, "throws", False, True, False),
+    (False, "cancelled", True, False, False), (False, "false", True, False, True), (False, "false", True, True, True),
+    pytest.param(True, "cancelled", True, False, False, id="direct-before-record"),
+    pytest.param(True, "cancelled", True, True, False, id="direct-after-record"),
+    (True, "throws", False, True, False), (True, "throws", True, False, True),
+])
+def test_interrupted_settlement_preserves_completed_receipt(harness, direct, verdict, lost_delivery_ack,
+                                                           appended, interrupted_delivery):
+    submitted = harness.root / "submitted"
+    interruptions, evaluations = [], []
+    delivery = (asyncio.CancelledError("interrupted terminal delivery") if interrupted_delivery
+                else OSError("lost terminal acknowledgement"))
+    class Observations(ToolObservations):
+        def __call__(self, event):
+            if appended or event["phase"] != "failed":
+                super().__call__(event)
+            if lost_delivery_ack and event["phase"] == "failed":
+                event["registry_observation"].clear()
+                event.clear()
+                raise delivery
+    def submit():
+        with submitted.open("ab") as destination:
+            destination.write(b"one\n")
+        return {"receipt": "return-42"}
+    def settled(call, result):
+        evaluations.append(call["call_id"])
+        call.clear()
+        result.clear()
+        try:
+            return decision.result()
+        except asyncio.CancelledError as error:
+            interruptions.append(error)
+            raise
+    definition = WorldTool("submit", "File a ticket", schema(), "external", "local:1",
+                           lambda: None, submit, settled=settled)
+    harness.observations = Observations()
+    harness.tools = WorldTools(session_id="chat", store=harness.store, grants=harness.grants,
+                               tools=[definition], observations=harness.observations, clock=lambda: 110,
+                               select_grant=lambda item: harness.selected[item["call_id"]])
+    item = tool_call("ticket-1", "submit")
+    grant_id = harness.permit(item)
+    with asyncio.Runner() as loop, round_provider(tool_stream(item)) as (base, requests):
+        decision = loop.get_loop().create_future()
+        if verdict == "cancelled":
+            decision.cancel()
+        elif verdict == "throws":
+            decision.set_exception(ValueError("indeterminate"))
+        else:
+            decision.set_result(False)
+        model = FixtureModel(item)
+        runner = (harness.runner(model) if direct else
+                  DurableStreamingTurnRunner(ResponsesClient(base, timeout=3), harness.store,
+                                             tools=harness.tools, tool_observations=harness.observations))
+        expected = (asyncio.CancelledError if verdict == "cancelled" or interrupted_delivery and verdict != "throws"
+                    else TurnError if direct else DurableStreamingTurnError)
+        with nullcontext() if direct else harness.tools.bind_stream(runner), pytest.raises(expected) as caught:
+            runner.run("chat", "File a ticket")
+        if verdict == "cancelled":
+            assert interruptions == [caught.value]
+            assert caught.value.__cause__ is (delivery if lost_delivery_ack else None)
+        elif interrupted_delivery and verdict != "throws":
+            assert caught.value is delivery and not interruptions
+        else:
+            assert caught.value.code == ("boundary_error" if direct else "needs_reconciliation")
+            failure = caught.value.__cause__
+            assert isinstance(failure, ObservationError)
+            assert failure.__cause__ is (decision.exception() if verdict == "throws" else delivery)
+            if verdict == "throws":
+                assert failure.__cause__.__cause__ is (delivery if lost_delivery_ack else None)
+        assert len(model.requests if direct else requests) == 1 and evaluations == ["ticket-1"]
+    observed = harness.observations.events()
+    harness.reopen()
+    turn, = harness.store.recover("chat")
+    assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+    assert not harness.store.messages("chat") and submitted.read_bytes() == b"one\n"
+    original, = [effect for effect in turn["effects"] if effect["tool_call"] == item]
+    publications = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "stream_publication"]
+    assert len(publications) == (0 if direct else 1)
+    assert original["status"] == "unknown" and all(effect["status"] == "unknown" for effect in publications)
+    receipt, = harness.grants.list_receipts("chat", max_receipts=1, max_bytes=4096)
+    assert (receipt.grant.grant_id, receipt.attempt_id, receipt.call_id) == (grant_id, original["effect_id"], "ticket-1")
+    attempted = {"phase": "attempted", "call": {key: item[key] for key in ("call_id", "name", "arguments")}}
+    result = {"type": "function_call_output", "call_id": "ticket-1", "output": '{"receipt":"return-42"}'}
+    completed = {**attempted, "phase": "completed", "handler_started": True, "result": result}
+    assert observed == [attempted, {**completed, "phase": "failed", "registry_observation": completed}]
+    inspect_settlement_diagnostic(harness, definition)
+    diagnostic, = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "dispatch_observation"]
+    if direct:
+        assert diagnostic["result"] == observed[-1]
+    elif verdict == "cancelled" or interrupted_delivery and verdict != "throws":
+        assert diagnostic["result"] == {"observations": observed}
+    else:
+        assert diagnostic["result"] == {"dispatch": observed[-1]}
+        assert failure.observation == observed[-1]
+
+
+VERIFY_SOURCE = (
+    "import hashlib, sys\n"
+    "from pathlib import Path\n"
+    "data = Path(sys.argv[1]).read_bytes()\n"
+    "if hashlib.sha256(data).hexdigest() != sys.argv[2]: sys.exit(9)\n"
+    "with open('verified.txt', 'ab') as receipt: receipt.write(data + b'\\n')\n"
+    "sys.stdout.buffer.write(data)\n"
+)
+
+
+def verification_arguments(root, revision):
+    return dict(operation_id="verify-7", executable=sys.executable,
+                argv=["-I", "-B", "-c", VERIFY_SOURCE, "note.txt", revision], cwd=str(root),
+                environment_policy="replace", environment={}, timeout_seconds=5, stdin="",
+                max_input_bytes=0, max_stdout_bytes=64, max_stderr_bytes=64)
+
+
+@pytest.mark.parametrize("case", ["invalid", "no_grant", "wrong_operation", "denied", "stale"])
+def test_native_world_requires_exact_grant_then_current_authority(harness, case):
+    source = harness.root / "note.txt"
+    revision = hashlib.sha256(source.read_bytes()).hexdigest()
+    arguments = verification_arguments(harness.root, revision)
+    if case == "invalid":
+        arguments["max_input_bytes"] = -1
+    decisions = []
+    def authorize(request):
+        decisions.append(request)
+        return case != "denied" and hashlib.sha256(source.read_bytes()).hexdigest() == revision
+    with LocalProcessProvider() as provider:
+        world = ProcessWorld(provider, authorize=authorize)
+        definition = process_world_tool(world, binding="verify:v1:" + revision)
+        harness.tools = WorldTools(session_id="chat", store=harness.store, grants=harness.grants,
+                                   tools=[definition], observations=harness.observations, clock=lambda: 110,
+                                   select_grant=lambda item: harness.selected.get(item["call_id"]))
+        item = call("run_process", arguments)
+        if case != "no_grant":
+            approved = dict(arguments, operation_id="other") if case == "wrong_operation" else arguments
+            grant_id = harness.permit(item, proposal=harness.tools.proposal("run_process", approved))
+        if case == "stale":
+            source.write_bytes(b"different revision")
+        model = FixtureModel(item)
+        harness.runner(model).run("chat", "Verify")
+        attempted, terminal = harness.observations.events()
+        assert attempted["phase"] == "attempted" and terminal["phase"] == "completed"
+        assert len(model.requests) == 2 and not (harness.root / "verified.txt").exists()
+        native = json.loads(terminal["result"]["output"])
+        if case in ("denied", "stale"):
+            assert len(decisions) == 1 and native["state"] == "denied"
+            assert world.read_process("verify-7") == native and harness.grants.get(grant_id).revision == 2
+        else:
+            assert not decisions and world.read_process("verify-7")["error"]["code"] == "unknown_operation"
+            assert native == refusal({"invalid": "invalid_arguments", "no_grant": "no_grant",
+                                      "wrong_operation": "scope_mismatch"}[case])
+            if case != "no_grant":
+                assert harness.grants.get(grant_id).revision == 1
+
+
+def installed_verifier():
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    import hashlib
+    import json
+    from pathlib import Path
+    import threading
+    import time
+    target, base, state = sys.argv[1:]
+    sys.path.insert(0, target)
+    from plaino.grant_store import GrantStore
+    from plaino.process_tools import (
+        AmbiguousLaunch, LocalProcessProvider, ProcessObservation, ProcessRequest, ProcessWorld, process_world_tool,
+    )
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTools
+    for symbol in (ProcessWorld, WorldTools):
+        assert Path(sys.modules[symbol.__module__].__file__).is_relative_to(target)
+    lost = state != "settled.sqlite"
+    client = ResponsesClient(base, timeout=5)
+    revision = hashlib.sha256(b"verified").hexdigest()
+    arguments = verification_arguments(Path.cwd(), revision)
+    expected = ProcessRequest(sys.executable, ("-I", "-B", "-c", VERIFY_SOURCE, "note.txt", revision),
+                              str(Path.cwd()), "replace", {}, 5, "", 0, 64, 64)
+    admissions, launches, native_failures = [], [], []
+    cancellation_error = OSError("lost cancellation acknowledgement")
+    failure = {"poll.sqlite": "readback_unknown", "cancellation.sqlite": "cancellation_unknown",
+               "cleanup.sqlite": "completion_unknown"}.get(state)
+    dispatch_thread = threading.get_ident()
+    monitor_ready, monitor_results = threading.Event(), []
+    class MonitoredWorld(ProcessWorld):
+        def run_process(self, **arguments):
+            try:
+                return super().run_process(**arguments)
+            except OSError as error:
+                assert state == "cancellation.sqlite" and error is cancellation_error
+                attempt = self._find(arguments["operation_id"])
+                with attempt.lock:
+                    native_failures.append(self._result(arguments["operation_id"], attempt))
+                raise
+        def _result(self, operation_id, attempt):
+            if failure and attempt.error == failure and not monitor_results:
+                def monitor():
+                    acquired = attempt.lock.acquire(blocking=False)
+                    if acquired:
+                        attempt.lock.release()
+                    result = read_exit() if acquired else None
+                    monitor_ready.set()
+                    return result if acquired else read_exit()
+                monitor_results.append(reader.submit(monitor))
+                assert monitor_ready.wait(5), "independent monitor did not reach the snapshot boundary"
+            return super()._result(operation_id, attempt)
+    def authorize(request):
+        current = hashlib.sha256(Path("note.txt").read_bytes()).hexdigest()
+        admissions.append((request, current))
+        return request == expected and current == revision and len(admissions) == 1
+    class Verifier(LocalProcessProvider):
+        def launch(self, operation_id, request):
+            launches.append((operation_id, request))
+            assert launches == [("verify-7", expected)] and admissions == [(expected, revision)]
+            receipt, = GrantStore("grant.sqlite").list_receipts("chat", max_receipts=1, max_bytes=4096)
+            assert receipt.grant.proposal == proposal and receipt.call_id == "check-1"
+            handle = super().launch(operation_id, request)
+            if lost and not failure:
+                raise AmbiguousLaunch(handle)
+            return handle
+        def readback(self, handle):
+            if state == "poll.sqlite" and not monitor_results:
+                raise OSError("lost first poll")
+            if (state in ("cancellation.sqlite", "cleanup.sqlite")
+                    and threading.get_ident() == dispatch_thread and not monitor_results):
+                return ProcessObservation()
+            return super().readback(handle)
+        def cancel(self, handle):
+            if state == "cancellation.sqlite":
+                raise cancellation_error
+            if state != "cleanup.sqlite":
+                return super().cancel(handle)
+    def compose(store):
+        observations = ToolObservations()
+        def select(item):
+            return GrantSelection("approval", 1) if item["call_id"] == "check-1" else None
+        tools = WorldTools(session_id="chat", store=store, grants=GrantStore("grant.sqlite"),
+                           tools=[definition], observations=observations, clock=lambda: 110, select_grant=select)
+        runner = DurableStreamingTurnRunner(client, store, tools=tools, tool_observations=observations)
+        return tools, runner
+    def blocked(runner):
+        try:
+            runner.run("chat", "Verify once", model="fixture", max_tool_rounds=1)
+        except (TurnError, DurableStreamingTurnError) as error:
+            assert error.code == "needs_reconciliation", error
+        else:
+            raise AssertionError("unsettled launch allowed publication")
+    def assert_exit(native):
+        assert (native["operation_id"], native["state"], native["error"]) == ("verify-7", "exited", None)
+        assert type(native["exit_code"]) is int and native["exit_code"] == 0
+        assert native["direct_child_exited"] is True and native["descendants_quiescent"] is True
+        assert native["stdout"]["eof"] is True and native["stderr"]["eof"] is True
+        assert base64.b64decode(native["stdout"]["base64"]) == b"verified"
+        assert native["stderr"]["observed_bytes"] == 0
+        assert native["deadline_exceeded"] is (state in ("cancellation.sqlite", "cleanup.sqlite"))
+    def read_exit():
+        deadline = time.monotonic() + 5
+        while True:
+            current = world.read_process("verify-7")
+            if current["state"] == "exited":
+                return current
+            assert time.monotonic() < deadline, current
+            time.sleep(0.01)
+    concurrent_reads = []
+    def monitor_lock_release(frame, event, function):
+        if (frame.f_code is ProcessWorld.run_process.__code__ and event == "c_return"
+                and function.__name__ == "__exit__" and launches and not concurrent_reads):
+            concurrent_reads.append(reader.submit(read_exit).result(timeout=7))
+    with Verifier() as provider, ThreadPoolExecutor(max_workers=1) as reader:
+        world = MonitoredWorld(provider, authorize=authorize)
+        definition = process_world_tool(world, binding="local:verify:v1:" + revision)
+        with TurnStore(state) as store:
+            store.create_session("chat")
+            tools, runner = compose(store)
+            proposal = tools.proposal("run_process", arguments)
+            grant = grant_permission(proposal, source="user", user_event_id="approved-verify-7",
+                                     grant_id="approval", now=100, expires_at=200, one_use=True)
+            tools.grants.create(grant)
+            assert not admissions and not launches and not tools.observations.events()
+            with tools.bind_stream(runner):
+                if state == "concurrent.sqlite":
+                    sys.setprofile(monitor_lock_release)
+                    try:
+                        blocked(runner)
+                    finally:
+                        sys.setprofile(None)
+                    concurrent_exit, = concurrent_reads
+                    assert_exit(concurrent_exit)
+                elif lost:
+                    blocked(runner)
+                    if failure:
+                        assert_exit(monitor_results[0].result(timeout=7))
+                else:
+                    result = runner.run("chat", "Verify once", model="fixture", max_tool_rounds=1)
+                    answer = result.publication["messages"][-1]
+                    assert answer == {"role": "assistant", "content": "Verified once."}
+                    print(answer["content"])
+            attempted, terminal = tools.observations.events()
+            assert attempted["phase"] == "attempted" and attempted["call"] == terminal["call"]
+            native = json.loads(terminal["result"]["output"])
+        with TurnStore(state) as store:
+            tools, runner = compose(store)
+            saved, = runner.recover("chat")
+            effects = saved["effects"]
+            original, = [effect for effect in effects if effect["call_id"] == "check-1"]
+            publication, = [effect for effect in effects if effect["tool_call"]["type"] == "stream_publication"]
+            admission, = [effect for effect in effects if effect["tool_call"]["type"] == "world_admission"]
+            evidence = admission["result"]["evidence"]
+            assert evidence["arguments"] == arguments and evidence["binding"] == definition.binding
+            assert evidence["active_publication"]["effect_id"] == publication["effect_id"]
+            assert evidence["claim"]["attempt_id"] == original["effect_id"]
+            receipts = tools.grants.list_receipts("chat", max_receipts=1, max_bytes=4096)
+            receipt, = receipts
+            assert (receipt.attempt_id, receipt.call_id, receipt.revision) == (original["effect_id"], "check-1", 2)
+            assert receipt.grant.grant_id == grant.grant_id and receipt.grant.proposal == proposal
+            assert receipt.grant.one_use and receipt.grant.consumed_at == 110
+            if lost:
+                assert saved["status"] == "needs_reconciliation" and saved["response"] is None
+                assert [effect for effect in effects if effect["status"] == "unknown"] == [publication, original]
+                assert original["result"] is None and publication["result"] is None and store.messages("chat") == []
+                diagnostic, = [effect for effect in effects if effect["tool_call"]["type"] == "dispatch_observation"]
+                assert diagnostic["tool_call"]["arguments"]["effect_id"] == original["effect_id"]
+                assert diagnostic["result"] == {"dispatch": terminal, "result": terminal["result"]}
+                assert terminal["phase"] == "failed" and terminal["handler_started"] is True
+                if state == "cancellation.sqlite":
+                    assert native == {"error": {"code": "handler_error", "message":
+                        "Handler raised an exception; effects may have occurred.", "exception_type": "OSError"}}
+                    assert "registry_observation" not in terminal
+                    native, = native_failures
+                else:
+                    assert terminal["registry_observation"] == {**attempted, "phase": "completed", "handler_started": True,
+                                                                "result": terminal["result"]}
+                assert (native["operation_id"], native["state"], native["error"]) == ("verify-7", "unknown", failure or "acceptance_unknown")
+                if state in ("cancellation.sqlite", "cleanup.sqlite"):
+                    assert native["cancellation_requested"] and native["deadline_exceeded"]
+                row, = store.recovery_page("chat", limit=1, max_effects=16, max_bytes=100000)["rows"]
+                report = tools.inspect_admission(row, turn_id=saved["turn_id"],
+                                                effect_id=original["effect_id"], max_effects=16)
+                assert (report.state, report.action, report.receipt) == ("admission_observed", "await_readback", receipt)
+                assert report.diagnostic == diagnostic["result"] and report.output == terminal["result"]
+                assert store.recovery_page("chat", limit=1, max_effects=16, max_bytes=100000)["rows"] == [row]
+                direct = TurnRunner(client, tools, store, tool_observations=tools.observations)
+                blocked(direct)
+                with tools.bind_stream(runner):
+                    blocked(runner)
+                readback = read_exit()
+                assert_exit(readback)
+                with tools.bind_stream(runner):
+                    blocked(runner)
+                assert runner.recover("chat") == [saved] and not tools.observations.events()
+                print(f"operation={readback['operation_id']} grants={len(receipts)} "
+                      f"launches={len(launches)} status={saved['status']}")
+            else:
+                assert saved["status"] == "published" and publication["status"] == "observed"
+                assert original["result"] == {"dispatch": terminal, "result": terminal["result"]}
+                assert terminal["phase"] == "completed" and native == world.read_process("verify-7")
+                assert_exit(native)
+            assert admissions == [(expected, revision)] and launches == [("verify-7", expected)]
+
+
+def run_installed_verifier(tmp_path, installed_cli, responses_server, *, state):
+    lost = state != "settled.sqlite"
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    base = base.removesuffix("/v1") + "/verify/v1"
+    (tmp_path / "note.txt").write_bytes(b"verified")
+    arguments = verification_arguments(tmp_path, hashlib.sha256(b"verified").hexdigest())
+    item = tool_call("check-1", "run_process", json.dumps(arguments))
+    replies.append(sse_reply(sse_wire(tool_stream(item, identity="verification"))))
+    if not lost:
+        replies.append(sse_reply(sse_wire(events("answer", "Verified once."))))
+    script = "\n".join(["import sys", f"VERIFY_SOURCE = {VERIFY_SOURCE!r}", inspect.getsource(verification_arguments),
+                        inspect.getsource(installed_verifier), "installed_verifier()"])
+    run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script, str(target), base, state],
+                         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    print(run.stdout, end="")
+    assert run.returncode == 0 and not run.stderr, run.stderr
+    assert [request["path"] for request in requests] == ["/verify/v1/responses"] * (1 if lost else 2)
+    assert all(request["body"]["stream"] is True for request in requests)
+    first = requests[0]["body"]
+    assert first["input"] == [{"role": "user", "content": "Verify once"}]
+    assert [spec["name"] for spec in first["tools"]] == ["run_process"]
+    assert (tmp_path / "verified.txt").read_bytes() == b"verified\n"
+    assert (tmp_path / "note.txt").read_bytes() == b"verified"
+    with closing(sqlite3.connect(tmp_path / "grant.sqlite")) as database:
+        assert database.execute("SELECT call_id FROM plaino_grant_receipts").fetchall() == [("check-1",)]
+    with closing(sqlite3.connect(tmp_path / state)) as database:
+        assert database.execute("SELECT response_json IS NOT NULL FROM turns").fetchall() == [(not lost,)]
+        (original, result), = database.execute("SELECT tool_call_json, result_json FROM effects WHERE call_id='check-1'")
+        assert json.loads(original) == item
+        if lost:
+            assert result is None and database.execute("SELECT * FROM messages").fetchall() == []
+        else:
+            output = json.loads(result)["result"]
+            assert output["call_id"] == "check-1" and output["type"] == "function_call_output"
+            assert requests[1]["body"] == {**first, "input": [output], "previous_response_id": "verification"}
+            assert database.execute("SELECT count(*) FROM messages WHERE role='assistant'").fetchone() == (1,)
+
+
+def test_granted_native_verifier_lost_acknowledgement(tmp_path, installed_cli, responses_server):
+    run_installed_verifier(tmp_path, installed_cli, responses_server, state="verify.sqlite")
+
+
+@pytest.mark.parametrize("state", ["concurrent.sqlite", "poll.sqlite", "cancellation.sqlite", "cleanup.sqlite"])
+def test_concurrent_readback_cannot_settle_granted_launch(tmp_path, installed_cli, responses_server, state):
+    run_installed_verifier(tmp_path, installed_cli, responses_server, state=state)
+
+
+def test_granted_native_verifier_continues_once(tmp_path, installed_cli, responses_server):
+    run_installed_verifier(tmp_path, installed_cli, responses_server, state="settled.sqlite")
 
 class CatalogueReader:
     """Retained reader: neither exhaustion nor GC releases its real handle."""

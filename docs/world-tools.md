@@ -25,7 +25,10 @@ registry name, description, parameter schema and handler, plus:
   that final check refuses before any effect starts, raise
   `WorldPreconditionError("static_error_code")` to return a settled refusal.
   Never raise this error after an effect may have started; use another exception
-  for an ambiguous outcome so the owner requires reconciliation.
+  for an ambiguous outcome or return evidence with a settlement predicate.
+- `settled(call, result)` (optional): decide whether a serialized provider
+  result settles this attempt. The predicate and its revision are trusted
+  host policy, not model input. Change `binding` when this policy changes.
 
 The provider owns traversal/link protection, revision-checked replacement,
 process lifetime, bounded output, deadlines and remote result interpretation.
@@ -298,12 +301,21 @@ consequence. That refusal is recorded as the original effect's observation and
 can be reported by the model without unnecessary reconciliation. Its consumed
 grant stays spent, and reopening cannot replay the observed call.
 
-A handler must raise when its result is ambiguous, including an accepted remote
-operation whose completion cannot be observed. Translate provider-specific
-pending/unknown return values to that failure boundary before binding the
-handler. Returning a local queue/registry acknowledgement as a settled result
-would violate the provider contract. Observed read evidence and nonzero process
-exit status are facts, not an assertion that the user's goal succeeded.
+Without `settled`, handlers must raise for ambiguity. Share one `ToolObservations` with the runner; only synchronous literal `True` settles.
+The predicate receives detached serialized call/output after registry completion; refusals bypass it and failed terminals stay failed.
+False, non-boolean, deferred or throwing verdicts retain one failed terminal with completed `registry_observation`. Predicate errors and interrupts propagate through the registry/runner error boundary; the original exception stays primary if delivery also fails.
+Delivery failures chain without retrying predicate/sink. Direct dispatch journals the diagnostic before failure escapes; bound streaming delegates to its runner. Neither settles, continues or publishes.
+
+## Select a native verifier
+
+`plaino.process_tools.process_world_tool(world, binding=...)` selects an existing `ProcessWorld` as external `run_process`, reusing its registered schema, `ProcessRequest` and native settlement.
+Share observations and use `tools.bind_stream(runner)`, not another observer. Configuration creates no registry/grant/owner/child. Approve `tools.proposal("run_process", arguments)` exactly, including operation ID.
+Revise the trusted binding when provider/command/root/limits/authorization/settlement policy changes. At launch, `authorize` must recheck approved request/source revision; the child must check actual bytes or use immutable input.
+Retain the owner for readback. Unknown results detach under its lock before another monitor replaces them; sleeps never hold it. A throwing `run_process` cancellation callback marks native uncertainty and re-raises unchanged; registry dispatch records a failed handler, never a completed native result. Nonzero exit settles an attempt, not success.
+
+`registry_observation` requires a failed, handler-started terminal with completed, exactly correlated call/output; malformed/nested/mismatched receipts reject. Direct/paired stream/interrupted-delivery envelopes retain detached originals.
+After reopen, pass the complete recovery-page row and pending function to `WorldTools.inspect_admission`. Historical admission (`admission_observed` / `await_readback`) and native readback are not settlement.
+Inspection does no provider work, grant consumption, continuation or publication; readback alone cannot clear the fence.
 
 Persistence/observer failure before provider entry executes zero provider effects;
 a claim may already be durable. Failure after provider entry may have crossed the

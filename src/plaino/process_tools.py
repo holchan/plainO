@@ -22,6 +22,7 @@ from typing import Protocol, TYPE_CHECKING
 if TYPE_CHECKING:
     from plaino.session import ToolObservations
     from plaino.tools import ToolRegistry
+    from plaino.world_tools import WorldTool
 
 
 def _text(value: str, name: str, *, empty: bool = False) -> None:
@@ -254,7 +255,7 @@ class ProcessWorld:
             with attempt.lock:
                 attempt.handle = error.handle
                 attempt.error = "acceptance_unknown"
-            return self._result(operation_id, attempt)
+                return self._result(operation_id, attempt)
         except Exception:
             attempt.error = "acceptance_unknown"
             return self._result(operation_id, attempt)
@@ -266,24 +267,24 @@ class ProcessWorld:
             attempt.admission = "launched"
         cleanup_deadline = None
         while True:
-            self._observe(attempt)
-            if attempt.error or self._settled(attempt.observation):
-                break
-            now = time.monotonic()
-            if cleanup_deadline is None and (attempt.cancel_requested.is_set() or now >= deadline):
-                attempt.deadline_exceeded = now >= deadline
-                attempt.cancel_requested.set()
-                cleanup_deadline = now + 1.0
-                try:
-                    self.provider.cancel(handle)
-                except Exception:
-                    attempt.error = "cancellation_unknown"
-                    break
-            if cleanup_deadline is not None and now >= cleanup_deadline:
-                attempt.error = "completion_unknown"
-                break
+            with attempt.lock:
+                self._observe(attempt)
+                if attempt.error or self._settled(attempt.observation):
+                    return self._result(operation_id, attempt)
+                now = time.monotonic()
+                if cleanup_deadline is None and (attempt.cancel_requested.is_set() or now >= deadline):
+                    attempt.deadline_exceeded = now >= deadline
+                    attempt.cancel_requested.set()
+                    cleanup_deadline = now + 1.0
+                    try:
+                        self.provider.cancel(handle)
+                    except Exception:
+                        attempt.error = "cancellation_unknown"
+                        raise
+                if cleanup_deadline is not None and now >= cleanup_deadline:
+                    attempt.error = "completion_unknown"
+                    return self._result(operation_id, attempt)
             time.sleep(0.01)
-        return self._result(operation_id, attempt)
 
     @staticmethod
     def _settled(observation: ProcessObservation) -> bool:
@@ -369,7 +370,7 @@ class ProcessWorld:
                         self.provider.cancel(attempt.handle)
                     except Exception:
                         attempt.error = "cancellation_unknown"
-        return self._result(operation_id, attempt)
+            return self._result(operation_id, attempt)
 
     def _result(self, operation_id: str, attempt: _Attempt) -> dict:
         with attempt.lock:
@@ -887,10 +888,7 @@ def process_turn_observer(observations: ToolObservations) -> Callable[[dict], No
     return observe
 
 
-def register_process_tools(registry: ToolRegistry, *, provider: ProcessProvider,
-                           authorize: Callable[[ProcessRequest], bool]) -> ProcessWorld:
-    """Atomically install explicit run/read/cancel tools without launching children."""
-    world = ProcessWorld(provider, authorize=authorize)
+def _process_definitions(world):
     properties = {
         "operation_id": {"type": "string"}, "executable": {"type": "string"},
         "argv": {"type": "array", "items": {"type": "string"}}, "cwd": {"type": "string"},
@@ -904,9 +902,39 @@ def register_process_tools(registry: ToolRegistry, *, provider: ProcessProvider,
     def schema(fields):
         return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
-    registry.register_many([
+    return [
         ("run_process", "Run an explicitly authorized bounded executable and argv.", schema(properties), world.run_process),
         ("read_process", "Read a retained native process handle; never relaunch.", schema(identity), world.read_process),
         ("cancel_process", "Request termination; observe exit separately.", schema(identity), world.cancel_process),
-    ])
+    ]
+
+
+def process_world_tool(world: ProcessWorld, *, binding: str) -> WorldTool:
+    """Select an existing process owner for exact-grant dispatch, without launching."""
+    from plaino.world_tools import WorldPreconditionError, WorldTool
+
+    if not isinstance(world, ProcessWorld):
+        raise TypeError("world must be a ProcessWorld")
+    if type(binding) is not str or not binding.strip():
+        raise ValueError("select a trusted process binding revision")
+
+    def preflight(operation_id, **arguments):
+        try:
+            _text(operation_id, "operation_id")
+            if len(operation_id) > 128:
+                raise ValueError("operation_id exceeds 128 characters")
+            ProcessRequest(**arguments)
+        except (TypeError, ValueError) as error:
+            raise WorldPreconditionError("invalid_arguments") from error
+
+    name, description, parameters, execute = _process_definitions(world)[0]
+    return WorldTool(name, description, parameters, "external", binding, preflight, execute,
+                     settled=_process_settled)
+
+
+def register_process_tools(registry: ToolRegistry, *, provider: ProcessProvider,
+                           authorize: Callable[[ProcessRequest], bool]) -> ProcessWorld:
+    """Atomically install explicit run/read/cancel tools without launching children."""
+    world = ProcessWorld(provider, authorize=authorize)
+    registry.register_many(_process_definitions(world))
     return world

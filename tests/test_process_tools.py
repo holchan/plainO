@@ -21,10 +21,11 @@ from test_cli import installed_cli, provider as responses_server, sse_reply, sse
 
 from plaino.process_tools import (
     AmbiguousLaunch, CapturedOutput, LocalProcessProvider, ProcessObservation,
-    ProcessRequest, ProcessWorld, process_turn_observer, register_process_tools,
+    ProcessRequest, ProcessWorld, process_turn_observer, process_world_tool, register_process_tools,
 )
 from plaino.session import ToolObservations
 from plaino.tools import ToolRegistry
+from plaino.world_tools import WorldPreconditionError
 
 
 def arguments(tmp_path, code="print('verified')", **overrides):
@@ -663,6 +664,37 @@ def test_process_turn_observer_distinguishes_lookup_refusal_and_unsettled_cancel
         "completed", "completed", "completed", "failed", "completed", "failed"]
 
 
+def test_process_world_definition_preserves_owner_schema_and_nonzero_exit(tmp_path):
+    provider = FixtureProvider()
+    provider.observation = replace(provider.observation, exit_code=7)
+    authorized = []
+    world = ProcessWorld(provider, authorize=lambda request: authorized.append(request) is None)
+    definition = process_world_tool(world, binding="local-policy-v3")
+    registry = ToolRegistry()
+    register_process_tools(registry, provider=provider, authorize=lambda request: False)
+    assert registry.specifications()[0] == dict(
+        type="function", name=definition.name, description=definition.description,
+        parameters=definition.parameters, strict=False)
+    assert (definition.name, definition.effect, definition.binding) == ("run_process", "external", "local-policy-v3")
+    values = arguments(tmp_path, operation_id="verify-7")
+    definition.preflight(**values)
+    for change in ({"operation_id": "z" * 129}, {"stdin": "over budget"}):
+        with pytest.raises(WorldPreconditionError, match="invalid_arguments"):
+            definition.preflight(**{**values, **change})
+    assert not authorized and not provider.launches
+    native = definition.execute(**values)
+    assert native == world.read_process("verify-7") and (native["state"], native["exit_code"]) == ("exited", 7)
+    expected = ProcessRequest(**{key: value for key, value in values.items() if key != "operation_id"})
+    assert authorized == [expected] and provider.launches == [("verify-7", expected)]
+    call = {"call_id": "check-1", "name": "run_process", "arguments": json.dumps(values)}
+    result = {"type": "function_call_output", "call_id": "check-1", "output": json.dumps(native)}
+    assert definition.settled(call, result) is True
+    for change in ({"output": "{"}, {"call_id": "other"},
+                   {"output": json.dumps(dict(native, operation_id="other"))},
+                   {"output": json.dumps(dict(native, descendants_quiescent=False))}):
+        assert definition.settled(call, {**result, **change}) is False
+
+
 def test_process_turn_observer_fences_running_malformed_and_mismatched_results(tmp_path):
     registry_events = []
     registry = ToolRegistry(observe=registry_events.append)
@@ -764,16 +796,23 @@ def test_concurrent_duplicate_operation_runs_one_real_effect(tmp_path, provider)
 
 @pytest.mark.parametrize("cancel_raises", [False, True])
 def test_unconfirmed_termination_does_not_report_stopped(tmp_path, cancel_raises):
+    failure = ConnectionError("unpublished diagnostic")
     class Unobserved(FixtureProvider):
         def cancel(self, handle):
             super().cancel(handle)
             if cancel_raises:
-                raise ConnectionError("unpublished diagnostic")
+                raise failure
 
     provider = Unobserved()
     provider.observation = ProcessObservation()
-    result = ProcessWorld(provider, authorize=lambda request: True).run_process(
-        **arguments(tmp_path, timeout_seconds=.01))
+    world = ProcessWorld(provider, authorize=lambda request: True)
+    if cancel_raises:
+        with pytest.raises(ConnectionError) as caught:
+            world.run_process(**arguments(tmp_path, timeout_seconds=.01))
+        assert caught.value is failure
+        result = world._result("verification", world._find("verification"))
+    else:
+        result = world.run_process(**arguments(tmp_path, timeout_seconds=.01))
     assert result["cancellation_requested"] and result["deadline_exceeded"]
     assert result["state"] == "unknown" and result["exit_code"] is None
     assert result["descendants_quiescent"] is None and not result["direct_child_exited"]

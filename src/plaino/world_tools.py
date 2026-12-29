@@ -23,7 +23,7 @@ from plaino.streaming_store import _name
 from plaino.streaming_turn import NumberedStreamingTurnLimits, StreamingTurnLimits
 from plaino.telemetry import TurnTelemetry
 from plaino.tool_permissions import PermissionGrant, PermissionProposal, authorize
-from plaino.tools import ToolRegistry, _arguments, _json_value, _pairs, _signature_target
+from plaino.tools import ObservationError, ToolRegistry, _arguments, _json_value, _pairs, _signature_target
 
 
 def _capture(value):
@@ -70,6 +70,7 @@ class WorldTool:
     binding: str
     preflight: Callable
     execute: Callable
+    settled: Callable[[dict, dict], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -178,7 +179,8 @@ def _occurrences(records, batch, expected):
 
 def _stream_output(evidence, call, *, pending=False):
     terminal, output = _dispatch_terminal(evidence, call)
-    if (set(evidence) != {"result", "dispatch"} or set(terminal["call"]) != {"call_id", "name", "arguments"}
+    if (set(evidence) != {"result", "dispatch"} and not (pending and "registry_observation" in terminal)
+            or set(terminal["call"]) != {"call_id", "name", "arguments"}
             or not pending and terminal["phase"] == "failed" and terminal["handler_started"]):
         raise ValueError("unresolved prior dispatch")
     return output
@@ -392,6 +394,7 @@ class WorldTools:
         self._cancellation = cancellation
         self._tools = {}
         self._context = None
+        self._settlement = self._failed_terminal = None
         self._stream_owner = None
         definitions = []
         validation = ToolRegistry()
@@ -408,8 +411,10 @@ class WorldTools:
                     raise ValueError("select an explicit binding, effect, preflight and handler")
                 if tool.name in self._tools:
                     raise ValueError("select only one binding per tool name")
+                if tool.settled is not None and not callable(tool.settled):
+                    raise TypeError("settled must be callable or None")
                 captured = WorldTool(tool.name, tool.description, _capture(tool.parameters),
-                                     tool.effect, tool.binding, tool.preflight, tool.execute)
+                                     tool.effect, tool.binding, tool.preflight, tool.execute, tool.settled)
                 # Preserve the registry's synchronous-handler admission even though
                 # the installed handler is an authorization wrapper.
                 validation.register(tool.name, tool.description, captured.parameters, tool.execute)
@@ -430,7 +435,10 @@ class WorldTools:
             raise
         else:
             _close_catalogue_reader(reader)
-        self._registry = ToolRegistry(observe=observations)
+        observe = self._observe if any(tool.settled is not None for tool in self._tools.values()) else observations
+        if observe is not observations and not isinstance(observations, ToolObservations):
+            raise TypeError("settlement requires shared ToolObservations")
+        self._registry = ToolRegistry(observe=observe)
         self._registry.register_many(definitions)
 
     def specifications(self) -> list[dict]:
@@ -611,8 +619,55 @@ class WorldTools:
         self._context = (attempt, evidence_id, call, publication)
         try:
             return self._registry.dispatch(call)
+        except BaseException as error:
+            if self._failed_terminal is None:
+                raise
+            if publication is None:
+                terminal = deepcopy(self._failed_terminal)
+                diagnostic_id = attempt["effect_id"] + ":dispatch-observation"
+                try:
+                    self.store.record_attempt(attempt["turn_id"], diagnostic_id, {
+                        "type": "dispatch_observation", "name": "tools.dispatch.observation",
+                        "call_id": f"{attempt['turn_id']}:dispatch:{attempt['effect_id']}",
+                        "arguments": {"effect_id": attempt["effect_id"], "observation": terminal},
+                    })
+                    self.store.record_observation(attempt["turn_id"], diagnostic_id, terminal)
+                except BaseException as retention:
+                    raise error from retention
+            if isinstance(error, ObservationError):
+                raise ObservationError(self._failed_terminal) from error.__cause__
+            raise
         finally:
-            self._context = None
+            self._failed_terminal = self._settlement = self._context = None
+
+    def _observe(self, event):
+        if event["phase"] == "completed" and self._settlement is not None:
+            try:
+                verdict = self._settlement(deepcopy(event["call"]), deepcopy(event["result"]))
+                if (inspect.iscoroutine(verdict)
+                        and inspect.getcoroutinestate(verdict) == inspect.CORO_CREATED):
+                    verdict.close()
+            except BaseException as failure:
+                try:
+                    self._deliver_unsettled(event)
+                except BaseException as delivery:
+                    raise failure from delivery
+                raise
+            if verdict is not True:
+                return self._deliver_unsettled(event)
+        return self.observations(event)
+
+    def _deliver_unsettled(self, event):
+        terminal = {**event, "phase": "failed", "registry_observation": deepcopy(event)}
+        self._failed_terminal = deepcopy(terminal)
+        try:
+            return self.observations(deepcopy(terminal))
+        except BaseException:
+            recorded = self.observations.events()
+            if not any(item.get("call") == terminal["call"] and item.get("phase") in ("completed", "failed")
+                       for item in recorded):
+                ToolObservations.__call__(self.observations, terminal)
+            raise
 
     def _execute(self, tool: WorldTool, /, **arguments):
         attempt, evidence_id, call, publication = self._context
@@ -681,11 +736,13 @@ class WorldTools:
         if self._cancellation is not None and self._cancellation.requested:
             return _refusal("cancelled")
         try:
-            return tool.execute(**deepcopy(arguments))
+            result = tool.execute(**deepcopy(arguments))
         except WorldPreconditionError as error:
             # Only the provider can establish that its final native check refused
             # before a consequence. Preserve that fact as a settled refusal.
             return _refusal(error.code)
+        self._settlement = tool.settled
+        return result
 
     @staticmethod
     def _preflight(tool, arguments):
