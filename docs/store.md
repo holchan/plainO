@@ -312,7 +312,7 @@ After selecting one session, use either public read:
 
 ```python
 message_page(session_id, *, limit, max_bytes, after_id=0, upper_id=None)
-event_page(session_id, *, limit, max_bytes, after_id=0, upper_id=None)
+event_page(session_id, *, limit, max_bytes, after_id=0, upper_id=None, turn_id=None)
 ```
 
 Both return a detached dictionary with `rows`, `upper_id`, `next_after_id` and
@@ -334,6 +334,20 @@ more matching rows exist within the boundary, `exhausted` is `False` and
 `next_after_id` is `None`, even if the final page fills `limit` exactly. Unknown
 sessions, empty sessions and ranges with no matching rows yield empty exhausted
 pages. `after_id >= upper_id` also yields an empty exhausted page.
+
+For events, optional `turn_id` is a nonblank literal string, admitted before SQL
+without trimming, normalization or wildcard matching. `None` keeps the session-wide
+read. A supplied ID filters by the exact session/turn pair before retrieving or
+decoding payloads. The same filter applies to the captured maximum ID and the
+identity-only lookahead. Missing or cross-session turns yield empty exhausted
+pages (captured `upper_id=0`). IDs remain global event IDs, not turn-local positions.
+Reuse the same selector and boundary for continuation. This selects original
+evidence, not turn status, governing authority or reconciliation permission.
+Only complete selected envelopes count against `max_bytes`; unrelated earlier,
+later or foreign payloads are neither decoded nor charged, even if corrupt or
+oversized. Selected corruption or overflow still fails the whole page. This works
+on writable and read-only legacy journals with no new catalogue or schema migration;
+the snapshot ownership rules below are unchanged.
 
 ```python
 from plaino.store import TurnStore

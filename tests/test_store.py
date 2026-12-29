@@ -248,6 +248,125 @@ def test_pages_preserve_caller_snapshot_on_success_and_failure(paged_database, m
         )
 
 
+@pytest.mark.parametrize("read_only", [False, True])
+def test_event_page_filters_exact_turn_under_fixed_budget(tmp_path, read_only):
+    path = tmp_path / "events.sqlite"
+    with TurnStore(path) as writer:
+        writer.create_session("chat")
+        writer.create_session("other")
+        writer.begin_turn("chat", "old", {"text": "x" * 100_001})
+        writer.begin_turn("chat", "current", {"input": "\u00e9\U0001f680\n"})
+        writer.begin_turn("other", "foreign", {})
+        writer.record_attempt("current", "effect", tool_call())
+        writer.begin_turn("chat", "later", {})
+        writer.record_observation("current", "effect", {"output": "\u03b2"})
+        writer.record_attempt("later", "later-effect", tool_call("later-call"))
+    with closing(sqlite3.connect(path)) as sql, sql:
+        sql.execute("UPDATE events SET payload_json = '{' WHERE event_id IN (3, 5)")
+        sql.execute("UPDATE events SET payload_json = CAST(x'ff' AS TEXT) WHERE event_id = 7")
+    expected = [
+        {"id": 2, "turn_id": "current", "effect_id": None, "type": "proposal",
+         "data": {"input": "\u00e9\U0001f680\n"}},
+        {"id": 4, "turn_id": "current", "effect_id": "effect", "type": "attempt", "data": tool_call()},
+        {"id": 6, "turn_id": "current", "effect_id": "effect", "type": "observation", "data": {"output": "\u03b2"}},
+    ]
+    first_bytes = (b'{"id":2,"turn_id":"current","effect_id":null,"type":"proposal",'
+                   b'"data":{"input":"\xc3\xa9\xf0\x9f\x9a\x80\\n"}}')
+    size = sum(len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()) for row in expected)
+    before = path.read_bytes()
+    with TurnStore(path, read_only=read_only) as reader:
+        arguments = dict(turn_id="current", limit=3, max_bytes=size)
+        assert reader.event_page("chat", **arguments) == {
+            "rows": expected, "upper_id": 6, "next_after_id": None, "exhausted": True}
+        assert reader.event_page("chat", upper_id=7, **arguments) == {
+            "rows": expected, "upper_id": 7, "next_after_id": None, "exhausted": True}
+        assert reader.event_page("chat", after_id=6, upper_id=7, **arguments) == {
+            "rows": [], "upper_id": 7, "next_after_id": None, "exhausted": True}
+        first = reader.event_page("chat", turn_id="current", limit=1, max_bytes=len(first_bytes))
+        assert first == {"rows": expected[:1], "upper_id": 6, "next_after_id": 2, "exhausted": False}
+        for budget, count in ((size - 1, 3), (len(first_bytes) - 1, 1)):
+            with pytest.raises(ValueError, match="^page exceeds max_bytes$"):
+                reader.event_page("chat", turn_id="current", limit=count, max_bytes=budget)
+            assert not reader._connection.in_transaction
+        first["rows"][0]["data"]["input"] = "detached"
+        assert reader.event_page("chat", **arguments)["rows"] == expected
+        for turn_id in ("missing", "foreign"):
+            assert reader.event_page("chat", turn_id=turn_id, limit=1, max_bytes=0) == {
+                "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True}
+        with pytest.raises(ValueError, match="max_bytes"):
+            reader.event_page("chat", limit=10, max_bytes=size)
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path, timeout=0)) as sql, sql:
+        assert sql.execute("SELECT count(*) FROM events WHERE session_id='chat' AND turn_id='current'").fetchone() == (3,)
+        sql.execute("UPDATE events SET payload_json = '{' WHERE event_id = 4")
+    with TurnStore(path, read_only=read_only) as reader:
+        assert reader.event_page("chat", turn_id="current", limit=1, max_bytes=size)["rows"] == expected[:1]
+        with pytest.raises(ValueError, match="invalid stored turn JSON"):
+            reader.event_page("chat", **arguments)
+        assert not reader._connection.in_transaction
+        with closing(sqlite3.connect(path, timeout=0)) as sql, sql:
+            sql.execute("UPDATE events SET payload_json = '{}' WHERE event_id = 4")
+    print("Selected 3 current events; earlier payloads not decoded")
+
+
+def test_event_page_validates_turn_before_sql_and_preserves_literal_selection(paged_database):
+    literal = " t'_%\x00\u00e9\U0001f680 "
+    with TurnStore(paged_database) as writer:
+        writer.begin_turn("chat", literal, {"literal": True})
+        writer.begin_turn("chat", "t", {"literal": False})
+    with TurnStore(paged_database, read_only=True) as reader:
+        statements = []
+        reader._connection.set_trace_callback(statements.append)
+        for invalid in ("", " \t", True, 3, [], {}):
+            with pytest.raises(ValueError, match="^turn_id must be a nonempty string$"):
+                reader.event_page("chat", turn_id=invalid, limit=1, max_bytes=1000)
+        assert statements == []
+        reader._connection.set_trace_callback(None)
+        selected = reader.event_page("chat", turn_id=literal, limit=1, max_bytes=1000)
+        assert selected == {"rows": [{"id": 12, "turn_id": literal, "effect_id": None,
+                                     "type": "proposal", "data": {"literal": True}}],
+                            "upper_id": 12, "next_after_id": None, "exhausted": True}
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_filtered_event_page_snapshot_and_captured_boundary(paged_database, read_only):
+    with closing(sqlite3.connect(paged_database)) as sql:
+        assert sql.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with TurnStore(paged_database) as writer, TurnStore(paged_database, read_only=read_only) as reader:
+        connection = reader._connection
+        appends = []
+
+        def append_between_reads(statement):
+            if statement.startswith("SELECT") and "MAX(" not in statement and not appends:
+                writer.record_attempt("pending", "new", tool_call("new-call"))
+                appends.append(True)
+
+        connection.set_trace_callback(append_between_reads)
+        first = reader.event_page("chat", turn_id="pending", limit=1, max_bytes=1000)
+        connection.set_trace_callback(None)
+        assert appends and first["upper_id"] == 11 and first["next_after_id"] == 9
+        last = reader.event_page("chat", turn_id="pending", after_id=9, upper_id=11, limit=1, max_bytes=1000)
+        assert last == {"rows": PAGE_EVENTS[-1:], "upper_id": 11, "next_after_id": None, "exhausted": True}
+        assert not connection.in_transaction
+        connection.execute("SAVEPOINT caller")
+        if not read_only:
+            connection.execute(
+                "INSERT INTO events(session_id,turn_id,kind,payload_json) VALUES ('chat','pending','proposal','{}')")
+        captured = reader.event_page("chat", turn_id="pending", limit=10, max_bytes=1000)
+        if read_only:
+            writer.record_attempt("pending", "newer", tool_call("newer-call"))
+        else:
+            assert captured["rows"][-1]["type"] == "proposal" and captured["upper_id"] == 13
+        assert reader.event_page("chat", turn_id="pending", limit=10, max_bytes=1000) == captured
+        with pytest.raises(ValueError, match="max_bytes"):
+            reader.event_page("chat", turn_id="pending", limit=10, max_bytes=0)
+        assert connection.in_transaction
+        connection.execute("ROLLBACK TO caller")
+        connection.execute("RELEASE caller")
+        fresh = reader.event_page("chat", turn_id="pending", limit=10, max_bytes=1000)
+        assert fresh["rows"][:2] == PAGE_EVENTS[-2:] and fresh["upper_id"] > 11
+
+
 def test_event_page_preserves_admitted_deep_json_and_exact_byte_budget(tmp_path):
     # Probe in an isolated child: decoder nesting budgets differ by Python
     # version and call depth. Never alter the interpreter's recursion settings.

@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -197,6 +198,181 @@ def test_same_id_wrong_input_stays_fenced(installed_cli, tmp_path):
             assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
 
 
+def test_isolated_first_turn_input_comparison_control(installed_cli, tmp_path):
+    with interrupted_chat(installed_cli, tmp_path, "control", [page("question", message(QUESTION))],
+                          [{"role": "user", "content": QUESTION}]) as chat_case:
+        assert chat_case[2] == "Matched 1 input items for r7"
+
+
+SELECTED_HOST = r'''
+import json
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, build_opener
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.response_input_readback import compare_response_inputs
+from plaino.responses import ResponsesClient
+from plaino.session import TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.stream_readback import inspect_stream_attempt
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+path, endpoint, conflict = sys.argv[1:]
+client = ResponsesClient(endpoint, timeout=3)
+adapter = ResponsesProvider(client, capabilities=ProviderCapabilities(streaming=True, outcome_inspection=True),
+                            inspect=client.retrieve)
+window = dict(limit=1, max_effects=3, max_bytes=100_000, after_id=1)
+
+def read_page(response_id, *, after, limit, order):
+    assert (response_id, after, limit, order) == ('current', None, 1, 'asc')
+    url = endpoint + '/responses/current/input_items?' + urlencode(dict(limit=limit, order=order))
+    with build_opener(ProxyHandler({})).open(url, timeout=3) as response:
+        body = response.read(4097)
+        assert len(body) <= 4096 and response.length == 0
+        return json.loads(body.decode('utf-8'))
+
+with TurnStore(path, read_only=True) as store:
+    turn, = store.recovery_page('chat', **window)['rows']
+    assert turn['status'] == 'needs_reconciliation'
+    model, publication, evidence = turn['effects']
+    assert [effect['status'] for effect in turn['effects']] == ['unknown', 'unknown', 'observed']
+    assert turn['request']['request']['input'] == [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Which version?'}]}]
+    assert turn['request']['context']['binding'] == {
+        'project_scope': 'catalogue', 'session_scope': 'chat', 'authority_revision': 2}
+    receipt = inspect_stream_attempt(store, adapter, session_id='chat', turn_id=turn['turn_id'],
+                                     effect_id=model['effect_id'], **window)
+    assert receipt.observation == {'id': 'current', 'status': 'completed', 'output': []}
+    try:
+        report = compare_response_inputs(store, receipt, read_page=read_page, **window,
+                                         max_pages=2, max_items=2, max_input_bytes=4096)
+    except ValueError as error:
+        assert conflict == 'True' and str(error) == 'Missing or conflicting stream proposal event', error
+        print('Selected proposal mismatch; current remains needs_reconciliation')
+    else:
+        assert conflict == 'False' and report.matched and report.item_count == 1
+        assert (report.effect_id, report.publication_effect_id, report.evidence_effect_id) == tuple(
+            effect['effect_id'] for effect in turn['effects'])
+        print('Matched 1 input item for current within 100000 bytes; needs_reconciliation')
+    print(json.dumps([[effect['effect_id'], effect['call_id']] for effect in turn['effects']]))
+
+with TurnStore(path) as store:
+    for selected in (client, adapter):
+        try:
+            TurnRunner(selected, store=store).run('chat', 'Blocked')
+        except TurnError as error:
+            assert 'reconciliation' in str(error)
+        else:
+            raise AssertionError('Direct runner bypassed pending effects')
+        try:
+            DurableStreamingTurnRunner(selected, store).run('chat', 'Blocked')
+        except DurableStreamingTurnError as error:
+            assert 'needs_reconciliation' in str(error)
+        else:
+            raise AssertionError('Stream runner bypassed pending effects')
+'''
+
+
+def selected_chat_after_settled_prefix(installed_cli, tmp_path, *, conflict):
+    destination, target = installed_cli
+    root = Path(__file__).resolve().parents[1]
+    assert not destination.resolve().is_relative_to(root) and not tmp_path.resolve().is_relative_to(root)
+    lane = "conflict" if conflict else "late"
+    state, rules = tmp_path / (lane + ".sqlite"), tmp_path / "rules.sqlite"
+    prefix = f"/{lane}/v1/responses"
+    large = stream_events("x" * 20_000, status="incomplete")
+    partial = stream_events("Part")[:-1]
+    partial[0]["response"]["id"] = "current"
+    replies = iter([sse_reply(sse_wire(large)), sse_reply(sse_wire(partial)),
+                    json_reply({"id": "current", "status": "completed", "output": []}),
+                    json_reply(page("question", message(QUESTION)))])
+
+    def installed(script, *args):
+        bootstrap = (f"import sys, runpy; from pathlib import Path; sys.path.insert(0, {str(target)!r})\n"
+                     f"import plaino; assert Path(plaino.__file__).resolve().parent == Path({str(target / 'plaino')!r})\n")
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *map(str, args)],
+            cwd=tmp_path, env={**os.environ, "PYTHONIOENCODING": "utf-8"}, input=b"",
+            capture_output=True, timeout=20, check=False,
+        )
+
+    def cli(*args):
+        return installed("runpy.run_module('plaino.cli', run_name='__main__')", "--state", state, *args)
+
+    adopt_cli_rule(rules, "Use Python 3.13.")
+    with provider(lambda handler: next(replies)(handler)) as (base, requests):
+        endpoint = base + f"/{lane}/v1"
+        options = ["--anonymous", "--model", "fixture", "--base-url", endpoint, "--timeout", "3",
+                   "--durable-stream", "--governing-state", rules, "--project-scope", "catalogue"]
+        first = cli(*options, QUESTION)
+        assert (first.returncode, first.stdout) == (1, b"x" * 20_000), first.stderr
+        assert b"displayed text is partial" in first.stderr
+        with TurnStore(state, read_only=True) as store:
+            earlier, = store.recover("chat")
+            terminal = earlier["effects"][2]["tool_call"]["arguments"]["observation"]["raw_evidence"][-1]
+            assert terminal == large[-1] and terminal["response"]["status"] == "incomplete"
+        decision = dict(session_id="chat", turn_id=earlier["turn_id"],
+                        effect_ids=[effect["effect_id"] for effect in earlier["effects"][:2]],
+                        provider=dict(response_id=terminal["response"]["id"], status="incomplete",
+                                      readback_id="retained-terminal-1"),
+                        publication=dict(status="not_published"),
+                        authority=dict(actor="operator", decision="allow_new_turn"))
+        reconciliation = tmp_path / "reviewed.json"
+        reconciliation.write_text(json.dumps(decision), encoding="utf-8")
+        settled = cli("--reconcile-turn", earlier["turn_id"], "--reconciliation", reconciliation)
+        assert settled.returncode == 0 and not settled.stderr, settled.stderr
+        assert json.loads(settled.stdout)["turns"][0]["status"] == "reconciled"
+        adopt_cli_rule(rules, "Use Python 3.14.")
+        stopped = cli(*options, QUESTION)
+        assert (stopped.returncode, stopped.stdout) == (1, b"Part"), stopped.stderr
+        assert b"displayed text is partial" in stopped.stderr
+        payloads = [json.loads(request["body"]) for request in requests]
+        assert [payload["instructions"] for payload in payloads] == ["Use Python 3.13.", "Use Python 3.14."]
+        assert payloads[1]["input"] == [message(QUESTION)]
+        with TurnStore(state, read_only=True) as store:
+            turn, = store.recovery_page("chat", **WINDOW, after_id=1)["rows"]
+        with closing(sqlite3.connect(state)) as database, database:
+            retained = database.execute("SELECT request_json FROM turns WHERE turn_id=?", (turn["turn_id"],)).fetchone()[0]
+            assert json.loads(retained)["context"]["binding"]["authority_revision"] == 2
+            envelopes = [{"id": identity, "turn_id": tid, "effect_id": eid, "type": kind, "data": json.loads(data)}
+                         for identity, tid, eid, kind, data in database.execute(
+                             "SELECT event_id,turn_id,effect_id,kind,payload_json FROM events WHERE session_id='chat'")]
+            compact_size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+            assert sum(compact_size(event) for event in envelopes if event["turn_id"] != turn["turn_id"]) > 100_000
+            assert compact_size(turn) < 100_000
+            assert sum(compact_size(event) for event in envelopes if event["turn_id"] == turn["turn_id"]) < 100_000
+            if conflict:
+                database.execute("UPDATE events SET payload_json=json_set(payload_json,'$.request.input[0].content[0].text',?) "
+                                 "WHERE turn_id=? AND kind='proposal'", ("Another question", turn["turn_id"]))
+                assert database.execute("SELECT request_json FROM turns WHERE turn_id=?", (turn["turn_id"],)).fetchone()[0] == retained
+        original = state.read_bytes(), saved_state_snapshot(state)
+        compared = installed(SELECTED_HOST, state, endpoint, conflict)
+        assert compared.returncode == 0 and not compared.stderr, compared.stderr
+        summary, identities = compared.stdout.decode().splitlines()
+        assert json.loads(identities) == [[effect["effect_id"], effect["call_id"]] for effect in turn["effects"]]
+        print(summary)
+        assert (state.read_bytes(), saved_state_snapshot(state)) == original
+        refused = cli(*options, "Blocked after comparison")
+        assert refused.returncode == 1 and refused.stdout == b""
+        assert b"retained outcomes require inspection" in refused.stderr
+        assert (state.read_bytes(), saved_state_snapshot(state)) == original
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+            assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+            assert database.execute("SELECT count(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (0,)
+        expected = [("POST", prefix), ("POST", prefix), ("GET", prefix + "/current")]
+        if not conflict:
+            expected += [("GET", prefix + "/current/input_items?limit=1&order=asc")]
+        assert [(request["method"], request["path"]) for request in requests] == expected
+
+
+def test_installed_compare_selected_turn_after_large_settled_prefix(installed_cli, tmp_path):
+    selected_chat_after_settled_prefix(installed_cli, tmp_path, conflict=False)
+
+
+def test_installed_selected_proposal_conflict_refuses_input_lookup(installed_cli, tmp_path):
+    selected_chat_after_settled_prefix(installed_cli, tmp_path, conflict=True)
+
+
 class InterruptedProvider:
     capabilities = ProviderCapabilities(outcome_inspection=True)
 
@@ -344,6 +520,42 @@ def test_recheck_pending_state_and_reject_stale_readback_before_reader(pending):
     assert reads == ["r7"]
     with pytest.raises(ValueError, match="unknown model_request"):
         compare(pending, [])
+
+
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "conflicting", "over_budget", "attempt_budget"])
+def test_selected_proposal_or_attempt_rejects_before_input_reader(pending, damage):
+    store, receipt, path = pending
+    with closing(sqlite3.connect(path)) as database, database:
+        if damage == "missing":
+            database.execute("DELETE FROM events WHERE turn_id=? AND kind='proposal'", (receipt.turn_id,))
+        elif damage == "duplicate":
+            database.execute("INSERT INTO events(session_id,turn_id,kind,payload_json) "
+                             "SELECT session_id,turn_id,kind,payload_json FROM events WHERE turn_id=? AND kind='proposal'",
+                             (receipt.turn_id,))
+        elif damage != "attempt_budget":
+            value = "x" * 100_000 if damage == "over_budget" else "different"
+            database.execute("UPDATE events SET payload_json=json_set(payload_json,'$.context.binding.project_scope',?) "
+                             "WHERE turn_id=? AND kind='proposal'", (value, receipt.turn_id))
+    with pytest.raises(ValueError):
+        compare_response_inputs(store, receipt, read_page=lambda *args, **kwargs: pytest.fail("unexpected read"),
+                                **{**BOUNDS, "max_items": 5, **({"max_bytes": 1} if damage == "attempt_budget" else {})})
+
+
+def test_selected_proposal_mutation_during_input_read_rejects_return(pending):
+    store, receipt, path = pending
+    reads = []
+
+    def mutate_during_read(response_id, **options):
+        reads.append(response_id)
+        with closing(sqlite3.connect(path)) as database, database:
+            database.execute("UPDATE events SET payload_json=json_set(payload_json,'$.context.binding.project_scope',?) "
+                             "WHERE turn_id=? AND kind='proposal'", ("different", receipt.turn_id))
+        return page("question", message("different"))
+
+    with pytest.raises(ValueError, match="Missing or conflicting stream proposal event"):
+        compare_response_inputs(store, receipt, read_page=mutate_during_read, **{**BOUNDS, "max_items": 5})
+    assert reads == ["r7"]
+    assert [effect["status"] for effect in store.recover("support")[0]["effects"]] == ["unknown", "unknown", "observed"]
 
 
 @pytest.mark.parametrize("field,value", [

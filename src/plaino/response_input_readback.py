@@ -113,8 +113,9 @@ def _check_prepared(context, session_id, request, max_bytes):
 
 
 def _check_proposal(store, turn, max_bytes):
-    journal = store.event_page(turn["session_id"], limit=max_bytes, max_bytes=max_bytes)
-    events = [event for event in journal["rows"] if event["turn_id"] == turn["turn_id"]]
+    journal = store.event_page(turn["session_id"], turn_id=turn["turn_id"],
+                              limit=max_bytes, max_bytes=max_bytes)
+    events = journal["rows"]
     if (not journal["exhausted"] or not events or events[0]["type"] != "proposal"
             or events[0]["effect_id"] is not None or not _same_json(events[0]["data"], turn["request"])
             or any(event["type"] == "proposal" for event in events[1:])):
