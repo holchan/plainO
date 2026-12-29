@@ -194,6 +194,60 @@ def test_incomplete_eof_done_and_observed_failure(interrupted):
             assert result.terminal is None
 
 
+@pytest.mark.parametrize("details", [{"reason": "max_output_tokens"}, {}, False, 0, "", []])
+def test_completed_with_incomplete_details_rejects_contradictory_recovery(interrupted, details):
+    row, options = interrupted
+    options = {**options, "max_stream_bytes": 10_000}
+    original = deepcopy(row)
+    terminal = deepcopy(COMPLETED)
+    terminal["response"]["incomplete_details"] = details
+    reader = Reader([frame(DELTA), frame(terminal)])
+    with pytest.raises(ValueError, match="^completed response declares incomplete details$"):
+        read_response_tail(row, open_tail=lambda *args, **kwargs: reader, **options)
+    assert reader.closes == 1 and row == original
+
+
+@pytest.mark.parametrize("details", [None, "missing"])
+def test_completed_null_or_missing_details_remains_complete(interrupted, details):
+    row, options = interrupted
+    options = {**options, "max_stream_bytes": 10_000}
+    terminal = deepcopy(COMPLETED)
+    if details == "missing":
+        terminal["response"].pop("incomplete_details", None)
+    else:
+        terminal["response"]["incomplete_details"] = None
+    reader = Reader([frame(DELTA), frame(terminal)])
+    result = read_response_tail(row, open_tail=lambda *args, **kwargs: reader, **options)
+    assert result.complete and reader.closes == 1
+    delta, = result.events
+    assert result.response_id == "resp_14" and delta.event.text == "3.14"
+    for occurrence, number in ((delta, 2), (result.terminal, 3)):
+        source = occurrence.event.reference
+        assert occurrence.response_id == result.response_id
+        assert (source.turn, source.origin) == (options["turn_id"], options["effect_id"])
+        assert (source.sequence, source.source) == (number, f"events/{number}")
+    assert json.loads(result.terminal.event.raw) == terminal
+
+
+def test_incomplete_terminal_with_reason_is_inspectable(interrupted):
+    row, options = interrupted
+    options = {**options, "max_stream_bytes": 10_000}
+    incomplete = {"type": "response.incomplete", "sequence_number": 3, "response": {
+        "id": "resp_14", "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{"type": "message", "id": "msg_14", "role": "assistant",
+                    "status": "incomplete",
+                    "content": [{"type": "output_text", "text": "Python 3.1"}]}]}}
+    reader = Reader([frame(DELTA), frame(incomplete)])
+    result = read_response_tail(row, open_tail=lambda *args, **kwargs: reader, **options)
+    assert not result.complete and reader.closes == 1
+    assert [event.event.text for event in result.events] == ["3.14"]
+    assert result.terminal.event_type == "response.incomplete"
+    assert json.loads(result.terminal.event.raw) == incomplete
+    assert json.loads(result.terminal.event.raw)["response"]["incomplete_details"] == \
+        {"reason": "max_output_tokens"}
+
+
 def test_repeated_bad_identity_status_and_unsupported_output(interrupted):
     row, options = interrupted
     options["max_stream_bytes"] = 10_000
@@ -311,7 +365,8 @@ try:
                                 effect_id=model['effect_id'], open_tail=open_tail,
                                 limits=EventOutputLimits(max_events=4), max_stream_bytes=4096)
 except ValueError as error:
-    if 'sequence gap' not in str(error):
+    if str(error) not in ('response tail sequence gap: expected 2',
+                          'completed response declares incomplete details'):
         raise
     print(error, file=sys.stderr)
     sys.exit(2)
@@ -404,3 +459,19 @@ def test_gap_cannot_complete_an_interrupted_answer(tmp_path, installed_cli):
     assert observed.returncode == 2 and not observed.stdout, observed
     assert b"sequence gap: expected 2" in observed.stderr
     print(observed.stderr.decode().strip())
+
+
+def test_installed_rejects_contradictory_numbered_tail(tmp_path, installed_cli):
+    cutoff = deepcopy(COMPLETED)
+    cutoff["response"]["incomplete_details"] = {"reason": "max_output_tokens"}
+    observed = exercise_disconnect(tmp_path, installed_cli[1], "cutoff", "cutoff.sqlite",
+                                   frame(DELTA) + frame(cutoff))
+    assert observed.returncode == 2 and not observed.stdout, observed
+    assert observed.stderr.splitlines() == [b"completed response declares incomplete details"]
+    print(observed.stderr.decode().strip(), file=sys.stderr)
+    with closing(sqlite3.connect(tmp_path / "cutoff.sqlite")) as database:
+        assert database.execute(
+            "SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+        assert database.execute(
+            "SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)

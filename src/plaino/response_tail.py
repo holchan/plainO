@@ -161,6 +161,8 @@ def _admit(adapter: ResponsesEventAdapter, event: dict, expected: int) -> Output
         completed = kind == "response.completed"
         for item in response.get("output", []):
             _check_message(item, completed=completed)
+        if completed and response.get("incomplete_details") is not None:
+            raise ValueError("completed response declares incomplete details")
         if completed and (response.get("error") is not None or not any(
                 item.event.complete for item in adapted)):
             raise ValueError("missing completed assistant text")

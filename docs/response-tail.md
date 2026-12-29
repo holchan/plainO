@@ -44,7 +44,14 @@ it cannot interrupt blocking I/O or cancel remote work.
 
 `ResponseTail.events` contains only new nonterminal occurrences, linked by
 `event.reference`. EOF or `[DONE]` alone is incomplete. Only a separately
-observed `response.completed` with completed assistant text sets `complete`.
+observed `response.completed` whose `response.incomplete_details` is null or
+missing, with completed assistant text, sets `complete`. A completed terminal
+that declares any non-null `incomplete_details` (for example a token cutoff,
+`{}`, `false`, `0`, an empty string or `[]`) is a contradiction: readback
+raises a payload-free `ValueError` ("completed response declares incomplete
+details") and returns no partial tail, so the recovering host cannot mistake
+a cutoff for a finished answer. A `response.incomplete` terminal carrying its
+reason remains inspectable with `complete=False`.
 Nothing resubmits, publishes, or settles either unknown effect. Continuation
 requires separate evidence-backed reconciliation. Unnumbered streams may still
 support JSON inspection. Loopback tests prove the protocol, not live retention.
