@@ -791,9 +791,19 @@ class PendingDispatch:
 def _dispatch_terminal(evidence: dict, call: dict) -> tuple[dict, dict]:
     """Admit the direct terminal or a streamed outcome paired with its terminal."""
     streamed = set(evidence) == {"result", "dispatch"}
-    terminal = evidence["dispatch"] if streamed else evidence
+    terminal = evidence["dispatch"] if streamed or set(evidence) == {"dispatch"} else evidence
+    if set(evidence) == {"observations"}:
+        events = evidence["observations"]
+        if (not isinstance(events, list) or len(events) != 2
+                or not isinstance(events[0], dict) or not isinstance(events[1], dict)
+                or set(events[0]) != {"phase", "call"} or events[0]["phase"] != "attempted"
+                or not _same_json(events[0]["call"], events[1].get("call"))):
+            raise ValueError("invalid dispatch observations")
+        terminal = events[1]
     if (not isinstance(terminal, dict)
-            or set(terminal) != {"phase", "handler_started", "call", "result"}
+            or (set(evidence) in ({"dispatch"}, {"observations"}) and "registry_observation" not in terminal)
+            or set(terminal) not in ({"phase", "handler_started", "call", "result"},
+                                     {"phase", "handler_started", "call", "result", "registry_observation"})
             or terminal["phase"] not in ("failed", "completed")
             or type(terminal["handler_started"]) is not bool
             or (terminal["phase"] == "completed" and not terminal["handler_started"])
@@ -805,6 +815,12 @@ def _dispatch_terminal(evidence: dict, call: dict) -> tuple[dict, dict]:
             or output.get("call_id") != call["call_id"] or not isinstance(output.get("output"), str)
             or (streamed and not _same_json(output, evidence["result"]))):
         raise ValueError("invalid or mismatched dispatch output")
+    if "registry_observation" in terminal:
+        registry = terminal["registry_observation"]
+        if (terminal["phase"] != "failed" or not terminal["handler_started"]
+                or not _same_json(registry, {"phase": "completed", "handler_started": True,
+                                             "call": terminal["call"], "result": output})):
+            raise ValueError("invalid or mismatched registry diagnostic")
     return terminal, output
 
 
