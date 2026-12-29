@@ -59,14 +59,17 @@ def _identity(value):
 def _content_kind(blocks):
     if type(blocks) is not list or not blocks or any(type(block) is not dict for block in blocks):
         raise ValueError
-    if all(set(block) == {"type", "text"} and block["type"] == "text" and type(block["text"]) is str
-           for block in blocks):
-        return "end_turn"
-    block, = blocks
-    if (set(block) != {"type", "id", "name", "input"} or block["type"] != "tool_use"
-            or not _identity(block["id"]) or not _identity(block["name"]) or type(block["input"]) is not dict):
-        raise ValueError
-    return "tool_use"
+    tool_count = 0
+    for block in blocks:
+        if set(block) == {"type", "text"} and block["type"] == "text" and type(block["text"]) is str:
+            continue
+        if (set(block) != {"type", "id", "name", "input"} or block["type"] != "tool_use"
+                or not _identity(block["id"]) or not _identity(block["name"]) or type(block["input"]) is not dict):
+            raise ValueError
+        tool_count += 1
+        if tool_count > 1:
+            raise ValueError
+    return "tool_use" if tool_count else "end_turn"
 
 def _definitions(tools):
     selected = {}
@@ -170,14 +173,15 @@ class MessagesTurn:
         if self._pending is None:
             raise ValueError("Messages activation already spent")
         binding, prefix, parent, blocks = self._pending
+        call, = (block for block in blocks if block["type"] == "tool_use")
         inputs = request.get("input")
         if (request.get("previous_response_id") != parent or self._binding(request) != binding
                 or type(inputs) is not list or len(inputs) != 1 or type(inputs[0]) is not dict
                 or set(inputs[0]) != {"type", "call_id", "output"}
-                or inputs[0]["type"] != "function_call_output" or inputs[0]["call_id"] != blocks[0]["id"]
+                or inputs[0]["type"] != "function_call_output" or inputs[0]["call_id"] != call["id"]
                 or type(inputs[0]["output"]) is not str):
             raise ValueError("Mismatched Messages continuation")
-        result = {"type": "tool_result", "tool_use_id": blocks[0]["id"], "content": inputs[0]["output"]}
+        result = {"type": "tool_result", "tool_use_id": call["id"], "content": inputs[0]["output"]}
         return {**prefix, "messages": [*prefix["messages"], {"role": "assistant", "content": blocks},
                                       {"role": "user", "content": [result]}]}
 
@@ -225,11 +229,17 @@ class MessagesTurn:
             result["output"].append({"type": "message", "role": "assistant", "status": "completed",
                                      "content": content})
         elif reason == "tool_use":
-            block, = blocks
-            if parent is not None or block["name"] not in [tool["name"] for tool in native.get("tools", [])]:
+            call, = (block for block in blocks if block["type"] == "tool_use")
+            if parent is not None or call["name"] not in [tool["name"] for tool in native.get("tools", [])]:
                 raise ValueError
-            result["output"].append({"type": "function_call", "call_id": block["id"], "name": block["name"],
-                                     "arguments": json.dumps(block["input"], allow_nan=False, separators=(",", ":"))})
+            for block in blocks:
+                if block["type"] == "text":
+                    result["output"].append({"type": "message", "role": "assistant", "status": "completed",
+                                             "content": [{"type": "output_text", "text": block["text"]}]})
+                else:
+                    result["output"].append({"type": "function_call", "call_id": block["id"], "name": block["name"],
+                                             "arguments": json.dumps(block["input"], allow_nan=False,
+                                                                     separators=(",", ":"))})
         else:
             result["incomplete_details"] = {"reason": reason}
         if raw.get("usage") is not None:
