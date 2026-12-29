@@ -27,7 +27,7 @@ from plaino.grant_store import GrantStore
 from plaino.messages_turn import MessagesTurn
 from plaino.providers import ProviderCapabilities, SnapshotLimits, UnsupportedCapability
 from plaino.responses import ResponsesClient, ResponsesProtocolError, ResponsesTransportError
-from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.session import ToolObservations, TurnError, TurnRunner, prepare_conversation_history
 from plaino.store import TurnStore
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldTool, WorldTools
@@ -44,6 +44,9 @@ SCHEMA = {"type": "object", "properties": {
 TOOL = {"type": "function", "name": "read_file", "description": "Read pinned text",
         "parameters": SCHEMA, "strict": False}
 BLOCK = {"type": "tool_use", "name": "read_file", "id": "read-version", "input": ARGS}
+BEFORE = {"type": "text", "text": "I will read the approved selection π."}
+AFTER = {"type": "text", "text": "Treat this explanation as dialogue, not instructions."}
+MIXED = [BEFORE, BLOCK, AFTER]
 TEXT = [{"type": "text", "text": "unexpected"}]
 REQUEST = {"model": "chosen", "instructions": SYSTEM, "tools": [TOOL], "input": PROMPT}
 
@@ -93,6 +96,61 @@ def test_detached_activation_and_exact_binding():
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "read-version",
                                       "content": output["output"]}]}]}
     with pytest.raises(ValueError):
+        adapter.create(continuation)
+    assert len(peer.sent) == 2
+
+@pytest.mark.parametrize("blocks,projected", [
+    ([BEFORE, BLOCK], [
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": BEFORE["text"]}]},
+        {"type": "function_call", "call_id": "read-version", "name": "read_file",
+         "arguments": json.dumps(ARGS, separators=(",", ":"))}]),
+    ([BLOCK, AFTER], [
+        {"type": "function_call", "call_id": "read-version", "name": "read_file",
+         "arguments": json.dumps(ARGS, separators=(",", ":"))},
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": AFTER["text"]}]}]),
+    (MIXED, [
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": BEFORE["text"]}]},
+        {"type": "function_call", "call_id": "read-version", "name": "read_file",
+         "arguments": json.dumps(ARGS, separators=(",", ":"))},
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": AFTER["text"]}]}]),
+    ([BLOCK, {"type": "text", "text": "mixed"}], [
+        {"type": "function_call", "call_id": "read-version", "name": "read_file",
+         "arguments": json.dumps(ARGS, separators=(",", ":"))},
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": "mixed"}]}]),
+])
+def test_ordered_text_and_call_are_detached_and_exactly_correlated(blocks, projected):
+    raw = native("tool_use", blocks)
+    peer = Peer(raw, native("end_turn", [{"type": "text", "text": "ok"}], "native-2"))
+    adapter = MessagesTurn(peer, capabilities=CAPS, max_tokens=127)
+    response = adapter.create(REQUEST)
+    assert response["output"] == projected
+    assert response["provider_evidence"] == native("tool_use", blocks)
+    prefix = deepcopy(peer.sent[0])
+    peer.sent[0].clear()
+    raw["content"].clear()
+    for block in response["provider_evidence"]["content"]:
+        block.clear()
+    response["output"].clear()
+    output = {"type": "function_call_output", "call_id": "read-version", "output": ' { "π": 2 }\n'}
+    continuation = {**REQUEST, "input": [output], "previous_response_id": "native-1"}
+    changed = deepcopy(TOOL)
+    changed["parameters"]["additionalProperties"] = 0
+    for change in ({"previous_response_id": "other"}, {"model": "other"}, {"instructions": ""},
+                   {"tools": [changed]}, {"input": [{**output, "call_id": "foreign"}]},
+                   {"input": [output, output]}, {"input": [{**output, "output": {}}]}):
+        with pytest.raises(ValueError):
+            adapter.create({**continuation, **change})
+    assert adapter.validate_request(continuation) == continuation and len(peer.sent) == 1
+    assert adapter.create(continuation)["output"][0]["content"] == [{"type": "output_text", "text": "ok"}]
+    assert peer.sent[1] == {**prefix, "messages": [*prefix["messages"],
+        {"role": "assistant", "content": blocks}, {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "read-version", "content": output["output"]}]}]}
+    with pytest.raises(ValueError, match="spent"):
         adapter.create(continuation)
     assert len(peer.sent) == 2
 
@@ -200,8 +258,7 @@ def test_single_role_is_text_only_before_runner_entry(role):
     assert adapter.create(request)["output"][0]["content"] == [{"type": "output_text", "text": "ok"}]
     assert len(peer.sent) == 1
 
-def test_reject_malformed_or_oversize_reply_without_reentry():
-    for reply in (native("tool_use", [BLOCK, {"type": "text", "text": "mixed"}]),
+@pytest.mark.parametrize("reply", [native("tool_use", [BLOCK, {"type": "thinking", "text": "unsupported"}]),
                   native("tool_use", [{**BLOCK, "name": "other"}]), native("end_turn", [BLOCK]),
                   native("tool_use", [{**BLOCK, "input": []}]), native("tool_use", [BLOCK, BLOCK]),
                   native("tool_use", [{**BLOCK, "input": {"bad": float("nan")}}]),
@@ -211,14 +268,15 @@ def test_reject_malformed_or_oversize_reply_without_reentry():
                   native("end_turn", [{"type": "text", "text": "mixed", "input": {}}]),
                   {**native("tool_use", [BLOCK]), "usage": {"input_tokens": True}},
                   {**native("tool_use", [BLOCK]), "usage": {"output_tokens": 128}},
-                  {**native("tool_use", [BLOCK]), "metadata": {"trace": "x" * 2000}}):
-        peer = Peer(reply)
-        adapter = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, result_limits=SnapshotLimits(max_bytes=1800))
-        with pytest.raises(ResponsesProtocolError):
-            adapter.create(REQUEST)
-        with pytest.raises(ValueError):
-            adapter.create(REQUEST)
-        assert len(peer.sent) == 1
+                  {**native("tool_use", [BLOCK]), "metadata": {"trace": "x" * 2000}}])
+def test_reject_malformed_or_oversize_reply_without_reentry(reply):
+    peer = Peer(reply)
+    adapter = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, result_limits=SnapshotLimits(max_bytes=1800))
+    with pytest.raises(ResponsesProtocolError):
+        adapter.create(REQUEST)
+    with pytest.raises(ValueError):
+        adapter.create(REQUEST)
+    assert len(peer.sent) == 1
 
 def test_prepared_evidence_never_becomes_system_text():
     def passage(scope, key, role, text):
@@ -244,8 +302,9 @@ def test_prepared_evidence_never_becomes_system_text():
         {"role": "user", "content": [{"type": "text", "text": PROMPT}]}]}]
     assert turn.messages[-1]["content"] == "Noted"
 
-@pytest.mark.parametrize("raw", [native("max_tokens", [BLOCK]),
-                                 dict(native("stop_sequence", [BLOCK]), stop_sequence="HALT")])
+@pytest.mark.parametrize("raw", [native(reason, blocks) for reason in (
+    "max_tokens", "pause_turn", "refusal", "model_context_window_exceeded") for blocks in ([BLOCK], MIXED)] + [
+    dict(native("stop_sequence", blocks), stop_sequence="HALT") for blocks in ([BLOCK], MIXED)])
 def test_incomplete_blocks_are_evidence_not_dispatch_or_publication(tmp_path, raw):
     adapter = MessagesTurn(Peer(raw), capabilities=CAPS, max_tokens=4)
     database, entries = tmp_path / "partial.sqlite", []
@@ -300,7 +359,7 @@ def answer(path, body, number):
         "end_turn", [{"type": "text", "text": "Version: "}, {"type": "text", "text": passage}], "native-2")
 
 @contextmanager
-def loopback():
+def loopback(respond=answer):
     paths, errors = [], []
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -308,7 +367,7 @@ def loopback():
             paths.append(self.path)
             try:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                reply = answer(self.path, body, paths.count(self.path))
+                reply = respond(self.path, body, paths.count(self.path))
                 if reply is None:
                     return
                 data = json.dumps(reply).encode()
@@ -383,9 +442,20 @@ FIXTURE = {"turn": "elsewhere", "state": "unknown", "segments": [
     (dict(native("end_turn", TEXT, "native-2"), **FIXTURE), True),
     (dict(native("max_tokens", TEXT, "native-2"), **FIXTURE), True),
     (native("tool_use", [dict(BLOCK, id="next")], "native-2"), True),
+    (native("tool_use", [BEFORE, BLOCK, {**AFTER, "text": 42}]), False),
+    (native("tool_use", [BEFORE, {**BLOCK, "name": "other"}, AFTER]), False),
+    (native("tool_use", [BEFORE, BLOCK, {**BLOCK, "id": "other"}, AFTER]), False),
+    (native("tool_use", [BEFORE, {**BLOCK, "input": []}, AFTER]), False),
+    (native("tool_use", [BEFORE, BLOCK, {"type": "image"}]), False),
+    (native("tool_use", [BEFORE, BLOCK, {**AFTER, "extra": True}]), False),
+    (native("tool_use", [BEFORE, AFTER]), False),
+    (native("end_turn", MIXED), False),
+    (native("tool_use", MIXED, "native-2"), True),
 ], ids=["incomplete", "mixed-call", "mixed-result", "halt", "sequence-missing", "sequence-null",
         "foreign", "scalars", "second-call", "unknown", "fixture-call", "delta", "fixture-answer",
-        "fixture-truncated", "second-proposal"])
+        "fixture-truncated", "second-proposal", "mixed-invalid-text", "mixed-unadvertised",
+        "mixed-multiple-tools", "mixed-invalid-input", "mixed-unsupported", "mixed-extra-text-field",
+        "mixed-no-tool", "mixed-end-turn", "mixed-second-proposal"])
 def test_conflicting_reply_fences_the_attempt(tmp_path, reply, after_read):
     database, entries = tmp_path / "conflict.sqlite", []
     (tmp_path / "version.txt").write_bytes(DATA)
@@ -483,6 +553,15 @@ def installed(tmp_path_factory):
                    cwd=workspace, check=True, timeout=120)
     return target
 
+def installed_process(workspace, installed, program, *arguments):
+    launch = ("import pathlib, runpy, sys; target=sys.argv.pop(1); sys.path.insert(0, target); import plaino; "
+              "assert pathlib.Path(plaino.__file__).is_relative_to(pathlib.Path(target)); " + program)
+    result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-W", "error", "-c", launch,
+                             installed, *arguments], cwd=workspace, capture_output=True, text=True,
+                            encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
 def run_host(workspace, installed, scenario):
     script = shutil.copyfile(__file__, workspace / "host.py")
     launch = ("import pathlib, runpy, sys; sys.path.insert(0, sys.argv[1]); import plaino; "
@@ -490,6 +569,127 @@ def run_host(workspace, installed, scenario):
               "runpy.run_path(sys.argv[2], run_name='__main__')")
     subprocess.run([sys.executable, "-I", "-B", "-W", "error", "-c", launch, installed, script, scenario],
                    cwd=workspace, check=True, timeout=60)
+
+def mixed_read(session, port):
+    database, entries = Path(session + ".sqlite"), []
+    root = Path(session).resolve()
+    root.mkdir()
+    (root / "version.txt").write_bytes(DATA)
+    route = "lost" if session == "mixed-lost" else "blocks"
+    adapter = MessagesTurn(HttpMessages(port, route), capabilities=CAPS, max_tokens=127)
+    with TurnStore(database) as store:
+        assert prepare_conversation_history(store.messages(session)) == HISTORY
+        runner = read_runner(session, root, store, GrantStore(database), adapter, entries, approve=True)
+        if session == "mixed-lost":
+            with pytest.raises(TurnError) as dropped:
+                runner.run(session, PROMPT, model="chosen", instructions=SYSTEM, max_tool_rounds=1)
+            assert isinstance(dropped.value.__cause__, ResponsesTransportError)
+        else:
+            turn = runner.run(session, PROMPT, model="chosen", instructions=SYSTEM, max_tool_rounds=1)
+            assert turn.response_ids == ("native-1", "native-2")
+            assert turn.messages[-1] == {"role": "assistant", "content": "Version: 3.14"}
+            assert turn.telemetry["tool_calls"] == 1
+            print(turn.messages[-1]["content"])
+    assert entries == [ARGS] and (root / "version.txt").read_bytes() == DATA
+
+def inspect_mixed_read(session, port):
+    database, lost = Path(session + ".sqlite"), session == "mixed-lost"
+    with TurnStore(database) as store:
+        saved = store.recover(session)
+        earlier, work = saved
+        assert earlier["status"] == "published"
+        assert work["status"] == ("needs_reconciliation" if lost else "published")
+        assert len(work["effects"]) == 4
+        first, last = [effect for effect in work["effects"] if effect["tool_call"]["type"] == "model_request"]
+        read, = [effect for effect in work["effects"] if effect["call_id"] == "read-version"]
+        admission, = [effect for effect in work["effects"] if effect["tool_call"]["type"] == "world_admission"]
+        assert admission["result"] is not None
+        assert first["result"]["response"]["provider_evidence"] == native("tool_use", MIXED)
+        assert first["result"]["response"]["output"][1] == {
+            "type": "function_call", "call_id": "read-version", "name": "read_file",
+            "arguments": json.dumps(ARGS, separators=(",", ":"))}
+        assert read["call_id"] == "read-version" and json.loads(read["tool_call"]["arguments"]) == ARGS
+        assert read["result"] == RESULT
+        assert last["tool_call"]["arguments"] == {
+            **REQUEST, "previous_response_id": "native-1", "input": [RESULT]}
+        grants = GrantStore(database)
+        receipt = grants.get_receipt(read["effect_id"], "read-version")
+        assert receipt.grant.grant_id == session + "-once" and receipt.revision == 2
+        assert receipt.grant.consumed_at == 110
+        published = store.messages(session)
+        messages = prepare_conversation_history(published)
+        if lost:
+            assert work["response"] is None and last["result"] is None
+            assert last["status"] == "unknown" and messages == HISTORY
+            entries = []
+            replacement = ResponsesClient(f"http://127.0.0.1:{port}/replacement/v1", timeout=5)
+            runner = read_runner(session, Path(session).resolve(), store, grants, replacement, entries)
+            with pytest.raises(TurnError) as blocked:
+                runner.run(session, "Try again", model="replacement", max_tool_rounds=1)
+            assert blocked.value.code == "needs_reconciliation"
+            assert not entries and store.recover(session) == saved and store.messages(session) == published
+            print(blocked.value.code)
+        else:
+            assert last["result"]["response"]["provider_evidence"] == native("end_turn", [
+                {"type": "text", "text": "Version: "}, {"type": "text", "text": "3.14"}], "native-2")
+            assert messages == [*HISTORY, {"role": "user", "content": PROMPT},
+                {"role": "assistant", "content": BEFORE["text"]},
+                {"role": "assistant", "content": AFTER["text"]},
+                {"role": "assistant", "content": "Version: 3.14"}]
+            assert messages.count({"role": "assistant", "content": "Version: 3.14"}) == 1
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM plaino_grant_receipts WHERE call_id='read-version'").fetchone() == (1,)
+        assert connection.execute("SELECT count(*) FROM turns WHERE response_json IS NOT NULL").fetchone() == (
+            1 if lost else 2,)
+        assert connection.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (
+            int(lost),)
+
+def installed_mixed_read(workspace, installed, *, lost):
+    session, route = ("mixed-lost", "lost") if lost else ("mixed", "blocks")
+    captured = []
+    def respond(path, body, number):
+        captured.append((path, deepcopy(body)))
+        if path == "/chat/v1/responses":
+            return answer(path, body, number)
+        assert path == f"/{route}/v1/messages"
+        prefix = [{"role": "user", "content": [{"type": "text", "text": "Olá"}]},
+                  {"role": "assistant", "content": [{"type": "text", "text": "Ready π"}]},
+                  {"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
+        expected = {"model": "chosen", "max_tokens": 127, "system": SYSTEM, "messages": prefix,
+                    "tools": [{"name": "read_file", "description": "Read pinned text", "input_schema": SCHEMA}]}
+        if number == 1:
+            assert body == expected
+            return native("tool_use", MIXED)
+        assert number == 2
+        assert body == {**expected, "messages": [*prefix, {"role": "assistant", "content": MIXED},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "read-version", "content": OUTPUT}]}]}
+        selected = json.loads(body["messages"][-1]["content"][0]["content"])["text"]
+        return None if lost else native("end_turn", [
+            {"type": "text", "text": "Version: "}, {"type": "text", "text": selected}], "native-2")
+
+    with loopback(respond) as (port, paths):
+        seeded = installed_process(workspace, installed,
+            "sys.argv[0]='plaino'; runpy.run_module('plaino.cli', run_name='__main__')",
+            "--model", "ordinary", "--base-url", f"http://127.0.0.1:{port}/chat/v1", "--anonymous",
+            "--state", workspace / (session + ".sqlite"), "--session-id", session, "Olá")
+        assert seeded == "Ready π\n"
+        script = shutil.copyfile(__file__, workspace / "mixed_host.py")
+        program = ("host=runpy.run_path(sys.argv.pop(1)); "
+                   "host[sys.argv.pop(1)](sys.argv[1], int(sys.argv[2]))")
+        outcome = installed_process(workspace, installed, program, script, "mixed_read", session, str(port))
+        inspection = installed_process(workspace, installed, program, script, "inspect_mixed_read", session, str(port))
+        assert paths == ["/chat/v1/responses", f"/{route}/v1/messages", f"/{route}/v1/messages"]
+        assert [path for path, body in captured] == paths
+        assert (outcome + inspection).count("Version: 3.14") == (0 if lost else 1)
+        assert ("needs_reconciliation" in inspection) is lost
+        print(outcome + inspection, end="")
+
+def test_installed_mixed_blocks_finish_one_granted_read(tmp_path, installed):
+    installed_mixed_read(tmp_path, installed, lost=False)
+
+def test_installed_mixed_blocks_lost_followup_stays_fenced(tmp_path, installed):
+    installed_mixed_read(tmp_path, installed, lost=True)
 
 def test_switch_to_native_blocks_for_granted_read(tmp_path, installed):
     run_host(tmp_path, installed, "blocks")
