@@ -414,6 +414,50 @@ bytes. Neither `compare_edit` nor provider readback settles the journal. Require
 an explicit caller reconciliation against current authority before new work;
 never replay the patch merely because no answer was published.
 
+## Reviewed edits under world grants
+
+`patch_world_tool(provider, *, binding, request, preview)` selects only
+`apply_edit` as one write `WorldTool`, with the registered patch schema. It
+captures detached JSON values for the exact reviewed request and successful
+preview. The request includes a relative path, independently inspected native
+identity, original revision, operation ID and literal edits. The preview must
+agree on those fields and include its projected revision. Provider revisions
+can be opaque; a preview is an assertion, not independent proof of publication.
+Construction neither opens the target nor calls the provider or creates a grant.
+Use a trusted binding revision identifying the provider, root and configuration;
+change it when that selection changes.
+
+Start from an **unapplied** request and its reviewed preview, not the already
+applied result of the direct example. Follow the composition in
+[World tools](world-tools.md), selecting this definition as the sole tool.
+The host supplies an existing session, separate `TurnStore` and `GrantStore`,
+a client and shared `ToolObservations`. Derive the exact proposal with
+`world.proposal("apply_edit", request)`. Only authenticated, explicit user
+approval authorizes creating a one-use `PermissionGrant`, for example with ID
+`edit-once`. Select its current revision through `GrantSelection`; share the
+world adapter, observations and turn store with `DurableStreamingTurnRunner`.
+Run the explicit prompt inside `world.bind_stream(runner)` with a bounded
+`max_tool_rounds`. No second registry or continuation loop is needed.
+
+Preview, autosave and inspection do not approve the edit. Different arguments,
+including expected text or operation ID, produce
+the payload-free `unreviewed_patch` refusal before provider access. Each world
+preflight previews the captured request again without publishing: before claim
+and after durable admission. Any change to the preview (including provider
+extensions) produces `stale_patch_preview`. A stale source before claim leaves
+the grant unused; a change after claim can spend it without entering apply.
+`apply_edit` still owns the final native identity/revision/range checks.
+
+Use the definition's settlement predicate through `WorldTools`, not a second
+`patch_turn_observer`. Correlated definite native refusals settle as refusals.
+An applied result must pass the existing patch settlement checks **and** match
+the reviewed projected revision. A spent grant proves admission only. Unknown,
+contradictory, mismatched or readback-required receipts retain the original
+unknown attempt and completed registry diagnostic, without continuation or
+answer publication. Fresh providers and matching `compare_edit` observations
+cannot settle that journal or authorize replay. Inspect recovery and explicitly
+reconcile against current authority before proceeding.
+
 ## Verification
 
 From the checkout with its configured Python environment:
@@ -425,6 +469,12 @@ python -B -m pytest tests/test_patch_tools.py tests/test_patch_settlement.py -q 
 The settlement tests run an isolated installed wheel against scripted loopback
 HTTP and SSE replies. They lose an acknowledgement after a real replacement,
 reopen SQLite and count requests across both runners. No live model is used.
+`test_installed_granted_reviewed_patch_turn` exercises a real bounded search hit,
+separate native inspection, the selected definition and `WorldTools.bind_stream`
+with one explicit grant. It checks successful publication, both sides of claim,
+final native refusal, lost acknowledgement and contradictory projected output.
+It retains the closed lost-acknowledgement journals in
+`.state/atdd-edit-lost.sqlite` and `.state/atdd-edit-grants.sqlite` (not in Git).
 
 The suite uses literal byte fixtures and real file publication/readback. It covers
 revision and identity conflicts, ambiguous ranges, root boundaries, UTF-8 and
