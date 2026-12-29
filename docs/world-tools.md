@@ -329,6 +329,14 @@ If an admission write is itself unknown, reconcile that auxiliary record too.
 Reconciliation does not replay an old call; deliberate later work is a new call
 with current preconditions and explicit authority.
 
+Select a complete `TurnStore.recovery_page` row under caller serialization, then call
+`tools.inspect_admission(row, turn_id=turn_id, effect_id=effect_id, max_effects=32)`.
+The detached report preserves original spelling, identities and the historical receipt: `receipt_only`,
+`admission_pending` and `admission_observed` all return `await_readback`, with an optional `admission_effect_id`.
+Missing, stale, foreign, inconsistent or changed-binding evidence refuses without authorization or execution.
+Opaque bindings have no 512-character limit; both stream-limit variants are checked; unobserved diagnostics stay unknown.
+Serialize with execution: stores are not one snapshot, and later target/grant changes settle neither obligation.
+
 ## Verification scope
 
 From the repository root, with the configured Python environment:
