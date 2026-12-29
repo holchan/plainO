@@ -232,6 +232,11 @@ def test_continue_cli_parent_with_null_completion(tmp_path):
     pytest.param(0, id="zero"), pytest.param("", id="empty-text"), pytest.param([], id="empty-list"),
 ])
 def test_installed_cli_refuses_incomplete_parent(installed_cli, tmp_path, where, details):
+    """Reject historical saved contradictions and newly contradictory readbacks.
+
+    Seed the historical journal from a valid CLI exchange, not a publication
+    that the current runner must reject.
+    """
     _, target = installed_cli
     path = tmp_path / "parent.sqlite"
     endpoint = "/parent/v1/responses"
@@ -243,7 +248,23 @@ def test_installed_cli_refuses_incomplete_parent(installed_cli, tmp_path, where,
                     for table in ("sessions", "turns", "messages", "effects", "events")}
 
     with service("parent", completion=contradiction if where == "saved" else {}) as (url, requests, parent):
+        if where == "saved":
+            parent.pop("incomplete_details")
         turn_id = start_cli(path, url, installed=installed_cli)
+        if where == "saved":
+            with TurnStore(path, read_only=True) as store:
+                [saved] = store.recover("release")
+            parent.update(contradiction)
+            [effect] = saved["effects"]
+            effect["result"]["response"].update(contradiction)
+            saved["response"]["responses"][0].update(contradiction)
+            path = tmp_path / "historical-parent.sqlite"
+            with TurnStore(path) as store:
+                store.create_session("release")
+                store.begin_turn("release", turn_id, saved["request"])
+                store.record_attempt(turn_id, effect["effect_id"], effect["tool_call"])
+                store.record_observation(turn_id, effect["effect_id"], effect["result"])
+                store.publish_turn(turn_id, saved["response"])
         original = json.loads(json.dumps(parent))
         before = snapshot()
         assert len(before["turns"]) == len(before["messages"]) == len(before["effects"]) == 1
