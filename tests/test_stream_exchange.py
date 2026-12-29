@@ -115,23 +115,22 @@ def test_reject_wrong_selected_identity(published_row, identity):
 
 
 @pytest.mark.parametrize("round_index", [0, 1], ids=["initial-call", "final-answer"])
-def test_reject_persisted_completed_terminal_with_incomplete_details(tmp_path, monkeypatch, round_index):
-    rounds = [tool_stream(CALL), events("final", "Read completed.")]
+def test_reject_persisted_completed_terminal_with_incomplete_details(tmp_path, monkeypatch, round_index, published_row):
+    """Retain legacy evidence without asking current stream admission to accept it."""
+    assert len(select(published_row)) == 4
     details = {"reason": "max_output_tokens"}
-    rounds[round_index][-1]["response"]["incomplete_details"] = details
-
-    class Script:
-        def stream(self, request):
-            yield from rounds.pop(0)
-
-    observations = ToolObservations()
-    tools = ToolRegistry(observe=observations)
-    tools.register("read_file", "Read pinned version", SCHEMA, lambda **arguments: "3.13")
+    observation = published_row["effects"][(0, 3)[round_index]]["result"]
+    observation["raw_evidence"][-1]["response"]["incomplete_details"] = details
+    published_row["response"]["responses"][round_index] = deepcopy(observation["raw_evidence"][-1]["response"])
+    published_row["response"]["rounds"][round_index]["stream"] = deepcopy(observation)
     journal = tmp_path / "incomplete.sqlite"
     with TurnStore(journal) as store:
         store.create_session("versions")
-        DurableStreamingTurnRunner(Script(), store, tools=tools, tool_observations=observations).run(
-            "versions", "Read the version.")
+        store.begin_turn("versions", published_row["turn_id"], published_row["request"])
+        for effect in published_row["effects"]:
+            store.record_attempt(published_row["turn_id"], effect["effect_id"], effect["tool_call"])
+            store.record_observation(published_row["turn_id"], effect["effect_id"], effect["result"])
+        store.publish_turn(published_row["turn_id"], published_row["response"])
     before = journal.read_bytes()
     with TurnStore(journal, read_only=True) as store:
         row, = store.recovery_page("versions", limit=1, max_effects=4, max_bytes=100000)["rows"]
