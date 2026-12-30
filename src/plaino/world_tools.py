@@ -241,7 +241,11 @@ def _initial_request(proposal, tool, session_id):
                 or "context" in proposal and content != [{"type": "input_text", "text": text}]):
             raise ValueError("invalid message")
     advertised, = [spec for spec in request["tools"] if spec.get("name") == tool.name]
-    expected = dict(type="function", name=tool.name, description=tool.description, parameters=tool.parameters, strict=False)
+    description = advertised["description"]
+    if type(description) is not str or not description.strip():
+        raise ValueError("invalid historical tool description")
+    _json_value(description)
+    expected = dict(type="function", name=tool.name, description=description, parameters=tool.parameters, strict=False)
     if _encoded(advertised) != _encoded(expected):
         raise ValueError("incompatible tool advertisement")
     return request

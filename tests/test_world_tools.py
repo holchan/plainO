@@ -2656,6 +2656,7 @@ with TurnStore("api.sqlite") as store:
         if state == "admission_observed": store.record_observation("turn", identity, dict(type="world_admission", evidence=evidence))
         report = inspect(tools)
         assert (report.state, report.admission_effect_id, report.action) == (state, identity, "await_readback")
+        assert inspect(compose(tool=replace(definition, description="Read the selected pin"))) == report
     def inconsistent(details=evidence, *, operation=item, result=None, key=identity, extra=None):
         with TurnStore(":memory:") as other:
             other.create_session("chat")
@@ -2783,6 +2784,183 @@ def test_installed_inspect_interrupted_world_admission(tmp_path, installed_cli, 
         shutil.copyfile(tmp_path / name, root / ".state" / f"atdd-{name}")
 
 
+_PIN_LOOKUP = r'''
+from plaino.session import TurnError, TurnRunner
+
+mode, url, description = sys.argv[3:]
+restart = mode == "inspect"
+arguments = dict(target="ci/version", revision="r7")
+parameters = schema(target="string", revision="string")
+parameters["properties"]["revision"]["description"] = "Pinned revision"
+
+def read(target, revision):
+    with Path("entries").open("a", encoding="utf-8") as log:
+        print(target, revision, file=log)
+    raise TimeoutError("lost acknowledgement")
+
+definition = world.WorldTool("read_pin", description, parameters, "read", "ci:v1",
+                             forbidden if restart else lambda target, revision: None, read)
+grants = world.GrantStore("grants.sqlite", read_only=restart)
+client = ResponsesClient(url, timeout=5)
+with TurnStore("turns.sqlite", read_only=restart) as store:
+    def compose(tool):
+        return world.WorldTools(session_id="ci", store=store, grants=grants, tools=[tool],
+            observations=world.ToolObservations(), clock=forbidden if restart else lambda: 110,
+            select_grant=forbidden if restart else lambda call: world.GrantSelection("g", 1))
+
+    tools = compose(definition)
+    runner = DurableStreamingTurnRunner(client, store, tools=tools, tool_observations=tools.observations)
+    proposal = tools.proposal("read_pin", arguments)
+    if not restart:
+        store.create_session("ci")
+        grants.create(grant_permission(proposal, source="user", user_event_id="approve", grant_id="g",
+                                       now=100, expires_at=120))
+        with tools.bind_stream(runner), raises(DurableStreamingTurnError) as failure:
+            runner.run("ci", "Read the CI version")
+        assert failure.exception.code == "needs_reconciliation"
+    else:
+        row, = store.recovery_page("ci", limit=1, max_effects=8, max_bytes=100000)["rows"]
+        effect, = [entry for entry in row["effects"] if entry["call_id"] == "read-1"]
+        def lookup(owner):
+            return owner.inspect_admission(row, turn_id=row["turn_id"], effect_id=effect["effect_id"], max_effects=8)
+
+        report = lookup(tools)
+        assert report.receipt.grant.proposal == proposal
+        assert report.receipt.grant.grant_id == "g" and report.receipt.revision == 2
+        assert report.state == "admission_observed" and report.action == "await_readback"
+        print(f"{report.call_id}: {report.state}; {report.action.value}")
+        print(json.dumps(asdict(report)))
+        changed = schema(target="string", revision="string")
+        changed["properties"]["revision"]["description"] = "Latest revision"
+        for delta in (dict(binding="ci:v2"), dict(name="read_other"), dict(effect="write"), dict(parameters=changed)):
+            raises(ValueError, lookup, compose(replace(definition, **delta)))
+        for delta in (dict(revision="r8"), dict(target="other/version")):
+            assert tools.proposal("read_pin", dict(arguments, **delta)) != proposal
+        direct = TurnRunner(client, tools, store, tool_observations=tools.observations)
+        with raises(TurnError) as blocked:
+            direct.run("ci", "Read the CI version")
+        assert blocked.exception.code == "needs_reconciliation"
+        with tools.bind_stream(runner), raises(DurableStreamingTurnError) as blocked:
+            runner.run("ci", "Read the CI version")
+        assert blocked.exception.code == "needs_reconciliation" and not tools.observations.events()
+'''
+
+
+def test_installed_reworded_lookup_keeps_pending_admission(tmp_path, installed_cli, provider):
+    base, requests, replies = provider
+    root, target = Path(__file__).resolve().parents[1], installed_cli[1]
+    code = _ADMISSION_HOST + inspect.getsource(schema) + _PIN_LOOKUP
+
+    def host(mode, description):
+        run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", code,
+                              target, root, mode, base, description],
+                             cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0 and not run.stderr, run.stdout + run.stderr
+        return run.stdout.strip()
+
+    item = tool_call("read-1", "read_pin", ' { "target": "ci/version", "revision": "r7" } ')
+    replies.append(sse_reply(wire(tool_stream(item))))
+    host("start", "Read version")
+    turns, grants = tmp_path / "turns.sqlite", tmp_path / "grants.sqlite"
+    before = turns.read_bytes(), grants.read_bytes()
+    control = host("inspect", "Read version")
+    reopened = host("inspect", "Read CI version")
+    assert reopened == control
+    summary, details = reopened.splitlines()
+    assert summary == "read-1: admission_observed; await_readback"
+    print(summary)
+    report = json.loads(details)
+    status = subprocess.run([sys.executable, "-S", "-B", "-W", "error", "-m", "plaino.cli", "--state-status",
+                             "--durable-stream", "--state", turns, "--session-id", "ci"], cwd=tmp_path,
+                            env={**os.environ, "PYTHONPATH": str(installed_cli[1])},
+                            capture_output=True, text=True, timeout=30)
+    assert status.returncode == 0 and not status.stderr, status.stdout + status.stderr
+    turn, = json.loads(status.stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation" and turn["turn_id"] == report["turn_id"]
+    print(turn["status"])
+    assert (turns.read_bytes(), grants.read_bytes()) == before
+    assert [request["path"] for request in requests] == ["/v1/responses"]
+    assert (tmp_path / "entries").read_text(encoding="utf-8").splitlines() == ["ci/version r7"]
+    with closing(sqlite3.connect(turns.as_uri() + "?mode=ro", uri=True)) as db:
+        saved, = db.execute("SELECT session_id, turn_id, request_json, response_json FROM turns").fetchall()
+        assert saved[:2] == ("ci", report["turn_id"]) and saved[3] is None
+        assert not db.execute("SELECT 1 FROM messages").fetchall()
+        model, publication, function, admission, diagnostic = db.execute(
+            "SELECT effect_id, tool_call_json, result_json FROM effects ORDER BY rowid").fetchall()
+        request = json.loads(saved[2])["request"]
+        assert request == requests[0]["body"] == json.loads(model[1])["arguments"]
+        assert request["tools"][0]["description"] == "Read version"
+        terminal = json.loads(model[2])["raw_evidence"][-1]
+        assert terminal["type"] == "response.completed" and terminal["response"]["output"] == [item]
+        assert json.loads(publication[1])["type"] == "stream_publication" and publication[2] is None
+        assert function[0] == report["effect_id"] and function[2] is None
+        assert json.loads(function[1]) == report["tool_call"] == item
+        assert admission[0] == report["admission_effect_id"] == function[0] + ":world-admission"
+        evidence = json.loads(admission[2])["evidence"]
+        assert evidence["binding"] == "ci:v1" and evidence["claim"] == report["receipt"]
+        assert evidence["active_publication"]["effect_id"] == publication[0]
+        assert diagnostic[0] == report["diagnostic_effect_id"] and json.loads(diagnostic[2]) == report["diagnostic"]
+        assert report["session_id"] == "ci" and report["handler_started"] and report["phase"] == "failed"
+    with closing(sqlite3.connect(grants.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT attempt_id, call_id, grant_id, revision FROM plaino_grant_receipts").fetchall() == [
+            (function[0], "read-1", "g", 2)]
+
+
+@pytest.mark.parametrize("defect", ["missing", "blank", "nontext", "continuation"])
+def test_pending_lookup_requires_consistent_historical_catalogue(harness, monkeypatch, defect):
+    def lose_ack(path):
+        harness.providers.executed.append("inspect")
+        raise TimeoutError("lost acknowledgement")
+
+    monkeypatch.setattr(harness.providers, "inspect", lose_ack)
+    harness.tools = harness.compose()
+    prior = tool_call("prior", "search", '{"query":"old"}')
+    selected = tool_call("pending", "inspect", '{"path":"note.txt"}')
+    harness.permit(prior)
+    harness.permit(selected)
+    with round_provider(tool_stream(prior, identity="first"), tool_stream(selected)) as (base, requests):
+        runner = DurableStreamingTurnRunner(ResponsesClient(base), harness.store, tools=harness.tools,
+                                            tool_observations=harness.observations)
+        with harness.tools.bind_stream(runner), pytest.raises(DurableStreamingTurnError) as failure:
+            runner.run("chat", "Find and inspect", max_tool_rounds=2)
+        assert failure.value.code == "needs_reconciliation" and len(requests) == 2
+
+    def page():
+        row, = harness.store.recovery_page("chat", limit=1, max_effects=16, max_bytes=500000)["rows"]
+        return row
+
+    def lookup(row):
+        return harness.tools.inspect_admission(row, turn_id=row["turn_id"], effect_id=failure.value.effect_id,
+                                               max_effects=16)
+
+    original = page()
+    assert lookup(original).call_id == "pending"
+    damaged = deepcopy(original)
+    proposal = damaged["request"]
+    models = [entry["tool_call"] for entry in damaged["effects"] if entry["tool_call"]["type"] == "model_request"]
+    if defect == "continuation":
+        sibling, = [spec for spec in models[1]["arguments"]["tools"] if spec["name"] == "search"]
+        sibling["description"] = "Different search wording"
+    else:
+        for request in [proposal["request"], *(model["arguments"] for model in models)]:
+            tool, = [spec for spec in request["tools"] if spec["name"] == "inspect"]
+            if defect == "missing":
+                del tool["description"]
+            else:
+                tool["description"] = "  " if defect == "blank" else 7
+    with closing(sqlite3.connect(harness.db)) as db, db:
+        db.execute("UPDATE turns SET request_json = ?", (json.dumps(proposal),))
+        db.executemany("UPDATE effects SET tool_call_json = ? WHERE call_id = ?",
+                       [(json.dumps(model), model["call_id"]) for model in models])
+    harness.reopen()
+    assert page() == damaged
+    with pytest.raises(ValueError):
+        lookup(original)
+    with pytest.raises(ValueError):
+        lookup(page())
+    assert harness.providers.executed == ["search", "inspect"]
+
+
 @pytest.mark.parametrize("variant", ["ordinary", "numbered", "diagnostic_pending"])
 def test_opaque_binding_survives_multiround_admission_restart(harness, monkeypatch, variant):
     definition = replace(harness.providers.tools()[1], binding="b" * 513)
@@ -2807,6 +2985,10 @@ def test_opaque_binding_survives_multiround_admission_restart(harness, monkeypat
         row, = harness.store.recovery_page("chat", limit=1, max_effects=16, max_bytes=500000)["rows"]
         report = harness.tools.inspect_admission(row, turn_id=failure.value.turn_id,
                                                 effect_id=failure.value.effect_id, max_effects=16)
+        reworded = replace(definition, description="Inspect the pinned file")
+        monkeypatch.setattr(harness.providers, "tools", lambda: [reworded])
+        assert harness.compose().inspect_admission(row, turn_id=report.turn_id, effect_id=report.effect_id,
+                                                   max_effects=16) == report
         assert (report.call_id, report.state, report.action) == ("second", "admission_observed", "await_readback")
         assert report.receipt.revision == 2 and harness.providers.executed == ["inspect"] * 2
         assert report.diagnostic_status == ("unknown" if variant == "diagnostic_pending" else "observed")
