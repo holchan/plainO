@@ -179,6 +179,28 @@ def test_completed_with_incomplete_details_retains_observation_without_dispatch(
     assert error.result.responses == retained
 
 
+@pytest.mark.parametrize("disputed", ["lookup-44", None], ids=["new-call", "text-answer"])
+def test_nonadjacent_response_id_reuse_retains_evidence_not_history(disputed):
+    last = message("Disputed") if disputed is None else call(disputed, arguments='{"order":44}')
+    replies = [response("a", call(" a ")), response(" a ", call("next", arguments='{"order":43}')),
+               response("a", last)]
+    client = Client(*replies, response("a", message("Separate answer")))
+    entries = []
+    store = MemoryTurnStore()
+    turns = runner(client, registry(lambda order: entries.append(order)), store)
+    with pytest.raises(TurnError) as caught:
+        turns.run("support", "Compare orders")
+    result = caught.value.result
+    assert caught.value.code == result.telemetry["status"] == "invalid_response"
+    assert result.responses == tuple(replies) and result.response_ids == ("a", " a ", "a")
+    assert not result.messages and not store.messages("support")
+    assert entries == [42, 43] and len(client.requests) == 3
+    assert [event["data"]["name"] for event in events(store) if event["type"] == "attempt"] == [
+        "responses.create", "lookup", "responses.create", "lookup", "responses.create"]
+    assert turns.run("support", "New question").messages[-1]["content"] == "Separate answer"
+    assert client.requests[-1]["input"] == [{"role": "user", "content": "New question"}]
+
+
 def response(identifier, *output, status="completed"):
     return {"id": identifier, "status": status, "output": list(output),
             "usage": {"input_tokens": 17, "output_tokens": 5}, "model": "observed-model"}
@@ -427,6 +449,228 @@ def installed_incomplete_process(target, directory, *arguments, program=None):
     print(result.stdout, end="")
     print(result.stderr, end="", file=sys.stderr)
     return result
+
+
+def _installed_granted_lookup():
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    import plaino
+    from plaino.authority import Authority, adopt, propose
+    from plaino.context import Passage, Record, Source
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.file_tools import register_file_tools
+    from plaino.grant_store import GrantStore
+    from plaino.providers import ProviderCapabilities, ResponsesProvider
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner, prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.tool_permissions import grant_permission
+    from plaino.tools import ToolRegistry
+    from plaino.world_tools import GrantSelection, WorldPreconditionError, WorldTool, WorldTools
+
+    endpoint, operation, revision = sys.argv[1:]
+    assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+    client = ResponsesProvider(ResponsesClient(endpoint, timeout=5), capabilities=ProviderCapabilities(
+        message_roles={"user", "assistant"}, instructions=True, function_calls=True))
+    grants = GrantStore("turns.sqlite")
+    catalogue = ToolRegistry()
+    files = register_file_tools(catalogue, allowed_root=Path("workspace").resolve())
+    spec, = [item for item in catalogue.specifications() if item["name"] == "read_file"]
+    approved = {key: {"path": "version.txt", "revision": revision, "start": start, "end": end, "max_bytes": 2}
+                for key, start, end in [("read-1", 1, 3), ("read-2", 3, 5)]}
+
+    def preflight(**values):
+        if values not in approved.values():
+            raise WorldPreconditionError("outside_scope")
+
+    def select(call):
+        with Path("selections").open("a", encoding="utf-8") as log:
+            print(call["call_id"], file=log)
+        return GrantSelection(call["call_id"], 1)
+
+    def read(**values):
+        with Path("reads.jsonl").open("a", encoding="utf-8") as log:
+            print(json.dumps(values), file=log)
+        return files.read_file(**values)
+
+    def passage(scope, key, text, role="user"):
+        return Passage(Source(scope, key, "r1", role), 0, len(text), text)
+
+    tool = WorldTool("read_file", spec["description"], spec["parameters"], "read",
+                     "version-files", preflight, read)
+    observations = ToolObservations()
+    with TurnStore("turns.sqlite") as store:
+        reopening = operation in ("inspect", "reconcile")
+        if not reopening:
+            store.create_session("chat")
+        world = WorldTools(session_id="chat", store=store, grants=grants, tools=[tool],
+                           select_grant=select, observations=observations, clock=lambda: 110)
+        turns = TurnRunner(client, world, store, tool_observations=observations)
+        if reopening:
+            retained = store.recover("chat")
+            pending = retained[-1]
+            history = prepare_conversation_history(store.messages("chat"))
+            if pending["response"] is not None:
+                assert history[-1] == {"role": "assistant", "content": "Verified 3.14"}
+                return
+            first, = [effect for effect in pending["effects"] if effect["call_id"] == "read-1"]
+            assert json.loads(first["result"]["output"])["text"] == "3."
+            assert grants.get_receipt(first["effect_id"], "read-1").grant.grant_id == "read-1"
+            assert grants.get("read-2").revision == 1
+            try:
+                turns.run("chat", "Next?", model="local")
+            except TurnError as error:
+                print(error.code)
+                assert error.code == "needs_reconciliation"
+            else:
+                raise AssertionError("unpublished prepared turn did not block submission")
+            assert store.recover("chat") == retained
+            if operation == "reconcile":
+                assert history[-1] == {"role": "assistant", "content": "Original"}
+                turns.reconcile("chat", pending["turn_id"], {
+                    "readback": "First read observed, duplicate model ID, no publication",
+                    "decision": "Discard disputed reply and ask a new question"})
+                print(turns.run("chat", "Next?", model="local").messages[-1]["content"])
+            return
+
+        if operation == "with-history":
+            turns.run("chat", "Earlier?", model="local")
+        history = prepare_conversation_history(store.messages("chat"))
+        rule = passage("project", "version", "Use Python 3.14.")
+        empty = Authority("project")
+        authority = adopt(empty, propose(empty, "version", rule), decision=passage("project", "decision", "Adopt."),
+                          current_record=Record(rule.source, rule.text))
+        question = "Which version?"
+        prepared = prepare_conversation_context(
+            ConversationBinding("project", "chat", authority.revision), authority=authority, model="local",
+            current_input=passage("chat", "question", question),
+            recent=[passage("chat", str(index), item["content"], item["role"]) for index, item in enumerate(history)],
+            max_items=8, max_bytes=1000, max_request_bytes=10000)
+        for key, values in approved.items():
+            grants.create(grant_permission(world.proposal("read_file", values), source="user",
+                                           user_event_id="approve-" + key, grant_id=key,
+                                           now=100, expires_at=200, one_use=True))
+        try:
+            result = turns.run("chat", question, model="local", prepared_context=prepared, authority=authority)
+        except TurnError as error:
+            print(error.code)
+            assert error.code == "invalid_response" and not error.result.messages
+        else:
+            print(result.messages[-1]["content"])
+
+
+def exercise_granted_lookup(tmp_path, installed_cli, *, repeated, earlier=False):
+    target = installed_cli[1]
+    checkout = Path(__file__).resolve().parents[1]
+    assert not any(path.resolve().is_relative_to(checkout) for path in (target, tmp_path))
+    program = inspect.getsource(_installed_granted_lookup) + "\n_installed_granted_lookup()\n"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    raw = "\u03c03.14#".encode()
+    (workspace / "version.txt").write_bytes(raw)
+    revision = "sha256:" + hashlib.sha256(raw).hexdigest()
+    arguments = [{"path": "version.txt", "revision": revision, "start": start, "end": end, "max_bytes": 2}
+                 for start, end in [(1, 3), (3, 5)]]
+    first, second = [call(f"read-{number}", "read_file", json.dumps(values))
+                     for number, values in enumerate(arguments, 1)]
+    replies = [response("a", first),
+               {**response("a" if repeated else "b", message("Disputed") if earlier else second),
+                "previous_response_id": "a"},
+               {**response("c", message("Verified 3.14")), "previous_response_id": "a" if repeated else "b"}]
+    history = []
+    wire = replies
+    if earlier:
+        history = [{"role": "user", "content": "Earlier?"}, {"role": "assistant", "content": "Original"}]
+        wire = [response("a", message("Original")), *replies[:2], response("a", message("Fresh"))]
+    paths = []
+    with direct_provider(*wire, paths=paths) as (base, requests):
+        def invoke(operation):
+            result = installed_incomplete_process(target, tmp_path, base + "/tools/v1", operation, revision, program=program)
+            assert result.returncode == 0, result.stderr
+            return result.stdout.splitlines()
+
+        assert invoke("with-history" if earlier else "start") == ["invalid_response" if repeated else "Verified 3.14"]
+        if earlier:
+            assert invoke("reconcile") == ["needs_reconciliation", "Fresh"]
+        else:
+            assert invoke("inspect") == (["needs_reconciliation"] if repeated else [])
+    count = 1 if repeated else 2
+    assert paths == ["/tools/v1/responses"] * ((3 if earlier else 1) + count)
+    if earlier:
+        assert requests[-1]["input"] == [*history, {"role": "user", "content": "Next?"}]
+        requests = requests[1:-1]
+    assert_lookup_requests(requests, history, revision)
+    assert (tmp_path / "selections").read_text(encoding="utf-8").splitlines() == ["read-1", "read-2"][:count]
+    reads = (tmp_path / "reads.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in reads] == arguments[:count]
+    assert_lookup_journal(tmp_path / "turns.sqlite", requests, replies[:count + 1], history)
+
+
+def assert_lookup_requests(requests, history, revision):
+    tool, = requests[0]["tools"]
+    assert tool["name"] == "read_file"
+    common = {"model": "local", "stream": False, "instructions": "Use Python 3.14.", "tools": [tool]}
+    question = {"role": "user", "content": "Which version?"}
+    assert requests[0] == {**common, "input": [
+        {"role": item["role"], "content": [{"type": "input_text", "text": item["content"]}]}
+        for item in [*history, question]]}
+    for index, request in enumerate(requests[1:]):
+        result, = request["input"]
+        assert request == {**common, "previous_response_id": ("a", "b")[index], "input": [result]}
+        assert result == {"type": "function_call_output", "call_id": f"read-{index + 1}", "output": result["output"]}
+        assert json.loads(result["output"]) == {
+            "kind": "evidence", "source": {"path": "version.txt", "revision": revision, "encoding": "utf-8",
+                                          "bytes": 7, "characters": 6},
+            "start": (1, 3)[index], "end": (3, 5)[index], "text": ("3.", "14")[index], "selected_bytes": 2}
+
+
+def assert_lookup_journal(path, requests, replies, history):
+    count = len(replies) - 1
+    repeated = replies[0]["id"] == replies[1]["id"]
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute("SELECT grant_id, revision FROM plaino_grants ORDER BY grant_id").fetchall() == [
+            ("read-1", 2), ("read-2", 1 if repeated else 2)]
+        assert database.execute("SELECT grant_id, call_id FROM plaino_grant_receipts ORDER BY rowid").fetchall() == [
+            ("read-1", "read-1"), ("read-2", "read-2")][:count]
+        rows = database.execute("SELECT turn_id, request_json, response_json FROM turns WHERE session_id='chat' "
+                                "ORDER BY rowid").fetchall()
+        assert len(rows) == (3 if history else 1)
+        turn_id, proposal, publication = rows[1 if history else 0]
+        basis = json.loads(proposal)["context"]
+        assert basis["binding"] == {"project_scope": "project", "session_scope": "chat", "authority_revision": 1}
+        assert basis["request"] == {key: requests[0][key] for key in ("model", "instructions", "input")}
+        effects = [(json.loads(attempt), json.loads(result)) for attempt, result in database.execute(
+            "SELECT tool_call_json, result_json FROM effects WHERE turn_id=? ORDER BY rowid", (turn_id,))]
+        assert [result["response"] for attempt, result in effects if attempt["type"] == "model_request"] == replies
+        assert [(attempt, result) for attempt, result in effects if attempt["type"] == "function_call"] == [
+            (replies[index]["output"][0], requests[index + 1]["input"][0]) for index in range(count)]
+        published = [json.loads(row[0])["messages"] for row in database.execute(
+            "SELECT content FROM messages WHERE session_id='chat' ORDER BY message_id")]
+        if not repeated:
+            assert json.loads(publication)["responses"] == replies
+            assert published == [[{"role": "user", "content": "Which version?"},
+                                  {"role": "assistant", "content": "Verified 3.14"}]]
+        elif history:
+            assert publication is None
+            assert published == [history, [{"role": "user", "content": "Next?"},
+                                           {"role": "assistant", "content": "Fresh"}]]
+        else:
+            assert publication is None and not published
+
+
+def test_installed_reused_response_id_stops_second_granted_read(tmp_path, installed_cli):
+    exercise_granted_lookup(tmp_path, installed_cli, repeated=True)
+
+
+def test_installed_distinct_response_ids_finish_granted_reads(tmp_path, installed_cli):
+    exercise_granted_lookup(tmp_path, installed_cli, repeated=False)
+
+
+def test_installed_reused_answer_preserves_earlier_dialogue_after_reconciliation(tmp_path, installed_cli):
+    exercise_granted_lookup(tmp_path, installed_cli, repeated=True, earlier=True)
 
 
 def _incomplete_archive_host():

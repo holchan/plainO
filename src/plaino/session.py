@@ -682,7 +682,9 @@ class TurnRunner:
             if context is not None:
                 proposal = _snapshot(proposal, max_context_chars)
             self.store.begin_turn(session_id, turn_id, _snapshot(proposal))
-            rounds, seen = 0, set()
+            rounds = 0
+            dispatched_call_ids = set()
+            seen_response_ids = set()
             while True:
                 check_cancel()
                 effect_id = uuid.uuid4().hex
@@ -723,6 +725,9 @@ class TurnRunner:
                                     code="unfinished_response")
                 if response.get("incomplete_details") is not None:
                     raise TurnError("completed response declares incomplete details", code="invalid_response")
+                if response["id"] in seen_response_ids:
+                    raise TurnError("response ID reused within the turn", code="invalid_response")
+                seen_response_ids.add(response["id"])
                 if any(item.get("type") == "custom_tool_call" for item in response["output"]):
                     raise TurnError("custom tool proposals are not supported", code="unsupported_tool")
                 _validate_messages(response["output"])
@@ -732,7 +737,7 @@ class TurnRunner:
                     break
                 if rounds >= max_tool_rounds:
                     raise TurnError("max_tool_rounds exceeded; no further tools dispatched", code="tool_limit")
-                _preflight_calls(calls, seen)
+                _preflight_calls(calls, dispatched_call_ids)
                 rounds += 1
                 continuation = []
                 for call in calls:
@@ -742,7 +747,7 @@ class TurnRunner:
                         raise TurnError("wire ToolRegistry(observe=...) to tool_observations before dispatch",
                                         code="missing_tool_observations")
                     check_cancel()
-                    seen.add(call["call_id"])
+                    dispatched_call_ids.add(call["call_id"])
                     effect_id = uuid.uuid4().hex
                     self.store.record_attempt(turn_id, effect_id, _snapshot(call))
                     check_cancel()
