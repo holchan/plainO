@@ -2,7 +2,6 @@
 
 import ast
 from bisect import bisect_right
-from functools import partial
 import keyword
 import re
 from typing import TYPE_CHECKING
@@ -21,15 +20,30 @@ _GAP = r"(?:[ \t\f]|\\(?:\r\n?|\n))+"
 _HEADER = re.compile(rf"(?:async{_GAP})?(?:class|def){_GAP}(?P<name>[^ \t\f\\(:\[]+)")
 
 
-def _valid_query(*, path, revision, name, max_bytes, max_results) -> bool:
+def _identifier(value: object) -> bool:
+    return type(value) is str and value.isidentifier() and not keyword.iskeyword(value)
+
+
+def _valid_query(*, path, revision, name, max_bytes, max_results, class_name=None) -> bool:
     return (type(path) is str and len(path) <= 4096 and path.endswith(".py")
             and type(revision) is str and re.fullmatch(r"sha256:[0-9a-f]{64}", revision) is not None
-            and type(name) is str and name.isidentifier() and not keyword.iskeyword(name)
+            and _identifier(name) and (class_name is None or _identifier(class_name))
             and type(max_bytes) is int and 1 <= max_bytes <= MAX_BYTES
             and type(max_results) is int and 1 <= max_results <= MAX_RESULTS)
 
 
-def _declarations(text: str, name: str):
+def _in_scope(owner: ast.AST):
+    """Cross control-flow suites, but stop at each new lexical scope."""
+    pending = list(ast.iter_child_nodes(owner))
+    while pending:
+        node = pending.pop()
+        if type(node) in _KINDS:
+            yield node
+        else:
+            pending.extend(ast.iter_child_nodes(node))
+
+
+def _declarations(text: str, name: str, class_name: str | None):
     """Use parser positions for declarations, not the AST's normalized names.
 
     Only ASCII indentation can precede a declaration keyword on its line, so
@@ -40,23 +54,36 @@ def _declarations(text: str, name: str):
     module = ast.parse(source)
     starts = [len(text) - len(source)]
     starts.extend(newline.end() for newline in _NEWLINE.finditer(text))
-    declarations = (node for node in ast.walk(module) if type(node) in _KINDS)
-    for node in sorted(declarations, key=lambda item: item.lineno):
+
+    def header_of(node):
         header = _HEADER.match(text, starts[node.lineno - 1] + node.col_offset)
         if header is None:
             raise ValueError("unrecognized declaration header")
-        start, end = header.span("name")
+        return header
+
+    if class_name is None:
+        declarations = (node for node in ast.walk(module) if type(node) in _KINDS)
+    else:
+        declarations = (method for owner in _in_scope(module)
+                        if isinstance(owner, ast.ClassDef) and header_of(owner)["name"] == class_name
+                        for method in _in_scope(owner) if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    for node in sorted(declarations, key=lambda item: item.lineno):
+        start, end = header_of(node).span("name")
         if text[start:end] == name:
-            yield {"kind": _KINDS[type(node)], "name": name, "line": bisect_right(starts, start),
+            hit = {"kind": _KINDS[type(node)], "name": name, "line": bisect_right(starts, start),
                    "start": start, "end": end}
+            if class_name is not None:
+                hit["class_name"] = class_name
+            yield hit
 
 
 def find_python_definitions(files: ScopedFiles, *, path: str, revision: str, name: str,
-                            max_bytes: int, max_results: int) -> dict:
+                            max_bytes: int, max_results: int, class_name: str | None = None) -> dict:
     """Find literal declaration spans or return an error without partial evidence."""
     if not isinstance(files, ScopedFiles):
         raise TypeError("files must be ScopedFiles")
-    if not _valid_query(path=path, revision=revision, name=name, max_bytes=max_bytes, max_results=max_results):
+    if not _valid_query(path=path, revision=revision, name=name, class_name=class_name,
+                        max_bytes=max_bytes, max_results=max_results):
         return {"error": {"code": "invalid_arguments",
                           "message": "Use a .py path, revision, identifier and bounded limits."}}
     inspected = files.inspect_file(path)
@@ -73,7 +100,7 @@ def find_python_definitions(files: ScopedFiles, *, path: str, revision: str, nam
     results = []
     status = "complete"
     try:
-        for declaration in _declarations(read["text"], name):
+        for declaration in _declarations(read["text"], name, class_name):
             if len(results) == max_results:
                 status = "truncated"
                 break
@@ -83,7 +110,7 @@ def find_python_definitions(files: ScopedFiles, *, path: str, revision: str, nam
     return {"kind": "python_definitions", "source": source, "status": status, "results": results}
 
 
-def python_definition_tool(files: ScopedFiles, *, binding: str) -> "WorldTool":
+def python_definition_tool(files: ScopedFiles, *, binding: str, class_name: str | None = None) -> "WorldTool":
     """Select one read operation. Preflight never opens the proposed path."""
     from plaino.world_tools import WorldPreconditionError, WorldTool
 
@@ -91,10 +118,12 @@ def python_definition_tool(files: ScopedFiles, *, binding: str) -> "WorldTool":
         raise TypeError("files must be ScopedFiles")
     if type(binding) is not str or not binding.strip():
         raise ValueError("select a binding for this file scope and configuration")
+    if class_name is not None and not _identifier(class_name):
+        raise ValueError("class_name must be a Python identifier, not a keyword")
     max_read_bytes = min(MAX_BYTES, files._max_read_bytes)
 
     def preflight(**arguments):
-        if not _valid_query(**arguments):
+        if arguments.get("class_name") != class_name or not _valid_query(**arguments):
             raise WorldPreconditionError("invalid_arguments")
         try:
             _parts(arguments["path"])
@@ -103,15 +132,23 @@ def python_definition_tool(files: ScopedFiles, *, binding: str) -> "WorldTool":
         if arguments["max_bytes"] > max_read_bytes:
             raise WorldPreconditionError("read_too_large")
 
+    def execute(**arguments):
+        if arguments.get("class_name") != class_name:
+            raise WorldPreconditionError("invalid_arguments")
+        return find_python_definitions(files, **arguments)
+
     properties = {"path": {"type": "string"}, "revision": {"type": "string"},
                   "name": {"type": "string"},
                   "max_bytes": {"type": "integer", "description": f"Positive integer <= {max_read_bytes}."},
                   "max_results": {"type": "integer"}}
+    operation = "Find exact def, async def or class name spans in one revision-pinned .py file."
+    if class_name is not None:
+        properties["class_name"] = {"type": "string", "enum": [class_name]}
+        operation = "Find exact method name spans of the selected module-level class in one revision-pinned .py file."
     return WorldTool(
         name="find_python_definitions", effect="read", binding=binding,
-        description=("Find exact def, async def or class name spans in one revision-pinned .py file. "
-                     f"Positive limits: max_bytes <= {max_read_bytes}, max_results <= {MAX_RESULTS}."),
+        description=f"{operation} Positive limits: max_bytes <= {max_read_bytes}, max_results <= {MAX_RESULTS}.",
         parameters={"type": "object", "properties": properties, "required": list(properties),
                     "additionalProperties": False},
-        preflight=preflight, execute=partial(find_python_definitions, files),
+        preflight=preflight, execute=execute,
     )

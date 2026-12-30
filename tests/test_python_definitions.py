@@ -101,8 +101,42 @@ class ObservedFiles(ScopedFiles):
         return super().read_file(path, revision, start, end, max_bytes)
 
 
-def world(files, store, grants):
-    tool = python_definition_tool(files, binding="project-v1")
+def test_class_methods_use_lexical_scope_and_original_spelling(tmp_path):
+    text = ("raise RuntimeError('do not execute')\r\n# π 🐍\r\n"
+            "class ＣI:\r\n    def verify(self): pass\r\n"
+            "def factory():\r\n    class CI:\r\n        def verify(self): pass\r\n"
+            "class CI:\r\n    class Inner:\r\n        def verify(self): pass\r\n"
+            "    def wrapper(self):\r\n        def verify(): pass\r\n"
+            "    def ｖerify(self): pass\r\n    class verify: pass\r\n"
+            "    @unknown\r\n    async def verify(self): pass\r\n"
+            "if enabled:\r\n    class CI:\r\n        if active:\r\n            def verify(self): pass\r\n"
+            "def verify(): pass\r\n")
+    raw = text.encode()
+    (tmp_path / "checks.py").write_bytes(raw)
+    files = ScopedFiles(tmp_path)
+    query = dict(arguments(raw), class_name="CI")
+    expected = []
+    for kind, line, anchor in [("async def", 16, "async def"), ("def", 20, "if active")]:
+        start = text.index("verify", text.index(anchor))
+        expected.append({"kind": kind, "class_name": "CI", "name": "verify", "path": "checks.py",
+                         "revision": query["revision"], "line": line, "start": start, "end": start + 6})
+    limited = find_python_definitions(files, **query)
+    assert limited["status"] == "truncated" and limited["results"] == expected[:1]
+    complete = find_python_definitions(files, **dict(query, max_results=2))
+    assert complete["status"] == "complete" and complete["results"] == expected
+    for selector in [{"class_name": "Inner"}, {"name": "missing"}]:
+        absent = find_python_definitions(files, **(query | selector))
+        assert absent["status"] == "complete" and absent["results"] == []
+    for selector, line in [({"class_name": "ＣI"}, 4), ({"name": "ｖerify"}, 13)]:
+        selected = query | selector
+        hit, = find_python_definitions(files, **selected)["results"]
+        assert hit["line"] == line and hit["class_name"] == selected["class_name"]
+        assert hit["name"] == selected["name"]
+        assert text[hit["start"]:hit["end"]] == hit["name"]
+
+
+def world(files, store, grants, class_name=None):
+    tool = python_definition_tool(files, binding="project-v1", class_name=class_name)
     return WorldTools(session_id="release", store=store, grants=grants, tools=[tool],
                       select_grant=lambda call: GrantSelection("find-verify", 1),
                       observations=ToolObservations(), clock=lambda: 110)
@@ -236,23 +270,69 @@ def test_exact_grant_precedes_all_file_access_and_cannot_refresh_pin(tmp_path):
         assert grants.get("find-verify").revision == 2
 
 
-def test_lost_lookup_acknowledgement_is_fenced_on_reopen(tmp_path):
-    raw = "# π\r\ndef verify(): pass\r\n".encode()
+def test_class_selection_is_validated_and_bound_to_the_grant(tmp_path):
+    raw = b"class Docs:\n    def verify(self): pass\nclass CI:\n    def verify(self): pass\n"
+    path = tmp_path / "checks.py"
+    path.write_bytes(raw)
+    files = ObservedFiles(tmp_path)
+    query = arguments(raw)
+    selected = dict(query, class_name="CI")
+    for invalid in ("", "CI.verify", "class", 42):
+        result = find_python_definitions(files, **query, class_name=invalid)
+        assert result["error"]["code"] == "invalid_arguments"
+        with pytest.raises(ValueError, match="class_name"):
+            python_definition_tool(files, binding="project-v1", class_name=invalid)
+    grants = GrantStore(tmp_path / "grants.sqlite")
+    with TurnStore(tmp_path / "turns.sqlite") as store:
+        store.create_session("release")
+        tools = world(files, store, grants, "CI")
+        authorize_lookup(tools, selected)
+        store.begin_turn("release", "review", {})
+
+        def dispatch(registry, arguments, call_id):
+            call = lookup(arguments, call_id)
+            store.record_attempt("review", call_id, call)
+            result = registry.dispatch(call)
+            store.record_observation("review", call_id, result)
+            return json.loads(result["output"])["error"]["code"]
+
+        docs = world(files, store, grants, "Docs")
+        assert dispatch(docs, dict(query, class_name="Docs"), "swap") == "scope_mismatch"
+        assert dispatch(world(files, store, grants), query, "bare") == "scope_mismatch"
+        assert dispatch(tools, dict(query, class_name="Docs"), "override") == "invalid_arguments"
+        assert files.access == [] and grants.get("find-verify").revision == 1
+        path.write_bytes(raw.replace(b"class CI", b"class CD"))
+        assert dispatch(tools, selected, "lookup-1") == "stale_revision"
+        assert files.access == [("inspect", "checks.py")] and grants.get("find-verify").revision == 2
+
+
+@pytest.mark.parametrize("class_name", [None, "CI"])
+def test_lost_lookup_acknowledgement_is_fenced_on_reopen(tmp_path, class_name):
+    raw = ("class CI:\r\n    def verify(self): pass\r\n" if class_name else "# π\r\ndef verify(): pass\r\n").encode()
     (tmp_path / "checks.py").write_bytes(raw)
     files = ObservedFiles(tmp_path)
     query = arguments(raw)
+    if class_name:
+        query["class_name"] = class_name
     call = lookup(query)
     with TurnStore(tmp_path / "turns.sqlite") as store:
         store.create_session("release")
-        tools = world(files, store, GrantStore(tmp_path / "grants.sqlite"))
+        tools = world(files, store, GrantStore(tmp_path / "grants.sqlite"), class_name)
         authorize_lookup(tools, query)
         store.begin_turn("release", "review", {})
         store.record_attempt("review", "attempt", call)
         assert json.loads(tools.dispatch(call)["output"])["results"][0]["line"] == 2
 
     with TurnStore(tmp_path / "turns.sqlite") as store:
-        tools = world(files, store, GrantStore(tmp_path / "grants.sqlite"))
+        tools = world(files, store, GrantStore(tmp_path / "grants.sqlite"), class_name)
         assert tools.grants.get_receipt("attempt", "lookup-1").revision == 2
+        receipt, = tools.grants.list_receipts("release", max_receipts=1, max_bytes=4096)
+        assert receipt.grant.grant_id == "find-verify"
+        assert receipt.grant.proposal == tools.proposal(call["name"], query)
+        admission, = [event["data"]["arguments"] for event in store.events("release")
+                      if event["type"] == "attempt" and event["data"].get("type") == "world_admission"]
+        assert admission["arguments"] == query and admission["attempt_id"] == receipt.attempt_id
+        assert admission["call_id"] == receipt.call_id == "lookup-1"
         turn, = store.recover("release")
         unknown, = [effect for effect in turn["effects"] if effect["status"] == "unknown"]
         assert unknown["tool_call"] == call
@@ -272,7 +352,7 @@ def test_lost_lookup_acknowledgement_is_fenced_on_reopen(tmp_path):
                             ("read", "checks.py", query["revision"], 0, len(raw.decode()), len(raw))]
 
 
-_INSTALLED_HOST = '''
+_INSTALLED_IMPORTS = '''
 import json
 from pathlib import Path
 import sys
@@ -282,6 +362,12 @@ sys.path.insert(0, str(target))
 import plaino.python_definitions as definitions
 assert "plaino.world_tools" not in sys.modules and "plaino.tools" not in sys.modules
 from plaino.file_tools import ScopedFiles
+assert Path(definitions.__file__).resolve().is_relative_to(target)
+assert not Path.cwd().is_relative_to(sys.argv[2])
+'''
+
+
+_INSTALLED_HOST = _INSTALLED_IMPORTS + '''
 from plaino.grant_store import GrantStore
 from plaino.responses import ResponsesClient
 from plaino.search_tools import ScopedSearch
@@ -290,8 +376,6 @@ from plaino.store import TurnStore
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldTools
 
-assert Path(definitions.__file__).resolve().is_relative_to(target)
-assert not Path.cwd().is_relative_to(sys.argv[2])
 discovery = ScopedSearch("project").discover_files("checks", 10, 4096, 2, include=["*.py"])
 candidate, = discovery["results"]
 assert candidate["path"] == "checks.py" and not candidate["content_inspected"]
@@ -299,7 +383,10 @@ files = ScopedFiles("project")
 source = files.inspect_file(candidate["path"])["source"]
 query = {"path": source["path"], "revision": source["revision"], "name": "verify",
          "max_bytes": source["bytes"], "max_results": 1}
-tool = definitions.python_definition_tool(files, binding="project-v1")
+class_name = sys.argv[4] or None
+if class_name:
+    query["class_name"] = class_name
+tool = definitions.python_definition_tool(files, binding="project-v1", class_name=class_name)
 observations = ToolObservations()
 grants = GrantStore(".state/definition-grants.sqlite")
 with TurnStore(".state/definitions.sqlite") as store:
@@ -312,12 +399,14 @@ with TurnStore(".state/definitions.sqlite") as store:
                                    grant_id="find-verify", now=100, expires_at=200, one_use=True))
     client = ResponsesClient(sys.argv[3], timeout=5)
     runner = TurnRunner(client, tools, store, tool_observations=observations)
-    result = runner.run("release", "Where is verify defined in checks.py?", model="loopback")
+    symbol = f"{class_name}.verify" if class_name else "verify"
+    result = runner.run("release", f"Where is {symbol} defined in checks.py?", model="loopback")
     assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
 
 grants = GrantStore(".state/definition-grants.sqlite", read_only=True)
 receipt, = grants.list_receipts("release", max_receipts=1, max_bytes=4096)
 assert receipt.call_id == "lookup-1" and receipt.grant.grant_id == "find-verify"
+assert receipt.revision == 2 and receipt.grant.proposal == proposal and proposal.effect == "read"
 with TurnStore(".state/definitions.sqlite", read_only=True) as store:
     events = store.events("release")
     publication, = [event for event in events if event["type"] == "published"]
@@ -325,15 +414,22 @@ with TurnStore(".state/definitions.sqlite", read_only=True) as store:
     assert attempt["turn_id"] == observation["turn_id"] == publication["turn_id"] == result.turn_id
     assert attempt["data"]["call_id"] == observation["data"]["call_id"] == receipt.call_id
     assert json.loads(attempt["data"]["arguments"]) == query
-    hit, = json.loads(observation["data"]["output"])["results"]
-    evidence = files.read_file(hit["path"], hit["revision"], hit["start"], hit["end"], 6)
-    assert evidence["text"] == "verify" and evidence["source"] == source
+    saved = json.loads(observation["data"]["output"])
+    assert saved["status"] == "complete" and saved["source"] == source
+    hit, = saved["results"]
+    if class_name:
+        assert hit["class_name"] == class_name and hit["name"] == "verify"
+        assert hit["line"] == 4 and (hit["start"], hit["end"]) == (57, 63)
+    else:
+        evidence = files.read_file(hit["path"], hit["revision"], hit["start"], hit["end"], 6)
+        assert evidence["text"] == "verify" and evidence["source"] == source
     assert not Path("sentinel").exists()
     print(publication["data"]["messages"][-1]["content"])
 '''
 
 
-def test_installed_granted_definition_search(tmp_path):
+@pytest.fixture
+def installed_target(tmp_path):
     root = Path(__file__).resolve().parents[1]
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
     wheels.mkdir()
@@ -347,12 +443,17 @@ def test_installed_granted_definition_search(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (tmp_path / ".state").mkdir()
-    text = ("# verify π\r\nfrom pathlib import Path; Path('sentinel').write_text('ran')\r\n"
-            "@staticmethod\r\nasync def verify():\r\n    return True\r\n")
-    raw = text.encode()
-    (project / "checks.py").write_bytes(raw)
     (project / "checks.txt").write_bytes(b"verify")
-    query = arguments(raw)
+    return target
+
+
+def run_installed(tmp_path, target, script, *args):
+    root = Path(__file__).resolve().parents[1]
+    return subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-", target, root, *args],
+                          input=script, cwd=tmp_path, text=True, capture_output=True, timeout=30)
+
+
+def granted_turn(tmp_path, target, query):
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -363,7 +464,8 @@ def test_installed_granted_definition_search(tmp_path):
                 output = [lookup(query)]
             else:
                 hit, = json.loads(payload["input"][0]["output"])["results"]
-                answer = f"{hit['name']} is defined at {hit['path']}:{hit['line']}"
+                symbol = f"{hit['class_name']}.{hit['name']}" if "class_name" in hit else hit["name"]
+                answer = f"{symbol} is defined at {hit['path']}:{hit['line']}"
                 output = [{"type": "message", "role": "assistant",
                            "content": [{"type": "output_text", "text": answer}]}]
             body = json.dumps({"id": f"response-{len(requests)}", "status": "completed", "output": output}).encode()
@@ -378,17 +480,30 @@ def test_installed_granted_definition_search(tmp_path):
         thread.start()
         try:
             base = f"http://127.0.0.1:{server.server_port}/definitions/v1"
-            host = subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-", target, root, base],
-                                  input=_INSTALLED_HOST, cwd=tmp_path, text=True, capture_output=True, timeout=30)
+            host = run_installed(tmp_path, target, _INSTALLED_HOST, base, query.get("class_name", ""))
         finally:
             server.shutdown()
             thread.join()
+    return host, requests
+
+
+def test_installed_granted_definition_search(tmp_path, installed_target):
+    project = tmp_path / "project"
+    text = ("# verify π\r\nfrom pathlib import Path; Path('sentinel').write_text('ran')\r\n"
+            "@staticmethod\r\nasync def verify():\r\n    return True\r\n")
+    raw = text.encode()
+    (project / "checks.py").write_bytes(raw)
+    query = arguments(raw)
+    host, requests = granted_turn(tmp_path, installed_target, query)
     assert host.returncode == 0, host.stdout + host.stderr
     assert host.stdout.strip() == "verify is defined at checks.py:4"
     print(host.stdout, end="")
     assert [path for path, _ in requests] == ["/definitions/v1/responses"] * 2
     first, second = [payload for _, payload in requests]
     assert [tool["name"] for tool in first["tools"]] == ["find_python_definitions"]
+    assert second["tools"] == first["tools"]
+    parameters = first["tools"][0]["parameters"]
+    assert set(parameters["required"]) == set(parameters["properties"]) == set(query)
     assert second["previous_response_id"] == "response-1"
     continuation, = second["input"]
     assert continuation["type"] == "function_call_output" and continuation["call_id"] == "lookup-1"
@@ -402,6 +517,63 @@ def test_installed_granted_definition_search(tmp_path):
     with closing(sqlite3.connect(tmp_path / ".state/definitions.sqlite")) as turns:
         assert turns.execute("SELECT count(*) FROM events "
                              "WHERE kind='published' AND session_id='release'").fetchone() == (1,)
+        assert turns.execute("SELECT json_extract(response_json, '$.messages[1].content') FROM turns "
+                             "WHERE session_id='release'").fetchall() == [(host.stdout.strip(),)]
     with closing(sqlite3.connect(tmp_path / ".state/definition-grants.sqlite")) as grants:
         assert grants.execute("SELECT count(*) FROM plaino_grant_receipts "
                               "WHERE grant_id='find-verify' AND call_id='lookup-1'").fetchone() == (1,)
+        assert grants.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts").fetchall() == [
+            ("find-verify", "lookup-1", 2)]
+
+
+def test_installed_granted_class_method_before_cutoff(tmp_path, installed_target):
+    path = tmp_path / "project/checks.py"
+    original = b"class CI:\n    def verify(self): pass\n"
+    prefix = b"class Docs:\n    def verify(self): pass\n"
+    script = _INSTALLED_IMPORTS + '''
+files = ScopedFiles("project")
+print(json.dumps(definitions.find_python_definitions(files, **json.loads(sys.argv[3]))))
+'''
+
+    def check_lookup(raw, line, start, end):
+        path.write_bytes(raw)
+        query = dict(arguments(raw), class_name="CI")
+        expected = [{"name": "verify", "class_name": "CI", "path": "checks.py", "revision": query["revision"],
+                     "kind": "def", "line": line, "start": start, "end": end}]
+        host = run_installed(tmp_path, installed_target, script, json.dumps(query))
+        assert host.returncode == 0, host.stdout + host.stderr
+        result = json.loads(host.stdout)
+        assert result["status"] == "complete" and result["results"] == expected
+        observed = path.read_bytes()
+        assert observed == raw and observed[start:end] == b"verify"
+        assert observed[:start].endswith(b"class CI:\n    def ") and observed[:start].count(b"\n") == line - 1
+        return query, expected
+
+    check_lookup(original, 2, 18, 24)
+    query, expected = check_lookup(prefix + original, 4, 57, 63)
+    host, requests = granted_turn(tmp_path, installed_target, query)
+    assert host.returncode == 0, host.stdout + host.stderr
+    expected_answer = "CI.verify is defined at checks.py:4"
+    assert host.stdout.strip() == expected_answer
+    print(host.stdout, end="")
+    assert [path for path, _ in requests] == ["/definitions/v1/responses"] * 2
+    first, second = [payload for _, payload in requests]
+    tool, = first["tools"]
+    assert tool["name"] == "find_python_definitions" and second["tools"] == first["tools"]
+    parameters = tool["parameters"]
+    assert set(parameters["required"]) == set(parameters["properties"]) == set(query)
+    assert parameters["properties"]["class_name"] == {"type": "string", "enum": [query["class_name"]]}
+    assert second["previous_response_id"] == "response-1"
+    continuation, = second["input"]
+    assert continuation["type"] == "function_call_output" and continuation["call_id"] == "lookup-1"
+    result = json.loads(continuation["output"])
+    assert result["status"] == "complete"
+    assert result["results"] == expected and path.read_bytes() == prefix + original
+    with closing(sqlite3.connect(tmp_path / ".state/definitions.sqlite")) as turns:
+        assert turns.execute("SELECT count(*) FROM events "
+                             "WHERE kind='published' AND session_id='release'").fetchone() == (1,)
+        assert turns.execute("SELECT json_extract(response_json, '$.messages[1].content') FROM turns "
+                             "WHERE session_id='release'").fetchall() == [(expected_answer,)]
+    with closing(sqlite3.connect(tmp_path / ".state/definition-grants.sqlite")) as grants:
+        assert grants.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts").fetchall() == [
+            ("find-verify", "lookup-1", 2)]

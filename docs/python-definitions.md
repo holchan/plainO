@@ -32,6 +32,28 @@ read selects **only the name**. To review its line separately, use
 `files.read_lines(hit["path"], hit["revision"], hit["line"], hit["line"], 1024)`.
 Check for errors again: neither selection silently follows a changed revision.
 
+## Find a method with one result
+
+If `Docs.verify` precedes `CI.verify`, a bare `name="verify"` can exhaust a
+one-result limit on `Docs`. Pass `class_name="CI"` separately, not as part of
+`name`. For example, with `files` rooted at a project containing `checks.py`:
+
+```python
+source = files.inspect_file("checks.py")["source"]
+arguments = dict(path="checks.py", revision=source["revision"], name="verify",
+                 class_name="CI", max_bytes=65536, max_results=1)
+answer = find_python_definitions(files, **arguments)
+```
+
+Only `def` and `async def` declarations whose immediate lexical owner is a
+module-level `CI` count toward the limit or `truncated`. Control-flow blocks
+such as `if` do not create a scope. Nested classes, local functions and
+methods of other classes do not qualify. Repeated matching classes and methods
+count in source order. Each hit adds `class_name` to the usual method location.
+Both identifiers must match the original spelling. This is not runtime dispatch:
+the lookup does not evaluate conditions or decorators, resolve inheritance or
+determine which redefinition takes effect.
+
 ## What a result means
 
 - The running interpreter's `ast.parse` grammar applies to the entire UTF-8
@@ -39,8 +61,9 @@ Check for errors again: neither selection silently follows a changed revision.
   No executable code is generated, imports followed or decorators evaluated.
 - Supply a single Python identifier, not a keyword, dotted name or pattern.
   Matches use exact case and original Unicode spelling, not normalized AST
-  names. `def`, `async def` and `class` include nested and repeated declarations
-  in source order. `line` is the one-based physical line of the name. `start`
+  names. Without `class_name`, `def`, `async def` and `class` include nested
+  and repeated declarations in source order. `line` is the one-based physical
+  line of the name. `start`
   and `end` are zero-based, half-open Python character offsets in the original
   text; both characters of CRLF count.
 - `status` is `complete` (possibly empty) or `truncated` only if another match
@@ -60,9 +83,17 @@ Check for errors again: neither selection silently follows a changed revision.
 Select `python_definition_tool(files, binding="project-v1")` from the same
 module as one `read` definition in `WorldTools`. Change the binding whenever
 the root or configuration changes. Create an exact proposal with
-`tools.proposal("find_python_definitions", arguments)` using the five keyword
-arguments above. The host supplies any grant, not the model. Preflight checks
-the portable root-relative spelling without opening the source. Use
+`tools.proposal("find_python_definitions", arguments)`. The unqualified tool
+keeps its five required inputs: `path`, `revision`, `name`, `max_bytes` and
+`max_results`.
+
+For the method example, register
+`python_definition_tool(files, binding="project-v1", class_name="CI")` instead.
+Use the six `arguments` above for both the proposal and the call. The selected
+schema requires `class_name` and permits only `"CI"`. The grant covers that
+schema and the exact arguments: neither `Docs` nor the unqualified tool can
+spend it, even with the same binding. The host supplies any grant, not the model.
+Preflight checks the portable root-relative spelling without opening the source. Use
 `pkg/checks.py`, not `./pkg/checks.py`, `../checks.py` or a drive path.
 Malformed paths and requests above the selected scope's configured
 `max_read_bytes` are refused before grant selection, consumption or source access.
