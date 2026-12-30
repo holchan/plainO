@@ -34,6 +34,11 @@ apply stays unresolved in all three cases. Matching bytes do **not** establish
 whether the apply ran or caused those bytes. A missing file or a narrower root
 can produce `unknown`, not proof of failure or permission to retry.
 
+`other` does not necessarily mean different text from the original: an outside
+editor can replace a file with identical original bytes but a different identity.
+The report distinguishes the original identity/revision from a content match to
+the proposal; neither observation establishes who wrote the file.
+
 Use `--json` to obtain the `EditReadback` fields plus `target`: session/turn and
 position, preview/apply effect and call identities, operation identity, and the
 native comparison with source identities/revisions or an unavailable-file error
@@ -94,12 +99,27 @@ The installed regression in `tests/test_inspect_edit.py` performs this scenario
 outside the checkout: an installed `TurnRunner` dispatches a native preview and
 the setup process exits after recording the apply attempt, before dispatching it.
 A wheel-installed command then observes original, proposed and
-divergent bytes; independent byte/mtime/identity snapshots check every target
-and journal file. A subprocess audit hook rejects socket activity. Its local
+divergent bytes in both plain language and JSON; independent byte/mtime/identity
+snapshots check every target and journal file. The installed command also refuses
+foreign references and insufficient evidence bounds, and reports a subsequently
+missing target as unknown without settling the apply. A subprocess audit hook
+rejects socket activity. Its local
 model client is scripted and its native preview and filesystem readback
 are real; it makes no claim about a live model or remote provider. Additional
 checks exercise ambiguous receipts, foreign references, missing previews, wrong
 roots, missing files, explicit bounds and unchanged recovery fences.
+
+Run the installed check with the test dependencies and build backend available:
+
+```powershell
+python -B -m pytest tests/test_inspect_edit.py -q -s -p no:cacheprovider -W error
+```
+
+The installed check also requires an exact preview choice for ambiguous retained
+receipts. It builds and installs a wheel into pytest's disposable directory, not
+the invoking Python environment. Its snapshots and temporary projects stay
+outside the checkout. Separate cases verify identical original bytes under a
+replacement file identity and refuse an already-observed apply before comparison.
 
 Limitation: this is a momentary local observation under caller-exclusive session
 use, not a file lock, durable effect readback, authenticated causality proof or

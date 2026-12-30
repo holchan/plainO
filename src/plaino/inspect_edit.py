@@ -99,7 +99,7 @@ def _display(report: dict) -> None:
     observations = {
         "original": "The file has the original identity and revision retained in the preview.",
         "expected": "The file bytes match the retained proposal.",
-        "other": "The file differs from both the retained original and proposal.",
+        "other": "The file's identity or revision changed, and its bytes do not match the proposal.",
         "unknown": "The current file could not be verified within the trusted root and read limits.",
     }
     print("Target: " + json.dumps(report["target"], ensure_ascii=True))

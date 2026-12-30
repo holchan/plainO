@@ -180,6 +180,41 @@ def test_ambiguous_previews_require_exact_choice_without_latest_default(tmp_path
     assert _snapshot(tmp_path) == before
 
 
+def test_replaced_original_bytes_are_not_reported_as_changed_contents(tmp_path, capsys):
+    target = _pending(tmp_path)
+    original = target.read_bytes()
+    original_identity = target.stat().st_ino
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_bytes(original)
+    replacement.replace(target)
+    assert target.read_bytes() == original and target.stat().st_ino != original_identity
+    before = _snapshot(tmp_path)
+    assert main(_args(tmp_path)) == 0
+    text = capsys.readouterr().out
+    assert "Observation (other)" in text and "identity or revision changed" in text
+    assert "Still unknown" in text and "private" not in text
+    assert main([*_args(tmp_path), "--json"]) == 0
+    comparison = json.loads(capsys.readouterr().out)["comparison"]
+    assert comparison["source"]["revision"] == comparison["old_revision"]
+    assert comparison["source"]["identity"] != comparison["original_identity"]
+    assert _snapshot(tmp_path) == before
+
+
+def test_observed_apply_is_refused_before_file_comparison(tmp_path, capsys, monkeypatch):
+    _pending(tmp_path)
+    with TurnStore(tmp_path / "edit.sqlite") as store:
+        store.record_observation("selected", "pending-apply", {
+            "type": "function_call_output", "call_id": "apply-1",
+            "output": json.dumps({"status": "cancelled"})})
+    before = _snapshot(tmp_path)
+    monkeypatch.setattr(LocalPatchProvider, "compare_edit", _forbid)
+    assert main([*_args(tmp_path), "--turn-position", "1"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "pending direct apply" in captured.err
+    assert "private" not in captured.err
+    assert _snapshot(tmp_path) == before
+
+
 def test_conflicting_preview_is_not_resolved_by_selecting_one(tmp_path, capsys):
     _pending(tmp_path, repeats=2, conflicting=True)
     before = _snapshot(tmp_path)
@@ -262,20 +297,59 @@ def test_installed_command_observes_external_changes_without_work(tmp_path, inst
         "sys.addaudithook(audit)\n", encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(guard), str(installed))), "PYTHONDONTWRITEBYTECODE": "1"}
     target = tmp_path / "note.txt"
+
+    def inspect(*extra):
+        return subprocess.run([sys.executable, "-B", "-W", "error", "-m", "plaino.inspect_edit",
+                               *_args(tmp_path), "--turn-id", identity["turn_id"], *extra],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+
     for raw, expected in ((None, "original"), (b"proposed-private\n", "expected"), (b"outside-private\n", "other")):
         if raw is not None:
             target.write_bytes(raw)
         before = _snapshot(tmp_path)
-        process = subprocess.run([sys.executable, "-B", "-W", "error", "-m", "plaino.inspect_edit",
-                                  *_args(tmp_path), "--turn-id", identity["turn_id"], "--json"], cwd=tmp_path, env=env,
-                                 capture_output=True, text=True, timeout=30)
+        human = inspect()
+        assert human.returncode == 0 and human.stderr == "", human.stdout + human.stderr
+        assert f"Observation ({expected})" in human.stdout
+        assert "Still unknown" in human.stdout and "Nothing was executed or settled" in human.stdout
+        assert "private" not in human.stdout
+        process = inspect("--json")
         assert process.returncode == 0 and process.stderr == "", process.stdout + process.stderr
         report = json.loads(process.stdout)
         assert report["comparison"]["observed_state"] == expected
         assert report["target"] == "note.txt" and "private" not in process.stdout
         assert _snapshot(tmp_path) == before
         print(f"installed command: {expected}; unchanged target and journal; no socket activity")
+    for extra in (("--session-id", "foreign"), ("--turn-id", "foreign"),
+                  ("--effect-id", "foreign"), ("--preview-effect-id", "foreign"),
+                  ("--turn-position", "999"), ("--max-bytes", "8")):
+        before = _snapshot(tmp_path)
+        refusal = inspect(*extra)
+        assert refusal.returncode == 2 and refusal.stdout == "", refusal.stdout + refusal.stderr
+        assert "Inspection refused" in refusal.stderr and "private" not in refusal.stderr
+        assert _snapshot(tmp_path) == before
+    target.unlink()
+    before = _snapshot(tmp_path)
+    unavailable = inspect()
+    assert unavailable.returncode == 0 and unavailable.stderr == "", unavailable.stdout + unavailable.stderr
+    assert "Observation (unknown)" in unavailable.stdout and "Still unknown" in unavailable.stdout
+    assert _snapshot(tmp_path) == before
+    print("installed command: foreign references refused; missing target unknown; journal unchanged")
     with TurnStore(tmp_path / "edit.sqlite", read_only=True) as store:
         row, = store.recover("edit")
         assert row["status"] == "needs_reconciliation" and row["effects"][-1]["result"] is None
         assert len(row["effects"]) == 4 and store.messages("edit") == []
+    ambiguous = tmp_path / "ambiguous"
+    ambiguous.mkdir()
+    _pending(ambiguous, repeats=2)
+    before = _snapshot(tmp_path)
+    selection = [*_args(ambiguous), "--json"]
+    refusal = inspect(*selection)
+    assert refusal.returncode == 2 and refusal.stdout == "", refusal.stdout + refusal.stderr
+    assert "Several retained previews" in refusal.stderr and "private" not in refusal.stderr
+    chosen = inspect(*selection, "--preview-effect-id", "preview-effect-0")
+    assert chosen.returncode == 0 and chosen.stderr == "", chosen.stdout + chosen.stderr
+    report = json.loads(chosen.stdout)
+    assert report["turn_id"] == "selected" and report["preview_effect_id"] == "preview-effect-0"
+    assert report["comparison"]["observed_state"] == "original" and "private" not in chosen.stdout
+    assert _snapshot(tmp_path) == before
+    print("installed command: ambiguous previews refused; exact preview selection accepted; no mutation")
