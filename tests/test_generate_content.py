@@ -1,5 +1,6 @@
 """Native generateContent text mapping and continuation behavior."""
 
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partialmethod
@@ -7,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Thread
@@ -45,6 +47,12 @@ def reply(response_id, text="Answer.", *, index=0, parts=None, **extra):
 
 def provider(client, **kwargs):
     return GenerateContentProvider(client, capabilities=CAPABILITIES, **kwargs)
+
+
+def cutoff(**candidate):
+    return {"responseId": "gc-limit", "usageMetadata": {
+        "promptTokenCount": 8, "candidatesTokenCount": 0, "cachedContentTokenCount": 0},
+        "candidates": [{"index": 0, "finishReason": "MAX_TOKENS", **candidate}]}
 
 
 def test_native_mapping_preserves_roles_instruction_omission_and_usage():
@@ -138,7 +146,33 @@ def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, 
     assert len(client.calls) == 1
 
 
+@pytest.mark.parametrize("fields", [{}, {"content": {}}, {"content": {"parts": []}}])
+def test_textless_cutoff_keeps_exact_native_observation(fields):
+    raw = cutoff(**fields)
+    original = deepcopy(raw)
+    client = Client([raw])
+    result = provider(client).create({"model": "alt", "input": "New version?"})
+    assert len(client.calls) == 1 and raw == original
+    raw["candidates"][0].clear()
+    raw["usageMetadata"].clear()
+    assert result == {
+        "id": "gc-limit", "status": "incomplete", "output": [], "provider_evidence": original,
+        "incomplete_details": {"reason": "MAX_TOKENS"},
+        "usage": {"input_tokens": 8, "output_tokens": 0, "input_tokens_details": {"cached_tokens": 0}},
+    }
+
+
 @pytest.mark.parametrize("raw", [
+    cutoff(content=None),
+    cutoff(content={"role": None}),
+    cutoff(content={"role": "user", "parts": []}),
+    cutoff(content={"parts": None}),
+    cutoff(content={"parts": [{"text": "unattributed"}]}),
+    cutoff(content={"parts": [], "extension": {}}),
+    cutoff(content={}, blocked=True),
+    cutoff(content={}, finishReason="STOP"),
+    cutoff(content={"parts": []}, finishReason="STOP"),
+    cutoff(content={"role": "model", "parts": []}, finishReason="STOP"),
     reply(" "),
     reply("gc", promptFeedback={"blockReason": "SAFETY"}),
     reply("gc", promptFeedback={"blockReasonMessage": False}),
@@ -330,30 +364,24 @@ def test_previewing_prepared_evidence_does_not_call_client():
     assert client.calls == [preview]
 
 
-def installed_chat():
-    from contextlib import closing, redirect_stderr, redirect_stdout
+def installed_native():
+    from contextlib import closing
     from http.client import HTTPConnection
-    from io import StringIO
     import json
     import os
     from pathlib import Path
     import sys
     from urllib.parse import urlsplit
 
-    target, checkout, base = sys.argv[1:]
+    target, checkout = sys.argv[1:3]
     sys.path.insert(0, target)
     from plaino import cli, generate_content
     from plaino.providers import ProviderCapabilities
-    from plaino.responses import ResponsesClient
-    from plaino.session import TurnError, TurnRunner, prepare_conversation_history
-    from plaino.store import TurnStore
-    from plaino.tools import ToolRegistry
 
     assert not Path.cwd().is_relative_to(checkout)
     for module in (cli, generate_content):
         assert Path(module.__file__).resolve().is_relative_to(target)
     os.environ["PLAINO_TEST_KEY"] = "loopback-test-only"
-    original = ResponsesClient(base + "/v1", api_key=os.environ["PLAINO_TEST_KEY"], timeout=5)
 
     class NativeHTTP:
         def __init__(self, *, base_url, api_key, timeout):
@@ -372,6 +400,25 @@ def installed_chat():
         return generate_content.GenerateContentProvider(
             NativeHTTP(**options), capabilities=ProviderCapabilities(
                 message_roles={"user", "assistant"}, instructions=True, usage=True))
+
+    return native
+
+
+def installed_chat():
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    import os
+    import sys
+
+    native = installed_native()
+    from plaino import cli
+    from plaino.responses import ResponsesClient
+    from plaino.session import TurnError, TurnRunner, prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    base = sys.argv[3]
+    original = ResponsesClient(base + "/v1", api_key=os.environ["PLAINO_TEST_KEY"], timeout=5)
 
     def chat(factory, session, database, endpoint, model, rule, prompt):
         def components(state):
@@ -436,7 +483,9 @@ def installed_chat():
         assert store.messages("lost") == [] and store.recover("lost") == [turn]
 
 
-def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
+@pytest.fixture(scope="module")
+def installed_target(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("generate_content")
     root = Path(__file__).resolve().parents[1]
     target = tmp_path / "installed"
 
@@ -444,13 +493,24 @@ def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
         result = subprocess.run([sys.executable, "-B", *args], cwd=tmp_path, capture_output=True,
                                 text=True, encoding="utf-8", timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
-        return result.stdout
 
     pip = ("-I", "-m", "pip")
     offline = ("--no-cache-dir", "--no-index", "--no-deps")
     run(*pip, "wheel", *offline, "--no-build-isolation", "--wheel-dir", tmp_path, root)
     wheel, = tmp_path.glob("*.whl")
     run(*pip, "install", *offline, "--target", target, wheel)
+    return target
+
+
+def answer(response_id, text):
+    return {"id": response_id, "status": "completed", "output": [
+        {"type": "message", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": text}]}]}
+
+
+@contextmanager
+def installed_peer(tmp_path, target, replies):
+    root = Path(__file__).resolve().parents[1]
     requests = []
 
     class Endpoint(BaseHTTPRequestHandler):
@@ -460,19 +520,10 @@ def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body))
-            if self.path == "/lost/v1beta/models/alt:generateContent":
+            response = replies[len(requests) - 1] if len(requests) <= len(replies) else None
+            if response is None:
                 self.close_connection = True
                 return
-            if self.path == "/v1/responses":
-                response = {"id": "resp-1", "status": "completed", "output": [
-                    {"type": "message", "role": "assistant", "status": "completed",
-                     "content": [{"type": "output_text", "text": "Use 3.13."}]}]}
-            else:
-                response = reply("gc-2", parts=[
-                    {"text": "internal", "thought": True}, {"text": "Use ", "thought": False},
-                    {"text": "3.14.", "thoughtSignature": "YWJj"}], usageMetadata={
-                        "promptTokenCount": 11, "candidatesTokenCount": 4,
-                        "cachedContentTokenCount": 0, "totalTokenCount": 15})
             data = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -485,11 +536,30 @@ def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
         thread.start()
         try:
             base = f"http://127.0.0.1:{server.server_port}"
-            probe = inspect.getsource(preview_evidence) + inspect.getsource(installed_chat) + "\ninstalled_chat()"
-            print(run("-I", "-S", "-W", "error", "-c", probe, target, root, base), end="")
+
+            def run(probe, *args):
+                script = (inspect.getsource(installed_native) + inspect.getsource(preview_evidence)
+                          + inspect.getsource(probe) + f"\n{probe.__name__}()")
+                return subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-c", script,
+                                       target, root, base, *args], cwd=tmp_path, capture_output=True,
+                                      text=True, encoding="utf-8", timeout=120)
+
+            yield run, requests
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_installed_cli_switch_to_generate_content_and_drop(tmp_path, installed_target):
+    native = reply("gc-2", parts=[
+        {"text": "internal", "thought": True}, {"text": "Use ", "thought": False},
+        {"text": "3.14.", "thoughtSignature": "YWJj"}], usageMetadata={
+            "promptTokenCount": 11, "candidatesTokenCount": 4,
+            "cachedContentTokenCount": 0, "totalTokenCount": 15})
+    with installed_peer(tmp_path, installed_target, [answer("resp-1", "Use 3.13."), native, None]) as (run, requests):
+        result = run(installed_chat)
+        assert result.returncode == 0, result.stdout + result.stderr
+        print(result.stdout, end="")
     instruction = {"parts": [{"text": "Use Python 3.14"}]}
     assert requests == [
         ("/v1/responses", {"model": "first", "stream": False, "instructions": "Use Python 3.13",
@@ -501,3 +571,107 @@ def test_installed_cli_switch_to_generate_content_and_drop(tmp_path):
         ("/lost/v1beta/models/alt:generateContent", {"systemInstruction": instruction, "contents": [
             {"role": "user", "parts": [{"text": "Did it arrive?"}]}]}),
     ]
+
+
+def installed_direct():
+    import sys
+
+    native = installed_native()
+    from plaino import cli
+    from plaino.session import TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tools import ToolRegistry
+
+    base, session, model, *options = sys.argv[3:]
+    args = ["--state", session + ".sqlite", "--session-id", session]
+    if model == "status":
+        sys.exit(cli.main([*args, "--state-status"]))
+    args.extend(["--base-url", base, "--timeout", "5", "--model", model, "--anonymous", *options])
+    if model == "alt":
+        sys.exit(cli.main(args, components=lambda state: (native, ToolRegistry, TurnRunner, TurnStore)))
+    sys.exit(cli.main(args))
+
+
+def assert_cutoff_state(database, session, status, native, publications):
+    assert status.returncode == 0 and not status.stderr, status.stderr
+    print(status.stdout, end="")
+    summary = json.loads(status.stdout)
+    assert summary["session_id"] == session
+    turn, = [item for item in summary["turns"] if item["status"] != "published"]
+    effect, = turn["effects"]
+    assert turn["status"] == ("needs_reconciliation" if native is None else "proposed")
+    assert effect["status"] == ("unknown" if native is None else "observed")
+    assert len(summary["turns"]) == publications + 1
+    with closing(sqlite3.connect(database)) as connection:
+        row, = connection.execute(
+            "SELECT t.turn_id, e.effect_id, e.tool_call_json, e.result_json FROM turns t "
+            "JOIN effects e ON e.turn_id=t.turn_id WHERE t.session_id=? AND t.response_json IS NULL",
+            (session,))
+        assert row[:2] == (turn["turn_id"], effect["effect_id"])
+        assert json.loads(row[2])["type"] == "model_request"
+        count, = connection.execute("SELECT count(*) FROM messages WHERE session_id=?", (session,)).fetchone()
+        assert count == publications
+    if native is None:
+        assert row[3] is None
+        return
+    response = json.loads(row[3])["response"]
+    assert response["id"] == "gc-limit" and response["status"] == "incomplete"
+    assert response["output"] == [] and response["incomplete_details"] == {"reason": "MAX_TOKENS"}
+    assert response["provider_evidence"] == native
+    assert response["usage"] == {"input_tokens": 8, "output_tokens": 0, "input_tokens_details": {"cached_tokens": 0}}
+
+
+def exercise_reopen(tmp_path, target, session, native, *, seeded=False, conflict=False):
+    history = []
+    replies = []
+    expected = []
+    if seeded:
+        history = [{"role": "user", "content": "Earlier?"}, {"role": "assistant", "content": "3.13"}]
+        replies.append(answer("old", "3.13"))
+        expected.append(("/responses", {"model": "first", "stream": False,
+                                        "instructions": "Use Python 3.13", "input": history[:1]}))
+    replies.append(native)
+    if not conflict:
+        replies.append(answer("new", "3.14"))
+    rule = "Use Python 3.14"
+    database = tmp_path / (session + ".sqlite")
+    with installed_peer(tmp_path, target, replies) as (run, requests):
+        if seeded:
+            seed = run(installed_direct, session, "first", "--instructions", "Use Python 3.13", "Earlier?")
+            assert (seed.returncode, seed.stdout, seed.stderr) == (0, "3.13\n", "")
+        stopped = run(installed_direct, session, "alt", "--instructions", rule, "New version?")
+        assert stopped.returncode == 1 and not stopped.stdout and "No automatic retry" in stopped.stderr
+        contents = ([{"role": "user", "parts": [{"text": "Earlier?"}]},
+                     {"role": "model", "parts": [{"text": "3.13"}]}] if seeded else [])
+        contents.append({"role": "user", "parts": [{"text": "New version?"}]})
+        expected.append(("/models/alt:generateContent", {
+            "systemInstruction": {"parts": [{"text": rule}]}, "contents": contents}))
+        observation = None if conflict else native
+        status = run(installed_direct, session, "status")
+        assert_cutoff_state(database, session, status, observation, int(seeded))
+        assert requests == expected
+        later = run(installed_direct, session, "first", "--instructions", rule, "Check CI?")
+        if conflict:
+            assert later.returncode == 1 and not later.stdout and "No automatic retry" in later.stderr
+        else:
+            assert (later.returncode, later.stdout, later.stderr) == (0, "3.14\n", "")
+            print(later.stdout, end="")
+            expected.append(("/responses", {"model": "first", "stream": False, "instructions": rule,
+                                            "input": [*history, {"role": "user", "content": "Check CI?"}]}))
+        reopened = run(installed_direct, session, "status")
+        assert_cutoff_state(database, session, reopened, observation, int(seeded) + int(not conflict))
+    assert requests == expected
+
+
+def test_reopen_direct_cli_after_empty_generate_content_cutoff(tmp_path, installed_target):
+    exercise_reopen(tmp_path, installed_target, "release", cutoff(content={}), seeded=True)
+
+
+@pytest.mark.parametrize("fields", [{}, {"content": {}}, {"content": {"parts": []}}])
+def test_fresh_cli_after_empty_generate_content_cutoff(tmp_path, installed_target, fields):
+    exercise_reopen(tmp_path, installed_target, "fresh", cutoff(**fields))
+
+
+def test_conflicting_empty_candidate_still_fences_reopened_cli(tmp_path, installed_target):
+    exercise_reopen(tmp_path, installed_target, "conflict", cutoff(content={"role": "user", "parts": []}),
+                    conflict=True)

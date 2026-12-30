@@ -169,9 +169,9 @@ class GenerateContentProvider:
         if finish not in ("STOP", "MAX_TOKENS"):
             raise ValueError
         complete = finish == "STOP"
+        content = candidate.get("content", {})
         parts = []
-        if complete or "content" in candidate:
-            content = candidate.get("content")
+        if complete or content not in ({}, {"parts": []}):
             if (type(content) is not dict or content.get("role") != "model"
                     or content.keys() - {"role", "parts"}):
                 raise ValueError
