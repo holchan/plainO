@@ -293,15 +293,15 @@ class _CapabilityBoundary:
         return payload
 
 
-def _check_parent(expected: str, response) -> None:
+def _check_parent(expected: str | None, response) -> None:
     if isinstance(response, dict) and "previous_response_id" in response:
         actual = response["previous_response_id"]
-        if type(actual) is not str or actual != expected:
+        if type(actual) is not type(expected) or actual != expected:
             raise ResponsesProtocolError("Response previous_response_id mismatch") from None
 
 
 @contextmanager
-def _check_failure_parent(expected: str):
+def _check_failure_parent(expected: str | None):
     try:
         yield
     except Exception as error:
@@ -320,10 +320,10 @@ def _check_cleanup(work, message):
         raise TypeError(message) from None
 
 
-class _LinkedEvents(Iterator[dict]):
+class _ParentCheckedEvents(Iterator[dict]):
     """Acquire before the owner's cancellation checkpoint; never prefetch."""
 
-    def __init__(self, stream, parent: str, snapshot_limits: SnapshotLimits):
+    def __init__(self, stream, parent: str | None, snapshot_limits: SnapshotLimits):
         if not callable(getattr(stream, "close", None)):
             raise TypeError("client.stream(payload) must return a closeable stream")
         self._parent = parent
@@ -410,10 +410,14 @@ class ResponsesProvider(_CapabilityBoundary):
     """
 
     def __init__(self, client: ResponsesProtocol, *, capabilities: ProviderCapabilities,
+                 verify_tool_root: bool = False,
                  snapshot_limits: SnapshotLimits = SnapshotLimits(),
                  cancel: Callable[[str], dict] | None = None,
                  inspect: Callable[[str], dict] | None = None):
         super().__init__(capabilities, snapshot_limits)
+        if type(verify_tool_root) is not bool:
+            raise TypeError("verify_tool_root must be a bool")
+        self._verify_tool_root = verify_tool_root
         if not callable(getattr(client, "create", None)):
             raise TypeError("client must provide create(payload)")
         if capabilities.streaming and not callable(getattr(client, "stream", None)):
@@ -426,11 +430,14 @@ class ResponsesProvider(_CapabilityBoundary):
         self._cancel = cancel
         self._inspect = inspect
 
+    def _requires_parent_check(self, request: dict) -> bool:
+        return "previous_response_id" in request or (self._verify_tool_root and bool(request.get("tools")))
+
     def create(self, payload: dict) -> dict:
         request = self.validate_request(payload)
-        parent = request.get("previous_response_id")
-        if parent is None:
+        if not self._requires_parent_check(request):
             return self._client.create(request)
+        parent = request.get("previous_response_id")
         with _check_failure_parent(parent):
             response = self._client.create(request)
         _check_parent(parent, response)
@@ -439,11 +446,11 @@ class ResponsesProvider(_CapabilityBoundary):
     def stream(self, payload: dict) -> Iterator[dict]:
         # Validate eagerly, even though the underlying transport may be lazy.
         request = self.validate_request(payload, streaming=True)
-        parent = request.get("previous_response_id")
-        if parent is None:
+        if not self._requires_parent_check(request):
             return self._client.stream(request)
+        parent = request.get("previous_response_id")
         with _check_failure_parent(parent):
-            return _LinkedEvents(self._client.stream(request), parent, self.snapshot_limits)
+            return _ParentCheckedEvents(self._client.stream(request), parent, self.snapshot_limits)
 
     def cancel_response(self, response_id: str) -> dict:
         """Return detached acknowledgement evidence; do not assert quiescence."""
