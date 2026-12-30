@@ -1,6 +1,7 @@
 # Check the prompt after a dropped stream
 
-For an unpublished, no-tool CLI `--durable-stream` first round, use the IDs from
+For an unpublished, no-tool first round from CLI `--durable-stream` or a Python
+`DurableStreamingTurnRunner`, use the IDs from
 `--state-status` and trusted readers for the same service and account:
 
 ```python
@@ -16,6 +17,14 @@ with TurnStore("chat.sqlite", read_only=True) as store:
                                      max_items=100, max_input_bytes=1_000_000, **window)
 print("Matched" if report.matched else f"Input mismatch at item {report.first_difference}")
 ```
+
+To require consecutive provider events, pass `limits=NumberedStreamingTurnLimits(first_sequence=7)`
+from `plaino.streaming_turn` when constructing the Python runner. The comparator
+uses the saved policy without a new option. Before reading input pages and again
+before returning, it requires integer `sequence_number` values starting at the
+saved number (including zero), with no gaps or duplicates. Ordinary limits do not
+require event numbers. These numbers identify the retained response prefix, not
+input page cursors. A valid prefix does not establish that the answer finished.
 
 Serialize session work; use a fresh connection and consistent recovery cursors.
 Before fetching and returning, plainO checks the pending attempt and diagnostic IDs,
@@ -47,8 +56,9 @@ and error privacy. Do not redirect or retry. Return a plain dictionary:
 ```
 
 `limit` bounds local turns and page size (also capped at 100 and remaining items).
-IDs are unique opaque cursors; empty final pages use null cursors. `max_items` bounds
-each list. `max_input_bytes` counts all page envelopes as compact UTF-8 JSON without
+IDs are unique opaque cursors; empty final pages use null cursors. `max_pages` bounds
+the number of reads. `max_items` bounds both the submitted list and the total
+remote item count. `max_input_bytes` counts all page envelopes as compact UTF-8 JSON without
 ASCII escaping. Bad pages, stale state or insufficient budgets raise, never partially match.
 
 Roles, Unicode, part order and evidence envelopes compare literally. A string equals
@@ -58,5 +68,6 @@ missing or extra items), not private text. Leave mismatches unresolved.
 
 A match cannot certify instructions, answer correctness, service ownership, billing,
 completion or quiescence. Comparison never drafts, settles, publishes, calls tools or
-POSTs. Review terminal evidence and `prepare_stream_reconciliation` separately. Only
-an authorized CLI reconciliation permits a fresh send; it never replays the old turn.
+POSTs. Review terminal evidence and `prepare_stream_reconciliation` separately.
+The session still needs explicit, authorized reconciliation before a fresh send;
+comparison never authorizes a retry or replays the old turn.
