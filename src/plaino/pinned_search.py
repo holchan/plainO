@@ -11,6 +11,7 @@ class _PinnedSources:
     def __init__(self, sources: SearchSources, request: SearchRequest):
         self._sources = sources
         self.pending = {path for path, revision in request.expected_revisions}
+        self._verified_at: dict[str, int] = {}
         self.checkpoint = sources.checkpoint
         self.reasons = sources.reasons
         self.issues = sources.issues
@@ -28,7 +29,25 @@ class _PinnedSources:
         snapshot = self._sources.read(path)
         if snapshot is not None:
             self.pending.remove(path)
+            while path not in self._verified_at:
+                self._verified_at[path] = len(self.issues)
+                path = path.rpartition("/")[0]
         return snapshot
+
+    def only_unrelated_links(self) -> bool:
+        """Listing warnings precede the first verified descendant of a directory.
+
+        A later warning can name a directory whose reopen failed at an ancestor.
+        Without a pin below its parent, only trust warnings before the first read.
+        """
+        for index, issue in enumerate(self.issues):
+            path = issue["path"]
+            if issue["code"] != "unsafe_path" or not path or path in self._verified_at:
+                return False
+            parent = path.rpartition("/")[0]
+            if index >= self._verified_at.get(parent, self._verified_at[""]):
+                return False
+        return bool(self.issues)
 
 
 class PinnedSearchProvider:
@@ -43,6 +62,10 @@ class PinnedSearchProvider:
         outcome = StandardSearchProvider().execute(selected, request)
         if outcome["status"] == "complete" and selected.pending:
             outcome["status"] = "unavailable"
+        elif (outcome["status"] == "unavailable" and not selected.pending
+              and not outcome["limits_reached"]
+              and selected.only_unrelated_links()):
+            outcome["status"] = "complete"
         if outcome["status"] != "complete":
             outcome["results"] = []
         return outcome

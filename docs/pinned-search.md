@@ -45,6 +45,23 @@ literal matcher preserves original Unicode ranges, case behavior, context,
 ordering, filesystem identities and revisions. Each snapshot is checked at its
 own read; the set is not a simultaneous filesystem snapshot.
 
+`complete` covers the pinned set, not the whole tree. For example, a sibling
+`.venv` junction stays visible as an `unsafe_path` issue and counts toward
+the entry limit. It does not block matches if every pin was verified, no
+limit intervened and every issue names an unsafe path that is neither a pin
+nor an ancestor of one. The standard provider still reports `unavailable`.
+
+Timing matters: a directory listing reports links before any pin below that
+directory is read. A later `unsafe_path` can name the directory being reopened
+even when the unsafe component is a shared ancestor. Such a warning blocks
+the result. If no pin is below the warning's parent, only warnings observed
+before the first verified file are eligible.
+
+Links are never followed. If a pin names a link or lies beneath one, no
+matches are released, even from other verified files. Review the intended
+regular file under an approved root and request a new search with its explicit
+path and revision. Recheck authorization and revision for any later read or edit.
+
 Only `complete` releases matches. Check `status` before interpreting an empty
 list as no matches. A changed or provably missing pin is `stale`; a matching
 revision that is not text reports `binary_file` and cannot complete. A scan
