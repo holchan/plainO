@@ -73,8 +73,16 @@ Blocks `"Use"` and `" 3.14."` print `Use 3.14.` with no inserted separator.
 `usage.tokens.input_tokens` and `output_tokens` are reported. Missing counts
 remain unavailable; `billed_units` is evidence, never a substitute.
 
-`MAX_TOKENS` returns an incomplete observation; the runner does not publish
-the partial answer. A malformed, ambiguous or oversized reply raises
+`MAX_TOKENS` returns an incomplete observation. If the identified assistant
+message explicitly has `content: []`, the adapter returns `output: []` rather
+than inventing a message. Nonempty text blocks remain partial output. The
+direct CLI exits 1 without printing an answer or retrying. Neither the question
+nor the partial answer enters published history. Ask a new question with the
+same state and session, even through another provider: it uses only published
+exchanges and the current instructions.
+
+Missing or null content and `COMPLETE` with `content: []` are invalid.
+A malformed, ambiguous or oversized reply raises
 `ResponsesProtocolError`; client failures raise `ResponsesTransportError`.
 Neither supplies a settlement receipt. After a lost reply, inspect the same
 journal with `--state FILE --state-status` and reconcile the unknown attempt

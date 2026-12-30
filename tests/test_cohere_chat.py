@@ -34,6 +34,14 @@ def reply():
     }
 
 
+def empty_cutoff():
+    return {
+        "id": "c-cut", "finish_reason": "MAX_TOKENS",
+        "message": {"role": "assistant", "content": []},
+        "usage": {"tokens": {"input_tokens": 11, "output_tokens": 0}},
+    }
+
+
 class Client:
     def __init__(self):
         self.requests = []
@@ -208,6 +216,41 @@ def test_client_failure_does_not_turn_exception_payload_into_receipt():
     assert not hasattr(failure.value, "response") and "private" not in str(failure.value)
 
 
+def test_empty_cutoff_preserves_detached_evidence_without_an_assistant_message():
+    client = Client()
+    client.reply = empty_cutoff()
+    result = CohereChatProvider(client, capabilities=CAPABILITIES).create(REQUEST)
+    client.reply["message"]["content"].append({"type": "text", "text": "late"})
+    client.reply["usage"]["tokens"].clear()
+    assert result == {
+        "id": "c-cut", "status": "incomplete", "incomplete_details": {"reason": "MAX_TOKENS"},
+        "output": [], "usage": {"input_tokens": 11, "output_tokens": 0},
+        "provider_evidence": empty_cutoff(),
+    }
+
+
+def test_empty_cutoff_still_requires_an_unambiguous_bounded_reply():
+    client = Client()
+    adapter = CohereChatProvider(client, capabilities=CAPABILITIES)
+    message = empty_cutoff()["message"]
+    for change in (
+        {"id": " "}, {"error": "failure"}, {"message": {**message, "role": "user"}},
+        {"message": {"role": "assistant"}}, {"message": {**message, "content": None}},
+        {"message": {**message, "tool_calls": [{"id": "call"}]}},
+        {"message": {**message, "content": [{"type": "text"}]}},
+        {"usage": {"tokens": {"output_tokens": False}}},
+    ):
+        client.reply = {**empty_cutoff(), **change}
+        with pytest.raises(ResponsesProtocolError) as failure:
+            adapter.create(REQUEST)
+        assert not hasattr(failure.value, "response")
+    client.reply = {**empty_cutoff(), "metadata": "extra"}
+    limits = SnapshotLimits(max_bytes=len(json.dumps(empty_cutoff())))
+    with pytest.raises(ResponsesProtocolError) as failure:
+        CohereChatProvider(client, capabilities=CAPABILITIES, result_limits=limits).create(REQUEST)
+    assert not hasattr(failure.value, "response")
+
+
 def test_max_tokens_is_observed_not_published(tmp_path):
     client = Client()
     client.reply["finish_reason"] = "MAX_TOKENS"
@@ -225,6 +268,9 @@ def test_max_tokens_is_observed_not_published(tmp_path):
         observed = effect["result"]["response"]
         assert observed["status"] == "incomplete" and observed["provider_evidence"] == client.reply
         assert observed["incomplete_details"] == {"reason": "MAX_TOKENS"}
+        assert observed["output"] == [{"type": "message", "role": "assistant", "status": "incomplete",
+                                       "content": [{"type": "output_text", "text": "Use"},
+                                                   {"type": "output_text", "text": " 3.14."}]}]
     assert len(client.requests) == 1
 
 
@@ -324,6 +370,57 @@ def test_installed_cli_switches_to_v2_chat(terminal):
     journal.parent.mkdir(exist_ok=True)
     shutil.copyfile(state, journal)
     print("POST /v1/responses=1 /v2/chat=1; c-2 tokens=11/4 billed input=8")
+
+
+def test_installed_empty_cutoff_keeps_direct_history(terminal):
+    run, state, posts, replies = terminal
+    replies.extend([completed("Use 3.13.", response_id="r-1"), empty_cutoff(),
+                    completed("Use 3.14.", response_id="r-3")])
+    first = {"role": "user", "content": "Which version?"}
+    answer = {"role": "assistant", "content": "Use 3.13."}
+    current = "Use Python 3.14."
+    assert run("responses", "Which version?", "Use Python 3.13.") == (0, "Use 3.13.\n", "")
+    code, output, error = run("cohere", "And now?", current)
+    print(error, end="", file=sys.stderr)
+    assert (code, output) == (1, "") and "No automatic retry." in error
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v2/chat"]
+    assert posts[1]["body"] == {"model": "named", "stream": False, "messages": [
+        {"role": "system", "content": current}, first, answer, {"role": "user", "content": "And now?"},
+    ]}
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT count(*) FROM messages WHERE session_id='chat'").fetchone() == (1,)
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        (receipt,), = database.execute(
+            "SELECT result_json FROM effects JOIN turns USING(turn_id) "
+            "WHERE session_id='chat' AND response_json IS NULL")
+        response = json.loads(receipt)["response"]
+        assert response["id"] == "c-cut" and response["status"] == "incomplete"
+        assert response["incomplete_details"] == {"reason": "MAX_TOKENS"}
+        assert response["output"] == [] and response["provider_evidence"] == empty_cutoff()
+        assert response["usage"] == {"input_tokens": 11, "output_tokens": 0}
+
+    assert run("responses", "Why?", current) == (0, "Use 3.14.\n", "")
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v2/chat", "/v1/responses"]
+    question = {"role": "user", "content": "Why?"}
+    assert posts[2]["body"] == {"model": "named", "stream": False, "instructions": current,
+                                "input": [first, answer, question]}
+    with closing(sqlite3.connect(state)) as database:
+        rows = database.execute("SELECT content FROM messages WHERE session_id='chat' ORDER BY message_id")
+        assert [json.loads(body)["messages"] for body, in rows] == [
+            [first, answer], [question, {"role": "assistant", "content": "Use 3.14."}],
+        ]
+
+
+def test_installed_cutoff_before_first_publication_adds_no_history(terminal):
+    run, state, posts, replies = terminal
+    replies.extend([empty_cutoff(), completed("Ready.")])
+    code, output, error = run("cohere", "First?", "Use Python 3.14.")
+    assert (code, output) == (1, "") and "No automatic retry." in error
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+    assert run("responses", "Why?", "Use Python 3.14.") == (0, "Ready.\n", "")
+    assert [post["path"] for post in posts] == ["/v2/chat", "/v1/responses"]
+    assert posts[1]["body"]["input"] == [{"role": "user", "content": "Why?"}]
 
 
 def test_installed_disconnect_fences_both_providers(terminal):
