@@ -36,6 +36,13 @@ def test_plain_question_does_not_discover_or_execute():
     assert requests[0]["stream"] is False
 
 
+def test_scripted_provider_propagates_fixture_failure():
+    with pytest.raises(RuntimeError, match="scripted provider failed") as failure:
+        with example.scripted_provider([]) as (client, bodies):
+            client.create({"model": "scripted-offline", "input": []})
+    assert isinstance(failure.value.__cause__, StopIteration)
+    assert len(bodies) == 1
+
 def test_discover_then_use_actual_handler_and_correlated_result():
     outcome, entries, requests = execute([
         example.call("discover_tools"), example.call("measure_length", {"metres": 2.5}),

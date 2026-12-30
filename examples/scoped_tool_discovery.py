@@ -48,6 +48,7 @@ def scripted_provider(replies):
             except Exception as error:
                 errors.append(error)
                 self.close_connection = True
+                raise
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
