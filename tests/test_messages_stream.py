@@ -43,6 +43,22 @@ def events(reason="end_turn"):
     ]
 
 
+class Reader:
+    def __init__(self, client):
+        self.client = client
+        self.values = iter(client.values)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.client.reads += 1
+        return next(self.values)
+
+    def close(self):
+        self.client.closed.append("reader")
+
+
 class Native:
     def __init__(self, values):
         self.values = values
@@ -55,12 +71,7 @@ class Native:
         return self
 
     def __iter__(self):
-        try:
-            for value in self.values:
-                self.reads += 1
-                yield value
-        finally:
-            self.closed.append("reader")
+        return Reader(self)
 
     def close(self):
         self.closed.append("source")
@@ -103,6 +114,62 @@ def test_idle_admission_detaches_both_shapes_and_delivers_each_fragment_before_r
         "output": [{"type": "message", "role": "assistant", "id": "msg_314", "status": "completed",
                     "content": [{"type": "output_text", "text": "Current "},
                                 {"type": "output_text", "text": "Python 3.14"}]}]}
+
+
+def test_leading_ping_shares_the_exact_native_event_allowance():
+    client = Native([{"type": "ping"}, *events(), {"type": "must_not_read"}])
+    adapter = MessagesTextStream(client, max_tokens=10, capabilities=CAPABILITIES, max_events=10)
+    admitted = adapter.validate_request(REQUEST, streaming=True)
+    stream = adapter.stream(admitted)
+    assert not client.sent and client.reads == 0
+    assert next(stream) == {"type": "response.created", "provider_evidence": events()[0],
+                            "response": {"id": "msg_314", "status": "in_progress", "model": "reported-314"}}
+    assert client.reads == 2
+    for text, count in [("Current ", 4), ("Python ", 6), ("3.14", 7)]:
+        assert next(stream)["delta"] == text and client.reads == count
+    terminal, = stream
+    assert terminal["type"] == "response.completed" and terminal["response"]["id"] == "msg_314"
+    assert client.reads == 10 and client.closed == ["reader", "source"] and len(client.sent) == 1
+
+
+@pytest.mark.parametrize("invalid", [
+    {"type": "message_stop"}, {"type": "error"}, events()[2],
+    {"type": "ping", "id": "msg_314"}, {"type": "ping", "message_id": "other"},
+    {"type": "ping", "response_id": "other"}, {"type": "ping", "error": {"type": "overloaded"}},
+    {"type": "ping", "usage": {"input_tokens": 1}}, {"type": "ping", "stop_reason": "end_turn"},
+    {"type": "ping", "delta": {"text": "hidden"}}, {"type": "ping", "message": events()[0]["message"]},
+])
+def test_only_plain_heartbeats_can_precede_start(invalid):
+    client = Native([{"type": "ping"}, invalid, *events()])
+    stream = MessagesTextStream(client, max_tokens=10, capabilities=CAPABILITIES).stream(REQUEST)
+    with pytest.raises(ResponsesProtocolError, match="sequence"):
+        next(stream)
+    assert client.reads == 2 and client.closed == ["reader", "source"]
+
+
+@pytest.mark.parametrize("values,limits,reads,reason", [
+    ([{"type": "ping"}, {"type": "ping"}, *events()], {"max_events": 2}, 2, "event bound"),
+    ([{"type": "ping"}], {}, 2, "ended before message_stop"),
+    ([{"type": "ping"}, *events()], {"event_limits": SnapshotLimits(max_bytes=15)}, 1, "oversized"),
+])
+def test_leading_heartbeats_do_not_bypass_limits_or_replace_start(values, limits, reads, reason):
+    client = Native(values)
+    stream = MessagesTextStream(client, max_tokens=10, capabilities=CAPABILITIES, **limits).stream(REQUEST)
+    with pytest.raises(ResponsesProtocolError, match=reason):
+        next(stream)
+    assert client.reads == reads and client.closed == ["reader", "source"] and len(client.sent) == 1
+
+
+def test_disconnect_after_heartbeat_is_not_retried():
+    def disconnected():
+        yield {"type": "ping"}
+        raise ConnectionError("lost before start")
+
+    client = Native(disconnected())
+    stream = MessagesTextStream(client, max_tokens=10, capabilities=CAPABILITIES).stream(REQUEST)
+    with pytest.raises(ConnectionError, match="lost before start"):
+        next(stream)
+    assert client.reads == 2 and client.closed == ["reader", "source"] and len(client.sent) == 1
 
 
 def test_reject_before_client_entry():
@@ -332,14 +399,87 @@ def cli(target, state, *args):
     return result.stdout
 
 
-def exchange(target, state, peer, *, broken=False):
+def installed_new_chat(base, state, *, limited):
+    import json
+    from urllib.request import Request, urlopen
+
+    from plaino.messages_stream import MessagesTextStream
+    from plaino.store import TurnStore
+    from plaino.streaming import iter_sse
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+    pulled = []
+
+    class Client:
+        def stream(self, request):
+            post = Request(base + "/messages", data=json.dumps(request).encode(),
+                           headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+            with urlopen(post, timeout=10) as response:
+                assert response.status == 200 and response.getheader("Content-Type") == "text/event-stream"
+                chunks = iter(lambda: response.read1(4096), b"")
+                for event in iter_sse(chunks, max_stream_bytes=64000):
+                    pulled.append(event["type"])
+                    yield event
+
+    def observe(output):
+        if output.event.kind == "assistant" and not output.event.complete:
+            print("preview:", output.event.text, flush=True)
+
+    capabilities = ProviderCapabilities(message_roles={"user", "assistant"}, streaming=True, usage=True)
+    adapter = MessagesTextStream(Client(), max_tokens=128, capabilities=capabilities,
+                                 max_events=2 if limited else 12)
+    with TurnStore(state) as store:
+        store.create_session("chat")
+        runner = DurableStreamingTurnRunner(adapter, store)
+        assert not pulled
+        try:
+            result = runner.run("chat", "Which version?", model="alias", on_output=observe)
+        except DurableStreamingTurnError as error:
+            if not limited:
+                raise
+            assert error.code == "stream_unknown" and error.stream_result.terminal_status is None
+            assert pulled == ["ping", "ping"] and error.stream_result.response_id is None
+            assert not error.stream_result.raw_evidence and not error.stream_result.output_events
+        else:
+            assert not limited and len(pulled) == 12
+            print(result.publication["messages"][-1]["content"])
+
+    with TurnStore(state) as reopened:
+        before = reopened.recover("chat")
+        if limited:
+            assert reopened.messages("chat") == []
+            try:
+                DurableStreamingTurnRunner(adapter, reopened).run("chat", "Successor", model="alias")
+            except DurableStreamingTurnError as error:
+                assert error.code == "needs_reconciliation"
+            else:
+                raise AssertionError("successor escaped recovery fence")
+            assert reopened.recover("chat") == before and pulled == ["ping", "ping"]
+        else:
+            turn, = before
+            assert turn["status"] == "published" and turn["response"] == result.publication
+
+
+def frames(values):
+    return b"".join(f"event: {value['type']}\ndata: {json.dumps(value)}\n\n".encode() for value in values)
+
+
+def exchange(target, state, peer, *, broken=False, heartbeats=False, fresh=False):
     base, posts, replies = peer
     preview = threading.Event()
-    frames = [f"event: {value['type']}\ndata: {json.dumps(value)}\n\n".encode() for value in events()]
+    values = events()
     if broken:
-        frames.pop()
-    replies.append(sse_reply((b"".join(frames[:3]), b"".join(frames[3:])), before_terminal=preview))
-    script = inspect.getsource(installed_host) + f"\ninstalled_host({base!r}, {state.name!r}, {broken})"
+        values.pop()
+    prefix = values[:3]
+    if heartbeats:
+        prefix.insert(2, {"type": "ping"})
+        prefix[:0] = [{"type": "ping"}, {"type": "ping"}]
+    replies.append(sse_reply((frames(prefix), frames(values[3:])), before_terminal=preview))
+    if fresh:
+        script = inspect.getsource(installed_new_chat) + (
+            f"\ninstalled_new_chat({base!r}, {state.name!r}, limited=False)")
+    else:
+        script = inspect.getsource(installed_host) + f"\ninstalled_host({base!r}, {state.name!r}, {broken})"
     lines = []
 
     def listen():
@@ -425,3 +565,95 @@ def test_installed_messages_eof_fences_reopen(tmp_path, installed_cli, provider)
         assert db.execute("SELECT count(*) FROM messages").fetchone() == (0,)
         request, = db.execute("SELECT request_json FROM turns WHERE session_id='chat'").fetchone()
         assert "Which version?" in request
+
+
+def test_installed_reopened_chat_accepts_leading_pings(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    state = tmp_path / "messages-ping.sqlite"
+    base, posts, replies = provider
+    replies.append(completed("Previously 3.13"))
+    assert cli(target, state, "--model", "first", "--base-url", base, "--api-key-env", "CHAT_KEY",
+               "--instructions", "Old rule", "Previous version?") == "Previously 3.13\n"
+    native = exchange(target, state, provider, heartbeats=True)
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v1/messages"]
+    assert native["system"] == "Use Python 3.14" and native["stream"] is True
+    assert native["model"] == "alias" and native["max_tokens"] == 128
+    envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"python",'
+                '"revision":"r1","role":"system"},"start":7,"end":22,"text":"Use Python 3.13"}')
+    assert native["messages"] == [
+        {"role": role, "content": [{"type": "text", "text": text}]}
+        for role, text in [("user", envelope), ("user", "Previous version?"),
+                           ("assistant", "Previously 3.13"), ("user", "And now?")]]
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (2,)
+        first, last = db.execute("SELECT request_json,response_json FROM turns WHERE session_id='chat' "
+                                 "ORDER BY rowid").fetchall()
+    assert first[1] is not None
+    request, publication = map(json.loads, last)
+    response, = publication["responses"]
+    assert (response["id"], response["model"]) == ("msg_314", "reported-314")
+    assert response["usage"] == {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 3,
+                                 "input_tokens_details": {"cached_tokens": 3}}
+    assert request["request"]["instructions"] == "Use Python 3.14"
+    context = request["context"]
+    assert context["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    assert context["request"]["input"][0]["content"] == [{"type": "input_text", "text": envelope}]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": json.loads(envelope)["source"], "start": 7,
+        "end": 22, "request_path": ["input", 0, "content", 0, "text"], "request_start": 0,
+        "request_end": len(envelope)}
+
+
+def test_installed_fresh_chat_accepts_leading_pings(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    state = tmp_path / "fresh.sqlite"
+    native = exchange(target, state, provider, heartbeats=True, fresh=True)
+    assert native["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Which version?"}]}]
+    turn, = json.loads(cli(target, state, "--state-status", "--durable-stream"))["turns"]
+    assert turn["status"] == "published"
+    assert [post["path"] for post in provider[1]] == ["/v1/messages"]
+
+
+def test_installed_ping_limit_fences_new_chat(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    state = tmp_path / "messages-ping-limit.sqlite"
+    base, posts, replies = provider
+    replies.append(sse_reply(frames([{"type": "ping"}, {"type": "ping"}, *events()])))
+    script = inspect.getsource(installed_new_chat) + (
+        f"\ninstalled_new_chat({base!r}, {state.name!r}, limited=True)")
+    run = subprocess.run(installed_command(target, script), cwd=tmp_path, capture_output=True,
+                         encoding="utf-8", timeout=20)
+    assert run.returncode == 0 and run.stdout == run.stderr == "", run.stderr
+    post, = posts
+    assert post["path"] == "/v1/messages"
+    assert post["body"]["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Which version?"}]}]
+    inspect_args = ("--state-status", "--durable-stream", "--base-url", base, "--api-key-env", "CHAT_KEY")
+    status = cli(target, state, *inspect_args)
+    turn, = json.loads(status)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    print(turn["status"])
+    blocked = subprocess.run(installed_command(
+        target, "runpy.run_module('plaino.cli', run_name='__main__')", "--state", state.name,
+        "--durable-stream", "--model", "alias", "--base-url", base,
+        "--api-key-env", "CHAT_KEY", "Successor"), cwd=tmp_path,
+        capture_output=True, encoding="utf-8", env={**os.environ, "CHAT_KEY": KEY}, timeout=20)
+    assert blocked.returncode == 1 and blocked.stdout == "" and "needs_reconciliation" in blocked.stderr
+    assert cli(target, state, *inspect_args) == status
+    assert [post["path"] for post in posts] == ["/v1/messages"]
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert db.execute("SELECT response_json FROM turns WHERE session_id='chat'").fetchall() == [(None,)]
+        unknown = db.execute("SELECT effect_id, tool_call_json FROM effects WHERE result_json IS NULL "
+                             "ORDER BY rowid").fetchall()
+        evidence, = db.execute("SELECT tool_call_json FROM effects "
+                               "WHERE json_extract(tool_call_json,'$.type')='stream_evidence'").fetchone()
+    assert {effect["effect_id"] for effect in turn["effects"] if effect["status"] == "unknown"} == {
+        identity for identity, _ in unknown}
+    model, fence = [json.loads(call) for _, call in unknown]
+    assert model["type"] == "model_request" and fence["type"] == "stream_publication"
+    assert fence["arguments"]["model_effect_id"] == unknown[0][0]
+    assert all("response_id" not in effect for effect in turn["effects"])
+    observation = json.loads(evidence)["arguments"]["observation"]
+    assert observation["response_id"] is None and observation["output_events"] == []
