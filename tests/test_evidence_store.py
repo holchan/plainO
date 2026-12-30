@@ -522,6 +522,9 @@ def test_records_count_unicode_across_streaming_boundaries(encoded_database):
 @pytest.fixture
 def installed_host(installed_cli, tmp_path):
     _, target = installed_cli
+    root = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(root)
+    assert not target.resolve().is_relative_to(root)
     bootstrap = f'''
 import json, sys
 from pathlib import Path
@@ -550,6 +553,90 @@ import os, runpy
 os.environ["REVIEW_KEY"] = "loopback-fixture"
 runpy.run_module("plaino.cli", run_name="__main__")
 ''', "--durable-stream", "--state", "chat.sqlite", "--session-id", "review", *args)
+
+
+def test_installed_capture_preserves_line_endings_in_reopened_chat(tmp_path, installed_host, provider):
+    endpoint, posts, replies = provider
+    project = tmp_path / "project"
+    project.mkdir()
+    live = project / "ci.txt"
+    raw = b"CI\r\n3.13!\r\n"
+    live.write_bytes(raw)
+    receipt = installed_host(r'''
+from contextlib import closing
+from dataclasses import asdict
+import sqlite3
+from plaino.file_memory import FileSelection, acquire_files
+from plaino.file_tools import ScopedFiles
+
+sqlite3.register_adapter(str, lambda text: text.replace("\r\n", "\n"))
+files = ScopedFiles("project", max_read_bytes=128)
+selection = FileSelection("ci.txt", files.inspect_file("ci.txt")["source"]["revision"])
+store = EvidenceStore("old.sqlite", allowed_scopes=["old"])
+pin, = acquire_files(files, store, scope="old", selections=(selection,), max_files=1, max_archive_bytes=128)
+with closing(sqlite3.connect(":memory:")) as host:
+    assert host.execute("SELECT ?", ("one\r\ntwo",)).fetchone() == ("one\ntwo",)
+print(json.dumps(asdict(pin)))
+''')
+    pin = Source("old", "ci.txt", "sha256:" + sha256(raw).hexdigest(), "tool")
+    assert json.loads(receipt) == asdict(pin)
+    with closing(sqlite3.connect(tmp_path / "old.sqlite")) as db:
+        assert db.execute("""SELECT scope, source_key, revision, role, typeof(original_text), hex(original_text)
+                             FROM plaino_evidence_records""").fetchall() == [
+            ("old", "ci.txt", pin.revision, "tool", "text", "43490D0A332E3133210D0A")]
+
+    rules = tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    options = ("--model", "review-model", "--base-url", endpoint, "--api-key-env", "REVIEW_KEY",
+               "--governing-state", "rules.sqlite", "--project-scope", "catalogue")
+    assert posts == []
+    replies.append(sse_reply(sse_wire(stream_events("Ready."))))
+    assert review_cli(installed_host, *options, "Start review.") == "Ready."
+    assert len(posts) == 1
+    live.write_bytes(b"CI\r\n3.14!\r\n")
+    adopt_cli_rule(rules, "Use Python 3.14")
+    installed_host(r'''
+from plaino.context import Record
+pin = Source(**json.loads(sys.argv[1]))
+digest = pin.revision.removeprefix("sha256:")
+store = EvidenceStore("old.sqlite", allowed_scopes=["old"])
+assert store.get(pin) == Record(pin, "CI\r\n3.13!\r\n")
+assert store.select(pin, start=4, end=8, max_selected_bytes=4, expected_sha256=digest) == Passage(pin, 4, 8, "3.13")
+assert store.select_lines(pin, start_line=2, end_line=2, max_selected_bytes=7,
+                          expected_sha256=digest) == Passage(pin, 4, 11, "3.13!\r\n")
+''', receipt)
+    assert len(posts) == 1
+
+    def echo_quote(handler):
+        envelope = json.loads(posts[-1]["body"]["input"][0]["content"][0]["text"])
+        sse_reply(sse_wire(stream_events("Quote: " + envelope["text"])))(handler)
+
+    replies.append(echo_quote)
+    question = "Which version did we review?"
+    selection = {**asdict(pin), "start": 4, "end": 8}
+    output = review_cli(installed_host, *options, "--evidence-archive", "old.sqlite", "--evidence-scope", "old",
+                        "--archive-evidence", json.dumps(selection), "--max-evidence-bytes", "4", question)
+    print(output)
+    assert output == "Quote: 3.13"
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    envelope = json.dumps({"kind": "evidence", "source": asdict(pin), "start": 4, "end": 8,
+                           "text": "3.13"}, separators=(",", ":"))
+    first = message("user", "Start review.")
+    assert [post["body"] for post in posts] == [
+        {"model": "review-model", "stream": True, "instructions": "Use Python 3.13", "input": [first]},
+        {"model": "review-model", "stream": True, "instructions": "Use Python 3.14",
+         "input": [message("user", envelope), first, message("assistant", "Ready."), message("user", question)]},
+    ]
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
+        rows = db.execute("SELECT response_json FROM turns WHERE session_id='review' ORDER BY rowid").fetchall()
+    assert [json.loads(publication)["messages"] for publication, in rows] == [
+        [{"role": "user", "content": "Start review."}, {"role": "assistant", "content": "Ready."}],
+        [{"role": "user", "content": question}, {"role": "assistant", "content": "Quote: 3.13"}],
+    ]
 
 
 @pytest.fixture
@@ -1444,6 +1531,36 @@ def encoded_database(tmp_path, request):
         db.execute("INSERT INTO other_owner VALUES (?)", ("retained \u4e2d",))
         assert db.execute("PRAGMA encoding").fetchone() == (request.param,)
     return path
+
+
+def test_host_adapter_keeps_distinct_pins_and_atomic_batches(encoded_database, installed_host):
+    prior = record("prior\n", key="ci\nfile")
+    store = EvidenceStore(encoded_database, allowed_scopes=["archive"])
+    assert store.archive([prior]) == 1
+    installed_host(r'''
+import sqlite3
+from plaino.context import Record
+from plaino.evidence_store import SourceConflictError
+
+sqlite3.register_adapter(str, lambda text: text.replace("\r\n", "\n"))
+store = EvidenceStore(sys.argv[1], allowed_scopes=["archive"])
+pin = Source("archive", "ci\r\nfile", "1", "assistant")
+original = Record(pin, "\u4e2d\r\n3.13!\r\n")
+assert store.archive([original, original]) == 1
+assert store.archive([original]) == 0
+assert store.get(pin) == original
+assert store.revisions(pin.scope, pin.key) == (pin,)
+other = Record(Source("archive", "other", "2", "user"), "not committed")
+try:
+    store.archive([other, Record(pin, original.text.replace("\r\n", "\n"))])
+except SourceConflictError:
+    pass
+else:
+    raise AssertionError("conflicting original was accepted")
+''', encoded_database)
+    assert store.records("archive", max_records=2, max_archive_bytes=256) == (
+        prior, record("\u4e2d\r\n3.13!\r\n", key="ci\r\nfile"),
+    )
 
 
 def test_database_encoding_preserves_original_ranges_and_revision_pins(encoded_database, tmp_path):
