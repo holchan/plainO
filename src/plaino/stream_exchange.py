@@ -5,7 +5,7 @@ import math
 
 from .event_output import EventOutputLimits, ResponsesEventAdapter
 from .messages import FunctionCallPart, Message, SourceReference, TextPart, to_responses_input
-from .streaming_turn import StreamingTurnLimits
+from .streaming_turn import NumberedStreamingTurnLimits, StreamingTurnLimits
 from .telemetry import TurnTelemetry
 
 
@@ -66,7 +66,9 @@ def _round(effect, request, turn_id, index, limits, details):
             max_nodes=limits.max_nodes))
     telemetry = TurnTelemetry(clock=lambda: 0, include_usage_details=details)
     outputs = []
-    for event in raw:
+    for position, event in enumerate(raw):
+        if isinstance(limits, NumberedStreamingTurnLimits):
+            _same(event.get("sequence_number"), limits.first_sequence + position)
         outputs.extend(adapter.feed(event))
         telemetry.record(event)
     _require(len(outputs) <= limits.max_output_events
@@ -130,11 +132,14 @@ def published_stream_exchange(
     _require(type(proposal["max_tool_rounds"]) is int and proposal["max_tool_rounds"] >= 1)
     details = proposal.get("include_usage_details", False)
     _require(type(details) is bool)
+    saved_limits = proposal["limits"]
+    _require(type(saved_limits) is dict)
+    variant = NumberedStreamingTurnLimits if "first_sequence" in saved_limits else StreamingTurnLimits
     try:
-        limits = StreamingTurnLimits(**proposal["limits"])
+        limits = variant(**saved_limits)
     except (TypeError, ValueError):
         raise ValueError("invalid retained stream limits") from None
-    _same(proposal["limits"], asdict(limits))
+    _same(saved_limits, asdict(limits))
     request = proposal["request"]
     _require(type(request) is dict and set(request) in (
         {"model", "input", "stream", "tools"}, {"model", "input", "stream", "tools", "instructions"}))
