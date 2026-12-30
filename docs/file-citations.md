@@ -38,6 +38,14 @@ Replacing the first line's version with `3.14` prints `False 3.13 3.14`.
 Offsets are zero-based, half-open Python character positions, including literal
 CR and LF. The operation does not search for a moved quote or normalize text.
 
+- Pass the `session_id` and `turn_id` you selected, not IDs copied from a
+  candidate row. Both must match the published row exactly, and the session
+  must match the submission's session binding. The literal Unicode characters
+  count even when a host label displays lowercase or ignores case in comparisons.
+  For example, selecting `CI` with a `ci` row raises `ValueError` before any
+  file inspection. Fetch the selected conversation's own row and original file
+  pin, then request a fresh comparison. The same path and offsets can refer to
+  different versions in the two conversations.
 - `item_index` counts all submitted items, including instructions. The existing
   `read_submitted_passage` reader validates the published occurrence. Its source
   must match the resolved root URI, portable relative path, original lowercase
