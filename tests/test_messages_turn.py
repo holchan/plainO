@@ -403,8 +403,8 @@ class HttpMessages:
                 assert response.status == 200
                 return json.loads(response.read())
 
-def read_runner(session, root, store, grants, client, entries, *, approve=False):
-    grant_id, observations = session + "-once", ToolObservations()
+def read_runner(session, root, store, grants, client, entries, *, approve=False, grant_id=None, selection=ARGS):
+    grant_id, observations = grant_id or session + "-once", ToolObservations()
     files = ScopedFiles(root, max_source_bytes=len(DATA), max_read_bytes=4)
 
     def read(**values):
@@ -418,7 +418,7 @@ def read_runner(session, root, store, grants, client, entries, *, approve=False)
                        select_grant=lambda call: GrantSelection(grant_id, 1),
                        observations=observations, clock=lambda: 110)
     if approve:
-        grants.create(grant_permission(world.proposal("read_file", ARGS), source="user", user_event_id="yes",
+        grants.create(grant_permission(world.proposal("read_file", selection), source="user", user_event_id=grant_id,
                                        grant_id=grant_id, now=100, expires_at=160, one_use=True))
     return TurnRunner(client, world, store, tool_observations=observations)
 
@@ -696,6 +696,239 @@ def test_switch_to_native_blocks_for_granted_read(tmp_path, installed):
 
 def test_lost_native_followup_is_not_replayed(tmp_path, installed):
     run_host(tmp_path, installed, "lost")
+
+SCOPED_ID = "plaino:v1:6e6577:63616c6c5f30"
+NEW_BLOCKS = [BEFORE, {**BLOCK, "id": "call_0"}, AFTER]
+NEW_RESULT = {**RESULT, "call_id": SCOPED_ID}
+OLD_DATA = DATA.replace(b"3.14", b"3.13")
+OLD_ARGS = {**ARGS, "revision": "sha256:" + hashlib.sha256(OLD_DATA).hexdigest()}
+OLD_RESULT = {**RESULT, "call_id": "call_0", "output": OUTPUT.replace(
+    ARGS["revision"], OLD_ARGS["revision"]).replace("3.14", "3.13")}
+OLD_HISTORY = [{"role": "user", "content": "Original version?"}, {"role": "assistant", "content": "Version: 3.13"}]
+
+def scoped_activation():
+    raw = native("tool_use", NEW_BLOCKS, "p-new")
+    peer = Peer(raw, native("end_turn", TEXT, "end-new"))
+    for invalid in (False, " ", "\ud800", "x" * 129):
+        with pytest.raises(ValueError):
+            MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace=invalid)
+    plain = MessagesTurn(peer, capabilities=CAPS, max_tokens=127)
+    assert plain.namespace is None and plain.journal_call_id("call_0") == "call_0"
+    other = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace=" π:")
+    assert other.journal_call_id("é:") == "plaino:v1:20cf803a:c3a93a"
+    adapter = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace="new")
+    assert adapter.namespace == "new" and adapter.journal_call_id("call_0") == SCOPED_ID
+    assert adapter.journal_call_id(SCOPED_ID) == "plaino:v1:6e6577:" + SCOPED_ID.encode().hex()
+    for invalid in (None, "\ud800", " "):
+        with pytest.raises(ValueError):
+            adapter.journal_call_id(invalid)
+    preview = adapter.validate_request(REQUEST)
+    assert preview == REQUEST and not peer.sent
+    preview["tools"].clear()
+    response = adapter.create(REQUEST)
+    assert response["provider_evidence"] == raw and response["model"] == raw["model"]
+    assert response["usage"] == raw["usage"] and response["provider_namespace"] == "new"
+    assert response["native_call_ids"] == {SCOPED_ID: "call_0"}
+    projection_limit = len(json.dumps(response)) - 1
+    assert len(json.dumps(raw)) <= projection_limit
+    before, call, after = response["output"]
+    assert [item["content"][0]["text"] for item in (before, after)] == [BEFORE["text"], AFTER["text"]]
+    assert call == {"type": "function_call", "name": "read_file", "call_id": SCOPED_ID,
+                    "arguments": json.dumps(ARGS, separators=(",", ":"))}
+    raw["content"].clear()
+    assert response["provider_evidence"]["content"] == NEW_BLOCKS
+    response["provider_evidence"]["content"].clear()
+    response["native_call_ids"].clear()
+    call.clear()
+    continuation = {**REQUEST, "previous_response_id": "p-new", "input": [NEW_RESULT]}
+    for change in ({"input": [{**NEW_RESULT, "call_id": "call_0"}]},
+                   {"input": [{**NEW_RESULT, "call_id": other.journal_call_id("call_0")}]},
+                   {"previous_response_id": "other"}, {"model": "other"}, {"instructions": ""}, {"tools": []}):
+        with pytest.raises(ValueError):
+            adapter.create({**continuation, **change})
+    assert adapter.validate_request(continuation) == continuation and len(peer.sent) == 1
+    assert adapter.create(continuation)["native_call_ids"] == {}
+    assert peer.sent[-1]["messages"][-2:] == [{"role": "assistant", "content": NEW_BLOCKS},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_0", "content": OUTPUT}]}]
+    with pytest.raises(ValueError, match="spent"):
+        adapter.create(continuation)
+    assert len(peer.sent) == 2
+
+    raw = native("tool_use", NEW_BLOCKS, "p-new")
+    peer = Peer(raw, raw)
+    limited = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace="new",
+                           result_limits=SnapshotLimits(max_bytes=projection_limit))
+    with pytest.raises(ResponsesProtocolError):
+        limited.create(REQUEST)
+    with pytest.raises(ValueError, match="spent"):
+        limited.create(continuation)
+    bounded = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace="new",
+                           request_limits=SnapshotLimits(max_bytes=len(json.dumps(continuation))))
+    bounded.create(REQUEST)
+    with pytest.raises(ValueError, match="allowances"):
+        bounded.create(continuation)
+    with pytest.raises(ValueError, match="allowances"):
+        bounded.validate_request({**continuation, "input": [{**NEW_RESULT, "output": OUTPUT + "!"}]})
+    assert len(peer.sent) == 2
+
+def test_installed_scoped_activation(tmp_path, installed):
+    script = shutil.copyfile(__file__, tmp_path / "scoped_host.py")
+    installed_process(tmp_path, installed, "runpy.run_path(sys.argv[1])['scoped_activation']()", script)
+
+def test_repeated_messages_id_cannot_spend_a_second_grant(tmp_path):
+    database, entries = tmp_path / "session.sqlite", []
+    (tmp_path / "version.txt").write_bytes(DATA)
+    grants = GrantStore(database)
+    peer = Peer(native("tool_use", NEW_BLOCKS, "first"), native("end_turn", TEXT, "end"),
+                native("tool_use", NEW_BLOCKS, "different"))
+    def runner(store, grant_id):
+        adapter = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace="new")
+        return read_runner("release", tmp_path, store, grants, adapter, entries, approve=True, grant_id=grant_id)
+    with TurnStore(database) as store:
+        store.create_session("release")
+        runner(store, "new").run("release", PROMPT, model="chosen")
+    with TurnStore(database) as store:
+        with pytest.raises(TurnError) as duplicate:
+            runner(store, "again").run("release", PROMPT, model="changed")
+        assert isinstance(duplicate.value.__cause__, sqlite3.IntegrityError)
+        assert [turn["status"] for turn in store.recover("release")] == ["published", "proposed"]
+    assert len(peer.sent) == 3 and entries == [ARGS]
+    assert grants.get("new").revision == 2 and grants.get("again").revision == 1
+
+def test_scoped_read_does_not_refresh_stale_revision(tmp_path):
+    source = tmp_path / "version.txt"
+    source.write_bytes(DATA)
+    peer = Peer(native("tool_use", NEW_BLOCKS), native("end_turn", TEXT, "end"))
+    adapter = MessagesTurn(peer, capabilities=CAPS, max_tokens=127, namespace="new")
+    database, entries = tmp_path / "session.sqlite", []
+    with TurnStore(database) as store:
+        store.create_session("release")
+        runner = read_runner("release", tmp_path, store, GrantStore(database), adapter, entries, approve=True)
+        source.write_bytes(OLD_DATA)
+        runner.run("release", PROMPT, model="chosen")
+        read, = [effect for effect in store.recover("release")[0]["effects"] if effect["call_id"] == SCOPED_ID]
+        assert entries == [ARGS] and json.loads(read["tool_call"]["arguments"]) == ARGS
+        result, = peer.sent[1]["messages"][-1]["content"]
+        assert result == {"type": "tool_result", "tool_use_id": "call_0", "content": read["result"]["output"]}
+        failure = json.loads(result["content"])
+        assert failure.keys() == {"error"} and failure["error"]["code"] == "stale_revision"
+
+def seed_release(port):
+    root, entries = Path("files").resolve(), []
+    root.mkdir()
+    (root / "version.txt").write_bytes(OLD_DATA)
+    with TurnStore("session.sqlite") as store:
+        store.create_session("release")
+        client = ResponsesClient(f"http://127.0.0.1:{port}/old/v1", timeout=5)
+        runner = read_runner("release", root, store, GrantStore("session.sqlite"), client, entries,
+                             approve=True, grant_id="old", selection=OLD_ARGS)
+        turn = runner.run("release", "Original version?", model="original", instructions="Quote the original.",
+                          max_tool_rounds=1)
+        assert turn.messages[-1] == OLD_HISTORY[-1] and entries == [OLD_ARGS]
+
+def continue_release(port, lost):
+    root, entries = Path("files").resolve(), []
+    metadata = ScopedFiles(root).inspect_file("version.txt")["source"]
+    selection = {**ARGS, "revision": metadata["revision"]}
+    assert selection == ARGS and selection != OLD_ARGS
+    adapter = MessagesTurn(HttpMessages(port, "new"), capabilities=CAPS, max_tokens=127, namespace="new")
+    with TurnStore("session.sqlite") as store:
+        history = prepare_conversation_history(store.messages("release"))
+        assert history == OLD_HISTORY
+        preview = {**REQUEST, "input": [*history, {"role": "user", "content": PROMPT}]}
+        assert adapter.validate_request(preview) == preview and adapter.journal_call_id("call_0") == SCOPED_ID
+        runner = read_runner("release", root, store, GrantStore("session.sqlite"), adapter, entries,
+                             approve=True, grant_id="new", selection=selection)
+        if lost:
+            with pytest.raises(TurnError) as dropped:
+                runner.run("release", PROMPT, model="chosen", instructions=SYSTEM, max_tool_rounds=1)
+            assert isinstance(dropped.value.__cause__, ResponsesTransportError)
+        else:
+            turn = runner.run("release", PROMPT, model="chosen", instructions=SYSTEM, max_tool_rounds=1)
+            assert turn.response_ids == ("p-new", "end-new")
+            assert turn.messages[-1]["content"] == "Version: 3.14"
+            print(turn.messages[-1]["content"])
+        assert entries == [selection]
+
+def inspect_release(port, lost):
+    grants = GrantStore("session.sqlite")
+    with TurnStore("session.sqlite") as store:
+        saved = store.recover("release")
+        old, new = saved
+        assert old["status"] == "published"
+        assert new["status"] == ("needs_reconciliation" if lost else "published")
+        for work, grant_id, args, result in ((old, "old", OLD_ARGS, OLD_RESULT), (new, "new", ARGS, NEW_RESULT)):
+            read, = [effect for effect in work["effects"] if effect["tool_call"]["type"] == "function_call"]
+            assert read["call_id"] == result["call_id"] and read["result"] == result
+            assert json.loads(read["tool_call"]["arguments"]) == args
+            receipt = grants.get_receipt(read["effect_id"], result["call_id"])
+            assert receipt.grant.grant_id == grant_id and receipt.grant.consumed_at == 110
+            assert receipt.revision == grants.get(grant_id).revision == 2
+        first, last = [effect for effect in new["effects"] if effect["tool_call"]["type"] == "model_request"]
+        proposal = first["result"]["response"]
+        assert proposal["provider_evidence"] == native("tool_use", NEW_BLOCKS, "p-new")
+        assert proposal["provider_namespace"] == "new" and proposal["native_call_ids"] == {SCOPED_ID: "call_0"}
+        assert proposal["output"][1]["call_id"] == SCOPED_ID
+        assert last["tool_call"]["arguments"] == {**REQUEST, "previous_response_id": "p-new", "input": [NEW_RESULT]}
+        unknown = [effect for work in saved for effect in work["effects"] if effect["status"] == "unknown"]
+        history = prepare_conversation_history(store.messages("release"))
+        if lost:
+            assert unknown == [last] and last["result"] is None and new["response"] is None
+            assert history == OLD_HISTORY
+            entries = []
+            client = ResponsesClient(f"http://127.0.0.1:{port}/replacement/v1", timeout=5)
+            runner = read_runner("release", Path("files").resolve(), store, grants, client, entries, grant_id="new")
+            with pytest.raises(TurnError) as blocked:
+                runner.run("release", "Try again", model="replacement", max_tool_rounds=1)
+            assert blocked.value.code == "needs_reconciliation" and not entries
+            assert store.recover("release") == saved and grants.get("new").revision == 2
+            print(blocked.value.code)
+        else:
+            assert not unknown and history == [*OLD_HISTORY, {"role": "user", "content": PROMPT},
+                {"role": "assistant", "content": BEFORE["text"]}, {"role": "assistant", "content": AFTER["text"]},
+                {"role": "assistant", "content": "Version: 3.14"}]
+
+def installed_release(workspace, installed, *, lost):
+    def respond(path, body, number):
+        if path == "/old/v1/responses":
+            common = {"model": "original", "instructions": "Quote the original.", "tools": [TOOL], "stream": False}
+            if number == 1:
+                assert body == {**common, "input": OLD_HISTORY[:1]}
+                return {"id": "p-old", "status": "completed", "output": [{"type": "function_call",
+                    "call_id": "call_0", "name": "read_file", "arguments": json.dumps(OLD_ARGS)}]}
+            assert number == 2 and body == {**common, "previous_response_id": "p-old", "input": [OLD_RESULT]}
+            return completed("end-old", "Version: " + json.loads(body["input"][0]["output"])["text"])
+        assert path == "/new/v1/messages"
+        prefix = [{"role": item["role"], "content": [{"type": "text", "text": item["content"]}]}
+                  for item in [*OLD_HISTORY, {"role": "user", "content": PROMPT}]]
+        expected = {"model": "chosen", "system": SYSTEM, "max_tokens": 127, "messages": prefix,
+                    "tools": [{"name": "read_file", "description": "Read pinned text", "input_schema": SCHEMA}]}
+        if number == 1:
+            assert body == expected
+            return native("tool_use", NEW_BLOCKS, "p-new")
+        assert number == 2 and body == {**expected, "messages": [*prefix, {"role": "assistant", "content": NEW_BLOCKS},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_0", "content": OUTPUT}]}]}
+        text = json.loads(body["messages"][-1]["content"][0]["content"])["text"]
+        return None if lost else native("end_turn", [{"type": "text", "text": "Version: " + text}], "end-new")
+
+    script = shutil.copyfile(__file__, workspace / "release_host.py")
+    with loopback(respond) as (port, paths):
+        def run(expression):
+            program = f"host=runpy.run_path(sys.argv[1]); port={port}; lost={lost}; " + expression
+            return installed_process(workspace, installed, program, script)
+        run("host['seed_release'](port)")
+        (workspace / "files" / "version.txt").write_bytes(DATA)
+        outcome = run("host['continue_release'](port, lost)")
+        inspection = run("host['inspect_release'](port, lost)")
+        assert paths == ["/old/v1/responses"] * 2 + ["/new/v1/messages"] * 2
+        assert outcome + inspection == ("needs_reconciliation\n" if lost else "Version: 3.14\n")
+        print(outcome + inspection, end="")
+
+def test_installed_messages_read_after_unscoped_responses_history(tmp_path, installed):
+    installed_release(tmp_path, installed, lost=False)
+
+def test_installed_scoped_messages_lost_answer_fences_reentry(tmp_path, installed):
+    installed_release(tmp_path, installed, lost=True)
 
 if __name__ == "__main__":
     test_detached_activation_and_exact_binding()

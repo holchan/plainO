@@ -108,13 +108,18 @@ class MessagesTurn:
 
     def __init__(self, client: MessagesClient, *, capabilities: ProviderCapabilities,
                  max_tokens: int, request_limits: SnapshotLimits = SnapshotLimits(),
-                 result_limits: SnapshotLimits = SnapshotLimits()):
+                 result_limits: SnapshotLimits = SnapshotLimits(), namespace: str | None = None):
         if type(max_tokens) is not int or max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer")
         if not all(isinstance(limit, SnapshotLimits) for limit in (request_limits, result_limits)):
             raise TypeError("request_limits and result_limits must be SnapshotLimits")
         if not isinstance(capabilities, ProviderCapabilities):
             raise TypeError("capabilities must be ProviderCapabilities")
+        if namespace is not None:
+            if type(namespace) is not str or len(namespace) > 128 or not namespace.strip():
+                raise ValueError("namespace requires nonblank text of at most 128 characters")
+            namespace = _snapshot(namespace, result_limits)
+        self._namespace = namespace
         ProviderCapabilities({"user", "assistant"}, instructions=True, function_calls=True,
                              usage=True).require(capabilities)
         if capabilities.function_calls:
@@ -129,6 +134,20 @@ class MessagesTurn:
     @property
     def capabilities(self) -> ProviderCapabilities:
         return self._capabilities
+
+    @property
+    def namespace(self) -> str | None:
+        return self._namespace
+
+    def journal_call_id(self, native_call_id: str) -> str:
+        """Look up a journal identity without granting or submitting anything."""
+        native = _snapshot(native_call_id, self._result_limits)
+        if not _identity(native):
+            raise ValueError("native call_id must be nonblank text")
+        if self.namespace is None:
+            return native
+        projected = f"plaino:v1:{self.namespace.encode().hex()}:{native.encode().hex()}"
+        return _snapshot(projected, self._result_limits)
 
     def require(self, required: ProviderCapabilities) -> None:
         self.capabilities.require(required)
@@ -178,7 +197,8 @@ class MessagesTurn:
         if (request.get("previous_response_id") != parent or self._binding(request) != binding
                 or type(inputs) is not list or len(inputs) != 1 or type(inputs[0]) is not dict
                 or set(inputs[0]) != {"type", "call_id", "output"}
-                or inputs[0]["type"] != "function_call_output" or inputs[0]["call_id"] != call["id"]
+                or inputs[0]["type"] != "function_call_output"
+                or inputs[0]["call_id"] != self.journal_call_id(call["id"])
                 or type(inputs[0]["output"]) is not str):
             raise ValueError("Mismatched Messages continuation")
         result = {"type": "tool_result", "tool_use_id": call["id"], "content": inputs[0]["output"]}
@@ -224,6 +244,8 @@ class MessagesTurn:
                     status != "incomplete" or raw["incomplete_details"] != {"reason": reason}))):
             raise ValueError
         result = {"id": raw["id"], "status": status, "output": [], "provider_evidence": raw}
+        if self.namespace is not None:
+            result.update(provider_namespace=self.namespace, native_call_ids={}, model=raw["model"])
         if reason == "end_turn":
             content = [{"type": "output_text", "text": block["text"]} for block in blocks]
             result["output"].append({"type": "message", "role": "assistant", "status": "completed",
@@ -232,12 +254,15 @@ class MessagesTurn:
             call, = (block for block in blocks if block["type"] == "tool_use")
             if parent is not None or call["name"] not in [tool["name"] for tool in native.get("tools", [])]:
                 raise ValueError
+            journal_id = self.journal_call_id(call["id"])
+            if self.namespace is not None:
+                result["native_call_ids"][journal_id] = call["id"]
             for block in blocks:
                 if block["type"] == "text":
                     result["output"].append({"type": "message", "role": "assistant", "status": "completed",
                                              "content": [{"type": "output_text", "text": block["text"]}]})
                 else:
-                    result["output"].append({"type": "function_call", "call_id": block["id"], "name": block["name"],
+                    result["output"].append({"type": "function_call", "call_id": journal_id, "name": block["name"],
                                              "arguments": json.dumps(block["input"], allow_nan=False,
                                                                      separators=(",", ":"))})
         else:
