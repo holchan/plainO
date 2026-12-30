@@ -112,6 +112,24 @@ def _failed(charges, budget):
     return None
 
 
+def _capture_evidence(evidence: OptionalEvidence) -> OptionalEvidence:
+    if not isinstance(evidence, OptionalEvidence):
+        raise TypeError("selected must contain OptionalEvidence values")
+    OptionalEvidence.__post_init__(evidence)
+    passage = evidence.passage
+    Passage.__post_init__(passage)
+    source = passage.source
+    labels = (source.scope, source.key, source.revision, source.role)
+    if not all(isinstance(label, str) for label in labels):
+        raise ValueError("source fields must be strings")
+    literal = tuple(str.__str__(label) for label in labels)
+    quote = Passage(Source(*literal), passage.start, passage.end, passage.text)
+    for text in (quote.text, *literal):
+        if any("\ud800" <= character <= "\udfff" for character in text):
+            raise ValueError("optional evidence must contain only Unicode scalar values")
+    return OptionalEvidence(quote, evidence.priority, group=evidence.group)
+
+
 def fit_conversation_context(
     binding: ConversationBinding, *, authority: Authority, current_input: Passage,
     model: str, budget: DirectSubmissionBudget | StreamingSubmissionBudget,
@@ -155,27 +173,20 @@ def fit_conversation_context(
         raise TypeError("selected must be a bounded tuple of OptionalEvidence occurrences")
     if len(selected) > scan_limit:
         raise ValueError("selected exceeds max_candidates")
+    captured = tuple(_capture_evidence(evidence) for evidence in selected)
     choices = {}
-    for index, evidence in enumerate(selected):
-        if not isinstance(evidence, OptionalEvidence):
-            raise TypeError("selected must contain OptionalEvidence values")
-        OptionalEvidence.__post_init__(evidence)
-        Passage.__post_init__(evidence.passage)
-        Source.__post_init__(evidence.passage.source)
-        for text in (evidence.passage.text, *asdict(evidence.passage.source).values()):
-            if any("\ud800" <= character <= "\udfff" for character in text):
-                raise ValueError("optional evidence must contain only Unicode scalar values")
+    for index, evidence in enumerate(captured):
         members = choices.setdefault(index if evidence.group is None else evidence.group, [])
-        if members and selected[members[0]].priority != evidence.priority:
+        if members and captured[members[0]].priority != evidence.priority:
             raise ValueError("members of an evidence group must have equal priorities")
         members.append(index)
     options.update(recent=history, required_effects=effects, max_candidates=scan_limit)
     accepted = []
     omitted = []
-    for members in sorted(choices.values(), key=lambda group: (-selected[group[0]].priority, group[0])):
+    for members in sorted(choices.values(), key=lambda group: (-captured[group[0]].priority, group[0])):
         indexes = sorted(accepted + members)
         candidate = prepare_conversation_context(
-            **options, selected=tuple(selected[index] for index in indexes),
+            **options, selected=tuple(captured[index] for index in indexes),
         )
         candidate_charges = None
         if candidate.plan.omitted:

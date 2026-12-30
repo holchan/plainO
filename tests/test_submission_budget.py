@@ -1,7 +1,7 @@
 """Host-side quote fitting through installed CLI, HTTP and reopened journals."""
 
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 import sqlite3
@@ -19,7 +19,7 @@ from plaino.submission_budget import (
 )
 from plaino.streaming_turn import StreamingTurnLimits
 from test_cli import (
-    KEY, adopt_cli_rule, completed, installed_cli, provider, saved_state_snapshot,
+    KEY, adopt_cli_rule, completed, installed_cli, installed_quote_host, provider, saved_state_snapshot,
     sse_reply, sse_wire, stream_events,
 )
 from test_cli_reentry import terminal
@@ -102,6 +102,62 @@ def test_stable_order_duplicates_groups_and_preparation_bounds(inputs):
     result = fit_conversation_context(**inputs, required_effects=iter(effects), budget=DirectSubmissionBudget())
     assert [item.passage for item, origin in zip(result.prepared.plan.items, result.prepared.origins)
             if origin == "required_effect"] == list(effects)
+
+
+def test_capture_literal_source_once_across_choices_and_keep_required_effect(inputs):
+    class DisplayText(str):
+        def __str__(self):
+            raise AssertionError("display text is not provenance")
+
+    class Panel:
+        def __deepcopy__(self, memo):
+            raise AssertionError("host state is not evidence")
+
+    reads = []
+
+    @dataclass(frozen=True)
+    class Annotated(Source):
+        panel: Panel
+
+        def __getattribute__(self, name):
+            if name in ("scope", "key", "revision", "role"):
+                reads.append(name)
+            return super().__getattribute__(name)
+
+    labels = ("Archive", "CI", "R1", "User")
+    source = Annotated(*map(DisplayText, labels), Panel())
+    first = OptionalEvidence(Passage(source, 11, 15, "3.13"), 7, group="pair")
+    other = OptionalEvidence(passage("archive", "next", "Next"), 1)
+    last = OptionalEvidence(passage("archive", "last", "Last"), 7, group="pair")
+    effect = passage("catalogue", "effect", "Already applied.")
+    options = {**inputs, "selected": (first, other, last), "required_effects": (effect,)}
+    reads.clear()
+    result = fit_conversation_context(**options, budget=DirectSubmissionBudget())
+    assert sorted(reads) == ["key", "revision", "role", "scope"]
+    assert keys(result) == ["CI", "next", "last"]
+    quote = result.prepared.plan.items[1].passage
+    assert quote == Passage(Source(*labels), 11, 15, "3.13")
+    assert all(type(value) is str for value in asdict(quote.source).values())
+    limited = fit_conversation_context(**{**options, "max_items": 7}, budget=DirectSubmissionBudget())
+    assert keys(limited) == ["CI", "last"] and limited.omitted[0].evidence is other
+    short = fit_conversation_context(**options, budget=DirectSubmissionBudget(limited.charges.proposal_chars - 1))
+    assert [(item.index, item.reason) for item in short.omitted] == [
+        (0, "proposal_char_limit"), (2, "proposal_char_limit")]
+    assert short.omitted[0].evidence is first
+    assert short.prepared.request.payload["instructions"] == "Use Python 3.14."
+    assert short.prepared.plan.items[short.prepared.origins.index("required_effect")].passage == effect
+
+
+def test_malformed_host_source_is_not_an_omission(inputs):
+    class Unchecked(Source):
+        def __post_init__(self):
+            pass
+
+    for role in (None, " ", "\ud800"):
+        quote = Passage(Unchecked("archive", "ci", "r1", role), 11, 15, "3.13")
+        with pytest.raises(ValueError):
+            fit_conversation_context(**{**inputs, "selected": (OptionalEvidence(quote),), "max_items": 4},
+                                     budget=DirectSubmissionBudget())
 
 
 def test_invalid_required_and_optional_inputs_do_not_become_omissions(inputs):
@@ -361,6 +417,195 @@ def test_reopen_cli_after_stream_submission_fit(terminal, installed_cli, provide
     assert json.loads(proposals[1][0])["schema"] == "plaino.streaming.proposal/1"
     assert proposals[1][1] is not None
     reopen_answer(terminal, provider, state, rules)
+
+
+QUOTE_HOST = r'''
+from contextlib import closing
+from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
+import json, sqlite3
+from plaino.context import Passage, Record, Source, select
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, select_recent_exchanges
+from plaino.governing_state import GoverningStore
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner, prepare_conversation_history
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+from plaino.submission_budget import DirectSubmissionBudget, StreamingSubmissionBudget, fit_conversation_context
+
+@dataclass(frozen=True)
+class DisplaySource(Source):
+    ui_label: str = "CI panel"
+
+class Speaker(StrEnum):
+    USER = "user"
+
+def choice(source):
+    quote = select(Record(source, "Use Python 3.13"), start=11, end=15)
+    return OptionalEvidence(quote, 7, group="version")
+
+def snapshot():
+    with closing(sqlite3.connect(state)) as db:
+        return [db.execute("SELECT * FROM " + table + " ORDER BY rowid").fetchall()
+                for table in ("sessions", "messages", "turns", "effects", "events")]
+
+state, rules, base, mode = sys.argv[1:]
+stream = mode == "stream"
+authority = GoverningStore(rules).load("catalogue")
+binding = ConversationBinding("catalogue", "chat", authority.revision)
+budget = StreamingSubmissionBudget() if stream else DirectSubmissionBudget()
+with TurnStore(state) as store:
+    if not stream:
+        store.create_session("chat")
+    before = snapshot()
+    history = prepare_conversation_history(store.messages("chat"))
+    recent = select_recent_exchanges(history, session_scope="chat", max_exchanges=1,
+                                     max_messages=2, max_bytes=100).recent
+    options = dict(authority=authority, recent=recent, model="fixture-model",
+                   current_input=Passage(Source("chat", "ask", "r1", "user"), 0, 4, "Why?"),
+                   max_items=8, max_bytes=4096, max_request_bytes=4096)
+    plain = choice(Source("archive", "ci", "r1", "user"))
+    control = fit_conversation_context(binding, **options, budget=budget, selected=(plain,))
+    assert not control.omitted
+    limit = control.charges.proposal_chars
+    def allowance(chars):
+        return StreamingSubmissionBudget(max_stored_chars=chars) if stream else DirectSubmissionBudget(chars)
+    combined = DisplaySource("archive", "ci", "r1", Speaker.USER)
+    try:
+        fit_conversation_context(replace(binding, authority_revision=authority.revision - 1),
+                                 **options, budget=budget, selected=(choice(combined),))
+    except ValueError as error:
+        assert "authority revision" in str(error)
+    else:
+        raise AssertionError("stale binding admitted")
+    for source in (plain.passage.source, DisplaySource("archive", "ci", "r1", "user"),
+                   Source("archive", "ci", "r1", Speaker.USER), combined):
+        selected = (choice(source),)
+        fitted = fit_conversation_context(binding, **options, selected=selected, budget=allowance(limit))
+        assert fitted == control
+        for identity in (fitted.prepared.plan.items[1].passage.source, fitted.prepared.request.provenance[1].source):
+            assert type(identity) is Source and all(type(value) is str for value in asdict(identity).values())
+        short = fit_conversation_context(binding, **options, selected=selected, budget=allowance(limit - 1))
+        omission, = short.omitted
+        assert omission.evidence is selected[0] and omission.index == 0
+        assert omission.reason == "proposal_char_limit" and omission.charges == control.charges
+        assert short.prepared.origins == ("governing",) + ("recent",) * len(recent) + ("current_input",)
+        assert short.prepared.request.payload["instructions"] == "Use Python 3.14"
+    send_budget = budget if stream else allowance(limit)
+    fitted = fit_conversation_context(binding, **options, selected=(choice(combined),), budget=send_budget)
+    assert fitted == control
+    assert combined.ui_label == "CI panel" and combined.role is Speaker.USER
+    assert snapshot() == before
+    client = ResponsesClient(base, timeout=5)
+    if stream:
+        result = DurableStreamingTurnRunner(client, store, max_stored_chars=send_budget.max_stored_chars).run(
+            "chat", "Why?", model="fixture-model", prepared_context=fitted.prepared, authority=authority)
+    else:
+        result = TurnRunner(client, store=store).run("chat", "Why?", model="fixture-model",
+            prepared_context=fitted.prepared, authority=authority, max_context_chars=send_budget.max_context_chars)
+    print(json.dumps(dict(turn_id=result.turn_id, charges=asdict(fitted.charges))))
+'''
+
+
+READ_QUOTE = r'''
+from plaino.context_request import read_submitted_passage
+from plaino.store import TurnStore
+state, turn_id = sys.argv[1:]
+with TurnStore(state) as store:
+    page = store.recovery_page("chat", limit=3, max_effects=12, max_bytes=100000)
+    row, = [row for row in page["rows"] if row["turn_id"] == turn_id]
+    quote = read_submitted_passage(row, session_id="chat", turn_id=turn_id, item_index=1,
+                                   max_items=8, max_envelope_bytes=1024, max_selected_bytes=4)
+    source = quote.source
+    print(f"{source.scope}/{source.key}@{source.revision} {source.role} [{quote.start},{quote.end}): {quote.text}")
+'''
+
+
+def chat_input(messages):
+    return [{"role": role, "content": [{"type": "input_text", "text": text}]} for role, text in messages]
+
+
+def check_publications(state, exchanges):
+    with closing(sqlite3.connect(state)) as db:
+        rows = db.execute("SELECT content FROM messages WHERE session_id='chat' ORDER BY message_id").fetchall()
+        assert [json.loads(content)["messages"] for content, in rows] == [
+            [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+            for question, answer in exchanges]
+        assert db.execute("SELECT count(*), count(response_json) FROM turns").fetchone() == (len(rows), len(rows))
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+
+
+def send_host_quote(installed_quote_host, provider, state, rules, *, stream):
+    base, posts, replies = provider
+    replies.append(sse_reply(sse_wire(stream_events("Corrected."))) if stream else completed("Corrected."))
+    report = json.loads(installed_quote_host(QUOTE_HOST, state, rules, base.removesuffix("/v1") + "/chat/v1",
+                                             "stream" if stream else "direct"))
+    assert [post["path"] for post in posts] == ["/chat/v1/responses"] * (2 if stream else 1)
+    with closing(sqlite3.connect(state)) as db:
+        saved, = db.execute("SELECT request_json FROM turns WHERE session_id='chat' AND turn_id=? "
+                            "AND response_json IS NOT NULL", (report["turn_id"],)).fetchone()
+    proposal = json.loads(saved)
+    context = proposal["context"]
+    def count(value):
+        return len(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+
+    assert report["charges"] == dict(submission_chars=count(context), request_chars=count(proposal["request"]),
+                                     proposal_chars=count(proposal))
+    source = dict(scope="archive", key="ci", revision="r1", role="user")
+    entry = context["provenance"][1]
+    assert (entry["source"], entry["start"], entry["end"]) == (source, 11, 15)
+    history = [("user", "First?"), ("assistant", "Noted.")] if stream else []
+    assert context["origins"] == ["governing", "selected", *(["recent"] * len(history)), "current_input"]
+    assert context["binding"] == dict(project_scope="catalogue", session_scope="chat",
+                                      authority_revision=2 if stream else 1)
+    body = posts[-1]["body"]
+    assert body == {**proposal["request"], "stream": stream}
+    assert body["instructions"] == "Use Python 3.14"
+    envelope = body["input"][0]["content"][0]["text"]
+    assert json.loads(envelope) == dict(kind="evidence", source=source, start=11, end=15, text="3.13")
+    assert body["input"] == chat_input([("user", envelope), *history, ("user", "Why?")])
+    for label in ("ui_label", "CI panel"):
+        assert label not in saved and label not in json.dumps(body)
+    before = saved_state_snapshot(state)
+    recovered = installed_quote_host(READ_QUOTE, state, report["turn_id"])
+    assert recovered == "archive/ci@r1 user [11,15): 3.13\n"
+    print(recovered, end="")
+    assert saved_state_snapshot(state) == before and len(posts) == (2 if stream else 1)
+    return report["turn_id"]
+
+
+def test_installed_direct_fit_recovers_host_quote(terminal, installed_quote_host, provider, tmp_path):
+    state, rules = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.14")
+    turn_id = send_host_quote(installed_quote_host, provider, state, rules, stream=False)
+    before = saved_state_snapshot(state)
+    status = terminal(state, "--session-id", "chat", "--state-status")
+    assert (status.returncode, status.stderr) == (0, "")
+    turn, = json.loads(status.stdout)["turns"]
+    assert (turn["turn_id"], turn["status"]) == (turn_id, "published")
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+    check_publications(state, [("Why?", "Corrected.")])
+
+
+def test_installed_stream_fit_recovers_host_quote(terminal, installed_quote_host, provider, tmp_path):
+    state, rules = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    provider[2].append(sse_reply(sse_wire(stream_events("Noted."))))
+    first = terminal(state, prompt="First?", rules=rules)
+    assert (first.returncode, first.stdout, first.stderr) == (0, "Noted.\n", "")
+    assert provider[1][0]["body"]["instructions"] == "Use Python 3.13"
+    adopt_cli_rule(rules, "Use Python 3.14")
+    send_host_quote(installed_quote_host, provider, state, rules, stream=True)
+    provider[2].append(sse_reply(sse_wire(stream_events("Use 3.14."))))
+    again = terminal(state, prompt="Again?", rules=rules)
+    assert (again.returncode, again.stdout, again.stderr) == (0, "Use 3.14.\n", "")
+    assert [post["path"] for post in provider[1]] == ["/chat/v1/responses"] * 3
+    assert provider[1][2]["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": chat_input([("user", "First?"), ("assistant", "Noted."), ("user", "Why?"),
+                             ("assistant", "Corrected."), ("user", "Again?")])}
+    check_publications(state, [("First?", "Noted."), ("Why?", "Corrected."), ("Again?", "Use 3.14.")])
 
 
 def test_fitted_stream_keeps_unknown_attempts_on_reentry(terminal, installed_cli, provider, tmp_path):
