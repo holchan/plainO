@@ -74,16 +74,30 @@ roles. The native input is just the user message `Now?` with
 
 Preparation reads one fresh `TurnStore.recovery_page` without writing. Its
 turn, effect and byte budgets must cover the page through the session tip.
-Use `after_id` (default `0`) to start after a known earlier row, not to pick a
-stale upper bound. The latest turn must be a published direct text request for
-the requested model, with one matching observed attempt, one completed assistant
-message containing only output text, and a consistent publication. Tools,
-prepared requests, streams and ambiguous receipts are not eligible.
+In the default mode, `after_id` (default `0`) can start after a known earlier
+row, but cannot select a stale upper bound. The latest turn must be a published
+direct text request for the requested model, with one matching observed attempt,
+one completed assistant message containing only output text, and a consistent
+publication. Tools, prepared requests, streams and ambiguous receipts are not
+eligible.
 
-The cursor never narrows the checks for pending attempts or saved messages.
-One `unobserved_page` must cover all outstanding effect identities in the
-store within `max_effects` and `max_bytes`; only attempts in this session
-block it once the page is complete. One `message_page` must cover the session
+By default (`independent_session=False`), one `unobserved_page` must cover all
+outstanding effect identities in the store within `max_effects` and `max_bytes`,
+regardless of the cursor. Once the page is complete, only attempts in this
+session block preparation.
+
+Pass `independent_session=True` only if the host has established that this
+tool-free question has no external dependencies. Keep the session serialized
+through publication. A new session, journal or provider does not prove
+independence. The flag accepts only a boolean and requires `after_id=0`.
+The single fresh recovery page must cover the entire selected session through
+its latest turn, with every effect observed. Preparation does not read other
+sessions' pending identities. If the release exchange is the only turn and
+fits in 16,384 bytes, use `limit=1, max_effects=1, max_bytes=16384`
+with this flag even while a separate weather stream awaits reconciliation.
+This neither resolves that stream nor authorizes tools or dependent work.
+
+In both modes, one `message_page` must cover the session
 from the beginning, within `max_bytes` and at most as many rows as the proposed
 prefix has messages. The runner's `prepare_conversation_history` expands those
 rows; the result must match the entire prefix. Budgets apply per read. If a

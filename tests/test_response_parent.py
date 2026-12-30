@@ -12,7 +12,9 @@ from threading import Thread
 
 import pytest
 
-from test_cli import installed_cli
+from test_cli import (
+    installed_cli, installed_quote_host, provider as weather_service, sse_reply, sse_wire, stream_events,
+)
 
 from plaino.providers import ProviderCapabilities, ResponsesProvider, UnsupportedCapability
 from plaino.response_parent import prepare_parent_turn
@@ -96,7 +98,7 @@ def service(route, *, echo_stream=True, completion=None):
             thread.join()
 
 
-def start_cli(path, url, *options, installed=None):
+def run_cli(path, *options, installed=None):
     launcher = ["-m", "plaino.cli"]
     if installed is not None:
         _, target = installed
@@ -104,14 +106,18 @@ def start_cli(path, url, *options, installed=None):
             "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
             "runpy.run_module('plaino.cli',run_name='__main__')"
         )]
-    process = subprocess.run(
-        [sys.executable, "-B", "-W", "error", *launcher, "--base-url", url,
-         "--model", "text", "--session-id", "release", "--state", str(path),
-         "--api-key-env", "PLAINO_PARENT_TEST", "--instructions", "Use 3.13", *options, "Prior?"],
+    return subprocess.run(
+        [sys.executable, "-B", "-W", "error", *launcher, "--state", str(path), *options],
         env={**os.environ, "PLAINO_PARENT_TEST": "loopback-only-token"},
         cwd=path.parent if installed is not None else None,
         text=True, capture_output=True, timeout=15,
     )
+
+
+def start_cli(path, url, *options, installed=None):
+    process = run_cli(path, "--base-url", url, "--model", "text", "--session-id", "release",
+                      "--api-key-env", "PLAINO_PARENT_TEST", "--instructions", "Use 3.13",
+                      *options, "Prior?", installed=installed)
     assert (process.returncode, process.stdout, process.stderr) == (0, "Old.\n", "")
     with closing(sqlite3.connect(path)) as database:
         [(turn_id,)] = database.execute(
@@ -190,6 +196,91 @@ def test_continue_cli_parent_on_user_only_endpoint(tmp_path):
         history = prepare_conversation_history(store.messages("release"))
         assert history == HISTORY
         print(history[-1]["content"])
+
+
+def test_installed_independent_parent_after_other_stream_loss(
+    tmp_path, installed_cli, installed_quote_host, weather_service,
+):
+    path = tmp_path / "turns.sqlite"
+    weather_url, weather_posts, replies = weather_service
+    partial = stream_events("Partial")[:-1]
+    replies.append(sse_reply(sse_wire(partial)))
+    weather = ["--session-id", "weather", "--durable-stream"]
+    send = [*weather, "--model", "text", "--base-url", weather_url, "--anonymous"]
+    endpoint = "/parent/v1/responses"
+    with service("parent") as (url, requests, _):
+        turn_id = start_cli(path, url, installed=installed_cli)
+        stopped = run_cli(path, *send, "Rain?", installed=installed_cli)
+        assert (stopped.returncode, stopped.stdout) == (1, "Partial")
+        assert "displayed text is partial" in stopped.stderr
+        with TurnStore(path, read_only=True) as store:
+            [interrupted] = store.recover("weather")
+            model, publication, evidence = interrupted["effects"]
+            assert [effect["tool_call"]["type"] for effect in (model, publication, evidence)] == [
+                "model_request", "stream_publication", "stream_evidence",
+            ]
+            assert model["result"] is publication["result"] is None
+            assert evidence["tool_call"]["arguments"]["observation"]["raw_evidence"] == partial
+            assert not store.messages("weather")
+
+        answer = installed_quote_host(r'''
+import sys
+from pathlib import Path
+
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.response_parent import prepare_parent_turn
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner
+from plaino.store import TurnStore
+
+path, url, turn_id = sys.argv[1:]
+client = ResponsesClient(url, api_key="loopback-only-token", timeout=5)
+provider = ResponsesProvider(client, inspect=client.retrieve, capabilities=ProviderCapabilities(
+    message_roles={"user"}, instructions=True, outcome_inspection=True))
+question = dict(session_id="release", user_input="Now?", model="text", instructions="Use 3.14")
+selection = dict(turn_id=turn_id, response_id="r1", limit=1, max_effects=1, max_bytes=16384)
+before = Path(path).read_bytes()
+with TurnStore(path, read_only=True) as store:
+    try:
+        prepare_parent_turn(store, provider, **selection, **question)
+    except ValueError as error:
+        assert "unresolved attempts" in str(error)
+    else:
+        raise AssertionError("Default accepted an incomplete pending page")
+    adapter = prepare_parent_turn(store, provider, independent_session=True, **selection, **question)
+assert Path(path).read_bytes() == before
+with TurnStore(path) as store:
+    result = TurnRunner(adapter, store=store).run(**question)
+    print(result.messages[-1]["content"])
+''', str(path), url, turn_id)
+        assert answer == "Python 3.14 applies.\n"
+        print(answer, end="")
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1"),
+                            ("POST", endpoint, NATIVE | {"stream": False})]
+
+    blocked = run_cli(path, *send, "Rain?", installed=installed_cli)
+    assert (blocked.returncode, blocked.stdout) == (1, "")
+    assert "retained outcomes require inspection" in blocked.stderr
+    status = run_cli(path, *weather, "--state-status", installed=installed_cli)
+    assert (status.returncode, status.stderr) == (0, "")
+    [pending] = json.loads(status.stdout)["turns"]
+    assert pending["turn_id"] == interrupted["turn_id"]
+    assert pending["status"] == "needs_reconciliation"
+    assert [(effect["effect_id"], effect["status"]) for effect in pending["effects"]] == [
+        (model["effect_id"], "unknown"), (publication["effect_id"], "unknown"),
+        (evidence["effect_id"], "observed"),
+    ]
+    print(status.stdout, end="")
+    assert [post["path"] for post in weather_posts] == ["/v1/responses"]
+    assert weather_posts[0]["body"] == {"model": "text", "stream": True,
+                                       "input": [{"role": "user", "content": "Rain?"}]}
+    with TurnStore(path, read_only=True) as store:
+        assert prepare_conversation_history(store.messages("release")) == HISTORY
+        release = store.recover("release")
+        assert [turn["status"] for turn in release] == ["published", "published"]
+        assert [turn["request"] for turn in release] == [PRIOR, LOGICAL]
+        assert store.recover("weather") == [interrupted]
+        assert not store.messages("weather")
 
 
 def test_continue_cli_parent_with_null_completion(tmp_path):
@@ -437,9 +528,10 @@ def test_full_prefix_from_last_page_and_current_instructions_only(exchange, inst
     assert endpoint.posts[2:] == [{"model": "text", "previous_response_id": "r2", "input": [fresh], **current}]
 
 
-def test_changed_history_spends_adapter_before_submission(exchange):
+@pytest.mark.parametrize("independent", [False, True])
+def test_changed_history_spends_adapter_before_submission(exchange, independent):
     store, endpoint, turn_id = exchange
-    adapter = prepare(store, provider_for(endpoint), turn_id)
+    adapter = prepare(store, provider_for(endpoint), turn_id, independent_session=independent)
     store.append_user_message("release", "Another question")
     with pytest.raises(TurnError) as rejected:
         TurnRunner(adapter, store=store).run("release", "Now?", model="text", instructions="Use 3.14")
@@ -464,12 +556,13 @@ def test_changed_question_cannot_use_approved_prefix(exchange):
     assert endpoint.posts == [PRIOR]
 
 
-def test_history_already_changed_before_preparation(exchange):
+@pytest.mark.parametrize("independent", [False, True])
+def test_history_already_changed_before_preparation(exchange, independent):
     store, endpoint, turn_id = exchange
     store.append_user_message("release", "Already saved")
     before = store.events("release")
     with pytest.raises(ValueError, match="history"):
-        prepare(store, provider_for(endpoint), turn_id)
+        prepare(store, provider_for(endpoint), turn_id, independent_session=independent)
     assert store.events("release") == before
     assert endpoint.lookups == []
     assert endpoint.posts == [PRIOR]
@@ -516,9 +609,61 @@ def test_unrelated_pending_attempts_require_complete_identity_page(exchange):
     assert endpoint.posts == [PRIOR]
 
 
+def test_independent_parent_requires_complete_session_before_lookup(tmp_path):
+    path = tmp_path / "release.sqlite"
+    endpoint = Endpoint()
+    provider = provider_for(endpoint)
+    with TurnStore(path) as store:
+        store.create_session("release")
+        store.begin_turn("release", "earlier", PRIOR)
+        tip = TurnRunner(endpoint, store=store).run("release", "Prior?", model="text", instructions="Use 3.13")
+        store.record_attempt("earlier", "late", {
+            "type": "model_request", "name": "responses.create",
+            "call_id": "earlier:model:0", "arguments": PRIOR,
+        })
+    with TurnStore(path, read_only=True) as store:
+        for changes, reason in [({"after_id": 1}, "after_id"), ({"limit": 1}, "latest"),
+                                ({"max_effects": 1}, "max_effects"), ({"max_bytes": 1}, "max_bytes"),
+                                ({}, "unresolved")]:
+            with pytest.raises(ValueError, match=reason):
+                prepare(store, provider, tip.turn_id, independent_session=True, **changes)
+    assert endpoint.lookups == []
+    assert endpoint.posts == [PRIOR]
+
+
+def test_independent_parent_keeps_full_history_and_checks_readback(exchange):
+    store, endpoint, first_id = exchange
+    provider = provider_for(endpoint)
+    second = TurnRunner(endpoint, store=store).run("release", "Now?", model="text", instructions="Use 3.14")
+    selection = dict(independent_session=True, response_id="r2", user_input="Why?")
+    with pytest.raises(ValueError, match="latest"):
+        prepare(store, provider, first_id, **selection)
+    assert endpoint.lookups == []
+    endpoint.parent = reply("r2", "Changed.")
+    with pytest.raises(ResponsesProtocolError, match="readback"):
+        prepare(store, provider, second.turn_id, **selection)
+    assert endpoint.lookups == ["r2"]
+    endpoint.parent = second.responses[0]
+    store.create_session("other")
+    store.begin_turn("other", "unrelated", PRIOR)
+    store.record_attempt("unrelated", "large-" + "x" * 16_384, {
+        "type": "model_request", "name": "responses.create",
+        "call_id": "unrelated:model:0", "arguments": PRIOR,
+    })
+    with pytest.raises(ValueError, match="max_metadata_bytes"):
+        prepare(store, provider, second.turn_id, response_id="r2", user_input="Why?")
+    adapter = prepare(store, provider, second.turn_id, **selection)
+    assert adapter.logical_request["input"] == [*HISTORY, {"role": "user", "content": "Why?"}]
+    assert endpoint.lookups == ["r2", "r2"]
+    assert endpoint.posts == [PRIOR, LOGICAL]
+
+
 def test_preparation_admission_precedes_lookup(exchange):
     store, endpoint, turn_id = exchange
     before = store.events("release")
+    for invalid in (0, 1, None, "false"):
+        with pytest.raises(TypeError, match="independent_session"):
+            prepare(store, provider_for(endpoint), turn_id, independent_session=invalid)
     with pytest.raises(UnsupportedCapability, match="outcome_inspection"):
         prepare(store, provider_for(endpoint, inspection=False), turn_id)
     with pytest.raises(UnsupportedCapability, match="instructions"):

@@ -125,13 +125,20 @@ def prepare_parent_turn(
     store: TurnStore, provider: ResponsesProvider, *, session_id: str, turn_id: str,
     response_id: str, user_input: str, model: str, instructions: str | None,
     limit: int, max_effects: int, max_bytes: int, after_id: int = 0,
+    independent_session: bool = False,
 ) -> _ParentTurn:
     """Inspect a trusted parent once, without submitting work or writing the journal.
 
     Serialize this session through TurnRunner.run. The caller confirms the original
     account, a faithful stream flag echo, full server history coverage and
-    non-inheritance of old instructions.
+    non-inheritance of old instructions. Set independent_session only after
+    establishing that this tool-free question has no external dependencies.
+    It requires the complete session in one recovery page from zero.
     """
+    if type(independent_session) is not bool:
+        raise TypeError("independent_session must be a boolean")
+    if independent_session and after_id != 0:
+        raise ValueError("Independent preparation requires after_id=0")
     if not isinstance(provider, ResponsesProvider):
         raise TypeError("Expected a ResponsesProvider")
     for name, value in (("session_id", session_id), ("turn_id", turn_id),
@@ -150,11 +157,17 @@ def prepare_parent_turn(
                                max_bytes=max_bytes, after_id=after_id)
     rows = page["rows"]
     if (not page["exhausted"] or not rows or rows[-1]["id"] != page["upper_id"]
-            or rows[-1]["session_id"] != session_id or rows[-1]["turn_id"] != turn_id):
+            or rows[-1]["turn_id"] != turn_id or any(row["session_id"] != session_id for row in rows)):
         raise ValueError("Recovery page must reach the named latest turn")
     prefix, output = _published_prefix(rows[-1], model, response_id)
-    pending = store.unobserved_page(limit=max_effects, max_metadata_bytes=max_bytes)
-    if not pending["exhausted"] or any(row["session_id"] == session_id for row in pending["rows"]):
+    if independent_session:
+        attempts_resolved = all(effect["status"] == "observed" for row in rows for effect in row["effects"])
+    else:
+        pending = store.unobserved_page(limit=max_effects, max_metadata_bytes=max_bytes)
+        attempts_resolved = pending["exhausted"] and all(
+            row["session_id"] != session_id for row in pending["rows"]
+        )
+    if not attempts_resolved:
         raise ValueError("Cannot rule out unresolved attempts in the selected session")
     history = store.message_page(session_id, limit=len(prefix), max_bytes=max_bytes)
     if not history["exhausted"] or not _same(prepare_conversation_history(history["rows"]), prefix):
