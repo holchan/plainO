@@ -291,14 +291,20 @@ the requested case mode and verify the anchor before returning later matches,
 or raise `ProviderUnavailable`. Admission does not substitute another provider.
 
 Each call receives a fresh `SearchSources`. Providers enumerate `sources.paths()`
-once and call `sources.read(path)` only on yielded candidates. Both enforce the
-configured root, supported paths and budgets. `read` returns a complete
+once. During `file_discovery`, even a yielded path and a positive `max_bytes`
+do not authorize a content read. `sources.read(path)` raises `ProviderUnavailable`
+before opening the file. If propagated, direct and registered calls return
+`unavailable` with error code `provider_unavailable`, without a fallback.
+
+Only `text_search` may call `sources.read(path)` on yielded candidates. Both
+accessors enforce the configured root, supported paths and budgets. `read` returns a complete
 `{"source": ..., "text": ...}` snapshot or `None`, recording visible reasons and
 issues. Providers use `sources.outcome(results)` to report accounting and must
 honor the result limit, ordering, query semantics and pins. A native engine can
 implement this protocol without changing model-turn code. Custom Python providers
-are trusted extensions, not a malicious-code sandbox; their own external work
-and truthful outcome claims remain their responsibility.
+are trusted extensions. These restrictions apply to the supplied accessor, not
+to a provider's independent I/O. Providers remain responsible for their own work
+and truthful outcome claims.
 Providers implementing context must honor the same snapshot, interval and
 aggregate byte-omission contract. Admission forwards these settings without
 adding excerpts to provider results or invoking a fallback. The standard provider

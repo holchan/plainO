@@ -144,8 +144,8 @@ class SearchProvider(Protocol):
 class SearchSources:
     """Per-call filesystem access and accounting; providers share no mutable scan state.
 
-    Use paths() once, then read() on selected paths. Paths are validated again at
-    every access. Custom providers are trusted Python extensions, not sandboxed code.
+    Use paths() once. Only text search may read() selected paths. Paths are validated
+    again at every access. Custom providers are trusted Python extensions, not sandboxed code.
     """
 
     def __init__(self, root: Path, root_identity: str, request: SearchRequest,
@@ -282,6 +282,8 @@ class SearchSources:
     def read(self, path: str) -> dict | None:
         """Read one complete UTF-8 snapshot within the remaining aggregate byte budget."""
         self.checkpoint()
+        if self.request.operation != "text_search":
+            raise ProviderUnavailable("Source reads require text search.")
         parts = _path(path)
         if not parts or path not in self._candidates:
             raise ValueError("Select a file yielded by this request's discovery.")
