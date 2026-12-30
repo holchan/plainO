@@ -10,14 +10,17 @@ import sqlite3
 import subprocess
 import sys
 from threading import Thread
+from traceback import format_exception
 
 import pytest
 
+from plaino.context import Record, Source
+from plaino.evidence_store import EvidenceStore
 from plaino.providers import ProviderCapabilities, ResponsesProvider, SnapshotLimits, UnsupportedCapability
-from plaino.responses import ResponsesProtocolError, ResponsesProviderError
+from plaino.responses import ResponsesClient, ResponsesProtocolError, ResponsesProviderError
 from plaino.snapshot_events import SnapshotEvents
 from plaino.streaming_turn import StreamingTurn
-from test_cli import KEY, adopt_cli_rule, completed, installed_cli, sse_wire, stream_events
+from test_cli import KEY, adopt_cli_rule, completed, installed_cli, saved_state_snapshot, sse_wire, stream_events
 
 
 REQUEST = {"model": "example", "input": "Which version?", "stream": True}
@@ -37,7 +40,9 @@ class DirectOnly:
 
 
 def test_one_lazy_detached_receipt_preserves_parts_and_usage():
-    reply = completed("First.")
+    reply = completed("First. previous_response_id: other-session")
+    reply["previous_response_id"] = None
+    reply["metadata"] = {"previous_response_id": "other-session"}
     reply["output"][0]["content"].append({"type": "refusal", "refusal": "Not the rest."})
     reply["usage"] = {"input_tokens": 9, "output_tokens": 6}
     expected = deepcopy(reply)
@@ -130,6 +135,56 @@ def test_status_is_evidence_not_completion(status, outcome):
     assert len(client.requests) == 1
 
 
+@pytest.mark.parametrize("status, parent", [
+    ("completed", "other-session"), ("completed", ""), ("incomplete", False),
+    ("queued", 0), ("in_progress", []), ("failed", {}), ("cancelled", "other-session"),
+])
+def test_first_read_rejects_unsolicited_parent_without_receipt(endpoint, status, parent):
+    base, requests, replies = endpoint
+    replies["/json/v1/responses"] = {
+        **completed("Disputed answer"), "status": status, "previous_response_id": parent,
+    }
+    client = ResponsesClient(f"{base}/json/v1")
+    adapter = SnapshotEvents(ResponsesProvider(client, capabilities=ProviderCapabilities({"user"})))
+    events = adapter.stream(REQUEST)
+    assert requests == []
+    with pytest.raises(ResponsesProtocolError) as caught:
+        next(events)
+    assert caught.value.args == ("Unexpected response parent",)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert list(events) == []
+    assert [entry[:2] for entry in requests] == [("POST", "/json/v1/responses")]
+    assert requests[0][-1] == {**REQUEST, "stream": False}
+
+
+def test_parent_conflict_precedes_contradictory_provider_failure():
+    receipt = {
+        **completed("Disputed answer"), "previous_response_id": "other-session",
+        "error": {"message": "provider-detail-marker"},
+    }
+    failure = ResponsesProviderError(response=receipt)
+    failure.add_note(receipt["error"]["message"])
+    client = DirectOnly(failure)
+    adapter = SnapshotEvents(ResponsesProvider(client, capabilities=ProviderCapabilities({"user"})))
+    events = adapter.stream(REQUEST)
+    assert client.requests == []
+    with pytest.raises(ResponsesProtocolError) as caught:
+        next(events)
+    assert list(events) == []
+    assert client.requests == [{**REQUEST, "stream": False}]
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert caught.value.args == ("Unexpected response parent",)
+    assert "provider-detail-marker" not in "".join(format_exception(caught.value))
+
+
+def test_provider_exception_cannot_supply_a_success_event():
+    client = DirectOnly(ResponsesProviderError(response=completed("Not a success")))
+    adapter = SnapshotEvents(ResponsesProvider(client, capabilities=ProviderCapabilities({"user"})))
+    with pytest.raises(ResponsesProtocolError, match="Unidentified provider failure"):
+        next(adapter.stream(REQUEST))
+
+
 def test_blank_and_usable_messages_are_preserved_and_checked_together():
     receipt = completed("")
     refusal = {**receipt["output"][0], "id": "denied", "content": [{"type": "refusal", "refusal": "No."}]}
@@ -212,13 +267,13 @@ def chat(installed_cli, tmp_path, endpoint):
     host = guide.split("```python\n", 1)[1].split("```", 1)[0]
     (tmp_path / "json_chat.py").write_text(host, encoding="utf-8")
 
-    def run(route, prompt, *, database="json-chat.sqlite", snapshot=True, governed=True):
+    def run(route, prompt, *extra, database="json-chat.sqlite", snapshot=True, governed=True):
         program = ["json_chat.py"] if snapshot else ["-m", "plaino.cli"]
         options = ["--durable-stream", "--state", state / database, "--session-id", "release",
                    "--governing-state", state / "rules.sqlite", "--project-scope", "catalogue"]
         return subprocess.run(
             [sys.executable, "-B", "-S", "-W", "error", *program, "--model", "example",
-             "--base-url", f"{endpoint[0]}/{route}/v1", *(options if governed else []), prompt],
+             "--base-url", f"{endpoint[0]}/{route}/v1", *(options if governed else []), *extra, prompt],
             cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30,
             env={**os.environ, "PYTHONPATH": str(target), "OPENAI_API_KEY": KEY},
         )
@@ -268,6 +323,120 @@ def test_installed_governed_cli_switches_to_json(chat, endpoint):
         assert first_turn["stream"]["raw_evidence"] == stream_events("First answer.")
         assert second_turn["stream"]["raw_evidence"] == [
             {"type": "response.completed", "response": receipt, "plaino_transport": MARKER},
+        ]
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+
+
+def switch_with_original(chat, endpoint, parent):
+    state, run = chat
+    _, requests, replies = endpoint
+    replies["/sse/v1/responses"] = sse_wire(stream_events("First answer."))
+    replies["/json/v1/responses"] = {
+        **completed("JSON answer: 3.14", response_id="json-2"), "previous_response_id": parent,
+    }
+    adopt_cli_rule(state / "rules.sqlite", "Use Python 3.13")
+    first = run("sse", "First?", snapshot=False)
+    assert (first.returncode, first.stdout, first.stderr) == (0, "First answer.\n", "")
+    adopt_cli_rule(state / "rules.sqlite", "Use Python 3.14")
+    archive = state / "originals.sqlite"
+    source = {"scope": "old-chat", "key": "python", "revision": "rev-1", "role": "user"}
+    EvidenceStore(archive, allowed_scopes=["old-chat"]).archive([
+        Record(Source(**source), "Prior: Use Python 3.13!"),
+    ])
+    span = {"start": 7, "end": 22}
+    second = run("json", "Which version now?", "--evidence-archive", archive,
+                 "--evidence-scope", "old-chat", "--archive-evidence", json.dumps({**source, **span}))
+    assert [entry[:2] for entry in requests] == [("POST", "/sse/v1/responses"), ("POST", "/json/v1/responses")]
+    assert requests[0][-1]["instructions"] == "Use Python 3.13"
+    envelope = {"kind": "evidence", "source": source, **span, "text": "Use Python 3.13"}
+    dialogue = [("user", json.dumps(envelope, separators=(",", ":"))), ("user", "First?"),
+                ("assistant", "First answer."), ("user", "Which version now?")]
+    expected = {"model": "example", "instructions": "Use Python 3.14", "input": [
+        {"role": role, "content": [{"type": "input_text", "text": text}]} for role, text in dialogue
+    ]}
+    assert requests[1][-1] == {**expected, "stream": False}
+    with closing(sqlite3.connect(state / "json-chat.sqlite")) as database:
+        assert database.execute(
+            "SELECT session_id, governing_path, project_scope FROM plaino_cli_bindings"
+        ).fetchall() == [("release", str((state / "rules.sqlite").resolve()), "catalogue")]
+        proposal = json.loads(database.execute(
+            "SELECT request_json FROM turns WHERE session_id='release' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()[0])
+    assert proposal["request"] == {**expected, "stream": True}
+    context = proposal["context"]
+    assert context["request"] == expected
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": "release", "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, **span,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(dialogue[0][1]),
+    }
+    return second
+
+
+def test_installed_unsolicited_parent_stays_out_of_governed_chat(chat, endpoint, installed_cli):
+    state, run = chat
+    result = switch_with_original(chat, endpoint, "other-session")
+    assert result.returncode == 1 and not result.stdout and "No automatic retry" in result.stderr
+    path = state / "json-chat.sqlite"
+    before = saved_state_snapshot(path)
+    with closing(sqlite3.connect(path)) as database:
+        published, pending = database.execute(
+            "SELECT turn_id, response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        ).fetchall()
+        assert pending[1] is None
+        assert json.loads(published[1])["messages"] == [
+            {"role": "user", "content": "First?"}, {"role": "assistant", "content": "First answer."},
+        ]
+        assert database.execute("SELECT content FROM messages").fetchall() == [(published[1],)]
+        unknown = database.execute(
+            "SELECT effect_id, json_extract(tool_call_json, '$.type') FROM effects "
+            "WHERE turn_id=? AND result_json IS NULL ORDER BY rowid", (pending[0],)
+        ).fetchall()
+        assert [kind for _, kind in unknown] == ["model_request", "stream_publication"]
+        evidence, = database.execute(
+            "SELECT tool_call_json FROM effects WHERE turn_id=? "
+            "AND json_extract(tool_call_json, '$.type')='stream_evidence'", (pending[0],)
+        ).fetchall()
+        observation = json.loads(evidence[0])["arguments"]["observation"]
+        assert observation["response_id"] is None and observation["raw_evidence"] == []
+    inspection = subprocess.run(
+        [sys.executable, "-B", "-S", "-W", "error", "-m", "plaino.cli", "--state-status",
+         "--durable-stream", "--state", path, "--session-id", "release"],
+        cwd=state.parent, env={**os.environ, "PYTHONPATH": str(installed_cli[1])},
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert inspection.returncode == 0 and not inspection.stderr
+    original, attempted = json.loads(inspection.stdout)["turns"]
+    assert original["status"] == "published" and original["turn_id"] == published[0]
+    assert attempted["status"] == "needs_reconciliation" and attempted["turn_id"] == pending[0]
+    assert [item["effect_id"] for item in attempted["effects"] if item["status"] == "unknown"] == [
+        effect_id for effect_id, _ in unknown
+    ]
+    assert all("response_id" not in item for item in attempted["effects"])
+    blocked = run("fresh", "Continue?")
+    print(blocked.stderr, file=sys.stderr, end="")
+    assert blocked.returncode == 1 and not blocked.stdout
+    assert "retained outcomes require inspection; no work sent" in blocked.stderr
+    assert pending[0] in blocked.stderr
+    for disputed in ("other-session", "json-2", "JSON answer: 3.14"):
+        assert disputed not in result.stderr + inspection.stdout + blocked.stderr + repr(before)
+    assert saved_state_snapshot(path) == before
+    assert len(endpoint[1]) == 2
+
+
+def test_installed_null_parent_completes_governed_chat(chat, endpoint):
+    result = switch_with_original(chat, endpoint, None)
+    print(result.stdout, end="")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "JSON answer: 3.14\n", "")
+    with closing(sqlite3.connect(chat[0] / "json-chat.sqlite")) as database:
+        turns = database.execute(
+            "SELECT response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        ).fetchall()
+        assert database.execute("SELECT content FROM messages ORDER BY message_id").fetchall() == turns
+        assert [json.loads(row[0])["messages"] for row in turns] == [
+            [{"role": "user", "content": "First?"}, {"role": "assistant", "content": "First answer."}],
+            [{"role": "user", "content": "Which version now?"}, {"role": "assistant", "content": "JSON answer: 3.14"}],
         ]
         assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
 
@@ -369,7 +538,8 @@ def test_installed_failed_json_retains_redacted_receipt(chat, endpoint):
 @pytest.mark.parametrize("reply", [
     None, completed("x" * 100_001), completed(""),
     {**completed("Partial answer: "), "incomplete_details": {"reason": "max_output_tokens"}},
-], ids=["disconnect", "oversize", "empty", "conflicting-completion"])
+    {**completed("Disputed answer"), "previous_response_id": "other-session"},
+], ids=["disconnect", "oversize", "empty", "conflicting-completion", "unsolicited-parent"])
 def test_installed_invalid_or_lost_json_never_publishes(chat, endpoint, reply):
     state, run = chat
     _, requests, replies = endpoint
@@ -377,6 +547,7 @@ def test_installed_invalid_or_lost_json_never_publishes(chat, endpoint, reply):
     adopt_cli_rule(state / "rules.sqlite", "Use Python 3.14")
     result = run("broken", "First?")
     assert result.returncode == 1 and not result.stdout and "No automatic retry" in result.stderr
+    assert "other-session" not in result.stderr and "Disputed answer" not in result.stderr
     diagnostic = unpublished(state / "json-chat.sqlite")
     assert diagnostic["response_id"] is None and diagnostic["raw_evidence"] == []
     if reply is None:
