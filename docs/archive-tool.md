@@ -1,9 +1,9 @@
 # Quote a reviewed discussion on demand
 
-Use `plaino.archive_tool.archive_lines_tool` when the first request should
-contain a tool description, not the old discussion. The host chooses one
-original. The model can ask for a passage, not browse the archive or name a
-different source. This optional Python API does not change direct chat.
+Offer a tool description instead of sending the old discussion on the first
+request. Use `plaino.archive_tool.archive_range_tool` for a fixed phrase or
+`archive_lines_tool` for a request specifying whole lines. Neither lets the
+model browse the archive or name a different source. Direct chat is unchanged.
 
 ## Standalone read
 
@@ -40,6 +40,32 @@ and retain LF, CR or CRLF. All three arguments are positive integers;
 Selections are never truncated. Construction, preflight, specifications and
 permission proposals do not read the original.
 
+## Quote only a phrase
+
+When the rest of the line must stay private, use this alternative with the
+imports and archive above. Save the digest and offsets at review time.
+
+```python
+from plaino.archive_tool import archive_range_tool
+
+source = Source("old", "note", "r1", "user")
+body = "private | Python 3.13 | unrelated"
+digest = sha256(body.encode("utf-8")).hexdigest()
+archive.archive([Record(source, body)])
+
+tool = archive_range_tool(archive, source=source, expected_sha256=digest,
+                          binding="team-archive:1", start=10, end=21,
+                          max_selected_bytes=11)
+approved = {}
+```
+
+The only valid `read_archived_range` call takes `{}`. The host fixes a nonempty
+zero-based character interval `[start, end)` and a positive UTF-8 byte ceiling.
+For a standalone check, `tool.execute()` returns just `Python 3.13` as `text`,
+with `kind="evidence"`, the original `source` and offsets 10 and 21. In a
+model turn **do not execute it first**. Offer only this tool and keep the
+current rule (for example `Use Python 3.14`) in the governing context.
+
 ## Approve exactly one call
 
 Keep the configuration and reviewed arguments available to the approver.
@@ -49,6 +75,8 @@ infer it from a path. The tool hashes a structured binding including that ID,
 scope, key, opaque revision, role, lowercase whole-body SHA-256 and byte ceiling.
 `WorldTools.proposal` additionally binds session, tool name, read effect, schema
 and exact arguments. A grant for line 2 cannot authorize line 1 or a larger limit.
+The range binding also includes both offsets. Changing either requires new
+approval. A line grant and a range grant are never interchangeable.
 
 For a new `review` session, use the definition and `approved` values above.
 Call this function **only after** the host authenticates the user's approval of
@@ -67,7 +95,7 @@ def approved_runner(client, turns, grants, event_id, grant_id):
     world = WorldTools(session_id="review", store=turns, grants=grants,
                        tools=[tool], observations=observations,
                        select_grant=lambda call: GrantSelection(grant_id, saved.revision))
-    proposal = world.proposal("read_archived_lines", approved)
+    proposal = world.proposal(tool.name, approved)
     now = time()
     saved = grants.create(grant_permission(
         proposal, source="user", user_event_id=event_id, grant_id=grant_id,
@@ -103,6 +131,11 @@ A missing or mismatched grant denies access without reading. After admission,
 `stale_source` (even a changed tail), `source_unavailable` or `selection_refused`
 returns no passage and leaves the one-use receipt spent. Inspect the original
 and obtain fresh approval rather than widening the range or switching pins.
+The read checks the entire original against the reviewed digest even when the
+requested phrase fits. A range past the end or one byte over budget is refused.
 An unexpected execution failure or disconnected follow-up requires [recovery](streaming-store.md):
 reopen and inspect `runner.recover("review")` and the [grant receipt](grant-store.md).
+For `needs_reconciliation`, match the saved tool effect and call ID to
+`grants.get_receipt(effect_id, call_id)`. A saved quote with an unknown next
+model request is evidence of a read, not a published answer.
 Do not issue another grant, replay the read or resubmit an unknown request.
