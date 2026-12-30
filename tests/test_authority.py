@@ -221,10 +221,33 @@ def test_compare_history_validates_literal_scope_key_and_user_role():
         empty.compare_history(Authority(FoldedKey("Catalogue")))
     accepted = accept(empty, record("Use Python 3.13"))
     change, = accepted.history
+    invalid_role = decision(role=FoldedKey("USER"))
+    with pytest.raises(ValueError, match="explicit user"):
+        replace(change, decision=invalid_role)
     for invalid in (legacy_value(change, key=FoldedKey("Storage")),
-                    replace(change, decision=decision(role=FoldedKey("USER")))):
+                    legacy_value(change, decision=invalid_role)):
         with pytest.raises(ValueError):
             accepted.compare_history(legacy_value(accepted, history=(invalid,)))
+
+
+def test_proposals_and_history_require_the_literal_project_on_both_sides():
+    for local, foreign in ((FoldedKey("catalogue"), "Catalogue"), ("catalogue", FoldedKey("Catalogue")),
+                           ("caf\u00e9", "cafe\u0301")):
+        authority = Authority(local)
+        original = record("Use Python 3.13", scope=foreign, role="assistant")
+        passage = whole(original)
+        with pytest.raises(ValueError, match="scope"):
+            propose(authority, "python", passage)
+        candidate = propose(Authority(foreign), "python", passage)
+        approval = decision(scope=local)
+        with pytest.raises(ValueError, match="proposal scope must match authority scope"):
+            adopt(authority, candidate, decision=approval, current_record=original)
+        with pytest.raises(ValueError, match="proposal scope must match decision scope"):
+            Change(1, "python", approval, candidate)
+        with pytest.raises(ValueError, match="scope"):
+            Authority(local, (Change(1, "python", decision(scope=foreign), candidate),))
+        evidence, = assemble(local, selected=[passage], max_items=1, max_bytes=100)
+        assert evidence.kind == "evidence" and evidence.passage == passage
 
 
 def test_compare_history_includes_each_passage_and_proposal_key():
@@ -462,6 +485,129 @@ assert Path(plaino.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve(
         return result.stdout
 
     return installed
+
+
+def exercise_decision_admission(store, version, revision):
+    snapshot = store.load("catalogue")
+    assert snapshot.revision == revision
+    draft = store.proposal("catalogue", version)
+    original = draft.original_record
+
+    def reject(operation, reason):
+        try:
+            operation()
+        except ValueError as error:
+            assert reason in str(error) and "Private decision" not in str(error), str(error)
+        else:
+            raise AssertionError("accepted a mismatched decision")
+        assert GoverningStore("rules.sqlite", read_only=True).load("catalogue") == snapshot
+
+    for project, origin, role, reason in (
+        ("catalogue", FoldedKey("Catalogue"), "user", "scope"),
+        (FoldedKey("catalogue"), "Catalogue", "user", "scope"),
+        ("catalogue", "Catalogue", "user", "scope"),
+        ("catalogue", "catalogue", FoldedKey("USER"), "explicit user"),
+        ("catalogue", "catalogue", "USER", "explicit user"),
+    ):
+        invalid = decision("Private decision", scope=origin, role=role)
+        current = store.load(project)
+        reject(lambda: adopt(current, draft.proposal, decision=invalid, current_record=original), reason)
+        reject(lambda: store.adopt(project, version, expected_revision=revision,
+                                   decision=invalid, current_record=original), reason)
+        if revision:
+            reject(lambda: revoke(current, "python", decision=invalid, expected_revision=revision), reason)
+            reject(lambda: store.revoke(project, "python", decision=invalid, expected_revision=revision), reason)
+
+
+def test_installed_literal_decisions_keep_governed_chat_reopenable(installed_rule_host, provider, tmp_path):
+    installed = installed_rule_host
+    base, posts, replies = provider
+    rules, state = tmp_path / "rules.sqlite", tmp_path / "chat.sqlite"
+    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    helpers = (FoldedKey, record, whole, decision, exercise_decision_admission)
+    common = "\n".join(map(getsource, helpers)) + """
+from plaino.authority import adopt, propose, revoke
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+store = GoverningStore('rules.sqlite')
+scope = FoldedKey('catalogue')
+"""
+
+    def check_refusals(version, revision):
+        installed(common + f"""
+original = record('Use Python {version}', scope=scope, revision='{version}', role='assistant')
+candidate = propose(store.load(scope), 'python', whole(original))
+store.record_proposal('{version}', candidate, original_record=original)
+""")
+        before_rules = database_snapshot(rules)
+        before_chat = database_snapshot(state) if state.exists() else None
+        sent = len(posts)
+        installed(common + f"exercise_decision_admission(store, '{version}', {revision})")
+        assert database_snapshot(rules) == before_rules
+        assert (database_snapshot(state) if state.exists() else None) == before_chat
+        assert len(posts) == sent
+
+    def approve(version, revision):
+        installed(common + f"""
+draft = store.proposal(scope, '{version}')
+approval = decision('Adopt {version}', scope=scope, role=FoldedKey('user'))
+pure = adopt(store.load('catalogue'), draft.proposal, decision=approval, current_record=draft.original_record)
+saved = store.adopt(scope, '{version}', expected_revision={revision}, decision=approval,
+                    current_record=draft.original_record)
+assert pure == saved == GoverningStore('rules.sqlite', read_only=True).load('catalogue')
+assert saved.revision == {revision + 1} and saved.instructions == (whole(draft.original_record),)
+""")
+
+    options = ["--durable-stream", "--state", str(state), "--session-id", "release",
+               "--governing-state", str(rules), "--project-scope", "catalogue",
+               "--base-url", base, "--model", "fixture-model", "--api-key-env", "CHAT_KEY"]
+    history = []
+
+    def chat(prompt, answer, rule):
+        replies.append(sse_reply(sse_wire(stream_events(answer))))
+        output = installed("import runpy\nrunpy.run_module('plaino.cli', run_name='__main__')\n",
+                           *options, prompt)
+        assert output == answer + "\n"
+        history.append(("user", prompt))
+        assert posts[-1]["body"] == {
+            "model": "fixture-model", "stream": True, "instructions": rule,
+            "input": [{"role": role, "content": [{"type": "input_text", "text": text}]}
+                      for role, text in history],
+        }
+        history.append(("assistant", answer))
+
+    check_refusals("3.13", 0)
+    approve("3.13", 0)
+    chat("First?", "Saved.", "Use Python 3.13")
+    check_refusals("3.14", 1)
+    chat("Next?", "Still 3.13.", "Use Python 3.13")
+    approve("3.14", 1)
+    chat("Again?", "Now 3.14.", "Use Python 3.14")
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 3 and not replies
+    with closing(sqlite3.connect(rules.as_uri() + "?mode=ro", uri=True)) as connection:
+        assert connection.execute("""
+            SELECT scope, revision, proposal_id, json_extract(decision, '$.source.scope'),
+                   json_extract(decision, '$.source.role'), json_extract(decision, '$.text')
+            FROM plaino_governing_changes ORDER BY revision
+        """).fetchall() == [
+            ("catalogue", 1, "3.13", "catalogue", "user", "Adopt 3.13"),
+            ("catalogue", 2, "3.14", "catalogue", "user", "Adopt 3.14"),
+        ]
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as connection:
+        turns = connection.execute("""
+            SELECT request_json, response_json,
+                   (SELECT count(*) FROM events WHERE turn_id=turns.turn_id AND kind='published')
+            FROM turns WHERE session_id='release' ORDER BY rowid
+        """).fetchall()
+    for index, ((request, response, publications), revision) in enumerate(zip(turns, (1, 1, 2), strict=True)):
+        saved = json.loads(request)
+        assert saved["context"]["binding"]["authority_revision"] == revision
+        assert saved["request"] == posts[index]["body"]
+        assert publications == 1 and json.loads(response)["messages"] == [
+            {"role": role, "content": text} for role, text in history[2 * index:2 * index + 2]
+        ]
+    print(f"SQLite evidence: {rules} ; {state}")
 
 
 @pytest.mark.parametrize("key_type", ["str", "FoldedKey"])
