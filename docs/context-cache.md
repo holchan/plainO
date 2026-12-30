@@ -56,7 +56,10 @@ groups of `Passage` values. Group containers/iterables are detached into tuples;
 keys and their contained revision values are immutable and hashable. Order,
 duplicates, group membership, scope, every source identity field and both range
 endpoints participate in equality. Strings are opaque: there is no Unicode
-normalization, path resolution or revision ordering. Instructions and messages
+normalization, path resolution or revision ordering. Keys compare and hash the
+literal Unicode values of labels, bound scopes and required text, even when a
+host supplies a `str` subclass with case-insensitive equality. The same spelling
+as a plain `str` hits the same entry. Instructions and messages
 must have the key's scope; deliberately selected evidence may cross scopes.
 
 `ContextKey.from_passages` consumes instructions, selected evidence and messages
@@ -104,7 +107,16 @@ when there are no active rules. Instructions come from `authority.instructions`
 in their original project scope. Effects must come from that project or session.
 History must be session-local user or assistant passages, followed by a
 session-local user input. The key stores these exact bodies, not just labels:
-`current-input/current` with `send` cannot hit an entry for `test`.
+editing `explain path` to `explain PATH` misses even with unchanged offsets.
+
+For example, two pending verifications can both report `unknown` at revision
+`r1`. If the host selects `verify:CI`, an entry for `verify:ci` misses. Prepare
+again with the selected fact in `required_effects` and cache that plan's items
+under its own key. Inserting the other occurrence raises `ValueError` without
+changing either entry, its byte charge or eviction order. Invalidating one key
+leaves the other intact. The caller must check which operation is relevant and
+whether its status is still current. A hit neither settles an unknown attempt
+nor authorizes a retry.
 
 Only `selected` takes an ordered tuple of **pins**, not bodies. Use the
 `selected` occurrences actually admitted by the planner, not omitted candidates
@@ -262,6 +274,9 @@ python -m pytest tests/test_context_cache.py tests/test_context.py tests/test_co
 Python host and CLI again against the same SQLite journal. It checks captured
 loopback requests and retained provenance after a project correction. Replies
 are scripted, not evidence of live model behavior.
+`test_reopened_chat_keeps_the_exact_required_effect_with_a_warm_cache` compares
+fresh and cached preparations, then checks the submitted verification, published
+history and both unresolved operations after reopening the chat.
 
 The tests use real `Source`, `Record`, `Passage`, `select` and `assemble` values.
 They cover stale and mismatched revisions, instruction corrections, independent
