@@ -55,6 +55,16 @@ claims completion and also reports an error. Neither the response ID nor the
 claimed parent is trusted for recovery. The answer stays out of chat history
 and is not displayed.
 
+Completion is checked across the whole selected receipt before its event is
+emitted. Every explicit `response_id` on the receipt, output items and their
+`content` or `summary` parts must equal the receipt's `id`. Every explicit item
+or part `status` must be `completed`, including reasoning items and their parts.
+Missing optional links and statuses remain allowed, but assistant messages
+still require an explicit `completed` status. Explicit null links or statuses
+are not omissions. A conflict anywhere, even after valid answer text, raises a
+payload-free `ResponsesProtocolError` on first read with no event. Fields in
+opaque metadata and literal text do not participate in these checks.
+
 For an admitted receipt, one local `response.<status>` event wraps the detached native `response`.
 Its sibling `plaino_transport` is `{"operation":"responses.create","stream":false}`.
 There are no synthetic deltas or provider timings. A completed receipt must
@@ -71,8 +81,17 @@ Inspect the saved session without sending work:
 python -m plaino.cli --state-status --durable-stream --state .state/json-chat.sqlite --session-id release
 ```
 
-After a parent conflict, prior published turns remain intact. The new turn
-shows `needs_reconciliation` with unknown model and publication effects. The
-prepared request and governing revision remain saved. Reconcile those effects
+After a parent, response-link or completion conflict, prior published turns
+remain intact. The new turn shows `needs_reconciliation` with unknown model
+and publication effects. The prepared request and governing revision remain
+saved. Reconcile those effects
 before sending more work; changing endpoints does not clear them. Closing a
 reader is not remote cancellation.
+
+The installed-wheel scenarios in `tests/test_snapshot_events.py` exercise the
+documented host against scripted loopback SSE and JSON endpoints, not a live
+model. They capture the corrected rule and prior exchange on the wire and
+independently reopen SQLite. Conflicting JSON parts retain an unpublished
+revision-2 proposal and block another endpoint without sending; matching parts
+publish once and enter the next process's input once under the current rule.
+Explicitly selected archive evidence is invocation-scoped, not published history.

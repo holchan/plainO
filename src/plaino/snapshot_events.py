@@ -28,6 +28,19 @@ def _check_input(inputs):
         raise UnsupportedCapability("text_input")
 
 
+def _check_completed_parts(value, response_id):
+    if isinstance(value, list):
+        for part in value:
+            _check_completed_parts(part, response_id)
+    elif isinstance(value, dict):
+        if "response_id" in value and value["response_id"] != response_id:
+            raise ResponsesProtocolError("Conflicting response link")
+        if "status" in value and value["status"] != "completed":
+            raise ResponsesProtocolError("Unfinished response output")
+        for field in ("output", "content", "summary"):
+            _check_completed_parts(value.get(field), response_id)
+
+
 def _check_answer(output):
     seen = set()
     answered = False
@@ -98,6 +111,7 @@ class SnapshotEvents:
         if status == "completed":
             if response.get("incomplete_details") is not None:
                 raise ResponsesProtocolError("Completed response reports incomplete details")
+            _check_completed_parts(response, response["id"])
             _check_answer(response["output"])
         yield {
             "type": f"response.{status}", "response": response,
