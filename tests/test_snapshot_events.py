@@ -218,6 +218,104 @@ def test_malformed_receipts_do_not_emit_success():
         assert len(client.requests) == 1
 
 
+def test_installed_completed_receipt_checks_all_structural_parts(installed_cli):
+    destination, target = installed_cli
+    receipt = completed("Answer. Literal response_id: other-reply; status: incomplete")
+    receipt["response_id"] = receipt["id"]
+    message = receipt["output"][0]
+    message["response_id"] = receipt["id"]
+    message["content"].extend([
+        {"type": "output_text", "text": ""}, {"type": "refusal", "refusal": "No more."},
+    ])
+    receipt["output"].append({
+        "id": "reasoning-1", "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": ""}],
+        "content": [{"type": "reasoning_text", "text": "Private marker"}],
+    })
+    paths = [(), ("output", 0), ("output", 0, "content", 0), ("output", 0, "content", 1),
+             ("output", 0, "content", 2), ("output", 1), ("output", 1, "summary", 0),
+             ("output", 1, "content", 0)]
+    for path in paths:
+        node = receipt
+        for field in path:
+            node = node[field]
+        node["metadata"] = {"response_id": "other-reply", "status": "incomplete",
+                            "content": [{"response_id": "other-reply", "status": "incomplete"}]}
+    invalid = []
+    for path in paths:
+        changes = [("response_id", "other-reply"), ("response_id", None)]
+        if path:
+            changes.extend([("status", "incomplete"), ("status", None)])
+        for field, value in changes:
+            candidate = deepcopy(receipt)
+            node = candidate
+            for segment in path:
+                node = node[segment]
+            node[field] = value
+            invalid.append(candidate)
+    matching = deepcopy(receipt)
+    for path in paths:
+        node = matching
+        for field in path:
+            node = node[field]
+        node.update(response_id=matching["id"], status="completed")
+    script = '''
+from copy import deepcopy
+import json
+import sys
+from traceback import format_exception
+from plaino.providers import ResponsesProvider, ProviderCapabilities
+from plaino.responses import ResponsesProtocolError
+from plaino.snapshot_events import SnapshotEvents
+
+class DirectOnly:
+    def __init__(self, reply):
+        self.reply, self.requests = reply, []
+    def create(self, payload):
+        self.requests.append(payload)
+        return self.reply
+
+request = {"model": "example", "input": "Which version?", "stream": True}
+receipts = json.load(sys.stdin)
+for receipt in receipts["valid"]:
+    expected = deepcopy(receipt)
+    client = DirectOnly(receipt)
+    adapter = SnapshotEvents(ResponsesProvider(client, capabilities=ProviderCapabilities({"user"})))
+    events = adapter.stream(request)
+    assert client.requests == []
+    event = next(events)
+    receipt["output"].clear()
+    assert event == {"type": "response.completed", "response": expected,
+                     "plaino_transport": {"operation": "responses.create", "stream": False}}
+    assert list(events) == []
+    assert client.requests == [{**request, "stream": False}]
+for receipt in receipts["invalid"]:
+    client = DirectOnly(receipt)
+    adapter = SnapshotEvents(ResponsesProvider(client, capabilities=ProviderCapabilities({"user"})))
+    events = adapter.stream(request)
+    assert client.requests == []
+    try:
+        next(events)
+    except ResponsesProtocolError as failure:
+        assert failure.__cause__ is None and failure.__context__ is None
+        assert not vars(failure)
+        assert all(marker not in "".join(format_exception(failure)) for marker in
+                   ("other-reply", "incomplete", "Answer.", "Private marker", receipt["id"]))
+    else:
+        raise AssertionError("Conflicting receipt emitted an event")
+    assert list(events) == []
+    assert client.requests == [{**request, "stream": False}]
+print(f"Installed receipts: {len(receipts['valid'])} accepted; {len(receipts['invalid'])} rejected")
+'''
+    result = subprocess.run(
+        [sys.executable, "-B", "-S", "-W", "error", "-c", script], cwd=destination,
+        env={**os.environ, "PYTHONPATH": str(target)}, capture_output=True, text=True,
+        input=json.dumps({"valid": [receipt, matching], "invalid": invalid}), timeout=30,
+    )
+    print(result.stdout, end="")
+    assert (result.returncode, result.stderr) == (0, ""), result.stdout + result.stderr
+
+
 @pytest.fixture
 def endpoint():
     requests, replies = [], {}
@@ -327,11 +425,11 @@ def test_installed_governed_cli_switches_to_json(chat, endpoint):
         assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
 
 
-def switch_with_original(chat, endpoint, parent):
+def switch_with_original(chat, endpoint, parent=None, *, receipt=None):
     state, run = chat
     _, requests, replies = endpoint
     replies["/sse/v1/responses"] = sse_wire(stream_events("First answer."))
-    replies["/json/v1/responses"] = {
+    replies["/json/v1/responses"] = receipt if receipt is not None else {
         **completed("JSON answer: 3.14", response_id="json-2"), "previous_response_id": parent,
     }
     adopt_cli_rule(state / "rules.sqlite", "Use Python 3.13")
@@ -374,9 +472,18 @@ def switch_with_original(chat, endpoint, parent):
     return second
 
 
-def test_installed_unsolicited_parent_stays_out_of_governed_chat(chat, endpoint, installed_cli):
+@pytest.mark.parametrize("conflict", ["parent", "foreign-part", "unfinished-part"])
+def test_installed_rejects_conflicting_json_output_on_reentry(chat, endpoint, installed_cli, conflict):
     state, run = chat
-    result = switch_with_original(chat, endpoint, "other-session")
+    receipt = completed("JSON answer: 3.14", response_id="json-2")
+    if conflict == "parent":
+        receipt["previous_response_id"] = "other-session"
+    elif conflict == "foreign-part":
+        receipt["output"][0]["content"][0]["response_id"] = "other-reply"
+    else:
+        receipt["output"][0]["content"][0]["status"] = "incomplete"
+    result = switch_with_original(chat, endpoint, receipt=receipt)
+    print(result.stderr, file=sys.stderr, end="")
     assert result.returncode == 1 and not result.stdout and "No automatic retry" in result.stderr
     path = state / "json-chat.sqlite"
     before = saved_state_snapshot(path)
@@ -414,15 +521,64 @@ def test_installed_unsolicited_parent_stays_out_of_governed_chat(chat, endpoint,
         effect_id for effect_id, _ in unknown
     ]
     assert all("response_id" not in item for item in attempted["effects"])
-    blocked = run("fresh", "Continue?")
+    blocked = run("again", "Continue?")
     print(blocked.stderr, file=sys.stderr, end="")
     assert blocked.returncode == 1 and not blocked.stdout
     assert "retained outcomes require inspection; no work sent" in blocked.stderr
     assert pending[0] in blocked.stderr
-    for disputed in ("other-session", "json-2", "JSON answer: 3.14"):
+    for disputed in ("other-session", "other-reply", "json-2", "JSON answer: 3.14"):
         assert disputed not in result.stderr + inspection.stdout + blocked.stderr + repr(before)
     assert saved_state_snapshot(path) == before
-    assert len(endpoint[1]) == 2
+    assert [entry[:2] for entry in endpoint[1]] == [
+        ("POST", "/sse/v1/responses"), ("POST", "/json/v1/responses"),
+    ]
+
+
+def test_installed_matching_json_parts_continue_governed_chat(chat, endpoint):
+    state, run = chat
+    _, requests, replies = endpoint
+    receipt = completed("Current Python 3.14.", response_id="json-2")
+    receipt["response_id"] = receipt["id"]
+    receipt["output"][0]["response_id"] = receipt["id"]
+    receipt["output"][0]["content"][0].update(response_id=receipt["id"], status="completed")
+    receipt["metadata"] = {"response_id": "other-reply", "status": "incomplete"}
+    result = switch_with_original(chat, endpoint, receipt=receipt)
+    print(result.stdout, end="")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Current Python 3.14.\n", "")
+    path = state / "json-chat.sqlite"
+    with closing(sqlite3.connect(path)) as database:
+        first, second = [json.loads(row[0]) for row in database.execute(
+            "SELECT response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        )]
+        assert first["messages"] == [
+            {"role": "user", "content": "First?"}, {"role": "assistant", "content": "First answer."},
+        ]
+        assert second["responses"] == [receipt]
+        assert second["stream"]["raw_evidence"] == [
+            {"type": "response.completed", "response": receipt, "plaino_transport": MARKER},
+        ]
+    replies["/again/v1/responses"] = completed("Still current.", response_id="json-3")
+    third = run("again", "Continue?")
+    assert (third.returncode, third.stdout, third.stderr) == (0, "Still current.\n", "")
+    assert [entry[:2] for entry in requests] == [
+        ("POST", "/sse/v1/responses"), ("POST", "/json/v1/responses"), ("POST", "/again/v1/responses"),
+    ]
+    assert requests[2][-1] == {
+        **requests[1][-1], "input": requests[1][-1]["input"][1:] + [
+            {"role": "assistant", "content": [{"type": "input_text", "text": "Current Python 3.14."}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Continue?"}]},
+        ],
+    }
+    with closing(sqlite3.connect(path)) as database:
+        publications = database.execute(
+            "SELECT response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        ).fetchall()
+        assert len(publications) == 3 and all(row[0] is not None for row in publications)
+        assert database.execute("SELECT content FROM messages ORDER BY message_id").fetchall() == publications
+        assert [json.loads(row[0])["responses"][0]["id"] for row in publications] == [
+            "resp_fixture", "json-2", "json-3",
+        ]
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
 
 
 def test_installed_null_parent_completes_governed_chat(chat, endpoint):
