@@ -118,12 +118,12 @@ this synchronous check/copy boundary; the adapter does not lock external objects
 
 The owning adapter applies these per-value allowances to the incoming request,
 each fixture-native reply/event, fixture cancellation/inspection evidence, and
-configured Responses cancellation/inspection observations and linked failure fields
+configured Responses cancellation/inspection observations and parent-checked stream failure fields
 (`response`, `event`), detached together before cleanup. These limits are separate
 from cumulative stream, output and durable-storage budgets. A fixture terminal
 event includes its nested native result in the event budget; result decoding
 also uses the same limits. Other Responses reply/event budgets remain with the
-transport and runner; unparented replies/iterators retain identity.
+transport and runner. By default, unparented replies and iterators retain identity.
 
 Request overflow raises a payload-free `ValueError` before create/stream or
 submit/events; no cancel or inspect operation is triggered. Incoming evidence
@@ -156,10 +156,23 @@ omission, null, and empty text remain distinct. The caller supplies current
 instructions again on each continuation and later turn, as the existing runners
 already do.
 
-`ResponsesProvider` captures `previous_response_id` before delegation. Present
-direct/SSE echoes (including failures) must match exactly; null/malformed/foreign
-echoes raise payload-free `ResponsesProtocolError` without `.response` or later repair.
-Omitted echoes are compatible, not proof of lineage. Always close linked streams after rejection.
+`ResponsesProvider` captures `previous_response_id` before delegation. When the
+request names a parent, any returned parent must match exactly, including on
+failure. A null, malformed or different echo is a conflict.
+
+To reject a first tool proposal linked to another conversation, configure
+`ResponsesProvider(client, capabilities=supported, verify_tool_root=True)`.
+The option requires a bool and defaults to `False`. On an admitted request with
+nonempty function definitions and no parent, only an omitted or JSON-null
+`previous_response_id` is compatible. The provider checks the direct reply,
+every SSE event's `response` (including `response.created`) and provider failure
+evidence. Parentless requests without tools still pass through unchanged.
+Construction and `validate_request` send nothing.
+
+A conflict raises a payload-free `ResponsesProtocolError` without `.response`
+or `.event`. The runner cannot dispatch the rejected lookup or spend its grant.
+Only the admitted stream prefix survives; no later event can repair the conflict.
+An omitted echo is compatible, not proof of lineage. Close checked streams when done.
 Cleanup preserves primary errors, bounded prefixes, separate cleanup errors and the diagnostic
 `stream close must complete synchronously`. Failure snapshots preserve exception identity;
 overflow raises `ResponsesProtocolError`. Reconcile, never replay.

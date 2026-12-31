@@ -899,7 +899,7 @@ def test_fixture_native_outcome_evidence_survives_cleanup_failure(state):
 
 
 @contextmanager
-def http_service(replies=(), events=(), client_type=ResponsesClient):
+def http_service(replies=(), events=(), client_type=ResponsesClient, *, verify_tool_root=False):
     """Use the real Responses HTTP/SSE transport on an ephemeral loopback port."""
     requests, errors = [], []
     remaining = iter(replies)
@@ -937,7 +937,7 @@ def http_service(replies=(), events=(), client_type=ResponsesClient):
     thread.start()
     try:
         client = client_type(f"http://127.0.0.1:{server.server_port}/v1", timeout=3)
-        yield ResponsesProvider(client, capabilities=CAPABILITIES), requests
+        yield ResponsesProvider(client, capabilities=CAPABILITIES, verify_tool_root=verify_tool_root), requests
     finally:
         server.shutdown()
         server.server_close()
@@ -1061,6 +1061,80 @@ def injected_parent_probe():
                 assert not entries and turn.run() is turn.close() is turn.result
 
 
+def tool_root_probe():
+    chat = {"model": "orders", "input": "Check order 42"}
+    request = {**chat, "tools": FUNCTIONS}
+    prefix = {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}}
+    terminal = {"type": "response.completed", "response": responses_reply("r1")}
+    sent = []
+
+    class Client:
+        def create(self, payload):
+            sent.append(payload.pop("tools", None))
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        def stream(self, payload):
+            sent.append(payload.pop("tools", None))
+            return source
+
+    class Source(FixtureEventIterable):
+        def close(self):
+            self.closes += 1
+
+    client = Client()
+    for invalid in (1, 0, None, "true"):
+        with pytest.raises(TypeError, match="verify_tool_root"):
+            ResponsesProvider(client, capabilities=CAPABILITIES, verify_tool_root=invalid)
+    provider = ResponsesProvider(client, capabilities=CAPABILITIES, verify_tool_root=True)
+    assert provider.validate_request(request) == request
+    assert provider.validate_request(request, streaming=True) == request
+    assert not sent
+    raw = ResponsesProvider(client, capabilities=CAPABILITIES)
+    reply = {**responses_reply(), "previous_response_id": "private-parent"}
+    source = iter([terminal])
+    for adapter, payload in ((raw, request), (provider, chat), (provider, {**chat, "tools": []})):
+        assert adapter.create(payload) is reply
+        assert adapter.stream(payload) is source
+    with rejected_parent():
+        provider.create({**request, "previous_response_id": "r1"})
+
+    for echo in (False, 0, [], {}, "", " ", "private-parent"):
+        reply = {**responses_reply(), "previous_response_id": echo}
+        with rejected_parent():
+            provider.create(request)
+        conflict = {"type": "response.in_progress", "response": reply}
+        reader = CountedFixtureEvents([prefix, conflict, terminal], stop_before=2)
+        source = Source(reader)
+        stream = provider.stream(request)
+        assert next(stream) is prefix
+        with rejected_parent():
+            next(stream)
+        assert list(stream) == []
+        stream.close()
+        assert (reader.pulls, reader.closes, source.closes) == (2, 1, 1)
+
+    failure = {**responses_reply(state="failed"), "previous_response_id": "private-parent"}
+    compatible = {**failure, "previous_response_id": None}
+    reply = ResponsesProviderError(response=compatible, event={"type": "error", "response": failure})
+    with rejected_parent():
+        provider.create(request)
+    reply = ResponsesProviderError(response=compatible)
+    with pytest.raises(ResponsesProviderError) as original:
+        provider.create(request)
+    assert original.value is reply
+    with http_service([failure], [{"type": "response.failed", "response": failure}],
+                      verify_tool_root=True) as (provider, requests):
+        stream = provider.stream(request)
+        assert not requests
+        with rejected_parent():
+            next(stream)
+        with rejected_parent():
+            provider.create(request)
+        assert requests == [{**request, "stream": True}, {**request, "stream": False}]
+
+
 def loopback_parent_probe():
     request = {"model": "orders", "input": "Follow up", "previous_response_id": "private-r1"}
     failure = {**responses_reply(state="failed"), "previous_response_id": "private-other"}
@@ -1082,7 +1156,8 @@ def loopback_parent_probe():
         assert requests == [{**chat, "stream": False}, {**chat, "stream": True}]
 
 
-def order_turn(provider, store, grants, reads, streaming, *, approve, cancellation=None):
+def order_turn(provider, store, grants, reads, streaming, *, approve, cancellation=None,
+               orders=(("g1", 42), ("g2", 43)), question="Check both"):
     def lookup(order):
         reads.append(order)
         return {"order": order, "status": "shipped"}
@@ -1095,17 +1170,126 @@ def order_turn(provider, store, grants, reads, streaming, *, approve, cancellati
                        select_grant=lambda call: selected[call["call_id"]],
                        observations=observations, clock=lambda: 110)
     if approve:
-        for grant_id, order in (("g1", 42), ("g2", 43)):
+        for grant_id, order in orders:
             proposal = tools.proposal("lookup", {"order": order})
             grants.create(grant_permission(proposal, source="user", user_event_id="approve-" + grant_id,
                                            grant_id=grant_id, now=100, expires_at=200, one_use=True))
     if streaming:
         runner = DurableStreamingTurnRunner(provider, store, tools=tools, tool_observations=observations)
         with tools.bind_stream(runner):
-            return runner.run("chat", "Check both", model="orders", instructions=INSTRUCTIONS,
+            return runner.run("chat", question, model="orders", instructions=INSTRUCTIONS,
                               cancellation=cancellation)
     runner = TurnRunner(provider, tools, store, tool_observations=observations)
-    return runner.run("chat", "Check both", model="orders", instructions=INSTRUCTIONS)
+    return runner.run("chat", question, model="orders", instructions=INSTRUCTIONS)
+
+
+def order_status():
+    return subprocess.run(
+        [sys.executable, "-B", "-W", "error", "-m", "plaino.cli", "--state", "turns.sqlite", "--state-status"],
+        env={**os.environ, "PYTHONPATH": sys.path[0]}, capture_output=True, text=True, timeout=15,
+    )
+
+
+def first_lookup_probe(mode, echo):
+    streaming = mode != "direct"
+    conflict = echo == "other-session"
+    opening = {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}}
+    first = responses_reply("r1")
+    first["output"] = [{"type": "function_call", "id": "item-1", "status": "completed",
+                        "name": "lookup", "call_id": "c1", "arguments": '{"order":42}'}]
+    if echo != "omitted":
+        if mode == "stream":
+            opening["response"]["previous_response_id"] = echo
+        if mode != "stream" or not conflict:
+            first["previous_response_id"] = echo
+    final = {**responses_reply("r2", text="Checked."), "previous_response_id": "r1"}
+    replies = [first, final]
+
+    def events(index):
+        prefix = [opening] if index == 0 else []
+        return prefix + [{"type": "response.completed", "response": replies[index]}]
+
+    reads = []
+    question = "Check order 42"
+    with http_service(replies, events, verify_tool_root=True) as (provider, requests):
+        with TurnStore("turns.sqlite") as store:
+            store.create_session("chat")
+            grants = GrantStore("grants.sqlite")
+            if conflict:
+                with pytest.raises(DurableStreamingTurnError if streaming else TurnError) as caught:
+                    order_turn(provider, store, grants, reads, streaming, approve=True,
+                               orders=(("g1", 42),), question=question)
+                if streaming:
+                    assert caught.value.code == "stream_unknown"
+                else:
+                    assert isinstance(caught.value.__cause__, ResponsesProtocolError)
+            else:
+                order_turn(provider, store, grants, reads, streaming, approve=True,
+                           orders=(("g1", 42),), question=question)
+            original, = store.recover("chat")
+            journal = store.events("chat")
+
+        status = order_status()
+        assert status.returncode == 0, status.stderr
+        print(status.stdout, end="")
+        reported, = json.loads(status.stdout)["turns"]
+        assert reported["turn_id"] == original["turn_id"]
+        with TurnStore("turns.sqlite") as reopened:
+            grants = GrantStore("grants.sqlite")
+            assert reopened.recover("chat") == [original]
+            effects = original["effects"]
+            calls = [effect for effect in effects if effect["tool_call"]["type"] == "function_call"]
+            common = {"model": "orders", "instructions": INSTRUCTIONS, "tools": FUNCTIONS, "stream": streaming}
+            assert requests[0] == {**common, "input": [{"role": "user", "content": question}]}
+            if conflict:
+                assert reported["status"] == "needs_reconciliation"
+                unknown = [effect for effect in effects if effect["status"] == "unknown"]
+                kinds = ["model_request", "stream_publication"] if streaming else ["model_request"]
+                assert [effect["tool_call"]["type"] for effect in unknown] == kinds
+                assert all(effect["result"] is None for effect in unknown)
+                assert [item["effect_id"] for item in reported["effects"] if item["status"] == "unknown"] == [
+                    effect["effect_id"] for effect in unknown]
+                assert not calls and not reopened.messages("chat") and original["response"] is None
+                assert not any(event["type"] == "published" for event in journal)
+                assert "other-session" not in json.dumps(journal)
+                if streaming:
+                    evidence, = [item for item in effects if item["tool_call"]["type"] == "stream_evidence"]
+                    observation = evidence["tool_call"]["arguments"]["observation"]
+                    assert observation["raw_evidence"] == ([opening] if mode == "terminal" else [])
+                    assert observation["error"] == "malformed_event"
+                with pytest.raises(TurnError if streaming else DurableStreamingTurnError) as fenced:
+                    order_turn(provider, reopened, grants, reads, not streaming, approve=False, question=question)
+                assert fenced.value.code == "needs_reconciliation"
+                assert not reads and len(requests) == 1
+            else:
+                assert reported["status"] == "published" and reads == [42] and len(requests) == 2
+                publication, = reopened.messages("chat")
+                assert json.loads(publication["content"])["messages"] == [
+                    {"role": "user", "content": question}, {"role": "assistant", "content": "Checked."}]
+                assert original["response"]["responses"] == replies
+                output = {"type": "function_call_output", "call_id": "c1",
+                          "output": '{"order":42,"status":"shipped"}'}
+                assert requests[1] == {**common, "previous_response_id": "r1", "input": [output]}
+                call, = calls
+                assert call["call_id"] == "c1" and call["status"] == "observed"
+            grant = grants.get("g1")
+            receipts = grants.list_receipts("chat", max_receipts=2, max_bytes=65536)
+            assert grant.revision == (1 if conflict else 2)
+            assert (grant.grant.consumed_at is None) == conflict
+            assert [receipt.grant.grant_id for receipt in receipts] == ([] if conflict else ["g1"])
+            assert reopened.events("chat") == journal and reopened.recover("chat") == [original]
+            print("POSTs:", len(requests), "orders:", reads, "receipts:", len(receipts), "g1:", grant.revision)
+
+
+@pytest.mark.parametrize("mode", ["direct", "stream", "terminal"])
+def test_installed_unrequested_lookup_parent(tmp_path, installed_providers, mode):
+    run_installed_probe(tmp_path, installed_providers, first_lookup_probe, mode, "other-session")
+
+
+@pytest.mark.parametrize("mode", ["direct", "stream"])
+@pytest.mark.parametrize("echo", [None, "omitted"])
+def test_installed_fresh_lookup(tmp_path, installed_providers, mode, echo):
+    run_installed_probe(tmp_path, installed_providers, first_lookup_probe, mode, echo)
 
 
 def order_chain(streaming, echo, answer_only=False, fault=None):
@@ -1208,10 +1392,7 @@ def order_chain(streaming, echo, answer_only=False, fault=None):
             original, = store.recover("chat")
             journal = store.events("chat")
 
-        status = subprocess.run([sys.executable, "-B", "-W", "error", "-m", "plaino.cli",
-                                 "--state", "turns.sqlite", "--state-status"],
-                                env={**os.environ, "PYTHONPATH": sys.path[0]},
-                                capture_output=True, text=True, timeout=15)
+        status = order_status()
         assert status.returncode == 0, status.stderr
         print(status.stdout, end="")
         reported, = json.loads(status.stdout)["turns"]
@@ -2690,7 +2871,7 @@ def test_responses_return_values_remain_pass_through_under_snapshot_limits():
     assert requests == [{"model": "m", "input": "Q"}] * 2
 
 
-@pytest.mark.parametrize("probe", [injected_parent_probe, loopback_parent_probe,
+@pytest.mark.parametrize("probe", [injected_parent_probe, loopback_parent_probe, tool_root_probe,
                                    test_responses_return_values_remain_pass_through_under_snapshot_limits])
 def test_installed_provider_parent_boundary(tmp_path, installed_providers, probe):
     run_installed_probe(tmp_path, installed_providers, probe)
