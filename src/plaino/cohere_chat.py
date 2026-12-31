@@ -205,6 +205,8 @@ def _reported_tokens(usage):
 
 
 def _decode(raw):
+    if raw.get("previous_response_id") is not None:
+        raise ValueError
     identity, reason, message = raw.get("id"), raw.get("finish_reason"), raw.get("message")
     if type(identity) is not str or not identity.strip() or reason not in ("COMPLETE", "MAX_TOKENS"):
         raise ValueError
