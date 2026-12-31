@@ -42,6 +42,11 @@ def _check_messages(messages):
     _require(messages[-1]["role"] == "user")
 
 
+def _check_output_item(item, response_id):
+    _require(_object(item).get("type") in ("message", "reasoning")
+             and item.get("response_id", response_id) == response_id)
+
+
 def _incomplete_response(observation):
     response_id = _identifier(observation.get("response_id"))
     raw = observation.get("raw_evidence")
@@ -54,13 +59,14 @@ def _incomplete_response(observation):
                  and not any(token in kind for token in ("_call", ".tool")))
         if "response" in event:
             response = _object(event["response"])
-            _require(response.get("id") == response_id and not response.get("tools"))
+            _require(response.get("id") == response_id and not response.get("tools")
+                     and response.get("previous_response_id") is None)
             output = response.get("output", [])
-            _require(type(output) is list and all(
-                _object(item).get("type") in ("message", "reasoning") for item in output
-            ))
+            _require(type(output) is list)
+            for item in output:
+                _check_output_item(item, response_id)
         if "item" in event:
-            _require(_object(event["item"]).get("type") in ("message", "reasoning"))
+            _check_output_item(event["item"], response_id)
         if kind in ("response.completed", "response.incomplete", "response.failed",
                     "response.cancelled", "error"):
             _require(index == len(raw) - 1)
