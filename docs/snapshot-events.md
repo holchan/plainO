@@ -46,7 +46,16 @@ read sends nothing. First read calls `create` once (`stream: false` on the
 wire); there is no streaming capability change, retry, fallback or polling.
 Use the ordinary CLI for direct chat, not this event-only client factory.
 
-One local `response.<status>` event wraps the detached native `response`.
+History is explicit input, not a provider continuation. The receipt must omit
+the top-level `previous_response_id` or set it to JSON `null`. Any other value,
+even an empty string, conflicts with the parentless request. On first read the
+adapter raises `ResponsesProtocolError` without attaching the provider failure
+or emitting an event. This check precedes status handling, even if the receipt
+claims completion and also reports an error. Neither the response ID nor the
+claimed parent is trusted for recovery. The answer stays out of chat history
+and is not displayed.
+
+For an admitted receipt, one local `response.<status>` event wraps the detached native `response`.
 Its sibling `plaino_transport` is `{"operation":"responses.create","stream":false}`.
 There are no synthetic deltas or provider timings. A completed receipt must
 contain nonblank assistant text or a refusal somewhere in its output. Other
@@ -56,6 +65,14 @@ only after publication. Inspect `stream.raw_evidence` in the publication
 for the labelled receipt, subject to the CLI's usual redaction and event limits.
 Queued and in-progress receipts end the reader without completing the turn;
 incomplete, failed, malformed or interrupted replies cannot publish either.
-Inspect `--state-status --durable-stream` with the same state and session and
-reconcile unknown effects before sending more work. Closing a reader is not
-remote cancellation.
+Inspect the saved session without sending work:
+
+```sh
+python -m plaino.cli --state-status --durable-stream --state .state/json-chat.sqlite --session-id release
+```
+
+After a parent conflict, prior published turns remain intact. The new turn
+shows `needs_reconciliation` with unknown model and publication effects. The
+prepared request and governing revision remain saved. Reconcile those effects
+before sending more work; changing endpoints does not clear them. Closing a
+reader is not remote cancellation.

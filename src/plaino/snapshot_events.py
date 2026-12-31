@@ -72,17 +72,21 @@ class SnapshotEvents:
         return self._read(request)
 
     def _read(self, request):
+        provider_failed = False
         try:
             native = self._provider.create(request)
         except ResponsesProviderError as failure:
-            if not isinstance(failure.response, dict) or failure.response.get("status") not in (
-                "failed", "cancelled",
-            ):
+            if not isinstance(failure.response, dict):
                 raise ResponsesProtocolError("Unidentified provider failure") from failure
             native = failure.response
+            provider_failed = True
         response = _remote_observation(native, self._provider.snapshot_limits)
-        _identifier(response.get("id"))
+        if response.get("previous_response_id") is not None:
+            raise ResponsesProtocolError("Unexpected response parent")
         status = response.get("status")
+        if provider_failed and status not in ("failed", "cancelled"):
+            raise ResponsesProtocolError("Unidentified provider failure")
+        _identifier(response.get("id"))
         if status not in ("completed", "incomplete", "queued", "in_progress", "failed", "cancelled"):
             raise ResponsesProtocolError("Unknown response status")
         if status not in ("failed", "cancelled") and response.get("error") is not None:
