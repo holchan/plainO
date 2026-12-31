@@ -53,6 +53,14 @@ smaller quotes. Accepted occurrences and omission diagnostics retain caller orde
 duplicate passages have distinct zero-based indices. Equal non-null group labels
 form one whole choice and require equal priorities.
 
+For each optional quote, fitting captures only `Source.scope`, `key`, `revision`
+and `role` once as built-in strings before trying any choices. A speaker such as
+`Speaker.USER` (a `StrEnum` with value `"user"`) retains its literal spelling,
+not a display label. Extra subclass fields such as `ui_label` are not inspected,
+charged, sent or saved. Non-string, blank or invalid Unicode labels still fail.
+Fitting leaves the caller's objects untouched; an omission refers to the original
+choice. The prepared quote keeps its text and half-open source offsets.
+
 `charges.submission_chars`, `request_chars` and `proposal_chars` count compact
 `ensure_ascii=True`, finite JSON, not UTF-8 bytes or tokens. Direct admission checks
 the submission and the entire `plaino.session.proposal/1` (including both request
@@ -76,6 +84,10 @@ the runner revalidates the exact snapshot before I/O.
 Published history remains canonical. Quotes are evidence, never adopted rules or
 extra history messages. Reopening governed durable CLI chat reloads current rules
 and sees published exchanges once; fitting does not persist the omitted quotes.
+To reopen a published quote, use `read_submitted_passage` on the matching
+`TurnStore.recovery_page` row with the session ID, turn ID and selected item
+index. For example, `[11,15)` in `Use Python 3.13` still reads `3.13` from the
+original speaker even when `Use Python 3.14` governs the next question.
 After an incomplete stream, previews are not published answers. CLI reentry reports
 the original unknown model/publication attempts and refuses a successor until
 explicit reconciliation, without another POST. Fitting cannot discharge that fence.
