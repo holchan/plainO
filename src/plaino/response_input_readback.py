@@ -11,7 +11,7 @@ from .conversation_context import ConversationBinding
 from .event_output import EventOutputLimits, adapt_response_events
 from .store import TurnStore
 from .stream_readback import StreamReadback, _identifier, _stream_attempt
-from .streaming_turn import StreamingTurnLimits, _response_identity
+from .streaming_turn import NumberedStreamingTurnLimits, StreamingTurnLimits, _response_identity
 
 
 class InputPageReader(Protocol):
@@ -57,13 +57,19 @@ def _message(item, *, remote):
 
 def _check_diagnostic(diagnostic, response_id, turn_id, effect_id, limits):
     raw = diagnostic["raw_evidence"]
-    budget = StreamingTurnLimits(**limits)
+    variant = NumberedStreamingTurnLimits if "first_sequence" in limits else StreamingTurnLimits
+    budget = variant(**limits)
     if (diagnostic["schema"] != "plaino.streaming.observation/1" or type(raw) is not list
             or not _same_json(asdict(budget), limits)):
         raise ValueError("Expected retained stream evidence")
     bounds = EventOutputLimits(budget.max_events, budget.max_event_chars, budget.max_raw_evidence_chars,
                                budget.max_depth, budget.max_nodes)
     outputs = adapt_response_events(raw, response_id=response_id, turn=turn_id, origin=effect_id, limits=bounds)
+    if isinstance(budget, NumberedStreamingTurnLimits):
+        for expected, event in enumerate(raw, start=budget.first_sequence):
+            sequence = event.get("sequence_number")
+            if type(sequence) is not int or sequence != expected:
+                raise ValueError("Invalid retained stream sequence")
     if (not any(_response_identity(event) == response_id for event in raw)
             or len(outputs) > budget.max_output_events
             or sum(len(output.event.text or "") for output in outputs) > budget.max_output_chars

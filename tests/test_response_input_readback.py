@@ -1,7 +1,7 @@
 """Installed CLI and host, scripted Responses service over real loopback HTTP."""
 
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -12,6 +12,7 @@ import sys
 
 import pytest
 
+from plaino.event_output import adapt_response_events
 from plaino.providers import ProviderCapabilities
 from plaino.response_input_readback import compare_response_inputs
 from plaino.responses import ResponsesClient
@@ -19,7 +20,10 @@ from plaino.session import TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.stream_readback import StreamReadback, inspect_stream_attempt, prepare_stream_reconciliation
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
-from test_cli import adopt_cli_rule, installed_cli, saved_state_snapshot, sse_reply, sse_wire, stream_events
+from plaino.streaming_turn import NumberedStreamingTurnLimits
+from test_cli import (
+    adopt_cli_rule, installed_cli, installed_quote_host, saved_state_snapshot, sse_reply, sse_wire, stream_events,
+)
 from test_responses import json_reply, provider
 from test_session import expected_drafts, prepared_drafts
 
@@ -38,13 +42,16 @@ def page(identity, item, more=False):
             "data": [{"id": identity, "type": "message", "status": "completed", **item}]}
 
 
-def dropped():
+def dropped(response_id="r7", first_sequence=None):
     partial = stream_events("Part")[:-1]
-    partial[0]["response"]["id"] = "r7"
+    partial[0]["response"]["id"] = response_id
+    if first_sequence is not None:
+        for number, event in enumerate(partial, first_sequence):
+            event["sequence_number"] = number
     return partial
 
 
-HOST = """
+READBACK = """
 from dataclasses import asdict
 import json
 from urllib.parse import quote, urlencode
@@ -55,14 +62,14 @@ from plaino.responses import ResponsesClient
 from plaino.store import TurnStore
 from plaino.stream_readback import inspect_stream_attempt
 
-path, endpoint = sys.argv[1:]
+path, endpoint, session, expected_id = sys.argv[1:]
 client = ResponsesClient(endpoint, timeout=3)
 adapter = ResponsesProvider(client, capabilities=ProviderCapabilities(outcome_inspection=True),
                             inspect=client.retrieve)
 window = dict(limit=1, max_effects=3, max_bytes=100_000)
 
 def read_page(response_id, *, after, limit, order):
-    assert response_id == 'r7'
+    assert response_id == expected_id
     url = endpoint + '/responses/' + quote(response_id, safe='') + '/input_items'
     query = dict(limit=limit, order=order)
     if after is not None:
@@ -73,18 +80,26 @@ def read_page(response_id, *, after, limit, order):
         return json.loads(body.decode('utf-8'))
 
 with TurnStore(path, read_only=True) as store:
-    turn, = store.recovery_page('chat', **window)['rows']
+    turn, = store.recovery_page(session, **window)['rows']
     model, publication, evidence = turn['effects']
-    receipt = inspect_stream_attempt(store, adapter, session_id='chat', turn_id=turn['turn_id'],
+    receipt = inspect_stream_attempt(store, adapter, session_id=session, turn_id=turn['turn_id'],
                                      effect_id=model['effect_id'], **window)
-    assert receipt.observation == {'id': 'r7', 'status': 'completed', 'output': []}
+    assert receipt.observation == {'id': expected_id, 'status': 'completed', 'output': []}
     report = compare_response_inputs(store, receipt, read_page=read_page, **window,
                                      max_pages=2, max_items=2, max_input_bytes=4096)
     assert (report.effect_id, report.publication_effect_id, report.evidence_effect_id) == tuple(
         effect['effect_id'] for effect in turn['effects'])
-    print(f'Matched {report.item_count} input items for {report.response_id}' if report.matched
-          else f'Input mismatch at item {report.first_difference}')
-    print(json.dumps(asdict(receipt)))
+"""
+
+HOST = READBACK + """
+print(f'Matched {report.item_count} input items for {report.response_id}' if report.matched
+      else f'Input mismatch at item {report.first_difference}')
+print(json.dumps(asdict(receipt)))
+"""
+
+NUMBERED_HOST = READBACK + """
+assert report.matched and report.first_difference is None
+print(f"{report.response_id}: {report.item_count} input items matched; {turn['status']}")
 """
 
 
@@ -125,7 +140,7 @@ def interrupted_chat(installed_cli, tmp_path, lane, pages, expected, rules=None)
             turn, = store.recovery_page("chat", **WINDOW)["rows"]
             assert turn["effects"][2]["tool_call"]["arguments"]["observation"]["raw_evidence"] == dropped()
             assert turn["response"] is None and not store.messages("chat")
-        result = installed(HOST, state, endpoint)
+        result = installed(HOST, state, endpoint, "chat", "r7")
         assert result.returncode == 0 and not result.stderr, result.stderr
         summary, receipt = result.stdout.decode().splitlines()
         print(summary)
@@ -145,6 +160,94 @@ def interrupted_chat(installed_cli, tmp_path, lane, pages, expected, rules=None)
         yield state, StreamReadback(**json.loads(receipt)), summary, cli, chat, requests
         expected_traffic = traffic + ([("POST", prefix)] if rules else [])
         assert [(request["method"], request["path"]) for request in requests] == expected_traffic
+
+
+NUMBERED_RUN = '''
+from plaino.context import Passage, Source
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.governing_state import GoverningStore
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from plaino.streaming_turn import NumberedStreamingTurnLimits
+
+path, endpoint, rules, action = sys.argv[1:]
+governing = GoverningStore(rules, read_only=True)
+authority = governing.load('catalogue')
+original = governing.proposal('catalogue', '1').proposal.passage
+question = Passage(Source('notes', 'question', '1', 'user'), 0, 8, 'Version?')
+prepared = prepare_conversation_context(
+    ConversationBinding('catalogue', 'notes', authority.revision), authority=authority,
+    current_input=question, selected=(OptionalEvidence(original),), model='fixture',
+    max_items=3, max_bytes=512, max_request_bytes=4096,
+)
+with TurnStore(path) as store:
+    if action == 'send':
+        store.create_session('notes')
+    runner = DurableStreamingTurnRunner(ResponsesClient(endpoint, timeout=3), store,
+                                        limits=NumberedStreamingTurnLimits(first_sequence=7))
+    try:
+        runner.run('notes', question.text, model='fixture', prepared_context=prepared, authority=authority)
+    except DurableStreamingTurnError as error:
+        if action == 'send':
+            assert error.code == 'stream_unknown' and not error.evidence_write_failed
+            print(error.turn_id, error.effect_id)
+        else:
+            assert error.code == 'needs_reconciliation'
+    else:
+        raise AssertionError('Unexpected publication')
+'''
+
+
+def test_installed_compare_numbered_governed_input_after_reopen(installed_quote_host, tmp_path):
+    state, rules = tmp_path / "numbered-input.sqlite", tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13.", source_key="version")
+    adopt_cli_rule(rules, "Use Python 3.14.", source_key="version")
+    original_rules = rules.read_bytes()
+    quote = message('{"kind":"evidence","source":{"scope":"catalogue","key":"version",'
+                    '"revision":"1","role":"user"},"start":0,"end":16,"text":"Use Python 3.13."}')
+    question = message("Version?")
+    prefix = dropped("resp_14", first_sequence=7)
+    replies = iter([sse_reply(sse_wire(prefix)), json_reply({"id": "resp_14", "status": "completed", "output": []}),
+                    json_reply(page("quote", quote, True)), json_reply(page("question", question))])
+    with provider(lambda handler: next(replies)(handler)) as (base, requests):
+        endpoint = base + "/v1"
+        turn_id, model_id = installed_quote_host(NUMBERED_RUN, state, endpoint, rules, "send").split()
+        assert json.loads(requests[0]["body"]) == {
+            "model": "fixture", "stream": True, "instructions": "Use Python 3.14.", "input": [quote, question]}
+        before = saved_state_snapshot(state)
+        with TurnStore(state, read_only=True) as store:
+            turn, = store.recovery_page("notes", **WINDOW)["rows"]
+            assert turn["turn_id"] == turn_id and turn["response"] is None
+            assert turn["request"]["limits"]["first_sequence"] == 7
+            assert turn["request"]["context"]["binding"] == {
+                "project_scope": "catalogue", "session_scope": "notes", "authority_revision": 2}
+            model, publication, diagnostic = turn["effects"]
+            assert model["effect_id"] == model_id
+            retained = diagnostic["tool_call"]["arguments"]["observation"]["raw_evidence"]
+            assert retained == prefix and [event["sequence_number"] for event in retained] == [7, 8]
+        summary = installed_quote_host(NUMBERED_HOST, state, endpoint, "notes", "resp_14")
+        assert summary == "resp_14: 2 input items matched; needs_reconciliation\n"
+        assert saved_state_snapshot(state) == before
+        installed_quote_host(NUMBERED_RUN, state, endpoint, rules, "reenter")
+        status = installed_quote_host("import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+                                      "--state", state, "--session-id", "notes", "--state-status")
+        pending_turn, = json.loads(status)["turns"]
+        assert pending_turn["status"] == "needs_reconciliation"
+        assert [(row["effect_id"], row["status"]) for row in pending_turn["effects"]] == [
+            (model_id, "unknown"), (publication["effect_id"], "unknown"), (diagnostic["effect_id"], "observed")]
+        assert saved_state_snapshot(state) == before and rules.read_bytes() == original_rules
+        with closing(sqlite3.connect(state)) as database:
+            assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+            assert database.execute("SELECT json_extract(request_json, '$.context.binding.authority_revision') "
+                                    "FROM turns WHERE session_id='notes'").fetchall() == [(2,)]
+            assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+        assert [(request["method"], request["path"]) for request in requests] == [
+            ("POST", "/v1/responses"), ("GET", "/v1/responses/resp_14"),
+            ("GET", "/v1/responses/resp_14/input_items?limit=1&order=asc"),
+            ("GET", "/v1/responses/resp_14/input_items?limit=1&order=asc&after=quote")]
+        print(summary, end="")
 
 
 def test_read_input_pages_before_cli_reconciliation(installed_cli, tmp_path):
@@ -376,22 +479,27 @@ def test_installed_selected_proposal_conflict_refuses_input_lookup(installed_cli
 class InterruptedProvider:
     capabilities = ProviderCapabilities(outcome_inspection=True)
 
+    def __init__(self, first_sequence=None):
+        self.first_sequence = first_sequence
+
     def stream(self, payload):
-        yield from dropped()
+        yield from dropped(first_sequence=self.first_sequence)
 
     def inspect_response(self, response_id):
         return {"id": response_id, "status": "completed", "output": []}
 
 
 @pytest.fixture
-def pending(tmp_path):
+def pending(tmp_path, request):
     path = tmp_path / "pending.sqlite"
-    service = InterruptedProvider()
+    first_sequence = getattr(request, "param", None)
+    service = InterruptedProvider(first_sequence)
+    limits = None if first_sequence is None else NumberedStreamingTurnLimits(first_sequence)
     with TurnStore(path) as store:
         store.create_session("support")
         prepared, authority = prepared_drafts()
         with pytest.raises(DurableStreamingTurnError, match="stream_unknown") as caught:
-            DurableStreamingTurnRunner(service, store).run(
+            DurableStreamingTurnRunner(service, store, limits=limits).run(
                 "support", "Where do drafts go?", model="example-model",
                 prepared_context=prepared, authority=authority,
             )
@@ -436,6 +544,7 @@ def compare(pending, pages, **overrides):
     return compare_response_inputs(store, receipt, read_page=lambda *args, **kwargs: next(unread), **bounds)
 
 
+@pytest.mark.parametrize("pending", [None, 0], indirect=True)
 def test_literal_quote_history_parts_and_missing_or_extra_items(pending):
     pages = inputs()
     pages[3]["data"][0]["content"] = "Private."
@@ -443,10 +552,12 @@ def test_literal_quote_history_parts_and_missing_or_extra_items(pending):
     assert report.matched and report.item_count == 5 and report.first_difference is None
     pages[0]["data"][0]["content"][0]["text"] = pages[0]["data"][0]["content"][0]["text"].replace(
         "Publish drafts.", "Publish drafts!")
-    pages[3]["data"][0]["role"] = "user"
     assert report.matched and "Publish" not in repr(report)
     changed = compare(pending, pages)
+    assert changed.response_id == report.response_id == "r7"
     assert not changed.matched and changed.first_difference == 0 and "Publish" not in repr(changed)
+    pages[3]["data"][0]["role"] = "user"
+    assert compare(pending, pages).first_difference == 0
     pages[0] = inputs()[0]
     assert compare(pending, pages).first_difference == 3
     pages[3] = page("3", message("Pri", "vate.", role="assistant"), True)
@@ -461,6 +572,7 @@ def test_literal_quote_history_parts_and_missing_or_extra_items(pending):
     assert compare(pending, [empty]).first_difference == 0
 
 
+@pytest.mark.parametrize("pending", [None, 0], indirect=True)
 def test_complete_aggregate_utf8_budget_even_after_difference(pending):
     pages = inputs()
     pages[0] = page("0", message("\u03b2\n"), True)
@@ -477,6 +589,63 @@ def test_complete_aggregate_utf8_budget_even_after_difference(pending):
         compare(pending, pages, max_items=5)
     with pytest.raises(ValueError, match="Repeated"):
         compare(pending, [pages[0], pages[0]])
+
+
+def change_numbered_prefix(pending, sequence):
+    store, receipt, path = pending
+    turn, = store.recovery_page("support", **WINDOW)["rows"]
+    call = turn["effects"][2]["tool_call"]
+    observation = call["arguments"]["observation"]
+    raw = observation["raw_evidence"]
+    if sequence is None:
+        del raw[1]["sequence_number"]
+    else:
+        raw[1]["sequence_number"] = sequence
+    outputs = adapt_response_events(raw, response_id=receipt.response_id, turn=receipt.turn_id, origin=receipt.effect_id)
+    observation["output_events"] = [asdict(output) for output in outputs]
+    with closing(sqlite3.connect(path)) as database, database:
+        values = (json.dumps(call), receipt.evidence_effect_id)
+        database.execute("UPDATE effects SET tool_call_json=? WHERE effect_id=?", values)
+        database.execute("UPDATE events SET payload_json=? WHERE effect_id=? AND kind='attempt'", values)
+
+
+@pytest.mark.parametrize("pending", [7], indirect=True)
+@pytest.mark.parametrize("sequence", [9, 7, None], ids=["gap", "duplicate", "missing"])
+def test_reject_inconsistent_numbering_before_input_read(pending, sequence):
+    change_numbered_prefix(pending, sequence)
+    with pytest.raises(ValueError, match="Invalid retained stream evidence"):
+        compare(pending, [])
+
+
+@pytest.mark.parametrize("pending", [0], indirect=True)
+@pytest.mark.parametrize("first_sequence", [False, -1, 1])
+def test_reject_invalid_or_misaligned_saved_sequence_policy(pending, first_sequence):
+    store, receipt, path = pending
+    turn, = store.recovery_page("support", **WINDOW)["rows"]
+    proposal = turn["request"]
+    proposal["limits"]["first_sequence"] = first_sequence
+    with closing(sqlite3.connect(path)) as database, database:
+        values = (json.dumps(proposal), receipt.turn_id)
+        database.execute("UPDATE turns SET request_json=? WHERE turn_id=?", values)
+        database.execute("UPDATE events SET payload_json=? WHERE turn_id=? AND kind='proposal'", values)
+    with pytest.raises(ValueError, match="Invalid retained stream evidence"):
+        compare(pending, [])
+
+
+@pytest.mark.parametrize("pending", [7], indirect=True)
+def test_revalidate_numbering_after_last_input_page(pending):
+    read = []
+
+    def pages():
+        for item_page in inputs():
+            read.append(item_page["last_id"])
+            if not item_page["has_more"]:
+                change_numbered_prefix(pending, 9)
+            yield item_page
+
+    with pytest.raises(ValueError, match="Invalid retained stream evidence"):
+        compare(pending, pages())
+    assert read == ["0", "1", "2", "3", "4"]
 
 
 def test_reject_inconsistent_envelopes_and_deferred_returns(pending):
