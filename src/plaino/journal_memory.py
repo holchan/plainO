@@ -18,11 +18,11 @@ def _owned_message(store: TurnStore, session_id: str, message_id: int, max_bytes
             if [column["name"] for column in columns if column["pk"]] != ["message_id"]:
                 raise ValueError("journal requires message_id as the sole primary key")
             owner = cursor.execute(
-                "SELECT 1 FROM messages WHERE message_id = ? AND typeof(session_id) = 'text' "
-                "AND CAST(session_id AS BLOB) = ?",
-                (message_id, session_id.encode(store._text_encoding)),
+                "SELECT CAST(session_id AS BLOB) FROM messages "
+                "WHERE message_id = ? AND typeof(session_id) = 'text'",
+                (message_id,),
             ).fetchone()
-            if owner is None:
+            if owner is None or owner[0] != session_id.encode(store._text_encoding):
                 raise ValueError("journal message not found in session")
             page = store.message_page(session_id, limit=1, max_bytes=max_bytes,
                                       after_id=message_id - 1, upper_id=message_id)

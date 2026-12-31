@@ -16,7 +16,7 @@ from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflic
 from plaino.governing_state import GoverningStore
 from plaino.journal_memory import acquire_journal_messages
 from plaino.store import TurnStore
-from test_cli import KEY, installed_cli, provider, sse_reply, sse_wire, stream_events
+from test_cli import KEY, installed_cli, installed_quote_host, provider, sse_reply, sse_wire, stream_events
 
 
 def digest(text):
@@ -343,3 +343,170 @@ for revision, text in enumerate(("Use Python 3.13", "Use Python 3.14")):
     assert [item.text for item in rules.instructions] == ["Use Python 3.14"]
     assert raw_quotes(quotes) == [("old", key, digest(prompt), "user", prompt)]
     assert not list(tmp_path.rglob("*.jsonl"))
+
+
+def governed_question(installed, provider, source, prompt):
+    _, posts, replies = provider
+    installed('''
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+rules = GoverningStore("rules.sqlite")
+for revision, text in enumerate(("Use Python 3.13", "Use Python 3.14")):
+    rule = Record(Source("project", "python", str(revision), "user"), text)
+    approval = Record(Source("project", "approval", str(revision), "user"), "Adopt")
+    proposal = propose(rules.load("project"), "python", select(rule, start=0, end=len(text)))
+    rules.record_proposal(str(revision), proposal, original_record=rule)
+    rules.adopt("project", str(revision), expected_revision=revision, current_record=rule,
+                decision=select(approval, start=0, end=5))
+''')
+    question = "What is the current target?"
+    envelope = json.dumps({"kind": "evidence", "source": source, "start": 0, "end": 15,
+                           "text": prompt}, separators=(",", ":"))
+    expected = {
+        "model": "fixture", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}
+                  for text in (envelope, question)],
+    }
+    answer = "Current target: Python 3.14."
+
+    def checked_reply(handler):
+        if posts[-1]["body"] != expected:
+            handler.send_error(400, "Unexpected governed request")
+            return
+        sse_reply(sse_wire(stream_events(answer)))(handler)
+
+    replies.append(checked_reply)
+    return question, expected, answer
+
+
+def acquire_host_quote(tmp_path, installed, encoding, adapter):
+    acquired = json.loads(installed('''
+from contextlib import closing
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import sqlite3
+from plaino.evidence_store import EvidenceStore
+from plaino.journal_memory import acquire_journal_messages
+from plaino.store import TurnStore
+
+encoding, adapter = sys.argv[1:]
+path = Path("journal.sqlite")
+if adapter == "hex":
+    sqlite3.register_adapter(bytes, bytes.hex)
+else:
+    with closing(sqlite3.connect(path)) as database:
+        database.execute(f"PRAGMA encoding='{encoding}'")
+        database.execute("""CREATE TABLE messages (
+            message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT COLLATE NOCASE NOT NULL REFERENCES sessions(session_id),
+            role TEXT NOT NULL, content TEXT NOT NULL)""")
+with TurnStore(path) as writer:
+    for owner, prompt in (("CI", "Use Python 3.13"), ("ci", "Use Python 3.12")):
+        writer.create_session(owner)
+        writer.begin_turn(owner, owner, {})
+        writer.publish_turn(owner, {
+            "schema": "plaino.session.turn/1",
+            "messages": [{"role": "user", "content": prompt},
+                         {"role": "assistant", "content": "excluded reply"}],
+        })
+before = path.read_bytes()
+if adapter == "lower":
+    sqlite3.register_adapter(bytes, bytes.lower)
+archive = EvidenceStore("quotes.sqlite", allowed_scopes=("CI",))
+with TurnStore(path, read_only=True) as journal:
+    rows = journal.message_page("CI", limit=2, max_bytes=4096)["rows"]
+    assert [row["id"] for row in rows] == ([1, 2] if adapter == "lower" else [1])
+    receipt = rows[0]["content"]
+    page_bytes = len(json.dumps(rows[0], ensure_ascii=False, separators=(",", ":")).encode())
+    options = dict(session_id="CI", message_id=1, indexes=(0,), max_messages=1,
+                   max_page_bytes=page_bytes, max_selected_bytes=15,
+                   expected_receipt_sha256=sha256(receipt.encode()).hexdigest())
+    changed = receipt.replace("excluded reply", "changed reply")
+    assert changed != receipt
+    failures = [({"max_page_bytes": page_bytes - 1}, "max_bytes"),
+                ({"max_messages": 0}, "max_messages"),
+                ({"max_selected_bytes": 14}, "max_selected_bytes"),
+                ({"expected_receipt_sha256": sha256(changed.encode()).hexdigest()}, "revision mismatch")]
+    if adapter == "lower":
+        other = sha256(rows[1]["content"].encode()).hexdigest()
+        failures.insert(0, ({"message_id": 2, "expected_receipt_sha256": other}, "not found in session"))
+    for change, reason in failures:
+        try:
+            acquire_journal_messages(journal, archive, **(options | change))
+        except ValueError as error:
+            assert reason in str(error), error
+        else:
+            raise AssertionError(change)
+        with closing(sqlite3.connect("quotes.sqlite")) as database:
+            assert database.execute("SELECT COUNT(*) FROM plaino_evidence_records").fetchone() == (0,)
+    pin, = acquire_journal_messages(journal, archive, **options)
+    assert acquire_journal_messages(journal, archive, **options) == (pin,)
+    print(json.dumps(asdict(pin)))
+assert path.read_bytes() == before
+with closing(sqlite3.connect(":memory:")) as database:
+    assert database.execute("SELECT ?", (b"CI",)).fetchone() == (("4349",) if adapter == "hex" else (b"ci",))
+''', encoding, adapter))
+    with closing(sqlite3.connect(tmp_path / "journal.sqlite")) as database:
+        assert database.execute("PRAGMA encoding").fetchone() == (encoding,)
+        database.text_factory = bytes
+        first, second = database.execute(
+            "SELECT message_id, session_id, role, content FROM messages ORDER BY message_id"
+        )
+    assert first[:3] == (1, b"CI", b"assistant") and second[:3] == (2, b"ci", b"assistant")
+    assert json.loads(second[3])["messages"][0]["content"] == "Use Python 3.12"
+    body = json.loads(first[3])["messages"][0]
+    assert body == {"role": "user", "content": "Use Python 3.13"}
+    key = f"published/1:message:1:{hashlib.sha256(first[3]).hexdigest()}:0"
+    revision = digest(body["content"])
+    assert acquired == {"scope": "CI", "key": key, "revision": revision, "role": "user"}
+    assert raw_quotes(tmp_path / "quotes.sqlite") == [("CI", key, revision, "user", body["content"])]
+    return acquired
+
+
+@pytest.mark.parametrize("encoding,adapter", [("UTF-8", "hex"), ("UTF-16le", "lower"), ("UTF-16be", "lower")])
+def test_installed_host_keeps_journal_encoding_and_adapter(tmp_path, installed_quote_host, encoding, adapter):
+    acquire_host_quote(tmp_path, installed_quote_host, encoding, adapter)
+
+
+def test_installed_cli_quotes_literal_owner_with_host_bytes_adapter(tmp_path, installed_quote_host, provider):
+    installed = installed_quote_host
+    base_url, posts, _ = provider
+    pin = acquire_host_quote(tmp_path, installed, "UTF-8", "lower")
+    question, expected, answer = governed_question(installed, provider, pin, "Use Python 3.13")
+    assert posts == []
+    cli = "import runpy; runpy.run_module('plaino.cli', run_name='__main__')"
+    chat = ["--durable-stream", "--state", "review.sqlite", "--session-id", "review",
+            "--base-url", base_url.removesuffix("/v1") + "/journal/v1", "--model", "fixture",
+            "--api-key-env", "CHAT_KEY"]
+    result = installed(cli, *chat, "--governing-state", "rules.sqlite", "--project-scope", "project",
+                       "--evidence-archive", "quotes.sqlite", "--evidence-scope", "CI",
+                       "--archive-evidence", json.dumps({**pin, "start": 0, "end": 15}), question)
+    assert result == answer + "\n"
+    print(result, end="")
+    post, = posts
+    assert post["path"] == "/journal/v1/responses" and post["body"] == expected
+    with closing(sqlite3.connect(tmp_path / "review.sqlite")) as database:
+        (turn_id, request, publication), = database.execute(
+            "SELECT turn_id, request_json, response_json FROM turns WHERE session_id='review'"
+        )
+        assert database.execute("SELECT session_id, role, content FROM messages").fetchall() == [
+            ("review", "assistant", publication)]
+        assert database.execute("SELECT turn_id, payload_json FROM events WHERE kind='published'").fetchall() == [
+            (turn_id, publication)]
+    proposal = json.loads(request)
+    assert proposal["request"] == post["body"]
+    assert proposal["context"]["origins"] == ["governing", "selected", "current_input"]
+    assert proposal["context"]["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": pin, "start": 0, "end": 15,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0,
+        "request_end": len(expected["input"][0]["content"][0]["text"]),
+    }
+    assert json.loads(publication)["messages"] == [
+        {"role": "user", "content": question}, {"role": "assistant", "content": answer},
+    ]
+    turn, = json.loads(installed(cli, *chat, "--state-status"))["turns"]
+    assert (turn["turn_id"], turn["status"]) == (turn_id, "published")
+    assert len(posts) == 1
