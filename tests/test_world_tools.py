@@ -36,7 +36,7 @@ from plaino.world_tools import (
     GrantSelection, WorldDispatchError, WorldPreconditionError, WorldTool, WorldTools,
     _capture,
 )
-from test_cli import installed_cli, provider, provider as responses_server, sse_reply, sse_wire
+from test_cli import completed, installed_cli, provider, provider as responses_server, sse_reply, sse_wire
 from test_streaming_store import events, round_provider, tool_call, tool_stream, wire
 
 
@@ -2782,6 +2782,213 @@ def test_installed_inspect_interrupted_world_admission(tmp_path, installed_cli, 
     (root / ".state").mkdir(exist_ok=True)
     for name in ("claim-only.sqlite", "claim-only-grants.sqlite"):
         shutil.copyfile(tmp_path / name, root / ".state" / f"atdd-{name}")
+
+
+_CI_REVIEW = r'''
+from plaino.cancellation import CancellationToken
+from plaino.grant_store import GrantStore
+from plaino.session import ToolObservations, TurnRunner
+
+case, url, encoded_call = sys.argv[3:]
+item = json.loads(encoded_call)
+arguments = json.loads(item["arguments"])
+turn_path, grant_path = Path(case + "-turns.sqlite"), Path(case + "-grants.sqlite")
+prompt = "Which Python version does CI use?"
+token = CancellationToken()
+checks, selections, samples, entries = [], [], [], []
+
+def withdraw():
+    GrantStore(grant_path).revoke("review", expected_revision=2, source="user",
+                                  user_event_id="withdraw", now=111)
+
+def preflight(path, revision):
+    assert path == "ci.txt" and revision == arguments["revision"]
+    checks.append(path)
+    if len(checks) == 2:
+        with TurnStore(turn_path, read_only=True) as reader:
+            pending, = reader.recover("chat")
+            admission = pending["effects"][-1]
+            assert admission["status"] == "observed"
+            assert admission["result"]["evidence"]["claim"]["claimed_at"] == 110
+        if case == "preflight":
+            withdraw()
+
+def lookup(path, revision):
+    entries.append(path)
+    raw = Path(path).read_bytes()
+    if file_revision(raw) != revision:
+        raise world.WorldPreconditionError("stale_revision")
+    return {"python": raw.decode("ascii")}
+
+def select(call):
+    selections.append(call["call_id"])
+    return world.GrantSelection("review", 1)
+
+def clock():
+    samples.append(len(checks))
+    if len(samples) == 1:
+        return 110
+    assert samples == [1, 2] and not entries
+    if case in ("withdraw", "direct", "stream"):
+        withdraw()
+    elif case == "reusable":
+        other = GrantStore(grant_path).claim("review", proposal, expected_revision=2,
+            attempt_id="other", call_id="call-other", now=111)
+        assert other.allowed and other.revision == 3
+    elif case == "cancel":
+        token.request()
+    return 200 if case == "expire" else 112
+
+definition = world.WorldTool("lookup", "Read the pinned CI version", schema(path="string", revision="string"),
+                             "read", "ci:v1", preflight, lookup)
+def compose(store, grants):
+    return world.WorldTools(session_id="chat", store=store, grants=grants, tools=[definition],
+        select_grant=select, observations=ToolObservations(), clock=clock, cancellation=token)
+
+def stream_owner(tools):
+    return DurableStreamingTurnRunner(ResponsesClient(url, timeout=5), tools.store,
+                                      tools=tools, tool_observations=tools.observations)
+
+book = GrantStore(grant_path)
+with TurnStore(turn_path) as store:
+    store.create_session("chat")
+    tools = compose(store, book)
+    assert [spec["name"] for spec in tools.specifications()] == ["lookup"]
+    proposal = tools.proposal("lookup", arguments)
+    grant = grant_permission(proposal, grant_id="review", source="user", user_event_id="approve",
+                             now=100, expires_at=200, one_use=case != "reusable")
+    book.create(grant)
+    assert checks == selections == samples == entries == tools.observations.events() == []
+    assert store.events("chat") == [] and book.get("review").revision == 1
+    if case == "direct":
+        runner = TurnRunner(ResponsesClient(url, timeout=5), tools, store, tool_observations=tools.observations)
+        runner.run("chat", prompt, model="fixture")
+    elif case == "stream":
+        runner = stream_owner(tools)
+        with tools.bind_stream(runner), raises(DurableStreamingTurnError) as lost:
+            runner.run("chat", prompt, model="fixture")
+        assert lost.exception.code == "stream_unknown"
+    else:
+        store.begin_turn("chat", "turn", {"model": "fixture"})
+        store.record_attempt("turn", "owned", item)
+        result = tools.dispatch(item)
+        store.record_observation("turn", "owned", result)
+    original, = store.recover("chat")
+
+expected_entries = ["ci.txt"] if case == "valid" else []
+assert entries == expected_entries, (case, entries, book.get("review"))
+assert checks == ["ci.txt"] * 2 and selections == ["call-ci"]
+before = turn_path.read_bytes(), grant_path.read_bytes()
+readonly = GrantStore(grant_path, read_only=True)
+with TurnStore(turn_path, read_only=True) as store:
+    turn, = store.recover("chat")
+    assert turn == original
+    effects = turn["effects"]
+    function, = [effect for effect in effects if effect["tool_call"] == item]
+    admission, = [effect for effect in effects if effect["tool_call"]["type"] == "world_admission"]
+    assert function["status"] == admission["status"] == "observed"
+    identity = function["effect_id"]
+    assert admission["effect_id"] == identity + ":world-admission"
+    evidence = admission["result"]["evidence"]
+    assert evidence == admission["tool_call"]["arguments"]
+    assert evidence["effect_id"] == evidence["attempt_id"] == identity
+    assert (evidence["tool"], evidence["binding"], evidence["call_id"]) == ("lookup", "ci:v1", "call-ci")
+    assert evidence["arguments"] == arguments and evidence["permission"] == asdict(proposal)
+    receipt = readonly.get_receipt(identity, "call-ci")
+    assert asdict(receipt) == evidence["claim"]
+    assert (receipt.revision, receipt.claimed_at) == (2, 110)
+    assert receipt.grant == replace(grant, consumed_at=110 if grant.one_use else None)
+    current, = readonly.list_grants("chat", max_grants=1, max_bytes=4096)
+    if grant.one_use:
+        assert readonly.list_receipts("chat", max_receipts=1, max_bytes=4096) == (receipt,)
+    output = function["result"]["result"] if case == "stream" else function["result"]
+    code = {"expire": "expired", "cancel": "cancelled", "reusable": "stale_grant_revision"}.get(case, "revoked")
+    expected = {"python": "3.13"} if case == "valid" else refusal(code)
+    assert output == {"type": "function_call_output", "call_id": "call-ci",
+                      "output": json.dumps(expected, separators=(",", ":"))}
+    if case in ("preflight", "withdraw", "direct", "stream"):
+        assert (current.revision, current.revocation_user_event_id) == (3, "withdraw")
+        assert current.grant == replace(receipt.grant, revoked_at=111)
+    if case == "direct":
+        assert turn["status"] == "published" and all(effect["status"] == "observed" for effect in effects)
+        assert turn["response"]["messages"][-1] == {"role": "assistant", "content": "Lookup refused."}
+        print(json.loads(output["output"])["error"]["message"])
+    if case == "stream":
+        recovered, = stream_owner(compose(store, readonly)).recover("chat")
+        assert recovered["status"] == "needs_reconciliation" and recovered["effects"] == effects
+        assert turn["response"] is None and store.messages("chat") == []
+        first, followup = [effect for effect in effects if effect["tool_call"]["type"] == "model_request"]
+        assert (lost.exception.turn_id, lost.exception.effect_id) == (turn["turn_id"], followup["effect_id"])
+        marker, = [effect for effect in effects if effect["tool_call"]["type"] == "stream_publication"]
+        assert {effect["effect_id"] for effect in effects if effect["status"] == "unknown"} == {
+            followup["effect_id"], marker["effect_id"]}
+        assert evidence["active_publication"] == {"turn_id": turn["turn_id"], "effect_id": marker["effect_id"],
+                                                "model_effect_id": first["effect_id"]}
+        print(recovered["status"])
+assert before == (turn_path.read_bytes(), grant_path.read_bytes())
+with TurnStore(turn_path) as store:
+    tools = compose(store, GrantStore(grant_path))
+    with raises(world.WorldDispatchError) as replay:
+        tools.dispatch(item)
+    assert replay.exception.code == "already_observed"
+    if case == "stream":
+        runner = stream_owner(tools)
+        with tools.bind_stream(runner), raises(DurableStreamingTurnError) as blocked:
+            runner.run("chat", prompt, model="fixture")
+        assert blocked.exception.code == "needs_reconciliation"
+    assert store.recover("chat") == [original] and not tools.observations.events()
+assert entries == expected_entries and selections == ["call-ci"] and checks == ["ci.txt"] * 2
+assert grant_path.read_bytes() == before[1]
+'''
+
+
+def _run_ci_review(tmp_path, installed_cli, case, provider=None):
+    root, target = Path(__file__).resolve().parents[1], installed_cli[1]
+    state = tmp_path / ".state"
+    state.mkdir()
+    raw = b"3.13"
+    (state / "ci.txt").write_bytes(raw)
+    arguments = {"path": "ci.txt", "revision": file_revision(raw)}
+    item = tool_call("call-ci", "lookup", json.dumps(arguments))
+    url = ""
+    if provider is not None:
+        base, requests, replies = provider
+        url = base.removesuffix("/v1") + f"/{case}/v1"
+        if case == "stream":
+            replies.extend([sse_reply(wire(tool_stream(item, identity="ci-parent"))), "disconnect"])
+        else:
+            replies.extend([dict(completed(response_id="ci-parent"), output=[item]), completed("Lookup refused.")])
+    code = _ADMISSION_HOST + inspect.getsource(schema) + inspect.getsource(file_revision) + inspect.getsource(refusal)
+    run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", code + _CI_REVIEW,
+                          target, root, case, url, json.dumps(item)], cwd=state, capture_output=True,
+                         text=True, timeout=30)
+    assert run.returncode == 0 and not run.stderr, run.stdout + run.stderr
+    if provider is not None:
+        assert [request["path"] for request in requests] == [f"/{case}/v1/responses"] * 2
+        spec = {"type": "function", "name": "lookup", "strict": False, "description": "Read the pinned CI version",
+                "parameters": schema(path="string", revision="string")}
+        common = {"model": "fixture", "stream": case == "stream", "tools": [spec]}
+        output = {"type": "function_call_output", "call_id": "call-ci",
+                  "output": json.dumps(refusal("revoked"), separators=(",", ":"))}
+        assert [request["body"] for request in requests] == [
+            {**common, "input": [{"role": "user", "content": "Which Python version does CI use?"}]},
+            {**common, "previous_response_id": "ci-parent", "input": [output]},
+        ]
+        assert publication_counts(state / f"{case}-turns.sqlite") == ((0, 0) if case == "stream" else (1, 1))
+        print(run.stdout.strip())
+
+
+@pytest.mark.parametrize("case", ["valid", "preflight", "withdraw", "expire", "cancel", "reusable"])
+def test_installed_ci_dispatch_at_final_clock(tmp_path, installed_cli, case):
+    _run_ci_review(tmp_path, installed_cli, case)
+
+
+def test_installed_ci_withdrawal_before_direct_read(tmp_path, installed_cli, provider):
+    _run_ci_review(tmp_path, installed_cli, "direct", provider)
+
+
+def test_installed_ci_withdrawal_before_stream_read(tmp_path, installed_cli, provider):
+    _run_ci_review(tmp_path, installed_cli, "stream", provider)
 
 
 _PIN_LOOKUP = r'''

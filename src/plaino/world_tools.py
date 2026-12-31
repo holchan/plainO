@@ -724,13 +724,13 @@ class WorldTools:
             self._preflight(tool, arguments)
         except WorldPreconditionError as error:
             return _refusal(error.code)
+        now = self._clock()
         current = self.grants.get(selection.grant_id)
         if current.grant.revoked_at is not None:
             return _refusal("revoked")
         # authorize cannot re-admit a consumed one-use grant. Check its committed
         # receipt's lifecycle without creating another claim or clearing use.
-        lifecycle = authorize(proposal, permission=replace(current.grant, consumed_at=None),
-                              now=self._clock())
+        lifecycle = authorize(proposal, permission=replace(current.grant, consumed_at=None), now=now)
         if not lifecycle.allowed:
             return _refusal(lifecycle.reason)
         if current.revision != claim.revision:

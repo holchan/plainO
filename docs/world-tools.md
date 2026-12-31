@@ -284,16 +284,27 @@ After a successful atomic claim, the adapter records an auxiliary effect with
 ID `<effect_id>:world-admission` in the same turn store. Its attempt and observed
 evidence retain the binding, exact arguments, permission scope and committed
 claim receipt. Both writes must acknowledge before provider execution.
-Preflight and current grant lifecycle/revision are checked again after those
-writes. This orders local admission; it is not a transaction with the external
-world, nor a remote idempotency guarantee.
+After those writes, `WorldTools` runs preflight again, samples the host clock,
+then reads the current grant. A withdrawal committed by that read, including
+one committed during the clock callback, returns `revoked` without entering
+the handler. A reusable grant advanced by another claim instead returns
+`stale_grant_revision`. The original receipt proves admission, not execution:
+a one-use approval stays spent even when the handler never ran. For example,
+if a reviewer withdraws a pinned CI lookup during that clock sample, the
+continuation carries only the refusal, not the file contents. If the streamed
+answer is lost, the lookup remains observed. Inspect the pending model and
+publication attempts instead of retrying the lookup.
+
+The grant store holds no transaction across host callbacks or provider work.
+Withdrawal after the final local grant check cannot reliably stop execution.
+The provider still owns its native preconditions; withdrawal does not settle
+an unknown outcome after entry.
 
 Preflight and grant denials return a correlated `function_call_output` whose JSON
 value is `{"error":{"code":"expired","message":"World tool refused before provider execution."}}`
 (with the relevant code). Expired, revoked, used, stale or mismatched grants
 dispatch zero provider effects. Registry schema errors use the registry's existing
-receipts. A refusal after consumption can leave a spent grant without any
-consequence; do not recreate it automatically. Provider exceptions and invalid
+receipts. Do not recreate a spent grant automatically. Provider exceptions and invalid
 results use the registry's ambiguity semantics, preserving the original effect
 as unknown through `TurnRunner`, except for the provider's explicit
 `WorldPreconditionError` assertion that its native guard refused before any
