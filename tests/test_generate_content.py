@@ -113,6 +113,7 @@ def test_unsupported_inputs_and_capabilities_never_enter_client():
     assert client.calls == []
 
 
+@pytest.mark.parametrize("include_details", [False, True])
 @pytest.mark.parametrize("parts, visible", [
     (None, []), ([{"text": "partial"}], ["partial"]),
     ([{"thought": True, "text": "internal"}], []),
@@ -121,8 +122,9 @@ def test_unsupported_inputs_and_capabilities_never_enter_client():
     ([{"thought": True, "text": "internal"}, {"text": "draft", "thought": False}], ["draft"]),
     ([{"thought": True, "text": "internal"}, {"text": "draft", "thoughtSignature": "YWJj"}], ["draft"]),
 ])
-def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, visible):
+def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, visible, include_details):
     raw = reply("gc-truncated")
+    raw["usageMetadata"] = {"totalTokenCount": 19, "thoughtsTokenCount": 4}
     candidate, = raw["candidates"]
     candidate["finishReason"] = "MAX_TOKENS"
     if parts is None:
@@ -133,7 +135,8 @@ def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, 
     with TurnStore(tmp_path / "partial.sqlite") as store:
         store.create_session("s")
         with pytest.raises(TurnError) as caught:
-            TurnRunner(provider(client), store=store).run("s", "question", model="alt")
+            TurnRunner(provider(client, include_usage_details=include_details), store=store,
+                       include_usage_details=include_details).run("s", "question", model="alt")
         assert caught.value.result.telemetry["status"] == "incomplete"
     with TurnStore(tmp_path / "partial.sqlite") as store:
         assert store.messages("s") == []
@@ -143,6 +146,9 @@ def test_max_tokens_is_retained_incomplete_and_never_published(tmp_path, parts, 
         assert [part["text"] for item in observed["output"] for part in item["content"]] == visible
         assert observed["provider_evidence"] == raw
         assert observed["incomplete_details"] == {"reason": "MAX_TOKENS"}
+        assert observed.get("usage") == ({"total_tokens": 19,
+            "output_tokens_details": {"reasoning_tokens": 4}} if include_details else None)
+        assert turn["status"] == "proposed" and turn["effects"][0]["status"] == "observed"
     assert len(client.calls) == 1
 
 
@@ -212,6 +218,59 @@ def test_usage_and_text_parts_stay_detached_from_native_evidence():
     assert result["provider_evidence"] == original
 
 
+@pytest.mark.parametrize("value", [None, 0, 1, "true", []])
+def test_usage_details_requires_bool_before_client_validation(value):
+    with pytest.raises(TypeError, match="^include_usage_details must be a bool$"):
+        provider(object(), include_usage_details=value)
+
+
+def test_usage_details_is_idle_and_does_not_change_native_requests():
+    raw = reply("gc", usageMetadata={"promptTokenCount": 3, "totalTokenCount": "ignored",
+                                    "thoughtsTokenCount": -1})
+    client = Client([raw, reply("gc2", usageMetadata={"totalTokenCount": 19, "thoughtsTokenCount": 4})])
+    request = {"model": "alt", "input": "Which version?", "instructions": "Use Python 3.14"}
+    ordinary = provider(client)
+    detailed = provider(client, include_usage_details=True)
+    for adapter in (ordinary, detailed):
+        adapter.require(CAPABILITIES)
+        assert adapter.validate_request(request) == request
+    assert ordinary.native_request(request) == detailed.native_request(request)
+    assert client.calls == []
+    assert ordinary.create(request)["usage"] == {"input_tokens": 3}
+    assert detailed.create(request)["usage"] == {
+        "total_tokens": 19, "output_tokens_details": {"reasoning_tokens": 4}}
+    assert client.calls[0] == client.calls[1]
+    raw["usageMetadata"] = {"promptTokenCount": 3, "totalTokenCount": 19, "thoughtsTokenCount": 4}
+    disabled = GenerateContentProvider(Client([raw]), include_usage_details=True,
+                                      capabilities=ProviderCapabilities(message_roles={"user"}))
+    assert "usage" not in disabled.create({"model": "alt", "input": "Which version?"})
+
+
+@pytest.mark.parametrize("field", ["totalTokenCount", "thoughtsTokenCount"])
+@pytest.mark.parametrize("value", [-1, True, "private count", 1.5])
+def test_invalid_usage_details_stay_unknown_without_retry(tmp_path, field, value):
+    client = Client([reply("gc", usageMetadata={field: value})])
+    database = tmp_path / "invalid.sqlite"
+    with TurnStore(database) as store:
+        store.create_session("s")
+        with pytest.raises(TurnError) as caught:
+            TurnRunner(provider(client, include_usage_details=True), store=store,
+                       include_usage_details=True).run("s", "Question?", model="alt")
+        error = caught.value.__cause__
+        assert type(error) is ResponsesProtocolError
+        assert str(error) == "Invalid generateContent response" and not hasattr(error, "response")
+        turn, = store.recover("s")
+        assert turn["response"] is None and turn["status"] == "needs_reconciliation"
+        effect, = turn["effects"]
+        assert effect["status"] == "unknown" and effect["result"] is None
+    with TurnStore(database) as store:
+        with pytest.raises(TurnError) as blocked:
+            TurnRunner(provider(client, include_usage_details=True), store=store).run("s", "Again?", model="alt")
+        assert blocked.value.code == "needs_reconciliation"
+        assert store.recover("s") == [turn] and store.messages("s") == []
+    assert len(client.calls) == 1
+
+
 @pytest.mark.parametrize("shape", ["plain", "bound", "slot", "partial"])
 def test_lazy_callable_is_idle_until_create(shape):
     events = []
@@ -261,33 +320,37 @@ def test_deferred_client_and_reply_do_not_run():
     assert entered == []
 
 
-def test_snapshot_bounds_cover_aliases_native_expansion_and_result():
+@pytest.mark.parametrize("include_details", [False, True])
+def test_snapshot_bounds_cover_aliases_native_expansion_and_result(include_details):
     repeated = ["x"]
     for _ in range(35):
         repeated = [repeated, repeated]
     client = Client([reply("gc", extra=repeated)])
     with pytest.raises(ValueError, match="^Invalid generateContent request$"):
-        provider(client, request_limits=SnapshotLimits(max_bytes=40)).validate_request(
+        provider(client, include_usage_details=include_details,
+                 request_limits=SnapshotLimits(max_bytes=40)).validate_request(
             {"model": "alt", "input": "x" * 100})
     assert client.calls == []
     limits = SnapshotLimits(max_occurrences=100)
-    adapter = provider(client, request_limits=limits, result_limits=limits)
+    adapter = provider(client, include_usage_details=include_details, request_limits=limits, result_limits=limits)
     with pytest.raises(ValueError, match="^Invalid generateContent request$"):
         adapter.create({"model": "alt", "input": repeated})
     with pytest.raises(ValueError, match="^Invalid generateContent request$"):
-        provider(client, request_limits=SnapshotLimits(max_depth=1)).create({"model": "alt", "input": "x"})
+        provider(client, include_usage_details=include_details,
+                 request_limits=SnapshotLimits(max_depth=1)).create({"model": "alt", "input": "x"})
     assert client.calls == []
     with pytest.raises(ResponsesProtocolError):
         adapter.create({"model": "alt", "input": "x"})
     assert len(client.calls) == 1
 
 
+@pytest.mark.parametrize("include_details", [False, True])
 @pytest.mark.parametrize("outcome, cause", [
     (TimeoutError("secret native body"), ResponsesTransportError),
     (reply("blocked", promptFeedback={"blockReasonMessage": "Prompt blocked."}), ResponsesProtocolError),
     (None, ResponsesProtocolError),
 ])
-def test_unknown_or_blocked_reply_fences_reopened_runner(tmp_path, outcome, cause):
+def test_unknown_or_blocked_reply_fences_reopened_runner(tmp_path, outcome, cause, include_details):
     reads = []
 
     class Deferred:
@@ -306,7 +369,8 @@ def test_unknown_or_blocked_reply_fences_reopened_runner(tmp_path, outcome, caus
     with TurnStore(path) as store:
         store.create_session("s")
         with pytest.raises(TurnError) as caught:
-            TurnRunner(provider(client), store=store).run("s", "question", model="alt")
+            TurnRunner(provider(client, include_usage_details=include_details), store=store).run(
+                "s", "question", model="alt")
         assert caught.value.result.telemetry["status"] == "unknown"
         assert isinstance(caught.value.__cause__, cause)
         assert reads == [] and not hasattr(caught.value.__cause__, "response")
@@ -366,6 +430,7 @@ def test_previewing_prepared_evidence_does_not_call_client():
 
 def installed_chat():
     from contextlib import closing, redirect_stderr, redirect_stdout
+    from functools import partial
     from http.client import HTTPConnection
     from io import StringIO
     import json
@@ -387,6 +452,10 @@ def installed_chat():
     for module in (cli, generate_content):
         assert Path(module.__file__).resolve().is_relative_to(target)
     os.environ["PLAINO_TEST_KEY"] = "loopback-test-only"
+    include_details = options[:1] == ["details"]
+    if include_details:
+        options = options[1:]
+    runner = partial(TurnRunner, include_usage_details=True) if include_details else TurnRunner
 
     class NativeHTTP:
         def __init__(self, *, base_url, api_key, timeout):
@@ -404,7 +473,8 @@ def installed_chat():
     def native(**options):
         return generate_content.GenerateContentProvider(
             NativeHTTP(**options), capabilities=ProviderCapabilities(
-                message_roles={"user", "assistant"}, instructions=True, usage=True))
+                message_roles={"user", "assistant"}, instructions=True, usage=True),
+            include_usage_details=include_details)
 
     if options:
         session, model, *arguments = options
@@ -412,8 +482,9 @@ def installed_chat():
         if model == "status":
             sys.exit(cli.main([*args, "--state-status"]))
         args.extend(["--base-url", base, "--timeout", "5", "--model", model, "--anonymous", *arguments])
-        if model == "alt":
-            sys.exit(cli.main(args, components=lambda state: (native, ToolRegistry, TurnRunner, TurnStore)))
+        if model == "alt" or include_details:
+            factory = native if model == "alt" else ResponsesClient
+            sys.exit(cli.main(args, components=lambda state: (factory, ToolRegistry, runner, TurnStore)))
         sys.exit(cli.main(args))
 
     original = ResponsesClient(base + "/v1", api_key=os.environ["PLAINO_TEST_KEY"], timeout=5)
@@ -571,7 +642,7 @@ def answer(response_id, text):
 
 
 @contextmanager
-def installed_peer(tmp_path, target, replies):
+def installed_peer(tmp_path, target, replies, *, probe=installed_chat):
     root = Path(__file__).resolve().parents[1]
     requests = []
 
@@ -599,9 +670,9 @@ def installed_peer(tmp_path, target, replies):
         try:
             base = f"http://127.0.0.1:{server.server_port}"
 
-            script = inspect.getsource(installed_chat) + "\ninstalled_chat()"
-
             def run(*args):
+                entry = installed_usage_report if args[:1] == ("report",) else probe
+                script = inspect.getsource(entry) + "\n" + entry.__name__ + "()"
                 return subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-c", script,
                                        target, root, base, *args], cwd=tmp_path, capture_output=True,
                                       text=True, encoding="utf-8", timeout=120)
@@ -698,3 +769,151 @@ def test_fresh_cli_after_empty_generate_content_cutoff(tmp_path, installed_targe
 def test_conflicting_empty_candidate_still_fences_reopened_cli(tmp_path, installed_target):
     exercise_reopen(tmp_path, installed_target, "conflict", cutoff(content={"role": "user", "parts": []}),
                     conflict=True)
+
+
+def installed_usage_probe():
+    from copy import deepcopy
+    from pathlib import Path
+    import sys
+
+    target, checkout, _ = sys.argv[1:]
+    sys.path.insert(0, target)
+    from plaino import generate_content
+    from plaino.providers import ProviderCapabilities
+
+    assert not Path.cwd().is_relative_to(checkout)
+    assert Path(generate_content.__file__).resolve().is_relative_to(target)
+    raw = {"responseId": "atomic", "candidates": [{"index": 0, "finishReason": "STOP",
+           "content": {"role": "model", "parts": [{"text": "3.14"}]}}], "usageMetadata": {
+               "promptTokenCount": 11, "candidatesTokenCount": 4, "cachedContentTokenCount": 0,
+               "totalTokenCount": 19, "thoughtsTokenCount": 4}}
+    original = deepcopy(raw)
+    calls = []
+
+    class Native:
+        def generate_content(self, model, body):
+            calls.append((model, body))
+            return raw
+
+    adapter = generate_content.GenerateContentProvider(Native(), include_usage_details=True,
+        capabilities=ProviderCapabilities(message_roles={"user"}, usage=True))
+    request = {"model": "alt", "input": "Which version?"}
+    result = adapter.create(request)
+    assert result["id"] == "atomic" and result["status"] == "completed"
+    assert result["usage"] == {"input_tokens": 11, "output_tokens": 4,
+        "input_tokens_details": {"cached_tokens": 0}, "total_tokens": 19,
+        "output_tokens_details": {"reasoning_tokens": 4}}
+    raw["usageMetadata"].clear()
+    raw["candidates"][0]["content"]["parts"].clear()
+    result["usage"]["output_tokens_details"]["reasoning_tokens"] = 99
+    result["output"][0]["content"].clear()
+    assert result["provider_evidence"] == original
+    for metadata, expected in (({"thoughtsTokenCount": 0}, {"output_tokens_details": {"reasoning_tokens": 0}}),
+                               ({"totalTokenCount": 0, "thoughtsTokenCount": None}, {"total_tokens": 0}),
+                               ({"totalTokenCount": None}, None), ({}, None)):
+        raw = deepcopy(original)
+        raw["usageMetadata"] = metadata
+        assert adapter.create(request).get("usage") == expected
+    assert len(calls) == 5
+
+
+def test_installed_generate_content_atomic_usage(tmp_path, installed_target):
+    with installed_peer(tmp_path, installed_target, [], probe=installed_usage_probe) as (run, requests):
+        result = run()
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert requests == []
+
+
+def installed_usage_report():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, checkout, base, mode, session = sys.argv[1:]
+    sys.path.insert(0, target)
+    from plaino import store, telemetry
+
+    assert not Path.cwd().is_relative_to(checkout)
+    for module in (store, telemetry):
+        assert Path(module.__file__).resolve().is_relative_to(target)
+    with store.TurnStore(session + ".sqlite") as journal:
+        rounds = tuple((turn["response"]["responses"][0]["id"], turn["response"]["telemetry"])
+                       for turn in journal.recover(session) if turn["status"] == "published")
+    print(json.dumps(telemetry.summarize_usage(rounds, max_rounds=10)))
+
+
+def read_usage_report(run, session):
+    result = run("report", session)
+    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+def test_installed_generate_content_usage_after_switch(tmp_path, installed_target):
+    earlier = answer("old", "3.13")
+    earlier["usage"] = {"total_tokens": 7, "output_tokens_details": {"reasoning_tokens": 0}}
+    native = reply("gc2", "3.14", usageMetadata={"promptTokenCount": 11, "candidatesTokenCount": 4,
+                   "cachedContentTokenCount": 0, "totalTokenCount": 19, "thoughtsTokenCount": 4})
+    with installed_peer(tmp_path, installed_target, [earlier, native]) as (run, requests):
+        first = run("details", "release", "first", "--instructions", "Use Python 3.13", "Earlier?")
+        assert (first.returncode, first.stdout, first.stderr) == (0, "3.13\n", "")
+        second = run("details", "release", "alt", "--instructions", "Use Python 3.14", "Which version?")
+        assert (second.returncode, second.stdout, second.stderr) == (0, "3.14\n", "")
+        print(second.stdout, end="")
+        summary = read_usage_report(run, "release")
+    assert requests == [
+        ("/responses", {"model": "first", "stream": False, "instructions": "Use Python 3.13",
+                        "input": [{"role": "user", "content": "Earlier?"}]}),
+        ("/models/alt:generateContent", {"systemInstruction": {"parts": [{"text": "Use Python 3.14"}]},
+            "contents": [{"role": "user", "parts": [{"text": "Earlier?"}]},
+                         {"role": "model", "parts": [{"text": "3.13"}]},
+                         {"role": "user", "parts": [{"text": "Which version?"}]}]})]
+    with closing(sqlite3.connect(tmp_path / "release.sqlite")) as connection:
+        rows = connection.execute("SELECT response_json FROM turns WHERE session_id='release' ORDER BY rowid").fetchall()
+        assert len(rows) == 2
+        saved = json.loads(rows[1][0])
+        response, = saved["responses"]
+        assert response["provider_evidence"] == native and response["id"] == "gc2"
+        assert response["usage"] == {"input_tokens": 11, "output_tokens": 4,
+            "input_tokens_details": {"cached_tokens": 0}, "total_tokens": 19,
+            "output_tokens_details": {"reasoning_tokens": 4}}
+        assert saved["telemetry"]["usage"] == {"input_tokens": 11, "output_tokens": 4, "cached_tokens": 0,
+                                               "total_tokens": 19, "reasoning_tokens": 4}
+        assert connection.execute("SELECT count(*) FROM messages WHERE session_id='release'").fetchone() == (2,)
+    assert summary["total_tokens"] == {"reported_subtotal": 26, "reporting_rounds": 2, "total": 26}
+    assert summary["reasoning_tokens"] == {"reported_subtotal": 4, "reporting_rounds": 2, "total": 4}
+    total, reasoning = summary["total_tokens"], summary["reasoning_tokens"]
+    print(f"release: {total['total']} tokens reported by {total['reporting_rounds']}/{len(rows)} replies; "
+          f"{reasoning['total']} reasoning tokens")
+
+
+def test_installed_generate_content_usage_after_disconnect(tmp_path, installed_target):
+    native = reply("gc-zero", "3.14", usageMetadata={"thoughtsTokenCount": 0})
+    with installed_peer(tmp_path, installed_target, [native, None]) as (run, requests):
+        first = run("details", "fresh", "alt", "--instructions", "Use Python 3.14", "Which version?")
+        assert (first.returncode, first.stdout, first.stderr) == (0, "3.14\n", "")
+        before = read_usage_report(run, "fresh")
+        assert before["total_tokens"] == {"reported_subtotal": 0, "reporting_rounds": 0, "total": None}
+        assert before["reasoning_tokens"] == {"reported_subtotal": 0, "reporting_rounds": 1, "total": 0}
+        lost = run("details", "fresh", "alt", "--instructions", "Use Python 3.14", "Did it arrive?")
+        assert lost.returncode == 1 and not lost.stdout and "No automatic retry." in lost.stderr
+        print(lost.stderr, end="", file=sys.stderr)
+        database = tmp_path / "fresh.sqlite"
+        attempt = assert_cutoff_state(database, "fresh", run("fresh", "status"), None, 1)
+        successor = run("details", "fresh", "first", "Try again?")
+        assert successor.returncode == 1 and not successor.stdout and "No automatic retry." in successor.stderr
+        assert assert_cutoff_state(database, "fresh", run("fresh", "status"), None, 1) == attempt
+        after = read_usage_report(run, "fresh")
+    assert after == before
+    assert requests == [("/models/alt:generateContent", {
+        "systemInstruction": {"parts": [{"text": "Use Python 3.14"}]}, "contents": contents}) for contents in (
+            [{"role": "user", "parts": [{"text": "Which version?"}]}],
+            [{"role": "user", "parts": [{"text": "Which version?"}]},
+             {"role": "model", "parts": [{"text": "3.14"}]},
+             {"role": "user", "parts": [{"text": "Did it arrive?"}]}])]
+    with closing(sqlite3.connect(database)) as connection:
+        saved, = connection.execute("SELECT response_json FROM turns WHERE session_id='fresh' AND response_json IS NOT NULL").fetchone()
+        assert json.loads(saved)["telemetry"]["usage"] == {
+            "input_tokens": None, "output_tokens": None, "cached_tokens": None,
+            "total_tokens": None, "reasoning_tokens": 0}
+    print(f"fresh: total {'unknown' if after['total_tokens']['total'] is None else after['total_tokens']['total']}; "
+          f"reasoning {after['reasoning_tokens']['total']}; needs_reconciliation")

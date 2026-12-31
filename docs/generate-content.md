@@ -31,8 +31,32 @@ Each user/assistant message maps to one user/model `contents` item. Strings, ord
 
 Completion requires a nonblank `responseId` and one unblocked index-zero `STOP` model
 candidate with visible text (`thought` absent or false). Thoughts and string `thoughtSignature`
-values stay only in full `provider_evidence`. With `usage=True`, only reported prompt,
-candidate and cached token counts map to usage, including zero.
+values stay only in full `provider_evidence`. With `usage=True`, reported prompt,
+candidate and cached token counts map to usage, including zero. Detailed fields
+are ignored by default, while the detached native evidence retains them.
+
+To read reported totals across a saved chat's provider switch, opt in at both
+the adapter and the runner:
+
+```python
+provider = GenerateContentProvider(client, capabilities=text, include_usage_details=True)
+runner = TurnRunner(provider, store=store, include_usage_details=True)
+```
+
+`include_usage_details` requires a bool. The adapter maps `totalTokenCount` to
+`usage.total_tokens` and `thoughtsTokenCount` to
+`usage.output_tokens_details.reasoning_tokens`, only when reported and non-null.
+Zero is a reported count; null or absent means unknown, never zero. No usage is
+exposed when the usage capability is off. Reporting options leave native requests
+and snapshot limits unchanged and cause no extra calls.
+
+The runner retains the flat `total_tokens` and `reasoning_tokens` counters in its
+telemetry alongside each published exchange. Reopen `TurnStore`, then pass the
+published model rounds' distinct IDs and telemetry snapshots to `summarize_usage`.
+A complete total requires a report from every supplied round. The adapter does
+not derive totals, subtract thoughts from candidate counts, estimate tokens or
+establish billing. Invalid detailed counts reject the reply without exposing its
+payload; recovery still requires reconciliation before another send.
 
 An otherwise valid `MAX_TOKENS` reply can omit `content`, send `{}` or send
 `{"parts": []}`. The adapter preserves the original shape, response ID and usage
