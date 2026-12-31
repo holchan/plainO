@@ -73,6 +73,18 @@ Blocks `"Use"` and `" 3.14."` print `Use 3.14.` with no inserted separator.
 `usage.tokens.input_tokens` and `output_tokens` are reported. Missing counts
 remain unavailable; `billed_units` is evidence, never a substitute.
 
+Requests send explicit messages, never a parent. Replies must also be parentless:
+an absent or null top-level `previous_response_id` is accepted; any other value
+(including an empty string, false or an earlier saved response ID) raises
+`ResponsesProtocolError` before normalization. Quoted text and nested metadata
+do not claim a parent. This rule also applies to text-bearing `MAX_TOKENS` replies.
+There is no response receipt, payload diagnostic, fallback or automatic retry.
+The disputed reply is neither printed nor published or forwarded as history.
+Inspect `python -B -m plaino.cli --state conversation.sqlite --session-id chat --state-status`:
+the local turn remains `needs_reconciliation`, with the same `unknown` model
+request effect. Reopening on either provider cannot resend it or submit another
+prompt until caller-owned reconciliation; published history remains readable.
+
 `MAX_TOKENS` returns an incomplete observation. If the identified assistant
 message explicitly has `content: []`, the adapter returns `output: []` rather
 than inventing a message. Nonempty text blocks remain partial output. The
@@ -91,4 +103,4 @@ before sending again. Switching providers does not clear the fence.
 Run `python -B -m pytest -q -s -W error -p no:cacheprovider tests/test_cohere_chat.py`
 from the checkout with the test and wheel build dependencies installed. The
 installed CLI cases use scripted loopback HTTP, not live Cohere credentials.
-The successful switch leaves `.state/v2-chat.sqlite` for inspection.
+The successful switch prints its temporary `v2-chat.sqlite` path for inspection.

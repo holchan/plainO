@@ -335,10 +335,199 @@ def terminal(tmp_path, installed_cli, provider):
         ], cwd=destination, env={**os.environ, "LOOPBACK_KEY": "scripted-loopback-only"},
             input="", capture_output=True, encoding="utf-8", timeout=15)
         print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
         assert "scripted-loopback-only" not in result.stdout + result.stderr
         return result.returncode, result.stdout, result.stderr
 
     return run, state, posts, replies
+
+
+def test_installed_parentless_reply_admission(installed_cli):
+    destination, target = installed_cli
+    script = HOST.split("class NativeHTTP:", 1)[0] + '''
+native = json.loads(sys.argv[3])
+request = {"model": "named", "input": "Which version?"}
+capabilities = providers.ProviderCapabilities(message_roles={"user", "assistant"}, instructions=True, usage=True)
+class Client:
+    def __init__(self, reply):
+        self.reply, self.requests = reply, []
+    def create(self, request):
+        self.requests.append(request)
+        return self.reply
+for reason in ("COMPLETE", "MAX_TOKENS"):
+    for parent in ("other-session", "", False, "r-1"):
+        client = Client({**native, "finish_reason": reason, "previous_response_id": parent})
+        adapter = cohere_chat.CohereChatProvider(client, capabilities=capabilities)
+        assert adapter.validate_request(request) == request and client.requests == []
+        try:
+            adapter.create(request)
+        except responses.ResponsesProtocolError as error:
+            assert not hasattr(error, "response")
+            assert str(error) == "Invalid Cohere v2 chat response"
+        else:
+            raise AssertionError((reason, parent, "foreign reply accepted"))
+        assert client.requests == [{"model": "named", "stream": False,
+                                    "messages": [{"role": "user", "content": "Which version?"}]}]
+    for null_parent in (False, True):
+        raw = json.loads(sys.argv[3])
+        raw["finish_reason"] = reason
+        raw["metadata"] = {"previous_response_id": "quoted-parent"}
+        quote = {"type": "text", "text": ' "previous_response_id": "quoted-parent"'}
+        raw["message"]["content"].append(quote)
+        if null_parent:
+            raw["previous_response_id"] = None
+        client = Client(raw)
+        adapter = cohere_chat.CohereChatProvider(client, capabilities=capabilities)
+        result = adapter.create(request)
+        assert result["provider_evidence"] == raw and result["provider_evidence"] is not raw
+        assert result["usage"] == {"input_tokens": 11, "output_tokens": 4}
+        assert result["status"] == ("completed" if reason == "COMPLETE" else "incomplete")
+        assert result["output"][0]["content"] == [
+            {"type": "output_text", "text": block["text"]} for block in raw["message"]["content"]]
+        for parent in (None, "", False, "r-1"):
+            try:
+                adapter.create({**request, "previous_response_id": parent})
+            except providers.UnsupportedCapability:
+                pass
+            else:
+                raise AssertionError("request parent accepted")
+        assert len(client.requests) == 1
+print("Installed host: 8 parent conflicts rejected; 4 parentless controls preserved; no retries")
+'''
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script,
+                             str(target), "cohere", json.dumps(reply())], cwd=destination,
+                            capture_output=True, text=True, encoding="utf-8", timeout=15)
+    print(result.stdout, end="")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == ""
+
+
+def assert_parent_conflict_fenced(terminal, installed_cli, *, saved, reason="COMPLETE", parent="other-session"):
+    run, state, posts, replies = terminal
+    current = "Use Python 3.14."
+    first = {"role": "user", "content": "Which version?"}
+    answer = {"role": "assistant", "content": "Use 3.13."}
+    if saved:
+        replies.append(completed("Use 3.13.", response_id="r-1"))
+        assert run("responses", "Which version?", "Use Python 3.13.") == (0, "Use 3.13.\n", "")
+        assert posts[0]["body"] == {"model": "named", "stream": False,
+                                   "instructions": "Use Python 3.13.", "input": [first]}
+    foreign = {**reply(), "finish_reason": reason, "previous_response_id": parent}
+    foreign["message"] = {"role": "assistant", "content": [{"type": "text", "text": "Wrong chat."}]}
+    replies.append(foreign)
+    code, output, error = run("cohere", "And now?", current)
+    assert (code, output) == (1, "") and "No automatic retry." in error
+    assert posts[-1]["body"] == {"model": "named", "stream": False, "messages": [
+        {"role": "system", "content": current}, *([first, answer] if saved else []),
+        {"role": "user", "content": "And now?"},
+    ]}
+    with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True)) as database:
+        before = list(database.iterdump())
+        rows = database.execute("SELECT content FROM messages WHERE session_id='chat'").fetchall()
+        assert [json.loads(body)["messages"] for body, in rows] == ([[first, answer]] if saved else [])
+        pending, = database.execute("SELECT turn_id, response_json FROM turns WHERE response_json IS NULL")
+        assert pending[1] is None
+        attempt, = database.execute(
+            "SELECT effect_id, turn_id, result_json, json_extract(tool_call_json, '$.type') "
+            "FROM effects WHERE result_json IS NULL")
+        assert attempt[1:] == (pending[0], None, "model_request")
+    destination, target = installed_cli
+    inspection = subprocess.run([
+        sys.executable, "-I", "-S", "-B", "-W", "error", "-c",
+        HOST.split("class NativeHTTP:", 1)[0] + "raise SystemExit(cli.main(sys.argv[3:]))",
+        str(target), "cohere", "--state-status", "--state", str(state), "--session-id", "chat",
+    ], cwd=destination, capture_output=True, text=True, encoding="utf-8", timeout=15)
+    print(inspection.stdout, end="")
+    assert inspection.returncode == 0 and inspection.stderr == ""
+    status = json.loads(inspection.stdout)["turns"]
+    assert len(status) == int(saved) + 1
+    assert status[-1]["turn_id"] == pending[0] and status[-1]["status"] == "needs_reconciliation"
+    assert status[-1]["effects"] == [{"effect_id": attempt[0], "call_id": f"{pending[0]}:model:0",
+                                      "status": "unknown"}]
+    diagnostics = error + inspection.stdout
+    for protocol in ("cohere", "responses"):
+        code, output, error = run(protocol, "Try again?", current)
+        assert (code, output) == (1, "") and "No automatic retry." in error
+        diagnostics += error
+        with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True)) as database:
+            assert list(database.iterdump()) == before
+        reopened = subprocess.run(inspection.args, cwd=destination, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=15)
+        print(reopened.stdout, end="")
+        assert (reopened.returncode, reopened.stdout, reopened.stderr) == (0, inspection.stdout, "")
+    assert "previous_response_id" not in diagnostics + repr(before)
+    for disputed in ("Wrong chat.", "c-2", "other-session"):
+        assert disputed not in diagnostics + repr(before) + repr(posts)
+    assert [post["path"] for post in posts] == (["/v1/responses"] if saved else []) + ["/v2/chat"]
+    assert not replies
+    print(f"{reason}: publications={int(saved)}; unresolved={pending[0]}/{attempt[0]}; no further POSTs")
+
+
+@pytest.mark.parametrize("parent", ["other-session", "r-1"])
+def test_installed_foreign_parent_fences_cohere_switch(terminal, installed_cli, parent):
+    assert_parent_conflict_fenced(terminal, installed_cli, saved=True, parent=parent)
+
+
+@pytest.mark.parametrize("reason", ["COMPLETE", "MAX_TOKENS"])
+def test_installed_fresh_cohere_parent_conflict(terminal, installed_cli, reason):
+    assert_parent_conflict_fenced(terminal, installed_cli, saved=False, reason=reason)
+
+
+def test_installed_null_parent_keeps_cohere_history(terminal):
+    run, state, posts, replies = terminal
+    native = {**reply(), "previous_response_id": None}
+    replies.extend([completed("Use 3.13.", response_id="r-1"), native, completed("Ready.", response_id="r-3")])
+    assert run("responses", "Which version?", "Use Python 3.13.") == (0, "Use 3.13.\n", "")
+    assert run("cohere", "And now?", "Use Python 3.14.") == (0, "Use 3.14.\n", "")
+    assert run("responses", "Why?", "Only current rule.") == (0, "Ready.\n", "")
+    first = {"role": "user", "content": "Which version?"}
+    answer = {"role": "assistant", "content": "Use 3.13."}
+    second = {"role": "user", "content": "And now?"}
+    latest = {"role": "assistant", "content": "Use 3.14."}
+    question = {"role": "user", "content": "Why?"}
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v2/chat", "/v1/responses"]
+    assert [post["body"] for post in posts] == [
+        {"model": "named", "stream": False, "instructions": "Use Python 3.13.", "input": [first]},
+        {"model": "named", "stream": False, "messages": [
+            {"role": "system", "content": "Use Python 3.14."}, first, answer, second]},
+        {"model": "named", "stream": False, "instructions": "Only current rule.",
+         "input": [first, answer, second, latest, question]},
+    ]
+    with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True)) as database:
+        rows = database.execute("SELECT content FROM messages ORDER BY message_id").fetchall()
+        assert [json.loads(body)["messages"] for body, in rows] == [
+            [first, answer], [second, latest], [question, {"role": "assistant", "content": "Ready."}]]
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        receipt, = database.execute("SELECT response_json FROM turns ORDER BY rowid LIMIT 1 OFFSET 1").fetchone()
+        response = json.loads(receipt)["responses"][0]
+        assert response["provider_evidence"] == native
+        assert response["usage"] == {"input_tokens": 11, "output_tokens": 4}
+    print("Null parent: 3 publications; c-2 retained; tokens=11/4; no unknown attempts")
+
+
+def test_installed_text_cutoff_remains_observed(terminal):
+    run, state, posts, replies = terminal
+    native = {**reply(), "finish_reason": "MAX_TOKENS"}
+    replies.extend([native, completed("Ready.")])
+    code, output, error = run("cohere", "First?", "Current rule.")
+    assert (code, output) == (1, "") and "No automatic retry." in error
+    with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True)) as database:
+        assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+        assert database.execute("SELECT response_json FROM turns").fetchall() == [(None,)]
+        receipt, = database.execute("SELECT result_json FROM effects").fetchone()
+        response = json.loads(receipt)["response"]
+        assert response["provider_evidence"] == native and response["status"] == "incomplete"
+        assert response["output"][0]["content"] == [
+            {"type": "output_text", "text": "Use"}, {"type": "output_text", "text": " 3.14."}]
+        assert response["usage"] == {"input_tokens": 11, "output_tokens": 4}
+    assert run("responses", "Why?", "New rule.") == (0, "Ready.\n", "")
+    assert [post["path"] for post in posts] == ["/v2/chat", "/v1/responses"]
+    assert [post["body"] for post in posts] == [
+        {"model": "named", "stream": False, "messages": [
+            {"role": "system", "content": "Current rule."}, {"role": "user", "content": "First?"}]},
+        {"model": "named", "stream": False, "instructions": "New rule.",
+         "input": [{"role": "user", "content": "Why?"}]},
+    ]
 
 
 def test_installed_cli_switches_to_v2_chat(terminal):
@@ -366,10 +555,9 @@ def test_installed_cli_switches_to_v2_chat(terminal):
         assert [(role, json.loads(body)["messages"]) for role, body in rows] == [
             ("assistant", [first, answer]), ("assistant", [second, {"role": "assistant", "content": "Use 3.14."}]),
         ]
-    journal = Path(__file__).resolve().parents[1] / ".state" / "v2-chat.sqlite"
-    journal.parent.mkdir(exist_ok=True)
+    journal = state.with_name("v2-chat.sqlite")
     shutil.copyfile(state, journal)
-    print("POST /v1/responses=1 /v2/chat=1; c-2 tokens=11/4 billed input=8")
+    print(f"POST /v1/responses=1 /v2/chat=1; c-2 tokens=11/4 billed input=8; journal={journal}")
 
 
 def test_installed_empty_cutoff_keeps_direct_history(terminal):
