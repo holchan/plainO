@@ -60,7 +60,7 @@ def _model_request(effect: dict, turn_id: str, number: int) -> dict:
     return call["arguments"]
 
 
-def _original_response(row: dict, first: dict) -> dict:
+def _check_initial_request(row: dict, first: dict) -> None:
     request = _model_request(first, row["turn_id"], 0)
     history = request.get("input")
     tools = request.get("tools", [])
@@ -75,17 +75,30 @@ def _original_response(row: dict, first: dict) -> dict:
                    or item["role"] not in ("user", "assistant") or type(item["content"]) is not str
                    for item in history) or history[-1]["role"] != "user"):
         raise ValueError("expected the original direct proposal and matching attempt")
-    result = first["result"]
+
+
+def _round_proposals(effect: dict, parent: str | None) -> tuple[str, list[dict]]:
+    result = effect["result"]
     response = result.get("response")
     if (result.keys() != {"type", "response"} or result["type"] != "model_response"
             or type(response) is not dict or response.get("status") != "completed"
-            or response.get("error") is not None or type(response.get("output")) is not list):
-        raise ValueError("expected a completed original model response")
-    _identifier(response.get("id"))
-    return response
+            or response.get("error") is not None or response.get("incomplete_details") is not None
+            or response.get("previous_response_id", parent) != parent
+            or type(response.get("output")) is not list):
+        raise ValueError("expected a completed model response with matching parent")
+    proposals = []
+    for item in response["output"]:
+        if (type(item) is not dict or item.get("type") == "custom_tool_call"
+                or (item.get("type") == "message" and item.get("status", "completed") != "completed")):
+            raise ValueError("invalid model output item")
+        if item.get("type") == "function_call":
+            proposals.append(item)
+    if not proposals:
+        raise ValueError("expected a nonempty function batch")
+    return _identifier(response.get("id")), proposals
 
 
-def _entry(index: int, proposal: dict, effect: dict, attempted: object) -> DirectInput:
+def _entry(index: int, proposal: dict, effect: dict) -> DirectInput:
     if (not _same_json(proposal, effect["tool_call"])
             or proposal.get("status", "completed") != "completed"
             or type(proposal.get("arguments")) is not str):
@@ -93,9 +106,8 @@ def _entry(index: int, proposal: dict, effect: dict, attempted: object) -> Direc
     name = _identifier(proposal.get("name"))
     result = effect["result"]
     if (result.keys() != {"type", "call_id", "output"} or result["type"] != "function_call_output"
-            or result["call_id"] != effect["call_id"] or type(result["output"]) is not str
-            or not _same_json(result, attempted)):
-        raise ValueError("observed output does not match the follow-up input")
+            or result["call_id"] != effect["call_id"] or type(result["output"]) is not str):
+        raise ValueError("expected a correlated function output")
     return DirectInput(index, effect["effect_id"], effect["call_id"], name, result["output"])
 
 
@@ -116,38 +128,41 @@ def inspect_direct_inputs(
             or row["status"] != "needs_reconciliation" or row["response"] is not None):
         raise ValueError("expected the selected unpublished recovery page row")
     count = len(row["effects"])
-    if count < 3 or count > max_effects or count - 2 > max_calls:
-        raise ValueError("expected a bounded nonempty batch between two model effects")
+    if count < 3 or count > max_effects:
+        raise ValueError("expected a bounded direct continuation chain")
     row = _json_value(row, path="recovery row")
     effects = row["effects"]
     _check_effects(effects, model_effect_id)
     first, last = effects[0], effects[-1]
-    response = _original_response(row, first)
-    followup = _model_request(last, turn_id, 1)
-    inputs = followup.get("input")
-    if (type(inputs) is not list or len(inputs) != count - 2
-            or not _same_json(followup, {**row["request"], "input": inputs,
-                                         "previous_response_id": response["id"]})):
-        raise ValueError("mismatched follow-up request")
-
-    entries = []
+    _check_initial_request(row, first)
+    responses = set()
+    parent = None
+    position = 0
     remaining = max_output_bytes
-    for item in response["output"]:
-        if type(item) is not dict or item.get("type") == "custom_tool_call":
-            raise ValueError("invalid original output item")
-        if item.get("type") != "function_call":
-            continue
-        index = len(entries)
-        if index >= len(inputs):
-            raise ValueError("unaccounted function proposal")
-        entry = _entry(index, item, effects[index + 1], inputs[index])
-        if len(entry.output) > remaining:
-            raise ValueError("outputs exceed max_output_bytes")
-        remaining -= len(entry.output.encode("utf-8"))
-        if remaining < 0:
-            raise ValueError("outputs exceed max_output_bytes")
-        entries.append(entry)
-    if len(entries) != len(inputs):
-        raise ValueError("missing function proposal")
-    return DirectInputs(session_id, turn_id, first["effect_id"], model_effect_id,
-                        response["id"], last["status"], tuple(entries))
+    while True:
+        parent, proposals = _round_proposals(effects[position], parent)
+        if parent in responses:
+            raise ValueError("duplicate model response identity")
+        responses.add(parent)
+        max_calls -= len(proposals)
+        successor = position + 1 + len(proposals)
+        if max_calls < 0 or successor >= count:
+            raise ValueError("unaccounted or over-budget function proposals")
+        entries, outputs = [], []
+        for index, proposal in enumerate(proposals):
+            effect = effects[position + 1 + index]
+            entry = _entry(index, proposal, effect)
+            if len(entry.output) > remaining:
+                raise ValueError("outputs exceed max_output_bytes")
+            remaining -= len(entry.output.encode("utf-8"))
+            if remaining < 0:
+                raise ValueError("outputs exceed max_output_bytes")
+            entries.append(entry)
+            outputs.append(effect["result"])
+        followup = _model_request(effects[successor], turn_id, len(responses))
+        if not _same_json(followup, {**row["request"], "previous_response_id": parent, "input": outputs}):
+            raise ValueError("mismatched follow-up request")
+        if successor == count - 1:
+            return DirectInputs(session_id, turn_id, first["effect_id"], model_effect_id,
+                                parent, last["status"], tuple(entries))
+        position = successor
