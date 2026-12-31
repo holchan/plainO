@@ -1,6 +1,6 @@
 """Select original evidence characters from a governed conversation preview."""
 
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 
 from .authority import Authority
 from .context import ContextItem, Passage
@@ -9,6 +9,29 @@ from .context_request import PreparedContextRequest, RequestCharacter
 from .conversation_context import (
     ConversationBinding, PreparedConversationContext, prepare_conversation_context,
 )
+
+
+def _matches_preview(actual: object, expected: object) -> bool:
+    """Follow the rebuilt structure, comparing strings without host equality or display."""
+    if isinstance(expected, str):
+        return isinstance(actual, str) and str.__eq__(actual, expected) is True
+    if type(actual) is not type(expected):
+        return False
+    if is_dataclass(expected):
+        return all(_matches_preview(getattr(actual, field.name), getattr(expected, field.name))
+                   for field in fields(expected))
+    if isinstance(expected, (list, tuple)):
+        return len(actual) == len(expected) and all(
+            _matches_preview(value, original) for value, original in zip(actual, expected)
+        )
+    if isinstance(expected, dict):
+        if len(actual) != len(expected) or not all(isinstance(key, str) for key in actual):
+            return False
+        literal = {str.__str__(key): value for key, value in actual.items()}
+        return literal.keys() == expected.keys() and all(
+            _matches_preview(literal[key], value) for key, value in expected.items()
+        )
+    return actual == expected
 
 
 def _validated_projection(
@@ -25,38 +48,46 @@ def _validated_projection(
     if (type(items) is not tuple or not items or len(items) > max_items
             or type(origins) is not tuple or len(origins) != len(items)):
         raise ValueError("invalid or excessive preview items")
-    groups = {name: [] for name in (
-        "governing", "selected", "required_effect", "recent", "current_input",
-    )}
+    binding = prepared.binding
+    project = str.__str__(binding.project_scope)
+    session = str.__str__(binding.session_scope)
+    scopes = {
+        "governing": (project,), "selected": None, "required_effect": (project, session),
+        "recent": (session,), "current_input": (session,),
+    }
+    groups = {name: [] for name in scopes}
     for item, origin in zip(items, origins, strict=True):
         if (not isinstance(item, ContextItem) or not isinstance(item.passage, Passage)
                 or type(origin) is not str or origin not in groups):
             raise ValueError("invalid preview item or origin")
+        allowed = scopes[origin]
+        if allowed is not None and str.__str__(item.passage.source.scope) not in allowed:
+            raise ValueError("preview source scope differs from binding; prepare again")
         groups[origin].append(item.passage)
     if len(groups["current_input"]) != 1:
         raise ValueError("preview must contain one current input")
 
-    binding = prepared.binding
     rebuilt = prepare_conversation_context(
         binding, authority=authority, model=model, current_input=groups["current_input"][0],
         selected=(OptionalEvidence(passage) for passage in groups["selected"]),
         required_effects=groups["required_effect"], recent=groups["recent"],
         max_items=max_items, max_bytes=max_request_bytes, max_request_bytes=max_request_bytes,
     )
-    if (rebuilt.origins != origins or rebuilt.plan.items != items
-            or rebuilt.request != prepared.request):
+    if (project != str.__str__(authority.scope) or rebuilt.origins != origins
+            or not _matches_preview(items, rebuilt.plan.items)
+            or not _matches_preview(prepared.request, rebuilt.request)):
         raise ValueError("preview differs from the governed request; prepare again")
 
     projected = []
     provenance = []
-    for item, entry in zip(items, prepared.request.provenance, strict=True):
+    for item, entry in zip(rebuilt.plan.items, rebuilt.request.provenance, strict=True):
         if item.kind == "instruction":
             local = replace(item.passage.source, scope=binding.session_scope)
             item = replace(item, passage=replace(item.passage, source=local))
             entry = replace(entry, source=local)
         projected.append(item)
         provenance.append(entry)
-    return replace(prepared.request, provenance=tuple(provenance)), tuple(projected)
+    return replace(rebuilt.request, provenance=tuple(provenance)), tuple(projected)
 
 
 def select_preview_quote(
