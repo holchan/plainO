@@ -42,6 +42,10 @@ and new `3.14` at `[16,20)`. The old offsets on the new original select `thon`,
 not the replacement. Both returned passages retain their own whole-byte digest
 and tool origin. Eight aggregate selected UTF-8 bytes suffice; seven fail.
 
+To answer "Which version was replaced?", build `selection_json` with
+`old.source`, `old.start` and `old.end` instead. For `ci.txt`, this pins just
+`3.13` from its earlier revision. Set `--max-evidence-bytes 4` for that quote.
+
 Only deliberately passing `selection_json` to the existing governed CLI brings
 that historical passage into the next prompt. With an already adopted project
 rule `Use Python 3.14`, use `--durable-stream --state cited.sqlite
@@ -62,6 +66,14 @@ The receipt must match the requested nonblank operation ID, path and revisions,
 have status `applied`, `requires_readback` exactly false, no error, equal ordered
 `edits`/`applied_edits`, and consistent observed path, revision, identity, encoding,
 byte count and character count. Unrecognized receipt fields are rejected.
+
+Both `path` and `observed_source.path` must spell the pinned file key exactly.
+A `ci.txt` receipt cannot cite `CI.txt`, even when both files have identical
+before and after bytes. The selector compares Unicode code points without
+normalization, filesystem lookup or a host string subtype's equality or display
+rules. A mismatch in either path raises `ValueError` before either passage is
+returned. Check this join before handing off the pin: the CLI never sees the
+receipt and cannot authenticate it or reconstruct the association.
 
 Every original range, expected string and unchanged gap/suffix must reconstruct
 the complete after original exactly. No diff, text search, normalization,
@@ -87,11 +99,10 @@ remote completion. A caller can fabricate a coherent receipt and originals.
 No live I/O, grants, archival, adoption, provider calls or submission occur here.
 Current rules remain owned by `GoverningStore`, not historical tool text.
 
-Run `python -B -m pytest -q -s -W error -p no:cacheprovider
-tests/test_edit_citations.py::test_installed_cli_quotes_applied_replacement`.
-The installed-wheel scenario captures real local edits, removes their live
-files, reopens the archive in a fresh isolated process, then invokes the ordinary
-governed CLI twice. It inspects loopback Responses requests and persisted
-provenance/publications independently and relays actual CLI stdout. Responses
+Run `python -B -W error -m pytest -q -s -p no:cacheprovider tests/test_edit_citations.py`.
+The installed-wheel scenarios capture real local edits, remove their live
+files, reopen the archive in a fresh isolated process, then invoke the ordinary
+governed CLI twice each. They inspect loopback Responses requests and persisted
+provenance/publications independently and relay actual CLI stdout. Responses
 are scripted fixtures, not authorized live model calls or evidence of model
 instruction following.

@@ -86,13 +86,14 @@ def select_applied_change(
             or not _text(receipt["operation_id"]) or receipt["operation_id"] != operation_id
             or receipt["status"] != "applied" or receipt["requires_readback"] is not False
             or receipt.get("error") is not None
-            or receipt["path"] != before.source.key
+            or str.__eq__(before.source.key, receipt["path"]) is not True
             or receipt["old_revision"] != old_revision or receipt["new_revision"] != new_revision):
         raise ValueError("receipt is not a matching completed application")
     observed = receipt["observed_source"]
     if (type(observed) is not dict
             or set(observed) != {"path", "identity", "revision", "encoding", "bytes", "characters"}
-            or observed["path"] != after.source.key or not _text(observed["identity"])
+            or str.__eq__(after.source.key, observed["path"]) is not True
+            or not _text(observed["identity"])
             or observed["revision"] != new_revision or observed["encoding"] != "utf-8"
             or not all(_integer(observed[key]) for key in ("bytes", "characters"))
             or observed["bytes"] != new_bytes or observed["characters"] != len(after.text)):
