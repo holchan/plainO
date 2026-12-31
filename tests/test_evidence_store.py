@@ -200,6 +200,8 @@ def test_sources_reject_malformed_metadata_without_exposing_contents(tmp_path, f
     before = sqlite_snapshot(path)
     # Metadata validation finishes even when the byte allowance is insufficient.
     for budget in (0, 1000):
+        with pytest.raises(ValueError, match="^invalid stored evidence record$"):
+            store.source_page("archive", limit=1, max_metadata_bytes=budget)
         with pytest.raises(ValueError, match="^invalid stored evidence record$") as caught:
             store.sources("archive", max_sources=1, max_metadata_bytes=budget)
         formatted = "".join(traceback.format_exception(caught.value))
@@ -222,6 +224,7 @@ def test_sources_browse_does_not_attest_original_body_validity(encoded_database)
     reader = EvidenceStore(encoded_database, allowed_scopes=["archive"])
     pins = reader.sources("archive", max_sources=1, max_metadata_bytes=21)
     assert pins == (original.source,)
+    assert reader.source_page("archive", limit=1, max_metadata_bytes=21)["rows"] == pins
     with pytest.raises(ValueError, match="^invalid stored evidence record$"):
         reader.select(pins[0], start=0, end=1, max_selected_bytes=1)
 
@@ -261,6 +264,298 @@ def test_sources_use_one_snapshot_and_stop_at_first_excess(tmp_path, monkeypatch
         assert str(caught.value) == message
     with pytest.raises(ValueError, match="^invalid stored evidence record$"):
         store.sources("archive", max_sources=2, max_metadata_bytes=100)
+
+
+def test_source_page_resumes_in_rowid_order_and_fences_later_inserts(tmp_path):
+    path = tmp_path / "paged.sqlite"
+    writer = EvidenceStore(path, allowed_scopes=["old", "private"])
+    first = record("first", scope="old", key="a")
+    hidden = record("hidden", scope="private", key="x")
+    latter = record("Use Python 3.13", scope="old", key="z", role="user")
+    writer.archive([first, hidden, latter])
+    reader = EvidenceStore(path, allowed_scopes=["old"])
+    page = reader.source_page("old", limit=1, max_metadata_bytes=100)
+    assert page == {"rows": (first.source,), "upper_id": 3,
+                    "next_after_id": 1, "exhausted": False}
+    writer.archive([record("new", scope="old", key="new")])
+    second = EvidenceStore(path, allowed_scopes=["old"]).source_page(
+        "old", limit=1, max_metadata_bytes=100,
+        after_id=page["next_after_id"], upper_id=page["upper_id"],
+    )
+    assert second == {"rows": (latter.source,), "upper_id": 3,
+                      "next_after_id": None, "exhausted": True}
+    fresh = reader.source_page("old", limit=10, max_metadata_bytes=1000)
+    assert [pin.key for pin in fresh["rows"]] == ["a", "z", "new"]
+
+
+def test_source_page_empty_allowed_scope(tmp_path):
+    store = EvidenceStore(tmp_path / "empty.sqlite", allowed_scopes=["archive", "empty"])
+    store.archive([record()])
+    assert store.source_page("empty", limit=1, max_metadata_bytes=0) == {
+        "rows": (), "upper_id": 0, "next_after_id": None, "exhausted": True,
+    }
+
+
+def test_source_page_uses_rowid_order_without_scope_sort(tmp_path, monkeypatch):
+    path = tmp_path / "page-query-plan.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["old", "private"])
+    store.archive(record(str(index), scope="old" if index % 2 == 0 else "private",
+                         key=f"key-{2000 - index}") for index in range(2000))
+    connect = sqlite3.connect
+    steps = 0
+
+    def count_steps():
+        nonlocal steps
+        steps += 1
+        return 0
+
+    def measured_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_progress_handler(count_steps, 1)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", measured_connection)
+        page = store.source_page("old", limit=1, max_metadata_bytes=100)
+    assert page == {"rows": (record(scope="old", key="key-2000").source,),
+                    "upper_id": 1999, "next_after_id": 1, "exhausted": False}
+    assert 0 < steps < 1000, f"one pin required {steps} SQLite VM steps"
+
+
+def test_installed_paged_pin_in_governed_cli(tmp_path, installed_cli, installed_host, provider):
+    from plaino.governing_state import GoverningStore
+
+    destination, target = installed_cli
+    archive = tmp_path / "archive.sqlite"
+    governing = tmp_path / "governing.sqlite"
+    state = tmp_path / "release.sqlite"
+    cursor = tmp_path / "cursor.json"
+    adopt_cli_rule(governing, "Use Python 3.13")
+    authority = GoverningStore(governing, read_only=True)
+    assert authority.load("catalogue").revision == 1
+    adopt_cli_rule(governing, "Use Python 3.14")
+    before = authority.load("catalogue")
+    assert before.revision == 2
+    installed_host('''
+from plaino.context import Record
+writer = EvidenceStore(sys.argv[1], allowed_scopes=["old", "private"])
+assert writer.archive([
+    Record(Source("old", "a", "r1", "assistant"), "Earlier assistant note."),
+    Record(Source("private", "hidden", "r1", "user"), "Private note."),
+    Record(Source("old", "z", "r1", "user"), "Use Python 3.13"),
+]) == 3
+reader = EvidenceStore(sys.argv[1], allowed_scopes=["old"])
+try:
+    reader.sources("old", max_sources=1, max_metadata_bytes=100)
+except ValueError as error:
+    assert str(error) == "sources exceeds max_sources"
+else:
+    raise AssertionError("sources returned a partial catalogue")
+first = reader.source_page("old", limit=1, max_metadata_bytes=100)
+assert first == {"rows": (Source("old", "a", "r1", "assistant"),),
+                 "upper_id": 3, "next_after_id": 1, "exhausted": False}
+Path(sys.argv[2]).write_text(json.dumps({"after_id": first["next_after_id"],
+                                       "upper_id": first["upper_id"]}), encoding="utf-8")
+assert writer.archive([Record(Source("old", "b", "r1", "user"), "Later append.")]) == 1
+''', archive, cursor)
+    assert json.loads(cursor.read_text(encoding="utf-8")) == {"after_id": 1, "upper_id": 3}
+    with closing(sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("""
+            SELECT rowid, scope, source_key, revision, role FROM plaino_evidence_records ORDER BY rowid
+        """).fetchall() == [
+            (1, "old", "a", "r1", "assistant"), (2, "private", "hidden", "r1", "user"),
+            (3, "old", "z", "r1", "user"), (4, "old", "b", "r1", "user"),
+        ]
+    saved = archive.read_bytes()
+    selection = json.loads(installed_host('''
+from dataclasses import asdict
+reader = EvidenceStore(sys.argv[1], allowed_scopes=["old"])
+cursor = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+second = reader.source_page("old", limit=1, max_metadata_bytes=100, **cursor)
+assert second == {"rows": (Source("old", "z", "r1", "user"),),
+                  "upper_id": 3, "next_after_id": None, "exhausted": True}
+pin, = second["rows"]
+quote = reader.select(pin, start=4, end=15, max_selected_bytes=11)
+assert quote.text == "Python 3.13" and quote.source == pin
+fresh = reader.source_page("old", limit=3, max_metadata_bytes=100)
+assert [source.key for source in fresh["rows"]] == ["a", "z", "b"]
+assert fresh["upper_id"] == 4 and fresh["exhausted"]
+print(json.dumps({**asdict(pin), "start": quote.start, "end": quote.end}))
+''', archive, cursor))
+    expected = {"scope": "old", "key": "z", "revision": "r1", "role": "user"}
+    assert selection == {**expected, "start": 4, "end": 15}
+    assert provider[1] == [] and not state.exists()
+    assert authority.load("catalogue") == before and archive.read_bytes() == saved
+
+    answer = "Current 3.14; historical 3.13."
+    question = "Which Python version is current?"
+    provider[2].append(sse_reply(sse_wire(stream_events(answer))))
+    bootstrap = (
+        "import sys,runpy;sys.path.insert(0," + repr(str(target)) + ");"
+        "runpy.run_module('plaino.cli',run_name='__main__')"
+    )
+    cli = [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap,
+           "--durable-stream", "--state", str(state), "--session-id", "release"]
+    result = subprocess.run([
+        *cli, "--model", "fixture-model", "--base-url", provider[0].removesuffix("/v1") + "/pins/v1",
+        "--api-key-env", "CHAT_KEY", "--governing-state", str(governing), "--project-scope", "catalogue",
+        "--evidence-archive", str(archive), "--evidence-scope", "old",
+        "--archive-evidence", json.dumps(selection), question,
+    ], cwd=destination, env={**os.environ, "CHAT_KEY": "test-key"}, capture_output=True,
+        encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == answer + "\n" and result.stderr == ""
+    print(result.stdout, end="")
+    sent, = provider[1]
+    assert sent["path"] == "/pins/v1/responses"
+    envelope = {"kind": "evidence", "source": expected, "start": 4, "end": 15, "text": "Python 3.13"}
+    assert sent["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": json.dumps(
+                envelope, separators=(",", ":"))}]},
+            {"role": "user", "content": [{"type": "input_text", "text": question}]},
+        ],
+    }
+    status = subprocess.run([*cli, "--state-status"], cwd=destination, capture_output=True, timeout=10)
+    assert status.returncode == 0 and status.stderr == b""
+    turn, = json.loads(status.stdout)["turns"]
+    assert turn["status"] == "published" and provider[1] == [sent]
+    assert authority.load("catalogue") == before and archive.read_bytes() == saved
+
+    retained = Path(__file__).resolve().parents[1] / ".state" / "atdd-paged-pins.sqlite"
+    retained.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as source, \
+            closing(sqlite3.connect(retained)) as backup:
+        source.backup(backup)
+    with closing(sqlite3.connect(retained.as_uri() + "?mode=ro", uri=True)) as db:
+        (request_json,), = db.execute("SELECT request_json FROM turns WHERE session_id='release'")
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE session_id='release' AND kind='published'",
+        ).fetchone() == (1,)
+        (publication,), = db.execute(
+            "SELECT content FROM messages WHERE session_id='release' AND role='assistant'",
+        )
+    assert json.loads(publication)["messages"] == [
+        {"role": "user", "content": question}, {"role": "assistant", "content": answer},
+    ]
+    request = json.loads(request_json)
+    assert request["request"]["instructions"] == "Use Python 3.14"
+    context = request["context"]
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": "release",
+                                  "authority_revision": 2}
+    assert context["request"]["instructions"] == "Use Python 3.14"
+    assert context["origins"] == ["governing", "selected", "current_input"]
+    rule, evidence, prompt = context["provenance"]
+    assert rule["source"]["revision"] == "2" and prompt["source"]["scope"] == "release"
+    assert evidence["source"] == expected and (evidence["start"], evidence["end"]) == (4, 15)
+
+
+def test_source_page_preserves_scope_with_host_text_adapter(encoded_database, installed_host):
+    store = EvidenceStore(encoded_database, allowed_scopes=["old\r\nnotes", "old\nnotes"])
+    store.archive([
+        record(scope="old\r\nnotes", key="a"),
+        record(scope="old\nnotes", key="hidden"),
+        record(scope="old\r\nnotes", key="z"),
+        record(scope="old\nnotes", key="later-private"),
+    ])
+    before = sqlite_snapshot(encoded_database)
+    installed_host(r'''
+import sqlite3
+sqlite3.register_adapter(str, lambda text: text.replace("\r\n", "\n"))
+reader = EvidenceStore(sys.argv[1], allowed_scopes=["old\r\nnotes"])
+first = reader.source_page("old\r\nnotes", limit=1, max_metadata_bytes=100)
+assert first == {"rows": (Source("old\r\nnotes", "a", "1", "assistant"),),
+                 "upper_id": 3, "next_after_id": 1, "exhausted": False}
+second = reader.source_page("old\r\nnotes", limit=1, max_metadata_bytes=100,
+                            after_id=first["next_after_id"], upper_id=first["upper_id"])
+assert second == {"rows": (Source("old\r\nnotes", "z", "1", "assistant"),),
+                  "upper_id": 3, "next_after_id": None, "exhausted": True}
+''', encoded_database)
+    assert sqlite_snapshot(encoded_database) == before
+
+
+def test_source_page_metadata_budget_and_validation_are_payload_free(encoded_database):
+    path = encoded_database
+    source = Source("\u4e2d", "k\U0001f642", "10", "u-e\u0301")
+    store = EvidenceStore(path, allowed_scopes=["\u4e2d"])
+    later = replace(source, revision="11")
+    store.archive([Record(source, "body"), Record(later, "later")])
+    before = sqlite_snapshot(path)
+    exact = 3 + 5 + 2 + 5
+    page = store.source_page(source.scope, limit=2, max_metadata_bytes=2 * exact - 1)
+    assert page == {"rows": (source,), "next_after_id": 1, "upper_id": 2, "exhausted": False}
+    cursor = {"after_id": page["next_after_id"], "upper_id": page["upper_id"]}
+    with pytest.raises(ValueError, match="^source page exceeds max_metadata_bytes$"):
+        store.source_page(source.scope, limit=2, max_metadata_bytes=exact - 1, **cursor)
+    assert store.source_page(source.scope, limit=2, max_metadata_bytes=exact, **cursor) == {
+        "rows": (later,), "next_after_id": None, "upper_id": 2, "exhausted": True,
+    }
+    assert store.source_page(source.scope, limit=2, max_metadata_bytes=2 * exact)["rows"] == (source, later)
+    for name, value in (("limit", 0), ("max_metadata_bytes", -1),
+                        ("after_id", -1), ("upper_id", -1)):
+        for invalid in (value, True, 1.0):
+            kwargs = {"limit": 1, "max_metadata_bytes": exact, name: invalid}
+            with pytest.raises(ValueError, match=f"^{name} must be a .* integer$"):
+                store.source_page(source.scope, **kwargs)
+    denied = EvidenceStore(path, allowed_scopes=[])
+    with pytest.raises(ScopeDeniedError, match="^source scope is not allowed$"):
+        denied.source_page(source.scope, limit=1, max_metadata_bytes=exact, **cursor)
+    assert sqlite_snapshot(path) == before
+
+
+def test_source_page_uses_one_snapshot(tmp_path, monkeypatch):
+    import plaino.evidence_store as evidence_store
+
+    path = tmp_path / "page-snapshot.sqlite"
+    store = EvidenceStore(path, allowed_scopes=["archive"])
+    records = (record("bad body", key="a"), record("later", key="b"))
+    store.archive(records)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA journal_mode = WAL")
+    measure = evidence_store._stored_fields_size
+    committed = []
+
+    def measure_with_commit(*args):
+        size = measure(*args)
+        if not committed:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE plaino_evidence_records SET role='user' WHERE source_key='b'")
+                db.execute("INSERT INTO plaino_evidence_records VALUES (?, ?, ?, ?, ?)",
+                           ("archive", "new", "1", "user", "new body"))
+            committed.append(True)
+        return size
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_store, "_stored_fields_size", measure_with_commit)
+        page = store.source_page("archive", limit=2, max_metadata_bytes=100)
+    assert committed == [True]
+    assert page["rows"] == tuple(item.source for item in records)
+    assert page["upper_id"] == 2
+    fresh = store.source_page("archive", limit=10, max_metadata_bytes=1000)
+    assert fresh["rows"][1].role == "user" and fresh["rows"][-1].key == "new"
+
+
+def test_source_page_does_not_read_bodies(tmp_path, monkeypatch):
+    valid_path = tmp_path / "page-body.sqlite"
+    valid_store = EvidenceStore(valid_path, allowed_scopes=["archive"])
+    valid_store.archive([record("body")])
+    connect = sqlite3.connect
+
+    def metadata_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+
+        def deny_body(action, table, column, *rest):
+            if action == sqlite3.SQLITE_READ and column == "original_text":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(deny_body)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", metadata_connection)
+        assert valid_store.source_page("archive", limit=1, max_metadata_bytes=100)["rows"]
 
 
 def test_sources_fresh_process_reopen_and_bounded_request(tmp_path):

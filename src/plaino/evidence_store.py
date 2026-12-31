@@ -523,6 +523,71 @@ class EvidenceStore:
                 sources.append(_record((*row, b"")).source)
         return tuple(sources)
 
+    def source_page(
+        self, scope: str, *, limit: int, max_metadata_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, object]:
+        """Browse insertion-ordered pins through a bounded resumable cursor.
+
+        Reusing the returned cursor continues a fixed scope window and reads
+        source metadata only; later inserts require a fresh traversal.
+        """
+        _name("scope", scope)
+        self._allow(scope)
+        for name, value, minimum in (
+            ("limit", limit, 1), ("max_metadata_bytes", max_metadata_bytes, 0),
+            ("after_id", after_id, 0),
+            ("upper_id", 0 if upper_id is None else upper_id, 0),
+        ):
+            if type(value) is not int or value < minimum:
+                qualifier = "positive" if minimum else "nonnegative"
+                raise ValueError(f"{name} must be a {qualifier} integer")
+        result: list[Source] = []
+        size = 0
+        last_id = after_id
+        sqlite_max = 2**63 - 1
+        with self._transaction() as db:
+            _check_encoding(db, (scope,))
+            encoding = {b"UTF-8": "utf-8", b"UTF-16le": "utf-16-le",
+                        b"UTF-16be": "utf-16-be"}[db.execute("PRAGMA encoding").fetchone()[0]]
+            if upper_id is None:
+                upper_row = db.execute(
+                    "SELECT rowid FROM plaino_evidence_records NOT INDEXED "
+                    "WHERE scope = ? ORDER BY rowid DESC LIMIT 1",
+                    _text_params(scope),
+                ).fetchone()
+                upper_id = 0 if upper_row is None else upper_row[0]
+            rows = db.execute("""
+                SELECT rowid, typeof(scope), typeof(source_key), typeof(revision), typeof(role)
+                FROM plaino_evidence_records NOT INDEXED
+                WHERE rowid > ? AND rowid <= ? AND scope = ? ORDER BY rowid LIMIT ?
+            """, (min(after_id, sqlite_max), min(upper_id, sqlite_max), *_text_params(scope),
+                  min(limit + 1, sqlite_max)))
+            exhausted = True
+            for rowid, *types in rows:
+                if len(result) == limit:
+                    exhausted = False
+                    break
+                if types != [b"text"] * 4:
+                    raise ValueError("invalid stored evidence record")
+                pin_size = _stored_fields_size(db, rowid, encoding, (
+                    "scope", "source_key", "revision", "role",
+                ))
+                if size + pin_size > max_metadata_bytes:
+                    if not result:
+                        raise ValueError("source page exceeds max_metadata_bytes")
+                    exhausted = False
+                    break
+                row = db.execute("""
+                    SELECT scope, source_key, revision, role
+                    FROM plaino_evidence_records WHERE rowid = ?
+                """, (rowid,)).fetchone()
+                result.append(_record((*row, b"")).source)
+                size += pin_size
+                last_id = rowid
+            return {"rows": tuple(result), "upper_id": upper_id,
+                    "next_after_id": None if exhausted else last_id, "exhausted": exhausted}
+
     def revisions(self, scope: str, key: str) -> tuple[Source, ...]:
         """List explicit revision pins without text, in binary revision order.
 

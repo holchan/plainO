@@ -86,6 +86,14 @@ with TemporaryDirectory() as directory:
     assert request.payload["instructions"] == ""
     assert quote.text == "Publish drafts?"
     assert quote.source.role == "assistant"
+
+    page = reader.source_page("earlier-chat", limit=1, max_metadata_bytes=100)
+    assert page["rows"] == (pins[0],) and not page["exhausted"]
+    cursor = {"after_id": page["next_after_id"], "upper_id": page["upper_id"]}
+    reopened = EvidenceStore(path, allowed_scopes=["earlier-chat"])
+    page = reopened.source_page("earlier-chat", limit=1, max_metadata_bytes=100, **cursor)
+    assert page["rows"] == (pins[1],) and page["exhausted"]
+    assert reopened.select(page["rows"][0], start=0, end=4, max_selected_bytes=4).text == "Keep"
 ```
 
 Browsing does not rank pins, choose current revisions, validate original bodies
@@ -96,6 +104,13 @@ Selection, current authority and provider submission remain caller decisions.
 `prepare_context_request` preserves the complete evidence envelope and original
 provenance; it performs no provider request. Metadata, selected-text and final
 request byte allowances are separate boundaries.
+
+For a large archive, start directly with `source_page`; `sources` is not a
+prerequisite. Save the two cursor integers between processes and resume on the
+same append-only archive and scope. The cursor grants no access. Start over to
+see later inserts, or if the archive is replaced or rowids are renumbered.
+To quote a chosen pin in governed chat, pass its scope, key, revision and role
+with explicit `start` and `end` offsets to `--archive-evidence`.
 
 ## Verify a quote after a file changes
 
@@ -297,6 +312,22 @@ another canonical store. The derived index can be discarded and rebuilt.
   are never materialized whole. These limits bound retained UTF-8 metadata,
   not Python object overhead, SQLite's native cache, validation I/O or time.
   Unlike `records`, this operation does not attest original-body validity.
+- `source_page(scope, *, limit, max_metadata_bytes, after_id=0, upper_id=None)`
+  returns a dictionary. `rows` is a tuple of detached `Source` pins in increasing
+  insertion rowid order, strictly after `after_id` through `upper_id` inclusive.
+  The first call captures that scope's highest rowid (zero for an empty scope).
+  Each call uses one SQLite snapshot and the same metadata-only validation and
+  strict UTF-8 byte accounting as `sources`. `limit` must be a positive integer;
+  the byte allowance and supplied positions are nonnegative integers. Booleans
+  are not accepted. A page stops before the first pin that would exceed either
+  allowance. If even the first pin cannot fit, `ValueError` names
+  `max_metadata_bytes`; increase it and retry from the same position.
+  When `exhausted` is false, pass `next_after_id` as `after_id` and retain
+  `upper_id`. Otherwise `next_after_id` is `None`, including for empty pages.
+  Sparse scopes may require scanning intervening rows; limits bound returned
+  metadata, not elapsed time.
+  Scope predicates preserve literal text even if the host registers a SQLite
+  string adapter; neither a cursor nor an adapter grants access to another scope.
 - `records(scope, *, max_records, max_archive_bytes) -> tuple[Record, ...]`
   reads all originals for exactly one allowed scope through one SQLite read
   snapshot. An empty allowed scope returns `()`, including with zero limits.
