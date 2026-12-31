@@ -160,6 +160,15 @@ already do.
 request names a parent, any returned parent must match exactly, including on
 failure. A null, malformed or different echo is a conflict.
 
+On a linked stream, `response.id` and the event's `response_id` must also
+differ from the requested parent, even if the echo matches or is absent.
+`stream()` rejects the first conflict before yielding it, including in opening,
+terminal and failure evidence. For parent `r1`, repeated references to child
+`R1` are valid. This case-sensitive check compares only the immediate parent;
+it does not scan history, track IDs across sessions or prove remote uniqueness.
+After a conflict the durable runner leaves the request and publication pending
+for explicit reconciliation. It does not retry or reconcile automatically.
+
 To reject a first tool proposal linked to another conversation, configure
 `ResponsesProvider(client, capabilities=supported, verify_tool_root=True)`.
 The option requires a bool and defaults to `False`. On an admitted request with

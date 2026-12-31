@@ -293,22 +293,36 @@ class _CapabilityBoundary:
         return payload
 
 
-def _check_parent(expected: str | None, response) -> None:
-    if isinstance(response, dict) and "previous_response_id" in response:
+def _check_child(parent: str | None, child) -> None:
+    if parent is not None and child == parent:
+        raise ResponsesProtocolError("Streamed response cannot be its own parent") from None
+
+
+def _check_parent(expected: str | None, response, *, streaming: bool = False) -> None:
+    if not isinstance(response, dict):
+        return
+    if streaming:
+        _check_child(expected, response.get("id"))
+    if "previous_response_id" in response:
         actual = response["previous_response_id"]
         if type(actual) is not type(expected) or actual != expected:
             raise ResponsesProtocolError("Response previous_response_id mismatch") from None
 
 
+def _check_event_parent(expected: str | None, event, *, streaming: bool) -> None:
+    if isinstance(event, dict):
+        if streaming:
+            _check_child(expected, event.get("response_id"))
+        _check_parent(expected, event.get("response"), streaming=streaming)
+
+
 @contextmanager
-def _check_failure_parent(expected: str | None):
+def _check_failure_parent(expected: str | None, *, streaming: bool = False):
     try:
         yield
     except Exception as error:
-        _check_parent(expected, getattr(error, "response", None))
-        event = getattr(error, "event", None)
-        if isinstance(event, dict):
-            _check_parent(expected, event.get("response"))
+        _check_parent(expected, getattr(error, "response", None), streaming=streaming)
+        _check_event_parent(expected, getattr(error, "event", None), streaming=streaming)
         raise
 
 
@@ -335,7 +349,7 @@ class _ParentCheckedEvents(Iterator[dict]):
     @contextmanager
     def _guard(self):
         try:
-            with _check_failure_parent(self._parent):
+            with _check_failure_parent(self._parent, streaming=True):
                 yield
         except BaseException as error:
             primary, evidence = error, None
@@ -371,8 +385,7 @@ class _ParentCheckedEvents(Iterator[dict]):
         iter(self)
         with self._guard():
             event = next(self._reader)
-            if isinstance(event, dict):
-                _check_parent(self._parent, event.get("response"))
+            _check_event_parent(self._parent, event, streaming=True)
             return event
 
     def _release(self):
@@ -380,7 +393,7 @@ class _ParentCheckedEvents(Iterator[dict]):
             return
         resource = self._resources.pop()
         try:
-            with _check_failure_parent(self._parent):
+            with _check_failure_parent(self._parent, streaming=True):
                 close = getattr(resource, "close", None)
                 if not self._resources or callable(close):
                     _check_cleanup(close(), "stream close must complete synchronously")
@@ -449,7 +462,7 @@ class ResponsesProvider(_CapabilityBoundary):
         if not self._requires_parent_check(request):
             return self._client.stream(request)
         parent = request.get("previous_response_id")
-        with _check_failure_parent(parent):
+        with _check_failure_parent(parent, streaming=True):
             return _ParentCheckedEvents(self._client.stream(request), parent, self.snapshot_limits)
 
     def cancel_response(self, response_id: str) -> dict:
