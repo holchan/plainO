@@ -4,7 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -319,4 +319,301 @@ raise SystemExit(main(["--state", "continuation.sqlite", "--session-id", "releas
         verified.append(f'{entry["call_id"]}={evidence["text"]}')
     assert " ".join(verified) == "call-released=3.13 call-testing=3.14"
     print(" ".join(verified))
+    print(status, end="")
+
+
+def test_later_lookup_requires_a_complete_consistent_chain():
+    row = recovery_row()
+    effects = row["effects"]
+    middle = effects[-1]
+    call = {**effects[1]["tool_call"], "call_id": "call-ci"}
+    result = {"type": "function_call_output", "call_id": "call-ci", "output": "3.14"}
+    response = {"id": "r2", "status": "completed", "previous_response_id": "parent", "output": [call]}
+    middle.update(effect_id="middle", status="observed", result={"type": "model_response", "response": response})
+    effects.append({"effect_id": "ci", "call_id": "call-ci", "tool_call": deepcopy(call),
+                    "status": "observed", "result": result})
+    final = deepcopy(middle["tool_call"])
+    final["call_id"] = "turn:model:2"
+    final["arguments"].update(previous_response_id="r2", input=[deepcopy(result)])
+    effects.append({"effect_id": "lost", "call_id": final["call_id"], "tool_call": final,
+                    "status": "unknown", "result": None})
+
+    limits = dict(max_effects=6, max_calls=3, max_output_bytes=SIZE + 4)
+    report = inspect(row, **limits)
+    assert report.parent_response_id == "r2"
+    entry, = report.entries
+    assert (entry.index, entry.effect_id, entry.output) == (0, "ci", "3.14")
+    for name, limit in limits.items():
+        with pytest.raises(ValueError) as caught:
+            inspect(row, **{**limits, name: limit - 1})
+        assert "private" not in str(caught.value)
+
+    def skip_model(chain):
+        chain[3]["call_id"] = chain[3]["tool_call"]["call_id"] = "turn:model:3"
+
+    for change in (
+        lambda chain: chain[3]["tool_call"]["arguments"].update(previous_response_id="wrong"),
+        lambda chain: chain[1]["result"].update(output="changed private output"),
+        lambda chain: chain[3]["tool_call"]["arguments"]["input"].reverse(),
+        lambda chain: chain[3]["tool_call"]["arguments"].pop("instructions"),
+        lambda chain: chain[3]["tool_call"]["arguments"].update(model="foreign"),
+        lambda chain: chain[3]["tool_call"]["arguments"]["tools"][0].update(strict=0),
+        lambda chain: chain[3]["result"]["response"].update(previous_response_id=None),
+        lambda chain: chain[0]["result"]["response"].update(previous_response_id="foreign"),
+        lambda chain: chain[3]["result"]["response"].update(incomplete_details={}),
+        lambda chain: chain[3]["result"]["response"].update(error={}),
+        lambda chain: chain[3]["result"]["response"].update(status="incomplete"),
+        lambda chain: chain[0]["result"]["response"].update(incomplete_details={}),
+        lambda chain: chain[3]["result"]["response"]["output"].append(
+            {"type": "message", "status": "incomplete"}),
+        lambda chain: chain[3]["result"]["response"]["output"].append({"type": "custom_tool_call"}),
+        lambda chain: chain[4].update(effect_id="read-0"),
+        lambda chain: chain[4]["tool_call"].update(call_id="call-0"),
+        lambda chain: chain[4]["tool_call"].update(arguments="changed private arguments"),
+        lambda chain: chain[4]["result"].update(call_id="foreign"),
+        lambda chain: chain[3].update(status="unknown", result=None),
+        lambda chain: chain[3]["result"]["response"]["output"].clear(),
+        lambda chain: chain.pop(2),
+        skip_model,
+    ):
+        changed = deepcopy(row)
+        change(changed["effects"])
+        with pytest.raises(ValueError) as caught:
+            inspect(changed, **limits)
+        assert "private" not in str(caught.value)
+    extra = deepcopy(row)
+    extra["effects"].insert(4, {"effect_id": "extra", "call_id": "other", "status": "observed",
+                                "tool_call": {"type": "dispatch_observation", "call_id": "other"}, "result": {}})
+    with pytest.raises(ValueError):
+        inspect(extra, max_effects=7, max_calls=4, max_output_bytes=SIZE + 4)
+    response["id"] = final["arguments"]["previous_response_id"] = "parent"
+    with pytest.raises(ValueError):
+        inspect(row, **limits)
+    print("earlier mismatch rejected; exact budget accepted")
+
+
+LATER_RUN = '''
+from plaino.file_tools import ScopedFiles
+from plaino.responses import ResponsesClient
+from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.tools import ToolRegistry
+
+pins = json.loads(sys.argv[3])
+files = ScopedFiles("pins", max_source_bytes=4, max_read_bytes=4)
+reads = []
+def read_pin(channel):
+    result = files.read_file(channel, pins[channel], 0, 4, 4)
+    if result.get("kind") == "evidence":
+        reads.append((channel, result["text"]))
+    return result
+
+observations = ToolObservations()
+tools = ToolRegistry(observe=observations)
+tools.register("read_pin", "Read an approved version pin.", {
+    "type": "object", "properties": {"channel": {"type": "string", "enum": list(pins)}},
+    "required": ["channel"], "additionalProperties": False,
+}, read_pin)
+with TurnStore(database) as store:
+    prior = store.messages("release")
+    runner = TurnRunner(ResponsesClient(sys.argv[2], timeout=5), tools, store,
+                        tool_observations=observations)
+    try:
+        runner.run("release", sys.argv[5], model="loopback", instructions="Read pins only.", max_tool_rounds=2)
+    except TurnError as error:
+        assert not error.result.messages
+        print(json.dumps([error.code, error.result.telemetry["status"],
+                          [event["phase"] for event in observations.events()], reads]))
+    else:
+        raise AssertionError("unexpected answer")
+    assert store.messages("release") == prior
+'''
+
+
+def pin_call(name):
+    return {"type": "function_call", "name": "read_pin", "call_id": f"call-{name}",
+            "arguments": json.dumps({"channel": name})}
+
+
+@contextmanager
+def installed_peer(database, versions, replies, path="/v1"):
+    tmp_path = database.parent
+    root = Path(__file__).resolve().parents[1]
+    target = tmp_path / "installed"
+    assert not tmp_path.resolve().is_relative_to(root)
+
+    def run(*args):
+        result = subprocess.run([sys.executable, "-I", "-B", "-W", "error", *args], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result
+
+    offline = ["--no-cache-dir", "--no-index", "--no-deps"]
+    run("-m", "pip", "wheel", *offline, "--no-build-isolation", "--wheel-dir", tmp_path, root)
+    wheel, = tmp_path.glob("*.whl")
+    run("-m", "pip", "install", *offline, "--target", target, wheel)
+
+    pins = tmp_path / "pins"
+    pins.mkdir()
+    for channel, version in versions.items():
+        (pins / channel).write_bytes(version)
+    revisions = {name: "sha256:" + hashlib.sha256(data).hexdigest() for name, data in versions.items()}
+    requests, bodies = [], []
+
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append((self.command, self.path))
+            self.send_error(405)
+
+        def do_POST(self):
+            requests.append((self.command, self.path))
+            bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(bodies) > len(replies):
+                self.close_connection = True
+                return
+            response = replies[len(bodies) - 1]
+            if bodies[-1].get("previous_response_id") != response.get("previous_response_id"):
+                self.send_error(400)
+                return
+            reply = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+    with HTTPServer(("127.0.0.1", 0), Peer) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}{path}"
+
+        def host(code, *args, reads=()):
+            result = run("-S", "-c", BOOTSTRAP + "database = sys.argv[4]\n" + code, target, base, json.dumps(revisions), database.name, *args)
+            assert result.stderr.splitlines() == [data.hex() for data in reads]
+            return result.stdout
+
+        try:
+            yield host, requests, bodies, revisions
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+CREATE = '''
+with TurnStore(database) as store:
+    store.create_session("release")
+'''
+STATUS = '''
+from plaino.cli import main
+raise SystemExit(main(["--state", database, "--session-id", "release", "--state-status"]))
+'''
+
+
+INSPECT_LATER = '''
+from dataclasses import asdict
+from plaino.continuation_inputs import inspect_direct_inputs
+with TurnStore(database, read_only=True) as store:
+    pending = store.unobserved_page(limit=1, max_metadata_bytes=1024)
+    assert pending["exhausted"]
+    lost, = pending["rows"]
+    assert lost["session_id"] == "release" and lost["call_id"] == lost["turn_id"] + ":model:2"
+    position = lost["turn_position"]
+    page = store.recovery_page("release", after_id=position - 1, upper_id=position,
+                               limit=1, max_effects=5, max_bytes=32768)
+    row, = page["rows"]
+    assert row["id"] == position
+report = inspect_direct_inputs(row, session_id="release", turn_id=lost["turn_id"],
+                               model_effect_id=lost["effect_id"], max_effects=5,
+                               max_calls=2, max_output_bytes=2048)
+print(json.dumps(asdict(report)))
+'''
+
+
+def test_installed_reopen_lost_second_lookup_answer(tmp_path):
+    check_second_lookup(tmp_path, prior=True)
+
+
+def test_installed_lost_second_lookup_in_fresh_session(tmp_path):
+    check_second_lookup(tmp_path, prior=False)
+
+
+def check_second_lookup(tmp_path, *, prior):
+    database = tmp_path / "release.sqlite"
+    versions = {"release": b"3.13", "ci": b"3.14"}
+    replies = [{"id": "r1", "status": "completed", "output": [pin_call("release")]},
+               {"id": "r2", "status": "completed", "previous_response_id": "r1", "output": [pin_call("ci")]}]
+    history = []
+    if prior:
+        history = [{"role": "user", "content": "Ready?"}, {"role": "assistant", "content": "Earlier answer."}]
+        replies.insert(0, {"id": "prior", "status": "completed", "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Earlier answer."}]}]})
+
+    with installed_peer(database, versions, replies) as (host, requests, bodies, revisions):
+        if prior:
+            assert host('''
+from plaino.cli import main
+raise SystemExit(main(["--anonymous", "--base-url", sys.argv[2], "--model", "loopback",
+                       "--state", database, "--session-id", "release", "Ready?"]))
+''') == "Earlier answer.\n"
+        else:
+            host(CREATE)
+        failure = json.loads(host(LATER_RUN, "Compare versions.", reads=versions.values()))
+        assert failure == ["boundary_error", "unknown", ["attempted", "completed"] * 2,
+                           [["release", "3.13"], ["ci", "3.14"]]]
+        before = database.read_bytes()
+        (tmp_path / "pins" / "ci").write_bytes(b"3.15")
+        report = json.loads(host(INSPECT_LATER))
+        status = host(STATUS)
+        assert database.read_bytes() == before
+        assert json.loads(host(LATER_RUN, "Continue?")) == ["needs_reconciliation", "needs_reconciliation", [], []]
+        assert database.read_bytes() == before
+
+    assert requests == [("POST", "/v1/responses")] * (4 if prior else 3)
+    check_lookup_evidence(database, history, versions, revisions, bodies, report, status)
+
+
+def check_lookup_evidence(database, history, versions, revisions, bodies, report, status):
+    initial, second, final = bodies[-3:]
+    common = {"model": "loopback", "stream": False, "instructions": "Read pins only.", "tools": [{
+        "type": "function", "name": "read_pin", "description": "Read an approved version pin.", "strict": False,
+        "parameters": {"type": "object", "properties": {"channel": {"type": "string", "enum": ["release", "ci"]}},
+                       "required": ["channel"], "additionalProperties": False},
+    }]}
+    assert initial == {**common, "input": [*history, {"role": "user", "content": "Compare versions."}]}
+    turns = json.loads(status)["turns"]
+    assert [turn["status"] for turn in turns] == (["published"] if history else []) + ["needs_reconciliation"]
+    turn_id = turns[-1]["turn_id"]
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        messages = connection.execute("SELECT content FROM messages WHERE session_id='release'").fetchall()
+        assert [json.loads(content)["messages"] for content, in messages] == ([history] if history else [])
+        pending = connection.execute("SELECT turn_id FROM turns WHERE session_id='release' AND response_json IS NULL")
+        assert pending.fetchall() == [(turn_id,)]
+        effects = connection.execute("SELECT effect_id, call_id, tool_call_json, result_json FROM effects "
+                                     "WHERE turn_id=? ORDER BY rowid", (turn_id,)).fetchall()
+    assert [effect[1] for effect in effects] == [turn_id + ":model:0", "call-release", turn_id + ":model:1",
+                                                "call-ci", turn_id + ":model:2"]
+    assert turns[-1]["effects"] == [
+        {"effect_id": identity, "call_id": call_id, "status": "unknown" if index == 4 else "observed"}
+        for index, (identity, call_id, _, _) in enumerate(effects)]
+    assert effects[-1][3] is None
+    for effect, sent in zip(effects[::2], (initial, second, final), strict=True):
+        attempted = json.loads(effect[2])["arguments"]
+        assert "stream" not in attempted and sent == {**attempted, "stream": False}
+    for channel, parent, request, effect in zip(versions, ("r1", "r2"), (second, final), effects[1::2], strict=True):
+        assert json.loads(effect[2]) == pin_call(channel)
+        observed = json.loads(effect[3])
+        assert observed["type"] == "function_call_output" and observed["call_id"] == f"call-{channel}"
+        assert request == {**common, "previous_response_id": parent, "input": [observed]}
+        evidence = json.loads(observed["output"])
+        assert evidence["source"]["path"] == channel and evidence["source"]["revision"] == revisions[channel]
+        assert evidence["text"].encode() == versions[channel]
+    assert report == {"session_id": "release", "turn_id": turn_id, "initial_model_effect_id": effects[0][0],
+                      "model_effect_id": effects[-1][0], "parent_response_id": "r2", "local_status": "unknown",
+                      "entries": [{"index": 0, "effect_id": effects[3][0], "name": "read_pin", "call_id": "call-ci",
+                                   "output": final["input"][0]["output"]}]}
+    entry, = report["entries"]
+    print(report["parent_response_id"], entry["call_id"], json.loads(entry["output"])["text"], report["local_status"])
     print(status, end="")
