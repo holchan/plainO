@@ -105,6 +105,15 @@ page cannot establish coverage, preparation stops before contacting the service.
 
 After local and native capability checks, preparation calls `inspect_response`
 once. A missing parent or differing ID, completion status or output stops there.
+If the readback supplies `previous_response_id`, it must match the parent in the
+saved provider observation literally, including its JSON type and identifier
+case. An absent saved parent means `None` (JSON `null`). Changing or clearing a
+saved non-null parent raises the same payload-free `ResponsesProtocolError`
+before an adapter is returned. An omitted readback parent remains optional;
+a matching non-null parent permits successive parent-based continuations.
+The comparison is against the saved response's ancestry, not the new request's
+selected response ID. It detects contradictory evidence, not authenticity or
+complete server history: the original-endpoint/account prerequisites still apply.
 The first `create` consumes the adapter even on a changed request or failure.
 A shallow copy refers to the same single-use adapter.
 It compares the runner's entire request, including history, before forwarding

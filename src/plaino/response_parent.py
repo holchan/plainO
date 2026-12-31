@@ -57,7 +57,7 @@ def _answer(response: dict, response_id: str) -> dict:
     return {"role": "assistant", "content": "".join(part["text"] for part in parts)}
 
 
-def _published_prefix(turn: dict, model: str, response_id: str) -> tuple[list[dict], list[dict]]:
+def _published_prefix(turn: dict, model: str, response_id: str) -> tuple[list[dict], dict]:
     request = turn["request"]
     messages = _prior_input(request, model)
     if turn["status"] != "published" or len(turn["effects"]) != 1:
@@ -87,7 +87,7 @@ def _published_prefix(turn: dict, model: str, response_id: str) -> tuple[list[di
             or telemetry.get("status") != "completed" or telemetry.get("response_ids") != [response_id]
             or not _same(telemetry.get("response_count"), 1) or not _same(telemetry.get("tool_calls"), 0)):
         raise ValueError("Publication does not match the observed direct exchange")
-    return [*messages, answer], response["output"]
+    return [*messages, answer], response
 
 
 class _ParentTurn:
@@ -159,7 +159,7 @@ def prepare_parent_turn(
     if (not page["exhausted"] or not rows or rows[-1]["id"] != page["upper_id"]
             or rows[-1]["turn_id"] != turn_id or any(row["session_id"] != session_id for row in rows)):
         raise ValueError("Recovery page must reach the named latest turn")
-    prefix, output = _published_prefix(rows[-1], model, response_id)
+    prefix, response = _published_prefix(rows[-1], model, response_id)
     if independent_session:
         attempts_resolved = all(effect["status"] == "observed" for row in rows for effect in row["effects"])
     else:
@@ -176,6 +176,8 @@ def prepare_parent_turn(
     if (readback.get("id") != response_id or readback.get("status") != "completed"
             or readback.get("incomplete_details") is not None
             or ("stream" in readback and readback["stream"] is not False)
-            or readback.get("error") is not None or not _same(readback.get("output"), output)):
+            or ("previous_response_id" in readback
+                and not _same(readback["previous_response_id"], response.get("previous_response_id")))
+            or readback.get("error") is not None or not _same(readback.get("output"), response["output"])):
         raise ResponsesProtocolError("Parent readback does not match the saved response")
     return _ParentTurn(provider, {**current, "input": [*prefix, fresh]}, native)
