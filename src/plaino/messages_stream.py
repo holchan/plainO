@@ -243,6 +243,8 @@ class MessagesTextStream(_CapabilityBoundary):
                 except ValueError:
                     raise ResponsesProtocolError("Invalid or oversized Messages event") from None
                 if message is None:
+                    if event == {"type": "ping"}:
+                        continue
                     message = _Message(event, self._max_text_bytes)
                     yield {"type": "response.created", "response": {
                         "id": message.identity, "status": "in_progress", **message.model},

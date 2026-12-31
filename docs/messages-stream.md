@@ -71,7 +71,14 @@ Tools, parent IDs, non-text parts and system/developer messages are unsupported.
 
 ## Completion and recovery
 
-One `message_start` identifies the reply. Contiguous, zero-based
+Before `message_start`, only bare `{"type":"ping"}` heartbeats are allowed.
+They emit nothing and supply no identity or usage. Pass them through to the
+adapter: each consumes one `max_events` slot and must fit `event_limits`.
+If heartbeats exhaust the allowance, the adapter fails without pulling another
+event. EOF before the start also fails. Neither case publishes an answer.
+
+One `message_start` identifies the reply and emits `response.created`.
+Contiguous, zero-based
 `content_block_start` (text), `content_block_delta` (text_delta) and
 `content_block_stop` events assemble one assistant message. Nonempty initial
 text and deltas are previews. Interleaved `ping` is inert. Only `message_delta`
