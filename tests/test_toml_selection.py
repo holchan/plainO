@@ -39,6 +39,13 @@ def select(files, pin, **changes):
     return read_toml_string(files, **(arguments | changes))
 
 
+def expected_selection(revision):
+    return {"kind": "toml_string_selection", "source": {
+        "path": "pyproject.toml", "revision": revision, "encoding": "utf-8",
+        "bytes": len(MANIFEST.encode("utf-8")), "characters": len(MANIFEST)},
+        "key_path": ["project", "requires-python"], "value": ">=3.11", "selected_bytes": 6}
+
+
 def test_only_decoded_string_and_original_pin_are_disclosed(tmp_path):
     files, revision = manifest(tmp_path)
     result = select(files, revision)
@@ -94,6 +101,7 @@ def test_non_string_targets_are_not_coerced(tmp_path, value):
     ({"key_path": ["project", ""]}, "invalid_key_path"),
     ({"key_path": "project.requires-python"}, "invalid_key_path"),
     ({"key_path": ["x"] * 33}, "depth_limit"),
+    ({"key_path": ["project", "é"], "limits": TomlStringLimits(max_source_bytes=8)}, "invalid_key_path"),
     ({"max_bytes": True}, "invalid_byte_limit"),
     ({"max_bytes": 4097}, "invalid_byte_limit"),
 ])
@@ -192,14 +200,42 @@ def test_exact_key_path_and_byte_allowance_cannot_expand_grant(tmp_path):
                        for event in store.events("manifest") if event["type"] == "attempt")
 
 
-HOST = '''
+REVIEW = '''
 import json
 from pathlib import Path
 import sys
-target, workspace, state, base, revision, mode = sys.argv[1:]
+target, workspace, revision = sys.argv[1:4]
 sys.path.insert(0, target)
 import plaino.toml_selection
 from plaino.file_tools import ScopedFiles
+from plaino.toml_selection import read_toml_string
+assert Path(plaino.toml_selection.__file__).resolve().is_relative_to(Path(target).resolve())
+arguments = {"path": "pyproject.toml", "revision": revision,
+             "key_path": ["project", "requires-python"], "max_bytes": 64}
+files = ScopedFiles(workspace, max_source_bytes=65536, max_read_bytes=65536)
+
+def review(during):
+    live = arguments["key_path"].copy()
+    class MovingReader:
+        def inspect_file(self, path):
+            if during == "inspect_file":
+                live[1] = "private"
+            return files.inspect_file(path)
+        def read_file(self, *args):
+            if during == "read_file":
+                live[1] = "private"
+            return files.read_file(*args)
+
+    result = read_toml_string(MovingReader(), **(arguments | {"key_path": live}))
+    assert live == ["project", "private"]
+    assert result["key_path"] == arguments["key_path"], result
+    assert result["source"]["path"] == arguments["path"] and result["source"]["revision"] == revision
+    assert result["value"] == ">=3.11" and result["selected_bytes"] == 6
+    return result, live
+'''
+
+
+HOST = REVIEW + '''
 from plaino.grant_store import GrantStore
 from plaino.responses import ResponsesClient
 from plaino.session import ToolObservations
@@ -208,19 +244,15 @@ from plaino.streaming_store import DurableStreamingTurnRunner
 from plaino.toml_selection import toml_string_tool
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldTools
-assert Path(plaino.toml_selection.__file__).resolve().is_relative_to(Path(target).resolve())
+state, base, mode = sys.argv[4:]
 reads = []
 class Reader:
-    def __init__(self):
-        self.files = ScopedFiles(workspace, max_source_bytes=65536, max_read_bytes=65536)
     def inspect_file(self, path):
-        return self.files.inspect_file(path)
+        return files.inspect_file(path)
     def read_file(self, *args):
         reads.append(args)
-        return self.files.read_file(*args)
+        return files.read_file(*args)
 tool = toml_string_tool(Reader(), binding="manifest-root:" + workspace + ":64k/32/4k-v1")
-arguments = {"path": "pyproject.toml", "revision": revision,
-             "key_path": ["project", "requires-python"], "max_bytes": 64}
 def compose(store, grants):
     return WorldTools(session_id="manifest", store=store, grants=grants, tools=[tool],
         select_grant=lambda call: GrantSelection("once", grants.get("once").revision),
@@ -229,6 +261,12 @@ with TurnStore(state) as store:
     store.create_session("manifest")
     grants = GrantStore(state)
     world = compose(store, grants)
+    if mode in ("review", "stale"):
+        reviewed, live = review("read_file")
+        assert not grants.list_grants("manifest", max_grants=1, max_bytes=65536)
+        assert not store.events("manifest") and not reads
+        if mode == "review":
+            print(f"Reviewed {'.'.join(reviewed['key_path'])}: {reviewed['value']}")
     grants.create(grant_permission(world.proposal(tool.name, arguments), source="user",
         user_event_id="approve-manifest", grant_id="once", now=100, expires_at=200, one_use=True))
     if mode == "stale":
@@ -240,26 +278,39 @@ with TurnStore(state) as store:
         result = runner.run("manifest", "Read the declared Python requirement only", model="fixture")
     answer = result.publication["messages"][-1]["content"]
     assert answer == ("source_changed" if mode == "stale" else "Requires Python >=3.11")
+    assert len(reads) == (0 if mode == "stale" else 1)
     print(answer)
+reads_before_reopen = len(reads)
 with TurnStore(state) as reopened:
     turn, = reopened.recover("manifest")
     assert turn["status"] == "published"
+    published = reopened.publication("manifest", turn["turn_id"], max_bytes=65536)
+    assert published["messages"][-1] == {"role": "assistant", "content": answer}
     effect, = [item for item in turn["effects"] if item["call_id"] == "manifest-1"]
     assert effect["status"] == "observed"
+    published = json.loads(reopened.messages("manifest")[-1]["content"])
+    assert published["messages"][-1]["content"] == answer
+    assert len(reads) == reads_before_reopen
     value = json.loads(effect["result"]["result"]["output"])
     admission = [item for item in turn["effects"] if item["tool_call"]["type"] == "world_admission"]
     models = [item for item in turn["effects"] if item["tool_call"]["type"] == "model_request"]
     assert len(models) == 2 and all(item["status"] == "observed" for item in models)
     grants = GrantStore(state)
+    stored, = grants.list_grants("manifest", max_grants=1, max_bytes=65536)
+    assert stored.grant.grant_id == "once"
     if mode == "stale":
         assert value["error"]["code"] == "source_changed" and not admission and not reads
         assert grants.get("once").revision == 1 and grants.get("once").grant.consumed_at is None
         assert grants.get_receipt(effect["effect_id"], "manifest-1") is None
     else:
+        if mode == "review":
+            assert value == reviewed
+        assert stored.grant.consumed_at == 110
         assert value["value"] == ">=3.11" and value["source"]["revision"] == revision
         assert len(reads) == len(admission) == 1
         assert reads[0] == ("pyproject.toml", revision, 0, value["source"]["characters"], value["source"]["bytes"])
         evidence = admission[0]["result"]["evidence"]
+        assert evidence["call_id"] == "manifest-1" and evidence["attempt_id"] == effect["effect_id"]
         assert evidence["arguments"] == arguments
         assert evidence["active_publication"]["model_effect_id"] == models[0]["effect_id"]
         assert grants.get_receipt(effect["effect_id"], "manifest-1").grant.consumed_at == 110
@@ -292,6 +343,23 @@ def installed(tmp_path_factory):
     return target
 
 
+@pytest.mark.parametrize("during", ["inspect_file", "read_file"])
+def test_installed_selection_stays_on_requested_key(tmp_path, installed, during):
+    _, revision = manifest(tmp_path)
+    script = REVIEW + '''
+result, live = review(sys.argv[4])
+later = read_toml_string(files, **(arguments | {"key_path": live}))
+assert later["key_path"] == ["project", "private"] and later["value"] == "PRIVATE-SIBLING"
+live.clear()
+assert later["key_path"] == ["project", "private"]
+print(json.dumps(result))
+'''
+    host = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script,
+                           str(installed), str(tmp_path), revision, during], cwd=tmp_path,
+                          check=True, timeout=20, text=True, capture_output=True)
+    assert json.loads(host.stdout) == expected_selection(revision)
+
+
 def installed_scenario(tmp_path, installed, mode):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -305,9 +373,14 @@ def installed_scenario(tmp_path, installed, mode):
               "content": [{"type": "output_text", "text": answer}]}
     rounds = [("tool-response", [call]), ("final-response", [output])]
     requests = []
+    grants_at_first_post = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            if not requests:
+                with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+                    grants_at_first_post.extend(database.execute(
+                        "SELECT grant_id, user_event_id, revision FROM plaino_grants"))
             requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
             identity, output = rounds.pop(0)
             response = {"id": identity, "status": "completed", "model": "fixture", "output": output}
@@ -326,14 +399,18 @@ def installed_scenario(tmp_path, installed, mode):
         thread.start()
         try:
             host = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", HOST,
-                str(installed), str(workspace), str(state), f"http://127.0.0.1:{server.server_port}/v1",
-                revision, mode], cwd=tmp_path, check=True, timeout=20, text=True, capture_output=True)
+                str(installed), str(workspace), revision, str(state), f"http://127.0.0.1:{server.server_port}/v1",
+                mode], cwd=tmp_path, check=True, timeout=20, text=True, capture_output=True)
         finally:
             server.shutdown()
             thread.join(timeout=5)
             assert not thread.is_alive()
     assert not rounds and [path for path, payload in requests] == ["/v1/responses"] * 2
+    assert grants_at_first_post == [("once", "approve-manifest", 1)]
     first, second = [payload for path, payload in requests]
+    definition, = first["tools"]
+    assert definition["type"] == "function" and definition["name"] == "read_toml_string"
+    assert set(definition["parameters"]["required"]) == set(arguments)
     assert first["stream"] and second["stream"] and second["previous_response_id"] == "tool-response"
     correlated, = second["input"]
     assert correlated["type"] == "function_call_output" and correlated["call_id"] == "manifest-1"
@@ -344,6 +421,7 @@ def installed_scenario(tmp_path, installed, mode):
         assert selected["value"] == ">=3.11" and selected["source"]["revision"] == revision
         assert selected["key_path"] == arguments["key_path"] and selected["selected_bytes"] == 6
         assert set(selected) == {"kind", "source", "key_path", "value", "selected_bytes"}
+        assert selected == expected_selection(revision)
     with closing(sqlite3.connect(state)) as database:
         effects = database.execute("SELECT tool_call_json, result_json FROM effects").fetchall()
         assert sum(json.loads(call)["type"] == "world_admission" for call, result in effects) == (mode != "stale")
@@ -358,14 +436,21 @@ def installed_scenario(tmp_path, installed, mode):
         assert json.loads(persisted)["result"] == correlated
         retained = json.dumps(database.execute("SELECT * FROM events").fetchall())
     for private in ["PRIVATE-SIBLING", "dotted-decoy", "comment-decoy", "table-decoy", "REPLACEMENT-PRIVATE"]:
+        assert private not in host.stdout
         assert private not in json.dumps(requests) and private not in retained
         assert private.encode("utf-8") not in state.read_bytes()
+    if mode == "review":
+        answer = "Reviewed project.requires-python: >=3.11\n" + answer
     assert host.stdout.strip() == answer
     print(host.stdout.strip())
 
 
 def test_installed_granted_manifest_read(tmp_path, installed):
     installed_scenario(tmp_path, installed, "read")
+
+
+def test_installed_review_matches_granted_key_after_selection_change(tmp_path, installed):
+    installed_scenario(tmp_path, installed, "review")
 
 
 def test_installed_changed_manifest_refused(tmp_path, installed):

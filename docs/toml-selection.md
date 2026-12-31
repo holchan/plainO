@@ -35,6 +35,16 @@ The nonempty key path is depth-bounded; keys are collectively source-byte-bounde
 `max_bytes` is a nonnegative integer no greater than `max_result_bytes`; zero
 admits only an empty string. No truncation or type coercion occurs.
 
+`read_toml_string` validates the list shape and depth, then captures and validates
+its segments before calling `inspect_file` or `read_file`. If the host moves its
+selection during either call, lookup and returned `key_path` still describe the
+original field. A later read uses its own
+selection and checks the current file against its pin. No file contents are cached.
+
+Local review sends nothing and grants no permission. Keep the requested arguments
+separate from the live selection. Before approving, compare the returned path,
+revision and key with that request and review the decoded value.
+
 For an authorized streamed turn, create one exact proposal with
 `world.proposal(tool.name, arguments)` and one explicit `GrantStore` approval via
 `grant_permission(..., one_use=True)`. Select that grant revision through
