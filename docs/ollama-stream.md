@@ -126,8 +126,13 @@ The `application/x-ndjson` stream must contain newline-terminated UTF-8 JSON
 objects with a consistent native model, boolean `done` and text-only assistant
 messages. The final message can be omitted after text. Only `done: true` with
 `done_reason` absent or `stop` and accumulated text completes the answer;
-`length` is incomplete. `provider_evidence` retains native records on delta
-and terminal events. A final line carrying text is the source of both its
+`length` is incomplete, including a terminal assistant message with `content: ""`
+before any text. That case emits only `response.incomplete`, with the native
+record, reported model, local correlation ID and exact reported counts (including
+zero output tokens); it invents no text or delta. An empty `stop`, a missing
+message before text, invalid counts, a missing terminal or damaged framing cannot
+stand in for this explicit cutoff. `provider_evidence` retains native records on
+delta and terminal events. A final line carrying text is the source of both its
 preview and the terminal snapshot. If preview delivery fails, the admitted
 delta still retains that line, but no completion is published. Only the
 terminal snapshot maps `prompt_eval_count` and `eval_count` to
@@ -138,6 +143,21 @@ On interruption, displayed text is only a preview. Inspect the retained
 unknown effects with `python -m plaino.cli --state chat.sqlite --state-status
 --durable-stream`. Do not replay or use a local ID as provider proof. The
 adapter cannot establish remote settlement; unresolved work remains fenced.
+
+An explicit textless cutoff is retained in the same durable diagnostic as a
+nonempty incomplete reply; the CLI exits 1 without publishing an empty answer.
+After independently checking the terminal and local nonpublication, an operator
+may supply the existing matching incomplete reconciliation receipt: both unknown
+effect IDs in order, the retained response ID, a readback reference,
+`publication.status: "not_published"` and a named `allow_new_turn` decision.
+See the [CLI receipt format](cli.md). Submit it with `--state chat.sqlite
+--reconcile-turn TURN_ID --reconciliation readback.json`, without `--durable-stream`.
+This is a local attestation, not remote lookup or settlement. Status inspection,
+blocked prompts and mismatched receipts send nothing and leave the journal
+unchanged. Reconciliation neither publishes nor replays; only a deliberate new
+question proceeds under current rules, using published history and newly selected
+evidence, not the interrupted prompt or its optional selection.
+
 For a governed interrupted turn, reopening retains the exact prepared request,
 its binding and evidence provenance, admitted native preview records and the
 unresolved model and publication effects. For example, if the separator after

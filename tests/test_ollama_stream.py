@@ -27,7 +27,7 @@ def line(record):
 
 @contextmanager
 def peer(*chunks, status=200, drop=False, wire_requests=None, chunked=True,
-         first_separator=b"\r\n", extension=b"", disconnected=None):
+         first_separator=b"\r\n", extension=b"", disconnected=None, sent_chunks=None):
     requests = []
     errors = []
 
@@ -72,6 +72,8 @@ def peer(*chunks, status=200, drop=False, wire_requests=None, chunked=True,
             for index, chunk in enumerate(chunks):
                 separator = first_separator if index == 0 else b"\r\n"
                 self.wfile.write(b"%x" % len(chunk) + extension + b"\r\n" + chunk + separator)
+                if sent_chunks is not None:
+                    sent_chunks.append(chunk)
             if not drop:
                 self.wfile.write(b"0\r\n\r\n")
             if disconnected is not None:
@@ -252,6 +254,31 @@ def test_native_length_stop_is_not_success():
         assert result.status == result.terminal_status == "incomplete"
         assert result.raw_evidence[-1]["provider_evidence"] == record
         assert len(requests) == 1
+
+
+@pytest.mark.parametrize('record', [
+    done('', done=False), done('', done_reason='stop'),
+    {'model': 'local-test', 'done': True, 'done_reason': 'length'},
+    done('', model='', done_reason='length'),
+    done('', done_reason='length', message={'role': 'user', 'content': ''}),
+    done('', done_reason='length', prompt_eval_count=-1),
+    done('', done_reason='length', eval_count=True),
+    done('', done_reason='length', eval_count=0.5),
+])
+def test_invalid_textless_terminal_cannot_become_incomplete(record):
+    with peer(line(record)) as (endpoint, requests):
+        result = StreamingTurn(OllamaChatStream(endpoint), {'model': 'm', 'input': 'x'}).run()
+        assert result.status == 'failed' and result.terminal_status is None
+        assert not any(event['type'] == 'response.incomplete' for event in result.raw_evidence)
+        assert len(requests) == 1
+
+
+def test_damaged_textless_length_record_cannot_become_evidence():
+    wire = line(done('', done_reason='length', prompt_eval_count=17, eval_count=0))
+    with peer(wire[:20], wire[20:], first_separator=b'XX') as (endpoint, requests):
+        result = StreamingTurn(OllamaChatStream(endpoint), {'model': 'm', 'input': 'x'}).run()
+        assert result.status == 'failed' and result.terminal_status is None
+        assert result.raw_evidence == () and len(requests) == 1
 
 
 @pytest.fixture(scope="module")
@@ -601,6 +628,184 @@ def test_installed_governed_local_interruption_preserves_fence(installed, tmp_pa
     assert preview['type'] == 'response.output_text.delta' and preview['delta'] == 'partial local answer'
     assert preview['provider_evidence'] == record and preview['response_id'].startswith('local:ollama:')
     print('Observed /api/chat=1, publications=1, unresolved model attempts=1; retry sent nothing.')
+
+
+def test_installed_textless_length_retains_one_terminal(installed, tmp_path):
+    record = done('', done_reason='length', prompt_eval_count=17, eval_count=0)
+    with peer(line(record)) as (endpoint, requests):
+        run_installed(installed, tmp_path, '-c', r"""
+import os, sys
+from pathlib import Path
+import plaino
+from plaino.ollama_stream import OllamaChatStream
+from plaino.streaming_turn import StreamingTurn
+assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']))
+outputs = []
+result = StreamingTurn(OllamaChatStream(sys.argv[1]), {'model': 'selected', 'input': 'x'},
+                       on_output=outputs.append).run()
+assert result.status == result.terminal_status == 'incomplete' and result.error is None
+terminal, = result.raw_evidence
+assert terminal['type'] == 'response.incomplete'
+assert result.response_id.startswith('local:ollama:')
+assert terminal['response_id'] == terminal['response']['id'] == result.response_id
+assert terminal['provider_evidence'] == {'model': 'local-test', 'done': True,
+    'done_reason': 'length', 'message': {'role': 'assistant', 'content': ''},
+    'prompt_eval_count': 17, 'eval_count': 0}
+assert terminal['response']['model'] == 'local-test'
+assert terminal['response']['incomplete_details'] == {'reason': 'length'}
+assert terminal['response']['usage'] == {'input_tokens': 17, 'output_tokens': 0}
+assert terminal['response']['output'][0]['content'] == [{'type': 'output_text', 'text': ''}]
+assert not any(output.event_type == 'response.output_text.delta' for output in outputs)
+assert result.usage == {'input_tokens': 17, 'output_tokens': 0, 'cached_tokens': None}
+print('One textless incomplete terminal; exact 17/0 usage; no delta or completion.')
+""", endpoint)
+        assert requests == [('/api/chat', {'model': 'selected', 'stream': True,
+                                          'messages': [{'role': 'user', 'content': 'x'}]}, None)]
+
+
+def journal_snapshot(path):
+    with closing(sqlite3.connect(path)) as database:
+        return tuple(database.iterdump())
+
+
+def retained_attempt(path):
+    with closing(sqlite3.connect(path)) as database:
+        turn_id, = database.execute('SELECT turn_id FROM turns ORDER BY rowid DESC LIMIT 1').fetchone()
+        assert database.execute('SELECT response_json FROM turns WHERE turn_id=?', (turn_id,)).fetchone() == (None,)
+        effects = database.execute('SELECT effect_id, tool_call_json, result_json FROM effects '
+                                   'WHERE turn_id=? ORDER BY rowid', (turn_id,)).fetchall()
+    model, publication, diagnostic = effects
+    assert [json.loads(effect[1])['type'] for effect in effects] == [
+        'model_request', 'stream_publication', 'stream_evidence']
+    assert model[2] is publication[2] is None and diagnostic[2] is not None
+    arguments = json.loads(diagnostic[1])['arguments']
+    assert arguments['model_effect_id'] == model[0]
+    return turn_id, effects, arguments['observation']
+
+
+def incomplete_receipt(turn_id, effects, response_id):
+    return {'session_id': 'chat', 'turn_id': turn_id,
+            'effect_ids': [effects[0][0], effects[1][0]],
+            'provider': {'status': 'incomplete', 'response_id': response_id,
+                         'readback_id': 'loopback-terminal-and-sqlite-inspection'},
+            'publication': {'status': 'not_published'},
+            'authority': {'actor': 'local-operator', 'decision': 'allow_new_turn'}}
+
+
+def test_installed_governed_empty_length_recovery(installed, tmp_path):
+    record = done('', done_reason='length', prompt_eval_count=17, eval_count=0)
+    path = tmp_path / 'chat.sqlite'
+    sent = []
+    with peer(line(record), sent_chunks=sent) as (endpoint, requests):
+        options = seed_governed(installed, tmp_path, endpoint)
+        failed = run_installed(installed, tmp_path, '-c', REENTRY, *options,
+                               *selected_options(), 'Historical target?', expected=1)
+        assert failed.stdout == '' and 'No automatic retry' in failed.stderr
+        proposals = inspect_governed(tmp_path, publications=1, turns=2)
+        turn_id, effects, observation = retained_attempt(path)
+        assert observation['status'] == observation['terminal_status'] == 'incomplete'
+        terminal, = observation['raw_evidence']
+        assert terminal['type'] == 'response.incomplete' and terminal['provider_evidence'] == record
+        response_id = observation['response_id']
+        assert response_id.startswith('local:ollama:')
+        assert terminal['response_id'] == terminal['response']['id'] == response_id
+        assert terminal['response']['model'] == 'local-test'
+        assert terminal['response']['incomplete_details'] == {'reason': 'length'}
+        assert observation['telemetry']['usage'] == {'input_tokens': 17, 'output_tokens': 0, 'cached_tokens': None}
+        with TurnStore(path, read_only=True) as store:
+            assert prepare_conversation_history(store.messages('chat')) == SEED
+        before = journal_snapshot(path)
+        status_options = ['--state', 'chat.sqlite', '--durable-stream']
+        status = run_installed(installed, tmp_path, '-m', 'plaino.cli', *status_options, '--state-status')
+        pending = json.loads(status.stdout)['turns'][1]
+        assert pending['turn_id'] == turn_id and pending['status'] == 'needs_reconciliation'
+        assert [effect['effect_id'] for effect in pending['effects']] == [effect[0] for effect in effects]
+        assert [effect['status'] for effect in pending['effects']] == ['unknown', 'unknown', 'observed']
+        assert pending['effects'][2]['response_id'] == response_id
+        assert journal_snapshot(path) == before and len(requests) == 2
+        retry = run_installed(installed, tmp_path, '-c', REENTRY, *options, 'Do not send', expected=1)
+        assert retry.stdout == '' and 'retained outcomes require inspection; no work sent.' in retry.stderr
+        assert journal_snapshot(path) == before and len(requests) == 2
+        receipt = incomplete_receipt(turn_id, effects, response_id)
+        receipt_path = tmp_path / 'readback.json'
+        receipt_path.write_text(json.dumps({**receipt, 'provider': {
+            **receipt['provider'], 'response_id': 'local:ollama:wrong'}}), encoding='utf-8')
+        reconcile = ['--state', 'chat.sqlite', '--reconcile-turn', turn_id, '--reconciliation', 'readback.json']
+        rejected = run_installed(installed, tmp_path, '-m', 'plaino.cli', *reconcile, expected=1)
+        assert rejected.stdout == '' and 'reconciliation rejected or not fully recorded' in rejected.stderr
+        assert journal_snapshot(path) == before
+        assert requests[0][0] == '/responses'
+        assert requests[0][1]['instructions'] == 'Use Python 3.13'
+        assert sent == [line(record)]
+        with closing(sqlite3.connect(path)) as database:
+            assert database.execute('SELECT count(*) FROM messages').fetchone() == (1,)
+        assert requests == [requests[0], ('/api/chat', {'model': 'selected', 'stream': True, 'messages': [
+            {'role': 'system', 'content': 'Use Python 3.14'}, {'role': 'user', 'content': QUOTE},
+            *SEED, {'role': 'user', 'content': 'Historical target?'},
+        ]}, None)]
+        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        reconciled = run_installed(installed, tmp_path, '-m', 'plaino.cli', *reconcile)
+        settled = json.loads(reconciled.stdout)['turns'][1]
+        assert settled['status'] == 'reconciled' and reconciled.stderr == ''
+        assert all(effect['status'] == 'observed' for effect in settled['effects'])
+        assert len(requests) == 2
+        with closing(sqlite3.connect(path)) as database:
+            assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (1,)
+            assert database.execute('SELECT count(*) FROM messages').fetchone() == (1,)
+        fresh = run_installed(installed, tmp_path, '-m', 'plaino.cli', *options, 'Still current?')
+        assert fresh.stdout == 'saved\n' and fresh.stderr == ''
+        assert [request[0] for request in requests] == ['/responses', '/api/chat', '/responses']
+        assert requests[2][1] == {'model': 'selected', 'instructions': 'Use Python 3.14', 'stream': True,
+                                  'input': [{'role': message['role'], 'content': [
+                                      {'type': 'input_text', 'text': message['content']}]}
+                                      for message in [*SEED, {'role': 'user', 'content': 'Still current?'}]]}
+        reopened = run_installed(installed, tmp_path, '-m', 'plaino.cli', *status_options, '--state-status')
+        assert [turn['status'] for turn in json.loads(reopened.stdout)['turns']] == [
+            'published', 'reconciled', 'published']
+    final = inspect_governed(tmp_path, publications=2, turns=3)
+    assert final[:2] == proposals
+    assert final[2]['context']['origins'] == ['governing', 'recent', 'recent', 'current_input']
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute('SELECT count(*) FROM effects WHERE result_json IS NULL').fetchone() == (0,)
+        assert database.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')="
+                                "'stream_reconciliation' AND result_json IS NOT NULL").fetchone() == (1,)
+        assert database.execute('SELECT effect_id,tool_call_json,result_json FROM effects WHERE effect_id=?',
+                                (effects[2][0],)).fetchone() == effects[2]
+    with TurnStore(path, read_only=True) as store:
+        assert prepare_conversation_history(store.messages('chat')) == [
+            *SEED, {'role': 'user', 'content': 'Still current?'}, {'role': 'assistant', 'content': 'saved'}]
+    print('Observed /api/chat=1, /responses=2, publications=2, reconciliation=1; cutoff unchanged.')
+
+
+def test_installed_empty_stop_cannot_reconcile_as_length(installed, tmp_path):
+    path = tmp_path / 'fresh.sqlite'
+    with peer(line(done('', done_reason='stop'))) as (endpoint, requests):
+        options = ['--state', 'fresh.sqlite', '--durable-stream']
+        failed = run_installed(installed, tmp_path, '-c', REENTRY, *options, '--base-url', endpoint,
+                               '--model', 'selected', '--anonymous', 'Fresh question?', expected=1)
+        assert failed.stdout == '' and 'No automatic retry' in failed.stderr
+        turn_id, effects, observation = retained_attempt(path)
+        assert observation['status'] == 'failed' and observation['terminal_status'] is None
+        assert observation['raw_evidence'] == [] and observation['response_id'] is None
+        before = journal_snapshot(path)
+        receipt = incomplete_receipt(turn_id, effects, 'local:ollama:fabricated')
+        (tmp_path / 'readback.json').write_text(json.dumps(receipt), encoding='utf-8')
+        rejected = run_installed(installed, tmp_path, '-m', 'plaino.cli', '--state', 'fresh.sqlite',
+                                 '--reconcile-turn', turn_id, '--reconciliation', 'readback.json', expected=1)
+        assert rejected.stdout == '' and 'reconciliation rejected or not fully recorded' in rejected.stderr
+        status = run_installed(installed, tmp_path, '-m', 'plaino.cli', *options, '--state-status')
+        pending, = json.loads(status.stdout)['turns']
+        assert pending['status'] == 'needs_reconciliation'
+        assert [effect['effect_id'] for effect in pending['effects']] == [effect[0] for effect in effects]
+        assert [effect['status'] for effect in pending['effects']] == ['unknown', 'unknown', 'observed']
+        assert journal_snapshot(path) == before and len(requests) == 1
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute('SELECT count(*) FROM effects WHERE result_json IS NULL').fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert database.execute('SELECT count(*) FROM messages').fetchone() == (0,)
+        assert database.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')="
+                                "'stream_reconciliation'").fetchone() == (0,)
+    print('Observed /api/chat=1, publications=0, reconciliation=0; two original effects remain unknown.')
 
 
 @pytest.mark.parametrize('terminated', [True, False])
