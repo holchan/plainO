@@ -15,6 +15,7 @@ from test_cli import (
     KEY, adopt_cli_rule, installed_cli, provider, saved_state_snapshot,
     sse_reply, sse_wire, stream_events,
 )
+from test_string_messages import host as string_host
 
 
 def rows(path, query, parameters=()):
@@ -160,6 +161,47 @@ def terminal(installed_cli, provider):
 
 
 @pytest.fixture
+def binding_host(installed_cli):
+    destination, target = installed_cli
+    bootstrap = """
+import json, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+from dataclasses import asdict
+from pathlib import Path
+import plaino.cli_binding as adapter
+assert Path(adapter.__file__).is_relative_to(Path(sys.argv[1]))
+state = sys.argv[2]
+
+class HostID(str):
+    def __conform__(self, protocol):
+        return self.lower() if protocol is sqlite3.PrepareProtocol else None
+
+    def __str__(self):
+        return self.lower()
+
+    def unexpected_hook(self, *args, **kwargs):
+        raise AssertionError('lookup consulted a host hook')
+
+    __eq__ = __ne__ = strip = encode = unexpected_hook
+
+def select(session, budget=4096):
+    return adapter.read_cli_binding(state, HostID(session), max_metadata_bytes=budget)
+"""
+
+    def run(state, program, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + program, target, state, *args],
+            cwd=destination, env={key: value for key, value in os.environ.items()
+                                  if key not in ("CHAT_KEY", "OPENAI_API_KEY")},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert (result.returncode, result.stderr) == (0, ""), result.stderr
+        return result.stdout
+
+    return run
+
+
+@pytest.fixture
 def lookup(installed_cli):
     destination, target = installed_cli
     script = """
@@ -185,6 +227,68 @@ print(json.dumps(asdict(adapter.read_cli_binding(sys.argv[2], sys.argv[3], max_m
         return found
 
     return run
+
+
+@pytest.fixture
+def case_journal(journal):
+    with closing(sqlite3.connect(journal)) as connection, connection:
+        connection.executescript("""
+            INSERT INTO sessions VALUES ('CI'), ('ci'), ('cI'), ('Solo'), ('Unbound');
+            INSERT INTO plaino_cli_bindings VALUES
+                ('CI', 'offline/é.db', 'release'), ('ci', 'docs.db', 'docs'),
+                ('Solo', 'solo.db', 'build');
+        """)
+    return journal
+
+
+def test_installed_host_selects_literal_session(binding_host, case_journal):
+    before = case_journal.read_bytes()
+    binding_host(case_journal, """
+from contextlib import closing
+from unittest import TestCase
+with closing(sqlite3.connect(':memory:')) as catalogue:
+    assert catalogue.execute('SELECT ?', (HostID('CI'),)).fetchone() == ('ci',)
+    expected = ('CI', 'offline/é.db', 'release')
+    budget = sum(len(value.encode('utf-8')) for value in expected)
+    assert tuple(asdict(select('CI', budget)).values()) == expected
+    assert select('cI', 0) is None
+    with TestCase().assertRaises(KeyError):
+        select('Ci')
+    with TestCase().assertRaisesRegex(ValueError, 'exceeds max_metadata_bytes'):
+        select('CI', budget - 1)
+    assert catalogue.execute('SELECT ?', (HostID('CI'),)).fetchone() == ('ci',)
+""")
+    assert case_journal.read_bytes() == before
+
+
+def test_installed_lookup_bypasses_host_text_adapters(binding_host, case_journal):
+    before = case_journal.read_bytes()
+    binding_host(case_journal, """
+from contextlib import closing
+from unittest import TestCase
+
+class DisplayID(str):
+    def __str__(self):
+        return self.lower()
+
+sqlite3.register_adapter(str, str.lower)
+registry = sqlite3.adapters.copy()
+with closing(sqlite3.connect(':memory:')) as catalogue:
+    assert catalogue.execute('SELECT ?', ('CI',)).fetchone() == ('ci',)
+    expected = adapter.CliBinding('CI', 'offline/é.db', 'release')
+    for key in (DisplayID('CI'), HostID('CI'), 'CI'):
+        assert adapter.read_cli_binding(state, key, max_metadata_bytes=4096) == expected
+    assert select('Solo') == adapter.CliBinding('Solo', 'solo.db', 'build')
+    assert select('cI') is None and select('Unbound') is None
+    with TestCase().assertRaises(KeyError):
+        select('Ci')
+    assert sqlite3.adapters == registry
+    assert catalogue.execute('SELECT ?', ('CI',)).fetchone() == ('ci',)
+
+sqlite3.register_adapter(str, str.upper)
+assert select('ci') == adapter.CliBinding('ci', 'docs.db', 'docs')
+""")
+    assert case_journal.read_bytes() == before
 
 
 def test_installed_host_resumes_cli_with_the_bound_rules_file(terminal, lookup, provider, tmp_path):
@@ -258,3 +362,125 @@ def test_installed_binding_survives_rejected_evidence_and_interruption(terminal,
     assert saved_state_snapshot(state) == original
     assert rows(state, "SELECT COUNT(*) FROM messages WHERE session_id='notes'") == [(0,)]
     assert len(provider[1]) == 1 and provider[1][0]["path"] == "/v1/responses"
+
+
+def peer_snapshot(state):
+    with closing(sqlite3.connect(state)) as connection:
+        connection.row_factory = sqlite3.Row
+        snapshot = {
+            table: connection.execute(
+                f"SELECT * FROM {table} WHERE session_id='ci' ORDER BY rowid"
+            ).fetchall()
+            for table in ("turns", "messages", "events")
+        }
+        snapshot["effects"] = connection.execute(
+            "SELECT effect_id, turn_id, call_id, tool_call_json, result_json FROM effects "
+            "WHERE turn_id IN (SELECT turn_id FROM turns WHERE session_id='ci') ORDER BY rowid"
+        ).fetchall()
+        return snapshot
+
+
+def assert_interrupted_peer(peer, prefix):
+    published, pending = peer["turns"]
+    assert published["response_json"] is not None and pending["response_json"] is None
+    exchange, = peer["messages"]
+    assert json.loads(exchange["content"])["messages"] == [
+        {"role": "user", "content": "Which Python for docs?"},
+        {"role": "assistant", "content": "Docs use Python 3.13."},
+    ]
+    turn_id = pending["turn_id"]
+    model, publication, diagnostic = [effect for effect in peer["effects"] if effect["turn_id"] == turn_id]
+    assert model["call_id"] == f"{turn_id}:model:0"
+    assert publication["call_id"] == f"{turn_id}:publication"
+    assert [effect for effect in peer["effects"] if effect["result_json"] is None] == [model, publication]
+    evidence = json.loads(diagnostic["tool_call_json"])["arguments"]
+    assert evidence["model_effect_id"] == model["effect_id"]
+    assert evidence["observation"]["response_id"] == "resp_docs_pending"
+    assert evidence["observation"]["terminal_status"] is None
+    assert evidence["observation"]["raw_evidence"] == prefix
+    return turn_id, [(effect["effect_id"], effect["call_id"]) for effect in (model, publication)]
+
+
+def test_installed_host_reopens_exact_session_beside_interrupted_peer(
+    installed_cli, terminal, binding_host, provider, tmp_path,
+):
+    destination, target = installed_cli
+    url, posts, replies = provider
+    state = tmp_path / "chat.db"
+    projects = {"CI": tmp_path / "production.db", "ci": tmp_path / "docs.db"}
+    bindings = [(name, str(path.resolve()), "catalogue") for name, path in projects.items()]
+    binding_query = "SELECT session_id, governing_path, project_scope FROM plaino_cli_bindings ORDER BY session_id"
+    for session, question, answer in (
+        ("CI", "Which Python for CI?", "CI uses Python 3.13."),
+        ("ci", "Which Python for docs?", "Docs use Python 3.13."),
+    ):
+        adopt_cli_rule(projects[session], "Use Python 3.13")
+        replies.append(sse_reply(sse_wire(stream_events(answer))))
+        first = terminal(state, "--session-id", session, rules=projects[session], prompt=question)
+        assert (first.returncode, first.stdout, first.stderr) == (0, answer + "\n", "")
+
+    adopt_cli_rule(projects["CI"], "Use Python 3.14")
+    prefix = stream_events("Docs preview")[:-1]
+    prefix[0]["response"]["id"] = "resp_docs_pending"
+    replies.append(sse_reply(sse_wire(prefix)))
+    stopped = terminal(state, "--session-id", "ci", rules=projects["ci"], prompt="Build the docs?")
+    assert (stopped.returncode, stopped.stdout) == (1, "Docs preview")
+    assert "displayed text is partial" in stopped.stderr
+    assert [post["body"]["instructions"] for post in posts] == ["Use Python 3.13"] * 3
+    assert rows(state, binding_query) == bindings
+
+    peer = peer_snapshot(state)
+    turn_id, unknown = assert_interrupted_peer(peer, prefix)
+
+    def reenter(session, prompt):
+        locator = json.loads(binding_host(state, """
+sqlite3.register_adapter(str, str.lower)
+print(json.dumps(asdict(select(sys.argv[3]))))
+""", session))
+        assert locator == dict(session_id=session, governing_path=str(projects[session].resolve()),
+                               project_scope="catalogue")
+        return string_host(
+            target, destination, "raise SystemExit(cli.main(components=components))",
+            "--state", state, "--durable-stream", "--session-id", locator["session_id"],
+            "--governing-state", locator["governing_path"], "--project-scope", locator["project_scope"],
+            "--base-url", url, "--model", "fixture-model", "--api-key-env", "LOOPBACK_KEY", prompt,
+        )
+
+    replies.append(sse_reply(sse_wire(stream_events("CI uses Python 3.14."))))
+    resumed = reenter("CI", "Which Python now?")
+    print(resumed.stdout, end="")
+    assert (resumed.returncode, resumed.stdout, resumed.stderr) == (0, "CI uses Python 3.14.\n", "")
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 4
+    assert posts[3]["body"] == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [
+            {"role": "user", "content": "Which Python for CI?"},
+            {"role": "assistant", "content": "CI uses Python 3.13."},
+            {"role": "user", "content": "Which Python now?"},
+        ],
+    }
+    assert rows(state, "SELECT json_extract(request_json, '$.context.binding.authority_revision'), "
+                       "json_extract(request_json, '$.request.instructions'), response_json IS NOT NULL "
+                       "FROM turns WHERE session_id='CI' ORDER BY rowid") == [
+        (1, "Use Python 3.13", 1), (2, "Use Python 3.14", 1),
+    ]
+    assert rows(state, "SELECT COUNT(*) FROM events WHERE session_id='CI' AND kind='published'") == [(2,)]
+    assert rows(state, binding_query) == bindings
+    assert peer_snapshot(state) == peer
+
+    before = saved_state_snapshot(state)
+    blocked = reenter("ci", "Retry the docs?")
+    print(blocked.stderr, end="", file=sys.stderr)
+    assert (blocked.returncode, blocked.stdout) == (1, "")
+    assert "retained outcomes require inspection; no work sent" in blocked.stderr
+    report = json.loads(blocked.stderr.splitlines()[-1])
+    assert report["session_id"] == "ci"
+    unresolved, = [turn for turn in report["turns"] if turn["status"] == "needs_reconciliation"]
+    assert unresolved["turn_id"] == turn_id
+    assert [(effect["effect_id"], effect["call_id"]) for effect in unresolved["effects"]
+            if effect["status"] == "unknown"] == unknown
+    assert unresolved["effects"][-1]["response_id"] == "resp_docs_pending"
+    assert len(posts) == 4
+    assert saved_state_snapshot(state) == before
+    assert rows(state, binding_query) == bindings
+    assert peer_snapshot(state) == peer

@@ -41,7 +41,12 @@ if binding is not None:
 ```
 
 The frozen result contains `session_id`, `governing_path` and `project_scope`
-exactly as recorded. The read uses one read-only journal snapshot, even before a
+exactly as recorded. Lookup uses the literal, case-sensitive contents of the
+session ID. For example, `CI` selects only `CI`, even if a host's `str` subclass
+displays it as `ci` or a SQLite adapter lowercases all strings. The lookup
+leaves the host's adapters unchanged.
+
+The read uses one read-only journal snapshot, even before a
 first proposal or during an unresolved reply. It needs no credentials, history
 decoding or project access. A known unbound session returns `None` (also for a
 legacy journal without the binding table); an absent session raises `KeyError`.
