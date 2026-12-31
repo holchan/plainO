@@ -234,45 +234,65 @@ class TurnStore:
         self._connection = sqlite3.connect(
             database, uri=read_only, timeout=5.0, isolation_level=None,
         )
-        self._connection.row_factory = sqlite3.Row
         # SQLite fixes this encoding once the schema exists. New stores use
         # SQLite's default UTF-8; existing stores may use either UTF-16 order.
         try:
-            with closing(self._connection.execute("PRAGMA encoding")) as encoding:
-                self._text_encoding = encoding.fetchone()[0]
-            if read_only:
-                self._validate_schema()
-        except BaseException:
-            self._connection.close()
+            try:
+                self._connection.row_factory = sqlite3.Row
+                with closing(self._connection.execute("PRAGMA encoding")) as encoding:
+                    self._text_encoding = encoding.fetchone()[0]
+                if read_only:
+                    self._validate_schema()
+                else:
+                    self._initialize_schema()
+            except BaseException as error:
+                try:
+                    self._connection.rollback()
+                except BaseException as rollback_error:
+                    raise BaseExceptionGroup(
+                        "TurnStore initialization and rollback failed", [error, rollback_error],
+                    ) from None
+                raise
+        except BaseException as error:
+            try:
+                self._connection.close()
+            except BaseException as close_error:
+                raise BaseExceptionGroup(
+                    "TurnStore initialization and close failed", [error, close_error],
+                ) from None
             raise
-        if read_only:
-            return
+
+    def _initialize_schema(self) -> None:
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA busy_timeout = 5000")
-        self._connection.executescript(
-            """
+        definitions = {
+            "sessions": """
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY
-            );
+            )""",
+            "messages": """
             CREATE TABLE IF NOT EXISTS messages (
                 message_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL REFERENCES sessions(session_id),
                 role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                 content TEXT NOT NULL
-            );
+            )""",
+            "turns": """
             CREATE TABLE IF NOT EXISTS turns (
                 turn_id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES sessions(session_id),
                 request_json TEXT NOT NULL,
                 response_json TEXT
-            );
+            )""",
+            "effects": """
             CREATE TABLE IF NOT EXISTS effects (
                 effect_id TEXT PRIMARY KEY,
                 turn_id TEXT NOT NULL REFERENCES turns(turn_id),
                 call_id TEXT NOT NULL UNIQUE,
                 tool_call_json TEXT NOT NULL,
                 result_json TEXT
-            );
+            )""",
+            "events": """
             CREATE TABLE IF NOT EXISTS events (
                 event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL REFERENCES sessions(session_id),
@@ -282,11 +302,23 @@ class TurnStore:
                 payload_json TEXT NOT NULL,
                 FOREIGN KEY (turn_id) REFERENCES turns(turn_id),
                 FOREIGN KEY (effect_id) REFERENCES effects(effect_id)
-            );
-            CREATE INDEX IF NOT EXISTS effects_by_turn ON effects(turn_id);
-            CREATE INDEX IF NOT EXISTS publications_by_turn ON events(turn_id) WHERE kind = 'published';
+            )""",
+            "effects_by_turn": "CREATE INDEX IF NOT EXISTS effects_by_turn ON effects(turn_id)",
+            "publications_by_turn": (
+                "CREATE INDEX IF NOT EXISTS publications_by_turn ON events(turn_id) WHERE kind = 'published'"
+            ),
+        }
+        with closing(self._connection.execute(
             """
-        )
+            SELECT lower(name) FROM sqlite_schema
+            WHERE (type = 'table' AND name COLLATE NOCASE IN ('sessions', 'messages', 'turns', 'effects', 'events'))
+               OR (type = 'index' AND name COLLATE NOCASE IN ('effects_by_turn', 'publications_by_turn'))
+            """
+        )) as objects:
+            existing = {row[0] for row in objects}
+        missing = [statement for name, statement in definitions.items() if name not in existing]
+        if missing:
+            self._connection.executescript("BEGIN DEFERRED;\n" + ";\n".join(missing) + ";\nCOMMIT;")
 
     def _validate_schema(self) -> None:
         """Check the columns needed by the public reads without schema writes."""
