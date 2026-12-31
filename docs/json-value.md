@@ -39,10 +39,21 @@ Even `ScopedFiles.inspect_file` reads and decodes the whole source. Both the
 direct reader and tool constructor raise `ValueError` before inspection if
 `ScopedFiles.max_source_bytes` (constructor argument, default 1 MiB) exceeds
 the JSON limit (default 65,536 bytes), even for a small file. Set the file
-budget as shown above or use a stricter one. An oversized file then returns
-`source_too_large` before decoding. The whole file must also fit
-`max_read_bytes`. The actual read checks the original revision again; a
-replacement cannot silently change the pin. A stale source needs new review.
+budget as shown above or use a stricter one. The native reader rejects an
+oversized file before decoding. If a reader raises its allowance during
+inspection, the original JSON ceiling still applies: `source_too_large`
+returns without a capture request. The whole file must also fit the reader's
+`max_read_bytes`. Before parsing, the selector checks that inspection and
+read describe the requested path, UTF-8 revision and byte and character
+counts. The evidence must cover the entire document from character zero,
+with the exact selected byte count. The selector hashes the returned UTF-8
+text itself, not just the metadata. It neither rereads nor substitutes text.
+
+For example, if a cache returns the earlier `"3.13"` document after review
+of `"3.14"`, even with the new revision label, the result is `stale_revision`
+with no token, value or range. Incomplete or inconsistent captures also fail
+closed. Check the reader and inspect the current file again before approving
+another read.
 
 `JsonValueLimits` counts depth from zero at the root (default 64, maximum
 128), every value including containers but not object keys (10,000 by
@@ -75,12 +86,15 @@ with world.bind_stream(runner):
 The host supplies the authenticated approval, clock, model and grant selection.
 The durable runner and `world` share the same store and observations. Changing
 path, revision or pointer cannot spend this grant. Admission consumes it before
-file access, so a stale or invalid document can still cost one use. Reopening
-is not renewed permission; reconcile unknown effects rather than retrying.
+file access, so a stale or invalid document still spends the grant. The
+continuation and reopened journal retain the refusal. A fresh read requires
+a new approval for the reviewed revision, pointer, path and reader binding.
+Reopening is not renewed permission; reconcile unknown effects rather than retrying.
 
 Run `python -B -m pytest -q -s -W error -p no:cacheprovider tests/test_json_value.py`
 with `src` on `PYTHONPATH` and the build/test dependencies installed. The
-installed example uses a fresh wheel and scripted loopback SSE, not a live
-provider. It prints the verified value from the tool receipt and retains the
-synthetic turn at `.state/setting.sqlite` inside pytest's isolated `tmp_path`;
-it does not read or replace state from the process working directory.
+installed examples use fresh wheels and scripted loopback SSE, not a live
+provider. They print `/staging/python: stale_revision` for the cached read
+and `staging /staging/python = 3.14` for a separately approved native read.
+Each retains its synthetic turn in `.state/cached.sqlite` or
+`.state/setting.sqlite` inside its own pytest `tmp_path`.
