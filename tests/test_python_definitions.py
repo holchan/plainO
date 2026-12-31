@@ -1,6 +1,6 @@
 """Declaration lookup through scoped reads, durable grants and loopback JSON."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -20,6 +20,11 @@ from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldDispatchError, WorldTools
+
+
+STALE = {"error": {"code": "stale_revision", "message": "Inspect the changed source before searching."}}
+CI = b"class CI:\n    def verify(self): pass\n"
+QA = b"class QA:\n    def checkx(self): pass\n"
 
 
 def arguments(raw):
@@ -81,10 +86,60 @@ def test_admission_and_pinned_read_failures_are_not_empty_results(tmp_path):
             return inspected
 
     assert find_python_definitions(ChangedAfterInspection(tmp_path), **query)["error"]["code"] == "stale_revision"
+    path.write_bytes(raw)
+    failure = find_python_definitions(ChangedAfterInspection(tmp_path), **query)
+    assert failure == files.read_file(path.name, query["revision"], 0, len(raw), len(raw))
     invalid_module = raw + raw + b"if :\n"
     path.write_bytes(invalid_module)
     failure = find_python_definitions(files, **arguments(invalid_module))
     assert failure["error"]["code"] == "invalid_python" and "results" not in failure
+
+
+def test_failed_inspection_cannot_return_cached_metadata(tmp_path):
+    class FailedInspection(ScopedFiles):
+        def inspect_file(self, path):
+            return super().inspect_file(path) | super().inspect_file("missing.py")
+
+    (tmp_path / "checks.py").write_bytes(CI)
+    assert find_python_definitions(FailedInspection(tmp_path), **arguments(CI)) == STALE
+
+
+def test_full_capture_must_agree_before_parsing(tmp_path):
+    text = "\ufeff# \u03c0\r\ndef verify(): pass\r\n"
+    raw = text.encode()
+    (tmp_path / "checks.py").write_bytes(raw)
+    query = arguments(raw)
+
+    class Cached(ScopedFiles):
+        metadata = {}
+        receipt = {}
+        selection = {}
+
+        def inspect_file(self, path):
+            inspected = super().inspect_file(path)
+            inspected["source"].update(self.metadata)
+            return inspected
+
+        def read_file(self, *args):
+            read = super().read_file(*args)
+            read["source"].update(self.receipt)
+            return read | self.selection
+
+    files = Cached(tmp_path)
+    hit, = find_python_definitions(files, **query)["results"]
+    assert hit["line"] == 2 and hit["start"] == text.index("verify")
+    for conflict in [{"path": "other.py"}, {"revision": arguments(CI)["revision"]}, {"encoding": "utf-8-sig"},
+                     {"bytes": len(raw) - 1}, {"characters": len(text) - 1}, {"text": CI.decode()}]:
+        files.metadata, files.receipt = conflict, {}
+        assert find_python_definitions(files, **query) == STALE
+        files.metadata, files.receipt = {}, conflict
+        assert find_python_definitions(files, **query) == STALE
+    files.receipt = {}
+    for selection in [{"start": False}, {"end": len(text) - 1}, {"selected_bytes": len(raw) - 1},
+                      {"text": text[1:]}, {"text": text.replace("pass", "if :")},
+                      {"text": text.replace("pass", "\u03c0ass")}, {"text": text.replace("p", "\ud800")}]:
+        files.selection = selection
+        assert find_python_definitions(files, **query) == STALE
 
 
 class ObservedFiles(ScopedFiles):
@@ -299,6 +354,7 @@ def test_class_selection_is_validated_and_bound_to_the_grant(tmp_path):
         docs = world(files, store, grants, "Docs")
         assert dispatch(docs, dict(query, class_name="Docs"), "swap") == "scope_mismatch"
         assert dispatch(world(files, store, grants), query, "bare") == "scope_mismatch"
+        assert dispatch(tools, dict(selected, revision=arguments(CI)["revision"]), "old-pin") == "scope_mismatch"
         assert dispatch(tools, dict(query, class_name="Docs"), "override") == "invalid_arguments"
         assert files.access == [] and grants.get("find-verify").revision == 1
         path.write_bytes(raw.replace(b"class CI", b"class CD"))
@@ -367,15 +423,18 @@ assert not Path.cwd().is_relative_to(sys.argv[2])
 '''
 
 
-_INSTALLED_HOST = _INSTALLED_IMPORTS + '''
+_WORLD_IMPORTS = _INSTALLED_IMPORTS + '''
 from plaino.grant_store import GrantStore
 from plaino.responses import ResponsesClient
 from plaino.search_tools import ScopedSearch
-from plaino.session import ToolObservations, TurnRunner
+from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldTools
+'''
 
+
+_INSTALLED_HOST = _WORLD_IMPORTS + '''
 discovery = ScopedSearch("project").discover_files("checks", 10, 4096, 2, include=["*.py"])
 candidate, = discovery["results"]
 assert candidate["path"] == "checks.py" and not candidate["content_inspected"]
@@ -453,7 +512,8 @@ def run_installed(tmp_path, target, script, *args):
                           input=script, cwd=tmp_path, text=True, capture_output=True, timeout=30)
 
 
-def granted_turn(tmp_path, target, query):
+@contextmanager
+def definition_peer(query, answer, prefix="response-"):
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -463,12 +523,13 @@ def granted_turn(tmp_path, target, query):
             if len(requests) == 1:
                 output = [lookup(query)]
             else:
-                hit, = json.loads(payload["input"][0]["output"])["results"]
-                symbol = f"{hit['class_name']}.{hit['name']}" if "class_name" in hit else hit["name"]
-                answer = f"{symbol} is defined at {hit['path']}:{hit['line']}"
+                text = answer(payload)
+                if text is None:
+                    self.close_connection = True
+                    return
                 output = [{"type": "message", "role": "assistant",
-                           "content": [{"type": "output_text", "text": answer}]}]
-            body = json.dumps({"id": f"response-{len(requests)}", "status": "completed", "output": output}).encode()
+                           "content": [{"type": "output_text", "text": text}]}]
+            body = json.dumps({"id": f"{prefix}{len(requests)}", "status": "completed", "output": output}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -479,12 +540,213 @@ def granted_turn(tmp_path, target, query):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            base = f"http://127.0.0.1:{server.server_port}/definitions/v1"
-            host = run_installed(tmp_path, target, _INSTALLED_HOST, base, query.get("class_name", ""))
+            yield f"http://127.0.0.1:{server.server_port}", requests
         finally:
             server.shutdown()
             thread.join()
+
+
+def granted_turn(tmp_path, target, query):
+    def location(payload):
+        hit, = json.loads(payload["input"][0]["output"])["results"]
+        symbol = f"{hit['class_name']}.{hit['name']}" if "class_name" in hit else hit["name"]
+        return f"{symbol} is defined at {hit['path']}:{hit['line']}"
+
+    with definition_peer(query, location) as (base, requests):
+        host = run_installed(tmp_path, target, _INSTALLED_HOST, base + "/definitions/v1", query.get("class_name", ""))
     return host, requests
+
+
+def test_installed_moved_method_requires_consistent_capture(tmp_path, installed_target):
+    path = tmp_path / "project/checks.py"
+    path.write_bytes(CI + QA)
+    original = path.read_bytes()
+    script = _INSTALLED_IMPORTS + '''
+from plaino.search_tools import ScopedSearch
+
+candidate, = ScopedSearch("project").discover_files("checks", 10, 4096, 2, include=["*.py"])["results"]
+path = candidate["path"]
+assert path == "checks.py" and not candidate["content_inspected"]
+files = ScopedFiles("project")
+old = files.inspect_file(path)["source"]
+query = dict(path=path, name="verify", class_name="CI", max_bytes=74, max_results=1, revision=old["revision"])
+before = definitions.find_python_definitions(files, **query)
+cached = files.read_file(path, old["revision"], 0, 74, 74)
+project_file = Path("project", path)
+raw = project_file.read_bytes()
+project_file.write_bytes(raw[37:] + raw[:37])
+query["revision"] = files.inspect_file(path)["source"]["revision"]
+
+class PriorReceipt(ScopedFiles):
+    def read_file(self, *args):
+        return cached
+
+class PriorBody(ScopedFiles):
+    def read_file(self, *args):
+        return super().read_file(*args) | {"text": cached["text"]}
+
+print(json.dumps([before, definitions.find_python_definitions(PriorReceipt("project"), **query),
+                  definitions.find_python_definitions(PriorBody("project"), **query),
+                  definitions.find_python_definitions(files, **query)]))
+'''
+    host = run_installed(tmp_path, installed_target, script)
+    assert host.returncode == 0, host.stdout + host.stderr
+    before, prior_receipt, prior_body, after = json.loads(host.stdout)
+    assert prior_receipt == prior_body == STALE
+    moved = path.read_bytes()
+    assert moved == QA + CI and moved[18:24] == b"checkx"
+    for result, raw, line, start, end in [(before, original, 2, 18, 24), (after, moved, 4, 55, 61)]:
+        assert len(raw) == 74 and raw[start:end] == b"verify" and raw[:start].count(b"\n") == line - 1
+        assert result["status"] == "complete"
+        assert result["results"] == [{"path": "checks.py", "revision": arguments(raw)["revision"], "kind": "def",
+                                      "name": "verify", "class_name": "CI", "line": line, "start": start, "end": end}]
+
+
+_STALE_HOST = _WORLD_IMPORTS + '''
+base, mode, arguments, cached = sys.argv[3:]
+query = json.loads(arguments)
+cached = json.loads(cached)
+access = []
+
+class CachedFiles(ScopedFiles):
+    def inspect_file(self, path):
+        access.append(("inspect", path))
+        inspected = super().inspect_file(path)
+        if mode == "metadata":
+            inspected["source"]["text"] = cached["text"]
+        return inspected
+
+    def read_file(self, *args):
+        access.append(("read", *args))
+        if mode == "refresh":
+            Path("project/checks.py").write_bytes(cached["text"].encode())
+            failure = super().read_file(*args)
+            assert failure["error"]["code"] == "stale_revision"
+            return cached | failure
+        current = super().read_file(*args)
+        return current if mode == "metadata" else current | {"text": cached["text"]}
+
+tool = definitions.python_definition_tool(CachedFiles("project"), binding="project-v1", class_name="CI")
+observations = ToolObservations()
+database = ".state/mismatch.sqlite" if mode == "mismatch" else "release.sqlite"
+grants = GrantStore(database)
+with TurnStore(database) as store:
+    tools = WorldTools(session_id="release", store=store, grants=grants, tools=[tool],
+                       select_grant=lambda call: GrantSelection("find-verify", 1),
+                       observations=observations, clock=lambda: 110)
+    proposal = tools.proposal(tool.name, query)
+    runner = TurnRunner(ResponsesClient(base, timeout=5), tools, store, tool_observations=observations)
+    if mode in ("body", "refresh", "metadata", "mismatch"):
+        store.create_session("release")
+        grants.create(grant_permission(proposal, source="user", user_event_id="review-1", grant_id="find-verify",
+                                       now=100, expires_at=200, one_use=True))
+    if mode == "mismatch":
+        call = {"type": "function_call", "name": tool.name, "call_id": "other",
+                "arguments": json.dumps(dict(query, name="checkx"))}
+        store.begin_turn("release", "review", {})
+        store.record_attempt("review", "attempt", call)
+        refusal = tools.dispatch(call)
+        store.record_observation("review", "attempt", refusal)
+        assert json.loads(refusal["output"])["error"]["code"] == "scope_mismatch"
+        assert not access and grants.get("find-verify").revision == 1
+    elif mode in ("body", "refresh", "metadata"):
+        try:
+            result = runner.run("release", "Where is CI.verify defined in checks.py?", model="loopback")
+        except TurnError as error:
+            assert error.code == "boundary_error" and error.result.telemetry["status"] == "unknown"
+            print(error.code)
+        else:
+            print(result.messages[-1]["content"])
+        reads = [] if mode == "metadata" else [("read", "checks.py", query["revision"], 0, 74, 74)]
+        assert access == [("inspect", "checks.py"), *reads]
+    else:
+        turn, = store.recover("release")
+        receipt, = grants.list_receipts("release", max_receipts=1, max_bytes=4096)
+        assert receipt.revision == 2 and receipt.call_id == "lookup-1" and receipt.grant.proposal == proposal
+        effect, = [item for item in turn["effects"] if item["call_id"] == receipt.call_id]
+        assert effect["effect_id"] == receipt.attempt_id and json.loads(effect["tool_call"]["arguments"]) == query
+        print(json.dumps(effect["result"]))
+        if mode == "lost":
+            assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+            unknown, = [item for item in turn["effects"] if item["status"] == "unknown"]
+            assert unknown["tool_call"]["type"] == "model_request"
+            request = unknown["tool_call"]["arguments"]
+            assert request["previous_response_id"] == "r1" and request["input"] == [effect["result"]]
+            try:
+                runner.run("release", "Continue review", model="replacement")
+            except TurnError as error:
+                assert error.code == "needs_reconciliation"
+                print(error.code)
+            else:
+                raise AssertionError("successor bypassed unresolved follow-up")
+        else:
+            assert turn["status"] == "published"
+            print(turn["response"]["messages"][-1]["content"])
+        assert not access
+'''
+
+
+def stale_turn(tmp_path, target, *, lost, mode="body"):
+    path = tmp_path / "project/checks.py"
+    path.write_bytes(CI + QA)
+    cached = ScopedFiles(path.parent).read_file(path.name, arguments(CI + QA)["revision"], 0, 74, 74)
+    path.write_bytes(QA + CI)
+    query = dict(arguments(path.read_bytes()), class_name="CI")
+    expected = "Source changed. Inspect checks.py again."
+
+    def answer(payload):
+        item, = payload["input"]
+        if item["call_id"] != "lookup-1" or json.loads(item["output"]) != STALE:
+            return "Unexpected lookup result"
+        return None if lost else expected
+
+    def host(mode, endpoint):
+        process = run_installed(tmp_path, target, _STALE_HOST, endpoint, mode, json.dumps(query), json.dumps(cached))
+        assert process.returncode == 0, process.stdout + process.stderr
+        return process.stdout.splitlines()
+
+    with definition_peer(query, answer, prefix="r") as (base, requests):
+        if not lost:
+            assert host("mismatch", base + "/definitions/v1") == []
+        output, = host(mode, base + "/definitions/v1")
+        assert output == ("boundary_error" if lost else expected)
+        saved, reopened = host("lost" if lost else "published", base + "/replacement/v1")
+    assert [route for route, _ in requests] == ["/definitions/v1/responses"] * 2
+    first, second = [payload for _, payload in requests]
+    assert [tool["name"] for tool in first["tools"]] == ["find_python_definitions"]
+    assert second["previous_response_id"] == "r1"
+    item, = second["input"]
+    assert item == json.loads(saved)
+    assert item == {"type": "function_call_output", "call_id": "lookup-1", "output": item["output"]}
+    assert json.loads(item["output"]) == STALE
+    assert path.read_bytes() == (CI + QA if mode == "refresh" else QA + CI)
+    assert reopened == ("needs_reconciliation" if lost else output)
+    print(reopened if lost else output)
+    with closing(sqlite3.connect(tmp_path / "release.sqlite")) as database:
+        assert database.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts").fetchall() == [
+            ("find-verify", "lookup-1", 2)]
+        assert database.execute("SELECT json_extract(result_json, '$.output') FROM effects "
+                                "WHERE call_id='lookup-1'").fetchall() == [(item["output"],)]
+        assert database.execute("SELECT session_id, json_extract(response_json, '$.messages[1].content') FROM turns "
+                                "WHERE response_json IS NOT NULL").fetchall() == ([] if lost else [("release", expected)])
+        assert database.execute("SELECT json_extract(tool_call_json, '$.arguments.previous_response_id') "
+                                "FROM effects WHERE result_json IS NULL").fetchall() == ([("r1",)] if lost else [])
+
+
+def test_installed_granted_definition_rejects_stale_capture(tmp_path, installed_target):
+    stale_turn(tmp_path, installed_target, lost=False)
+
+
+def test_installed_failed_refresh_returns_only_refusal(tmp_path, installed_target):
+    stale_turn(tmp_path, installed_target, lost=False, mode="refresh")
+
+
+def test_installed_cached_inspection_text_returns_only_refusal(tmp_path, installed_target):
+    stale_turn(tmp_path, installed_target, lost=False, mode="metadata")
+
+
+def test_installed_stale_definition_lost_answer_stays_fenced(tmp_path, installed_target):
+    stale_turn(tmp_path, installed_target, lost=True)
 
 
 def test_installed_granted_definition_search(tmp_path, installed_target):

@@ -78,6 +78,19 @@ determine which redefinition takes effect.
   oversized or stale input returns an error. Inspect changed bytes and decide
   whether to approve a new query; there is no automatic retry.
 
+Before parsing, the lookup checks the inspection and full read against the
+literal path, revision, UTF-8 encoding, character and byte counts, and range
+`[0, characters)`. It checks `selected_bytes` and hashes the original UTF-8
+text, including any BOM and CRLF. Source metadata contains only `path`,
+`revision`, `encoding`, `bytes` and `characters`. Cached text in metadata,
+a conflicting receipt, a stale body (even after a same-size edit) or a file
+error mixed with evidence or metadata returns only `stale_revision`, without
+text or locations. An ordinary file error passes through unchanged.
+
+Inspect `checks.py` again, review the revision and submit a new lookup only
+if approved. A spent one-use grant cannot authorize that lookup. If the reply
+to a refusal is lost, reconcile the pending model request before continuing.
+
 ## Optional granted read
 
 Select `python_definition_tool(files, binding="project-v1")` from the same
