@@ -7,10 +7,17 @@ qualifiers, normalize text, rank by meaning, or read an archive itself.
 
 Use a nonempty tuple of distinct, nonblank strings (default maximum 64,
 4096 UTF-8 bytes total). Neither the query nor a qualifier may contain CR
-or LF. Order does not matter; case, spaces and punctuation do. The index
+or LF. Order does not matter; spaces and punctuation do. The index
 keeps each qualifying line once, including its original CRLF, LF or lone CR
 if present. U+2028 is ordinary content. Inspect neighboring lines separately
 if a qualification might extend beyond the selected line.
+
+Matching is case-sensitive by default. Set `ignore_case=True` on the index
+to compare the query and **every** qualifier with Unicode `casefold()` before
+spending a candidate. Both ends must fall on original character boundaries:
+`STRASSE` matches `Straße`, but `s` cannot match half of `ß`. This keyword
+accepts only booleans. It does not normalize Unicode, change source identities,
+loosen role or revision checks, or alter the text charged to the byte budget.
 
 ## Find and inspect
 
@@ -26,33 +33,35 @@ from plaino.qualified_lines import QualifiedLineIndex
 from plaino.retrieval import RetrievalLimits, RetrievalQuery, retrieve
 
 old_source = Source("old-chat", "plan", "r1", "user")
-text = ("CI uses Python 3-13.\nPython 3.13 for docs.\n"
-        "CI: pin Python 3.13 until Friday.\n" + "x" * 500)
+text = ("CI: docs only.\r\nDocs use Python 3.13.\r\n"
+        "ci: pin PYTHON 3.13 until Friday.\r\n")
 archive = "originals.sqlite"
 scopes = ("old-chat",)
 EvidenceStore(archive, allowed_scopes=scopes).archive([Record(old_source, text)])
 store = EvidenceStore(archive, allowed_scopes=scopes)
 records = (store.get(old_source),)
-limits = RetrievalLimits(1, 2000, 1, 1, 40)
-index = QualifiedLineIndex(("CI",), max_qualifiers=4, max_qualifier_bytes=128)
+limits = RetrievalLimits(1, 512, 1, 1, 35)
+index = QualifiedLineIndex(("CI",), ignore_case=True)
 index.rebuild(records, limits=limits)
 query = RetrievalQuery("Python 3.13", scopes, "pinned", limits, (old_source,), ("user",))
 result = retrieve(records, query, index)
 hit, = result.hits
 line = hit.passage
 print(line.source, line.start, line.end, repr(line.text), hit.sha256)
-assert (line.start, line.end, result.metrics.context_bytes) == (43, 77, 34)
-short = replace(query, limits=replace(limits, max_context_bytes=33))
+assert (line.start, line.end, result.metrics.context_bytes) == (39, 74, 35)
+short = replace(query, limits=replace(limits, max_context_bytes=34))
 assert retrieve(records, short, index).metrics.context_omissions == 1
 selection = {**asdict(line.source), "start": line.start, "end": line.end}
 print(json.dumps(selection))
 ```
 
 `LiteralIndex(unit="line")` would spend the only candidate on the docs
-line `[21,43)`. Here the qualifiers, query, scopes, roles and revision policy
+line `[16,39)`. Here the qualifiers, query, scopes, roles and revision policy
 all apply before that cutoff. The index offers claims in source and range
 order. `retrieve` checks the whole original's digest and admits complete
-ranges. Offsets count characters, not bytes. Rebuild explicitly after changes.
+ranges. At 34 bytes it omits the entire line, including its CRLF, rather than
+truncating it. Offsets count characters, not bytes. Rebuild after changes:
+even a change after the selected line makes the old digest stale.
 
 For cooperative cancellation, bind a `CancellationToken` to the index and
 pass the same token to `retrieve`. It does not forward tokens to custom
@@ -76,12 +85,13 @@ chat = [sys.executable, "-B", "-m", "plaino.cli", "--durable-stream",
         "--governing-state", "rules.sqlite", "--project-scope", "catalogue",
         "--base-url", os.environ["OPENAI_BASE_URL"], "--model", os.environ["OPENAI_MODEL"]]
 subprocess.run([*chat, "--evidence-archive", archive, "--evidence-scope", line.source.scope,
-                "--archive-evidence", json.dumps(selection), "Historical target?"], check=True)
+                "--archive-evidence", json.dumps(selection), "--max-evidence-bytes", "35",
+                "Historical target?"], check=True)
 subprocess.run([*chat, "Current target?"], check=True)
 ```
 
 The CLI reacquires the line by immutable source and offsets, not by pasted
 text. Only the current rule governs. The next request includes ordinary
 published chat history, not the evidence envelope. For a local demonstration
-using scripted loopback replies, run `python -B -W error -m pytest -p no:cacheprovider -q -s tests/test_qualified_lines.py::test_one_candidate_governed_cli`
+using scripted loopback replies, run `python -B -W error -m pytest -p no:cacheprovider -q -s tests/test_qualified_lines.py::test_installed_caseless_qualified_line_in_governed_chat`
 from the checkout with the test and build dependencies installed.

@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -305,6 +306,240 @@ print(json.dumps([asdict(memory.acquire_pinned(request, index).result)
     assert saved["context"]["origins"] == ["governing", "selected", "current_input"]
     assert saved["context"]["provenance"][1] == {
         "item_index": 1, "kind": "evidence", "source": source, "start": 43, "end": 77,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    assert later["context"]["origins"] == ["governing", "recent", "recent", "current_input"]
+    assert GoverningStore(governing, read_only=True).load("catalogue") == authority
+
+
+def test_ignore_case_requires_an_explicit_boolean_and_preserves_literal_spacing():
+    for invalid in (None, 0, 1, "true"):
+        with pytest.raises(TypeError, match="ignore_case"):
+            QualifiedLineIndex(("CI",), ignore_case=invalid)
+    with pytest.raises(TypeError):
+        QualifiedLineIndex(("CI",), True)
+    original = record("plan", "ci python  3.13\nCI PYTHON 3.13\nci Python 3.13")
+    request = query(pins=(original.source,))
+    exact = QualifiedLineIndex(("CI",))
+    exact.rebuild((original,), limits=ARCHIVE_LIMITS)
+    assert exact.search(request) == []
+    folded = QualifiedLineIndex(("CI",), ignore_case=True)
+    folded.rebuild((original,), limits=ARCHIVE_LIMITS)
+    assert [item.text for item in retrieve((original,), request, folded).passages] == [
+        "CI PYTHON 3.13\n", "ci Python 3.13",
+    ]
+
+
+def test_folded_qualifiers_and_query_require_whole_scalars_on_one_line():
+    original = record("plan", "ß ci\r\nßs CI\r\nStraße ci\r\n")
+    for qualifier, phrase in (("s", "ci"), ("ci", "s")):
+        index = QualifiedLineIndex((qualifier,), ignore_case=True)
+        index.rebuild((original,), limits=ARCHIVE_LIMITS)
+        request = query(text=phrase, pins=(original.source,), candidates=1)
+        assert retrieve((original,), request, index).passages == (Passage(original.source, 6, 13, "ßs CI\r\n"),)
+    for qualifier, phrase in (("STRASSE", "CI"), ("CI", "STRASSE")):
+        index = QualifiedLineIndex((qualifier, "SSE"), ignore_case=True)
+        index.rebuild((original,), limits=ARCHIVE_LIMITS)
+        request = query(text=phrase, pins=(original.source,), context=12)
+        result = retrieve((original,), request, index)
+        assert result.passages == (Passage(original.source, 13, 24, "Straße ci\r\n"),)
+        assert result.metrics.context_bytes == 12
+
+
+def test_casefold_does_not_normalize_or_charge_expanded_bytes():
+    original = record("plan", "ci İ e\u0301\nci É\nİ É\nci İ É")
+    index = QualifiedLineIndex(("CI", "i\u0307"), ignore_case=True)
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    request = query(text="é", pins=(original.source,), candidates=1, context=8)
+    result = retrieve((original,), request, index)
+    assert result.passages == (Passage(original.source, 17, 23, "ci İ É"),)
+    assert result.metrics.context_bytes == 8
+
+
+def test_folded_lookup_keeps_pin_role_and_scope_exact_before_cutoff():
+    target = record("plan", "ci PYTHON 3.13")
+    other_role = record("answer", target.text, role="USER")
+    split = record("docs", "ci\rPYTHON 3.13")
+    earlier = record("plan", target.text, revision="R1")
+    other_scope = Record(replace(target.source, scope="OLD-CHAT"), target.text)
+    index = QualifiedLineIndex(("CI",), ignore_case=True)
+    index.rebuild((target, split, earlier, other_role, other_scope), limits=ARCHIVE_LIMITS)
+    request = query(pins=(target.source, split.source, other_role.source), roles=("user",), candidates=1)
+    match, = index.search(request)
+    assert match.source == target.source
+    match, = index.search(replace(request, revision_policy="all", pins=()))
+    assert match.source == earlier.source
+
+
+def test_cancelled_folded_rebuild_preserves_prior_matches():
+    token = CancellationToken()
+    index = QualifiedLineIndex(("CI",), ignore_case=True, cancellation=token)
+    previous = record("plan", "ci PYTHON 3.13")
+    request = query(pins=(previous.source,))
+    index.rebuild((previous,), limits=ARCHIVE_LIMITS)
+
+    def interrupted():
+        yield record("other", "ci Python 3.14")
+        token.request("stop rebuild")
+
+    with pytest.raises(CancellationRequested, match="stop rebuild"):
+        index.rebuild(interrupted(), limits=ARCHIVE_LIMITS)
+    with pytest.raises(CancellationRequested):
+        index.search(request)
+    assert index.search(request, cancellation=None)[0].source == previous.source
+
+
+@pytest.fixture
+def installed(installed_cli, tmp_path):
+    _, target = installed_cli
+    checkout = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(checkout)
+    assert not target.resolve().is_relative_to(checkout)
+    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+
+    def run(script, *args, refused=False):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": KEY},
+            capture_output=True, encoding="utf-8", timeout=30,
+        )
+        if refused:
+            assert result.returncode == 1 and not result.stdout
+            assert "selected archive evidence rejected" in result.stderr
+            assert "No work sent" in result.stderr
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert result.stderr == ""
+        return result.stdout
+
+    return run
+
+
+def test_installed_caseless_qualified_line_in_governed_chat(installed, provider, tmp_path):
+    original = "CI: docs only.\r\nDocs use Python 3.13.\r\nci: pin PYTHON 3.13 until Friday.\r\n"
+    installed('''
+import json
+from plaino import Record, Source, select
+from plaino.authority import propose
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+
+rules = GoverningStore("rules.sqlite")
+for revision, text in (("1", "Use Python 3.13"), ("2", "Use Python 3.14")):
+    current = rules.load("catalogue")
+    rule = Record(Source("catalogue", "runtime", revision, "user"), text)
+    decision = Record(Source("catalogue", "approval", revision, "user"), "Adopt.")
+    proposal = propose(current, "runtime", select(rule, start=0, end=len(text)))
+    rules.record_proposal(revision, proposal, original_record=rule)
+    rules.adopt("catalogue", revision, expected_revision=current.revision,
+                decision=select(decision, start=0, end=len(decision.text)), current_record=rule)
+archive = EvidenceStore("originals.sqlite", allowed_scopes=("old-chat",))
+assert archive.archive((Record(Source("old-chat", "plan", "r1", "user"), json.loads(sys.argv[1])),)) == 1
+''', json.dumps(original))
+    lookup = '''
+from dataclasses import asdict, replace
+import json
+from plaino import Source
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+from plaino.memory_context import MemoryContext
+from plaino.qualified_lines import QualifiedLineIndex
+from plaino.retrieval import RetrievalLimits, RetrievalQuery, retrieve
+
+store = EvidenceStore("originals.sqlite", allowed_scopes=("old-chat",))
+memory = MemoryContext(GoverningStore("rules.sqlite", read_only=True), store)
+pin = Source("old-chat", "plan", "r1", "user")
+limits = RetrievalLimits(1, 512, 1, 1, 35)
+query = RetrievalQuery("Python 3.13", ("old-chat",), "pinned", limits, (pin,), ("user",))
+original = store.get(pin)
+index = QualifiedLineIndex(("CI",), ignore_case=True)
+index.rebuild((original,), limits=limits)
+claim, = index.search(query)
+assert not index.search(replace(query, allowed_roles=("assistant",)))
+assert not index.search(replace(query, pins=(replace(pin, revision="R1"),)))
+short = replace(query, limits=replace(limits, max_context_bytes=34))
+changed = replace(original, text=original.text + "edit")
+print(json.dumps([asdict(claim), asdict(memory.acquire_pinned(query, index).result),
+                  asdict(memory.acquire_pinned(short, index).result), asdict(retrieve((changed,), query, index))]))
+'''
+    claim, result, short, stale = json.loads(installed(lookup))
+    source = {"scope": "old-chat", "key": "plan", "revision": "r1", "role": "user"}
+    digest = hashlib.sha256(original.encode()).hexdigest()
+    assert claim == {"source": source, "start": 39, "end": 74, "sha256": digest, "score": 1}
+    hit, = result["hits"]
+    chosen = hit["passage"]
+    assert chosen == {"source": source, "start": 39, "end": 74, "text": "ci: pin PYTHON 3.13 until Friday.\r\n"}
+    assert hit["sha256"] == digest
+    assert result["metrics"]["candidates_examined"] == 1 and result["metrics"]["context_bytes"] == 35
+    assert not short["hits"] and short["metrics"]["context_omissions"] == 1 and short["metrics"]["context_bytes"] == 0
+    assert not stale["hits"] and stale["metrics"]["stale_candidates"] == 1
+    authority = GoverningStore(tmp_path / "rules.sqlite", read_only=True).load("catalogue")
+    assert authority.revision == 2
+    check_governed_chat(installed, provider, tmp_path, chosen, authority)
+
+
+def check_governed_chat(installed, provider, tmp_path, chosen, authority):
+    archive = tmp_path / "originals.sqlite"
+    governing = tmp_path / "rules.sqlite"
+    state = tmp_path / "session.sqlite"
+    pin = {**chosen["source"], "start": chosen["start"], "end": chosen["end"]}
+
+    base_url, posts, replies = provider
+    replies.extend(sse_reply(sse_wire(stream_events(text))) for text in (
+        "CI then: 3.13; now: 3.14", "Current: Python 3.14",
+    ))
+    cli = "runpy.run_module('plaino.cli', run_name='__main__')"
+    session = ["--state", str(state), "--session-id", "returning"]
+    chat = [*session, "--durable-stream", "--governing-state", str(governing),
+            "--project-scope", "catalogue", "--base-url", base_url, "--model", "fixture",
+            "--api-key-env", "CHAT_KEY"]
+
+    selection = ["--evidence-archive", str(archive), "--evidence-scope", "old-chat",
+                 "--archive-evidence", json.dumps(pin)]
+    size = len(chosen["text"].encode())
+    assert not posts and not state.exists()
+    installed(cli, *chat, *selection, "--max-evidence-bytes", str(size - 1), "Historical target?", refused=True)
+    assert not posts
+    first = installed(cli, *chat, *selection, "--max-evidence-bytes", str(size), "Historical target?")
+    assert first == "CI then: 3.13; now: 3.14\n"
+    print(first, end="")
+    second = installed(cli, *chat, "Current target?")
+    assert second == "Current: Python 3.14\n"
+    print(second, end="")
+    assert [post["path"] for post in posts] == ["/v1/responses", "/v1/responses"]
+    initial, reopened = (post["body"] for post in posts)
+    assert initial["instructions"] == reopened["instructions"] == "Use Python 3.14"
+    assert initial["stream"] is reopened["stream"] is True
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    quote, question = initial["input"]
+    envelope = quote["content"][0]["text"]
+    assert quote == message("user", envelope)
+    assert json.loads(envelope) == {"kind": "evidence", **chosen}
+    assert question == message("user", "Historical target?")
+    assert reopened["input"] == [question, message("assistant", first.rstrip("\n")), message("user", "Current target?")]
+    with closing(sqlite3.connect(state)) as database:
+        saved, later = (json.loads(row[0]) for row in database.execute(
+            "SELECT request_json FROM turns WHERE session_id='returning' ORDER BY rowid"))
+        assert database.execute(
+            "SELECT count(*) FROM turns WHERE session_id='returning' AND response_json IS NOT NULL"
+        ).fetchone() == (2,)
+        assert database.execute(
+            "SELECT json_extract(request_json,'$.request.instructions') FROM turns "
+            "WHERE session_id='returning' ORDER BY rowid LIMIT 1"
+        ).fetchone() == ("Use Python 3.14",)
+    for proposal, wire in ((saved, initial), (later, reopened)):
+        assert proposal["context"]["binding"] == {
+            "project_scope": "catalogue", "session_scope": "returning", "authority_revision": 2,
+        }
+        assert proposal["request"]["input"] == wire["input"]
+        assert proposal["request"]["instructions"] == "Use Python 3.14"
+    assert saved["context"]["origins"] == ["governing", "selected", "current_input"]
+    assert saved["context"]["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": chosen["source"],
+        "start": chosen["start"], "end": chosen["end"],
         "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
     }
     assert later["context"]["origins"] == ["governing", "recent", "recent", "current_input"]

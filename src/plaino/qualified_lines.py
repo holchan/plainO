@@ -1,12 +1,13 @@
 """Literal same-line retrieval with explicit historical qualifiers."""
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from .cancellation import CancellationToken
 from .context import Record
 from .retrieval import (
     Candidate, RetrievalLimits, RetrievalQuery, _DEFAULT_CANCELLATION, _DefaultCancellation,
-    _allowed, _bound, _checkpoint, _lines, _literal_starts, _snapshot, _text, _validate_cancellation,
+    _allowed, _bound, _checkpoint, _chunks, _lines, _literal_starts, _snapshot, _text, _validate_cancellation,
 )
 
 
@@ -17,10 +18,38 @@ def _validate_phrase(name: str, value: str) -> None:
         raise ValueError(f"{name} must not contain physical line breaks")
 
 
+@dataclass(frozen=True, slots=True)
+class _Line:
+    text: str
+    boundaries: bytes | None = None
+
+    @classmethod
+    def folded(cls, body: str, cancellation: CancellationToken | None) -> "_Line":
+        """Mark valid match endpoints only when casefold expands original scalars."""
+        text = "".join(chunk.casefold() for chunk in _chunks(body, cancellation))
+        if len(text) == len(body):
+            return cls(text)
+        boundaries = bytearray(len(text) + 1)
+        offset = 0
+        boundaries[offset] = 1
+        for chunk in _chunks(body, cancellation):
+            for character in chunk:
+                offset += len(character.casefold())
+                boundaries[offset] = 1
+        return cls(text, bytes(boundaries))
+
+    def contains(self, phrase: str, cancellation: CancellationToken | None) -> bool:
+        for start in _literal_starts(self.text, phrase, cancellation):
+            if self.boundaries is None or (self.boundaries[start] and self.boundaries[start + len(phrase)]):
+                return True
+        return False
+
+
 class QualifiedLineIndex:
     """Offer physical lines containing every qualifier and a literal query.
 
-    Qualifiers are configured explicitly and never inferred from a query. The
+    Qualifiers are configured explicitly and never inferred from a query.
+    ``ignore_case=True`` casefolds all literals at whole-scalar boundaries. The
     index only offers claims; callers must pass them through ``retrieve`` to
     verify the original digest and admit context under its byte budget.
     """
@@ -29,12 +58,15 @@ class QualifiedLineIndex:
         self,
         qualifiers: tuple[str, ...],
         *,
+        ignore_case: bool = False,
         max_qualifiers: int = 64,
         max_qualifier_bytes: int = 4096,
         cancellation: CancellationToken | None = None,
     ) -> None:
         _validate_cancellation(cancellation)
         _checkpoint(cancellation)
+        if type(ignore_case) is not bool:
+            raise TypeError("ignore_case must be a boolean")
         _bound("max_qualifiers", max_qualifiers)
         _bound("max_qualifier_bytes", max_qualifier_bytes)
         if type(qualifiers) is not tuple:
@@ -57,8 +89,9 @@ class QualifiedLineIndex:
         if len(set(qualifiers)) != len(qualifiers):
             raise ValueError("qualifiers must be distinct")
         self._qualifiers = qualifiers
+        self._ignore_case = ignore_case
         self._cancellation = cancellation
-        self._rows: tuple[tuple[Candidate, str], ...] = ()
+        self._rows: tuple[tuple[Candidate, _Line], ...] = ()
 
     @property
     def qualifiers(self) -> tuple[str, ...]:
@@ -85,6 +118,9 @@ class QualifiedLineIndex:
         if not isinstance(limits, RetrievalLimits):
             raise TypeError("limits must be RetrievalLimits")
         originals = _snapshot(records, limits, cancellation)
+        qualifiers = self._qualifiers
+        if self._ignore_case:
+            qualifiers = tuple(phrase.casefold() for phrase in qualifiers)
         rows = []
         for identity in sorted(originals):
             _checkpoint(cancellation)
@@ -92,9 +128,9 @@ class QualifiedLineIndex:
             for start, end in _lines(record.text, cancellation):
                 _checkpoint(cancellation)
                 body = record.text[start:end].rstrip("\r\n")
-                if all(next(_literal_starts(body, phrase, cancellation), None) is not None
-                       for phrase in self._qualifiers):
-                    rows.append((Candidate(record.source, start, end, digest, 1), body))
+                line = _Line.folded(body, cancellation) if self._ignore_case else _Line(body)
+                if all(line.contains(phrase, cancellation) for phrase in qualifiers):
+                    rows.append((Candidate(record.source, start, end, digest, 1), line))
         replacement = tuple(rows)
         _checkpoint(cancellation)
         self._rows = replacement
@@ -110,14 +146,15 @@ class QualifiedLineIndex:
         if not isinstance(query, RetrievalQuery):
             raise TypeError("query must be RetrievalQuery")
         _validate_phrase("query text", query.text)
+        phrase = query.text.casefold() if self._ignore_case else query.text
         matches = []
-        for row, body in self._rows:
+        for row, line in self._rows:
             _checkpoint(cancellation)
             if len(matches) == query.limits.max_candidates:
                 break
             if not _allowed(row.source, query):
                 continue
-            if next(_literal_starts(body, query.text, cancellation), None) is not None:
+            if line.contains(phrase, cancellation):
                 matches.append(row)
         _checkpoint(cancellation)
         return matches
