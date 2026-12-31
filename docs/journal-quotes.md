@@ -54,9 +54,17 @@ U+FFFF anywhere in a session ID before lookup, regardless of journal encoding.
 SQLite can replace them with U+FFFD in UTF-16 journals, matching a different
 session. A literal U+FFFD remains valid. Acquisition requires `message_id`
 as the sole primary key of `messages`. In the same read snapshot as the
-page, it compares the stored session's text bytes with the requested ID in
-the journal encoding. A case-insensitive page match alone cannot authorize
-a quote: `Team` and `team` remain distinct even with `COLLATE NOCASE`.
+page, it reads the owner's stored `TEXT` bytes and compares them in Python
+with the literal ID encoded as the journal's UTF-8, UTF-16LE or UTF-16BE.
+It neither binds the ID as a byte parameter nor changes the host's SQLite
+adapters. A case-insensitive page match alone cannot authorize a quote:
+`CI` and `ci` remain distinct even with `COLLATE NOCASE`.
+
+If a reviewed row is reported as not found in `CI`, check its stored owner
+and position in the original journal. A valid digest for a row owned by `ci`
+cannot make it a `CI` quote. Reselect the literal `CI` row, review its full
+receipt and speaker indexes, then pin that row's ID and digest together.
+If the receipt changed, review it again instead of silently refreshing the digest.
 
 Supply nonnegative integer limits and a tuple of distinct zero-based indexes.
 `max_messages` bounds their count; `max_selected_bytes` bounds the sum of the
