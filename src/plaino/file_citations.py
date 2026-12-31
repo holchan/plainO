@@ -53,14 +53,17 @@ def compare_submitted_file_quote(
 ) -> FileQuoteComparison | dict[str, dict[str, str]]:
     """Check a caller-pinned historical quote against the same live offsets.
 
-    Invalid selectors or mismatched provenance raise ValueError before file
-    inspection. ScopedFiles failures pass through without text or retries.
+    Session and turn IDs are literal, case-sensitive strings. Invalid selectors
+    or mismatched provenance raise ValueError before file inspection. ScopedFiles
+    failures pass through without text or retries.
     """
     pin = FileSelection(path, revision)
     if type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise ValueError("a quote requires integer offsets 0 <= start < end")
+    if not isinstance(session_id, str) or not isinstance(turn_id, str):
+        raise ValueError("session_id and turn_id must be strings")
     submitted = read_submitted_passage(
-        row, session_id=session_id, turn_id=turn_id, item_index=item_index,
+        row, session_id=str.__str__(session_id), turn_id=str.__str__(turn_id), item_index=item_index,
         max_items=max_items, max_envelope_bytes=max_envelope_bytes,
         max_selected_bytes=max_selected_bytes,
     )

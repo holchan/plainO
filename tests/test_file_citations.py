@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -117,6 +118,143 @@ def test_installed_cli_quote_and_live_file_diverge(tmp_path, installed_cli, prov
     print(f"changed-range={changed['submitted']['text']}->{changed['current']['text']}")
 
 
+def _compare_sessions_in_host(first_turn, second_turn, original, current):
+    from dataclasses import asdict
+    import json
+    from unittest.mock import patch
+
+    from plaino.file_citations import compare_submitted_file_quote
+    from plaino.file_tools import ScopedFiles
+    from plaino.store import TurnStore
+
+    class HostLabel(str):
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+        def __ne__(self, other):
+            return not self == other
+
+        def __str__(self):
+            return self.lower()
+
+    with TurnStore("citations.sqlite", read_only=True) as store:
+        rows = {}
+        for session in ("ci", "CI"):
+            rows[session], = store.recovery_page(session, limit=1, max_effects=2, max_bytes=100_000)["rows"]
+
+    def compare(row, session, turn, revision):
+        return compare_submitted_file_quote(
+            row, session_id=session, turn_id=turn, item_index=1,
+            allowed_root=".", path="version.txt", revision=revision, start=7, end=11,
+            max_items=3, max_envelope_bytes=4096, max_selected_bytes=4,
+        )
+
+    changed_turn = first_turn.upper()
+    assert changed_turn != first_turn
+    results = {}
+    with (
+        patch.object(ScopedFiles, "inspect_file", autospec=True, side_effect=ScopedFiles.inspect_file) as inspections,
+        patch.object(ScopedFiles, "_open", autospec=True, side_effect=ScopedFiles._open) as opens,
+    ):
+        for label in (str, HostLabel):
+            for session, turn in ((label("CI"), first_turn), ("ci", label(changed_turn))):
+                try:
+                    result = compare(rows["ci"], session, turn, original)
+                except ValueError:
+                    continue
+                raise AssertionError(f"accepted {session!r}, {turn!r}: {result}")
+        assert inspections.call_count == opens.call_count == 0
+        for session, turn, revision in (("ci", first_turn, original), ("CI", second_turn, current)):
+            plain = compare(rows[session], session, turn, revision)
+            wrapped = compare(rows[session], HostLabel(session), HostLabel(turn), revision)
+            assert plain == wrapped and plain.matches == wrapped.matches
+            results[session] = {"matches": plain.matches, **asdict(plain)}
+        assert inspections.call_count == 4 and opens.call_count > 0
+    print(json.dumps(results))
+
+
+def test_installed_compare_only_literal_session_and_turn(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    endpoint, posts, replies = provider
+    version = tmp_path / "version.txt"
+    state = tmp_path / "citations.sqlite"
+    original = b"python=3.13\n"
+    current = b"python=3.14\n"
+    first_question = "Which version did ci start with?"
+    second_question = "Which version is selected for CI?"
+    second_answer = "CI selected 3.14."
+    follow_up = "What does CI run?"
+
+    def ask(session, question, reply, *evidence):
+        replies.append(sse_reply(sse_wire(stream_events(reply))))
+        program = "import runpy; runpy.run_module('plaino.cli', run_name='__main__')"
+        if session == "ci":
+            program = ("import uuid\ngenerate = uuid.uuid4\n"
+                       "uuid.uuid4 = lambda: uuid.UUID('a' + generate().hex[1:])\n" + program)
+        answer = _run_installed(
+            target, tmp_path, program, "--durable-stream", "--state", state.name, "--session-id", session,
+            "--governing-state", "rules.sqlite", "--project-scope", "catalogue", *evidence,
+            "--model", "quote-model", "--api-key-env", "QUOTE_KEY", "--base-url", endpoint, question,
+        )
+        assert answer == reply
+        return answer
+
+    def passage(raw):
+        source = {"scope": tmp_path.resolve().as_uri(), "key": version.name, "role": "tool",
+                  "revision": _revision(raw)}
+        return {"source": source, "start": 7, "end": 11, "text": raw[7:11].decode()}
+
+    for session, raw, question, reply in (("ci", original, first_question, "ci started with 3.13."),
+                                          ("CI", current, second_question, second_answer)):
+        rule = "Use Python " + passage(raw)["text"]
+        setup = inspect.getsource(adopt_cli_rule) + "\nadopt_cli_rule('rules.sqlite', sys.argv[1])"
+        _run_installed(target, tmp_path, setup, rule)
+        version.write_bytes(raw)
+        ask(session, question, reply, "--evidence-root", ".", "--evidence", "version.txt:7:11",
+            "--max-evidence-bytes", "4")
+        body = posts[-1]["body"]
+        assert body["instructions"] == rule
+        evidence, prompt = body["input"]
+        assert json.loads(evidence["content"][0]["text"]) == {"kind": "evidence", **passage(raw)}
+        assert prompt["content"][0]["text"] == question
+
+    before = saved_state_snapshot(state)
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        turns = dict(database.execute("SELECT session_id, turn_id FROM events WHERE kind='published'"))
+    program = inspect.getsource(_compare_sessions_in_host) + "\n_compare_sessions_in_host(*sys.argv[1:])"
+    results = json.loads(_run_installed(target, tmp_path, program, turns["ci"], turns["CI"],
+                                        _revision(original), _revision(current)))
+    assert results == {
+        "ci": {"matches": False, "submitted": passage(original), "current": passage(current)},
+        "CI": {"matches": True, "submitted": passage(current), "current": passage(current)},
+    }
+    assert saved_state_snapshot(state) == before
+    assert version.read_bytes() == current
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2
+    print("wrong session and turn rejected; " + "; ".join(
+        f"{session}={result['submitted']['text']}->{result['current']['text']}"
+        for session, result in results.items()
+    ))
+
+    answer = ask("CI", follow_up, "CI runs 3.14.")
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 3
+    assert posts[2]["body"] == {
+        "model": "quote-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": role, "content": [{"type": "input_text", "text": text}]}
+                  for role, text in (("user", second_question), ("assistant", second_answer), ("user", follow_up))],
+    }
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        assert dict(database.execute(
+            "SELECT session_id, count(*) FROM events WHERE kind='published' GROUP BY session_id"
+        )) == {"ci": 1, "CI": 2}
+        assert database.execute(
+            "SELECT json_extract(request_json,'$.request.instructions') FROM turns "
+            "WHERE session_id='CI' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone() == ("Use Python 3.14",)
+    assert version.read_bytes() == current
+    print(answer)
+
+
 @pytest.fixture
 def publication(tmp_path, installed_cli, provider):
     raw = "\U0001f40d\r\nver=3.13\n".encode()
@@ -148,6 +286,7 @@ def test_only_the_approved_file_occurrence_can_open_a_source(publication, monkey
 
     monkeypatch.setattr(ScopedFiles, "_open", forbidden)
     for mismatch in (
+        {"session_id": None}, {"turn_id": 12},
         {"session_id": "elsewhere"}, {"turn_id": "other"}, {"item_index": 0},
         {"item_index": 2}, {"item_index": 3}, {"allowed_root": other},
         {"path": "other.txt"}, {"path": "../version.txt"}, {"revision": _revision(b"different")},
@@ -323,8 +462,11 @@ def test_edit_after_inspection_returns_only_stale_revision(publication, monkeypa
         return inspected
 
     monkeypatch.setattr(ScopedFiles, "inspect_file", edit_after_inspection)
-    result = compare_submitted_file_quote(row, **options)
+    with patch.object(ScopedFiles, "_open", autospec=True, side_effect=ScopedFiles._open) as opens:
+        result = compare_submitted_file_quote(row, **options)
+    assert opens.call_count == 2
     assert set(result) == {"error"}
+    assert set(result["error"]) == {"code", "message"}
     assert result["error"]["code"] == "stale_revision"
 
 
