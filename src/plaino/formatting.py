@@ -27,11 +27,13 @@ def _has_surrogates(value: str) -> bool:
     return any("\ud800" <= char <= "\udfff" for char in value)
 
 
-def _bounded_name(value: str, field: str) -> None:
-    if not isinstance(value, str) or not value or len(value) > 512:
+def _bounded_name(value: str, field: str) -> str:
+    if not isinstance(value, str) or not 1 <= str.__len__(value) <= 512:
         raise ValueError(f"{field} must be a nonempty string of at most 512 characters")
+    value = str.__str__(value)
     if _has_surrogates(value):
         raise ValueError(f"{field} must contain only Unicode scalar values")
+    return value
 
 
 @dataclass(frozen=True)
@@ -44,10 +46,10 @@ class SourceRef:
     sequence: int | None = None
 
     def __post_init__(self) -> None:
-        _bounded_name(self.origin, "origin")
-        _bounded_name(self.source, "source")
+        object.__setattr__(self, "origin", _bounded_name(self.origin, "origin"))
+        object.__setattr__(self, "source", _bounded_name(self.source, "source"))
         if self.turn is not None:
-            _bounded_name(self.turn, "turn")
+            object.__setattr__(self, "turn", _bounded_name(self.turn, "turn"))
         if self.sequence is not None and (
             type(self.sequence) is not int or self.sequence < 0
         ):

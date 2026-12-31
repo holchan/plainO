@@ -1440,3 +1440,201 @@ def test_installed_preview_ranges_survive_interrupted_chat_restart(tmp_path, ins
     ]
     assert all(request["body"]["stream"] is True for request in requests)
     print(host.stdout, end="")
+
+
+@pytest.fixture
+def installed_preview_host(tmp_path, installed_cli):
+    _, target = installed_cli
+    root = Path(__file__).resolve().parents[1]
+    assert not target.resolve().is_relative_to(root) and not tmp_path.resolve().is_relative_to(root)
+    bootstrap = (
+        f"import sys, runpy, pathlib; sys.path.insert(0, {str(target)!r})\n"
+        "import plaino.formatting\n"
+        "assert pathlib.Path(plaino.formatting.__file__).resolve().is_relative_to(pathlib.Path(sys.path[0]).resolve())\n"
+    )
+
+    def run(program, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + program, *args],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": KEY}, input="", capture_output=True,
+            encoding="utf-8", timeout=20,
+        )
+        assert KEY not in result.stdout + result.stderr
+        return result
+
+    return run
+
+
+class _HostLabel(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+    def __str__(self):
+        return self.casefold()
+
+
+def _check_literal_references():
+    from unittest import TestCase
+
+    from plaino.formatting import FormatEvent, SourceRef, format_event_page, format_events
+
+    labels = ("CI", "Path/e\u0301", "Turn/\U0001f680")
+    original = SourceRef(*map(_HostLabel, labels), 2)
+    plain = SourceRef(*labels, 2)
+    assert (original.origin, original.source, original.turn) == labels
+    assert all(type(value) is str for value in (original.origin, original.source, original.turn))
+    assert original == plain and hash(original) == hash(plain)
+    assert {plain: "answer"}[original] == {original: "answer"}[plain] == "answer"
+    assert original != SourceRef(*labels, 3)
+    assert original != SourceRef("CI", "Path/\u00e9", labels[2], 2)
+    missing = SourceRef(_HostLabel("CI"), _HostLabel("Path"))
+    assert missing.turn is missing.sequence is None
+    for invalid in ("", "x" * 513, "\ud800"):
+        with TestCase().assertRaises(ValueError):
+            SourceRef(_HostLabel(invalid), "Path")
+
+    for index in range(3):
+        changed = list(labels)
+        changed[index] = changed[index].lower()
+        other = SourceRef(*map(_HostLabel, changed), 2)
+        assert other != original and other == SourceRef(*changed, 2)
+        first = FormatEvent(original, "assistant", "one", True)
+        second = FormatEvent(other, "assistant", "two", True)
+        batch = format_events([first, second, first], trace_ranges=True)
+        for order in ((first, second), (second, first)):
+            originals = {event.reference: event.text for event in order}
+            assert len(originals) == 2
+            assert originals[plain] == "one" and originals[SourceRef(*changed, 2)] == "two"
+            for position, event in enumerate((first, second, first)):
+                end = batch.mappings[position].end
+                selected = batch.source_range(end - 3, end)
+                assert selected.input_index == position
+                assert originals[selected.reference] == batch.text[end - 3:end] == event.text
+                page = format_event_page(event)
+                choice = page.output.source_range(11, 14)
+                assert choice.input_index == 0 and originals[choice.reference] == event.text
+
+
+def test_source_refs_use_literal_origin_path_and_turn(installed_preview_host):
+    host = installed_preview_host(inspect.getsource(_HostLabel) + inspect.getsource(_check_literal_references)
+                                  + "\n_check_literal_references()")
+    assert (host.returncode, host.stderr) == (0, ""), host.stderr
+
+
+def _reopen_answers():
+    import sys
+
+    from plaino.event_output import adapt_response_events
+    from plaino.formatting import FormatLimits, SourceRange, SourceRef, format_event_page, format_events
+    from plaino.store import TurnStore
+
+    def recover(store, session):
+        page = store.recovery_page(session, limit=2, max_effects=5, max_bytes=100_000)
+        assert page["exhausted"]
+        return page["rows"]
+
+    def adapt(observation, session):
+        outputs = adapt_response_events(
+            observation["raw_evidence"], response_id=observation["response_id"], origin=_HostLabel(session),
+        )
+        return [output.event for output in outputs]
+
+    with TurnStore("review.sqlite", read_only=True) as store:
+        upper, = recover(store, "CI")
+        lower, interrupted = recover(store, "ci")
+
+    entries = []
+    selections = []
+    for session, published in (("CI", upper), ("ci", lower)):
+        assert published["status"] == "published"
+        model, = [effect for effect in published["effects"] if effect["tool_call"]["type"] == "model_request"]
+        observation = model["result"]
+        answer, = [event for event in adapt(observation, session) if event.kind == "assistant" and event.complete]
+        content = observation["raw_evidence"][2]["response"]["output"][0]["content"][0]
+        entries.append((answer.reference, content))
+        preview = format_event_page(answer, limits=FormatLimits(max_chars=15))
+        assert preview.output.text == "Assistant:\n" + content["text"]
+        selected = preview.output.source_range(11, 15)
+        expected = SourceRef(session, "events/2/response/output/0/content/0", "resp_fixture", 2)
+        assert selected == SourceRange(0, expected, "text", 0, 4)
+        selections.append(selected)
+
+    assert interrupted["status"] == "needs_reconciliation"
+    model, publication, evidence = interrupted["effects"]
+    assert [model["tool_call"]["type"], publication["tool_call"]["type"]] == ["model_request", "stream_publication"]
+    assert model["status"] == publication["status"] == "unknown"
+    assert [interrupted["turn_id"], model["effect_id"], publication["effect_id"]] == sys.argv[1:]
+    arguments = evidence["tool_call"]["arguments"]
+    assert arguments["model_effect_id"] == model["effect_id"]
+    assert arguments["observation"]["response_id"] == "pending"
+    partial = adapt(arguments["observation"], "ci")
+    assert format_events(partial).text == ""
+    assert "draft" in format_events(partial, view="raw").text
+
+    for order in (entries, reversed(entries)):
+        originals = dict(order)
+        resolved = [originals[item.reference][item.field][item.start:item.end] for item in selections]
+        assert resolved == ["3.14", "3.13"], resolved
+    print(" | ".join(f"{item.reference.origin} -> {text}" for item, text in zip(selections, resolved)))
+    print("ci:", interrupted["status"])
+
+
+def test_installed_reopened_preview_references_keep_distinct_origins(tmp_path, installed_preview_host, provider):
+    base, requests, replies = provider
+    state = tmp_path / "review.sqlite"
+    partial = stream_events("draft")[:-1]
+    partial[0]["response"]["id"] = "pending"
+    for events in (stream_events("3.14"), stream_events("3.13"), partial):
+        for sequence, event in enumerate(events):
+            event["sequence_number"] = sequence
+        replies.append(sse_reply(sse_wire(events)))
+
+    def prompt(session, text):
+        return installed_preview_host(
+            "runpy.run_module('plaino.cli', run_name='__main__')", "--anonymous", "--durable-stream",
+            "--model", "fixture", "--base-url", base.removesuffix("/v1") + f"/{session}/v1",
+            "--state", state, "--session-id", session, text,
+        )
+
+    question = {"role": "user", "content": "Which release?"}
+    for session, answer in (("CI", "3.14"), ("ci", "3.13")):
+        result = prompt(session, question["content"])
+        assert (result.returncode, result.stdout, result.stderr) == (0, answer + "\n", "")
+    stopped = prompt("ci", "Any change?")
+    assert (stopped.returncode, stopped.stdout) == (1, "draft"), stopped.stderr
+    assert "displayed text is partial" in stopped.stderr
+    ci_history = [question, {"role": "assistant", "content": "3.13"}]
+    assert [request["body"]["input"] for request in requests] == [
+        [question], [question], ci_history + [{"role": "user", "content": "Any change?"}],
+    ]
+    assert all(request["body"]["stream"] is True and request["authorization"] is None for request in requests)
+    before = saved_state_snapshot(state)
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        rows = database.execute("SELECT session_id, content FROM messages ORDER BY session_id")
+        saved = [(session, json.loads(content)["messages"]) for session, content in rows]
+        assert saved == [("CI", [question, {"role": "assistant", "content": "3.14"}]), ("ci", ci_history)]
+        unknown = database.execute(
+            "SELECT turn_id, effect_id, json_extract(tool_call_json, '$.type') FROM effects JOIN turns USING(turn_id) "
+            "WHERE session_id='ci' AND response_json IS NULL AND result_json IS NULL ORDER BY effects.rowid"
+        ).fetchall()
+    (turn_id, model_id, model_kind), (publication_turn, publication_id, publication_kind) = unknown
+    assert turn_id == publication_turn
+    assert (model_kind, publication_kind) == ("model_request", "stream_publication")
+    host = installed_preview_host(
+        inspect.getsource(_HostLabel) + inspect.getsource(_reopen_answers) + "\n_reopen_answers()",
+        turn_id, model_id, publication_id,
+    )
+    assert (host.returncode, host.stderr) == (0, ""), host.stderr
+    expected = " | ".join(f"{session} -> {messages[1]['content']}" for session, messages in saved)
+    assert host.stdout == expected + "\nci: needs_reconciliation\n"
+    assert saved_state_snapshot(state) == before
+    blocked = prompt("ci", "Do not repeat")
+    assert (blocked.returncode, blocked.stdout) == (1, "")
+    assert "retained outcomes require inspection" in blocked.stderr
+    assert turn_id in blocked.stderr and model_id in blocked.stderr
+    assert saved_state_snapshot(state) == before
+    assert [request["path"] for request in requests] == ["/CI/v1/responses", "/ci/v1/responses", "/ci/v1/responses"]
+    print(host.stdout, end="")

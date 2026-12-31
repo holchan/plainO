@@ -96,6 +96,14 @@ not individual characters. Reference strings are opaque locators, never interpre
 as paths. Reference and kind strings are retained exactly in mappings, never
 interpolated into display text. Missing turn/sequence values stay `None`.
 
+`SourceRef` stores `origin`, `source` and any supplied `turn` as plain strings.
+Equality and hashing use their literal Unicode spelling, even if the host uses
+case-insensitive string subclasses. Choose a distinct origin for each evidence
+stream and retain the originals under those references. For example, `CI` and
+`ci` remain separate keys even when the provider repeats the same response ID,
+event path and sequence. `input_index` distinguishes repeated occurrences only
+within one formatting call; separate single-event pages each start at zero.
+
 `SourceRef.origin`, `source`, a supplied `turn`, and `FormatEvent.kind` must be
 nonempty strings of at most 512 Python code points containing only Unicode
 scalar values. Lone high/low surrogates and adjacent Python surrogate code units
