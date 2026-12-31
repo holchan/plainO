@@ -22,10 +22,21 @@ def _scalar_text(name: str, value: str) -> None:
         raise ValueError(f"{name} must contain only Unicode scalar values")
 
 
-def _label(name: str, value: str) -> None:
-    if not isinstance(value, str) or not value.strip():
+def _label(name: str, value: str) -> str:
+    if not isinstance(value, str) or not str.strip(value):
         raise ValueError(f"{name} must be a nonempty string")
+    value = str.__str__(value)
     _scalar_text(name, value)
+    return value
+
+
+def _literal_binding(binding: ConversationBinding) -> ConversationBinding:
+    if not isinstance(binding, ConversationBinding):
+        raise TypeError("binding must be a ConversationBinding")
+    if type(binding.project_scope) is str and type(binding.session_scope) is str:
+        return binding
+    return ConversationBinding(str.__str__(binding.project_scope), str.__str__(binding.session_scope),
+                               binding.authority_revision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +50,9 @@ class PassageRevision:
     def __post_init__(self) -> None:
         if not isinstance(self.source, Source):
             raise TypeError("source must be a Source")
-        for name in ("scope", "key", "revision", "role"):
-            _label(f"source {name}", getattr(self.source, name))
+        labels = (_label(f"source {name}", getattr(self.source, name))
+                  for name in ("scope", "key", "revision", "role"))
+        object.__setattr__(self, "source", Source(*labels))
         _bound("start", self.start)
         _bound("end", self.end)
         if self.end < self.start:
@@ -116,10 +128,9 @@ class ContextKey:
 
     def __post_init__(self) -> None:
         for name in ("scope", "instruction_revision"):
-            _label(name, getattr(self, name))
+            object.__setattr__(self, name, _label(name, getattr(self, name)))
         if self.binding is not None:
-            if not isinstance(self.binding, ConversationBinding):
-                raise TypeError("binding must be a ConversationBinding")
+            object.__setattr__(self, "binding", _literal_binding(self.binding))
             if (self.scope != self.binding.session_scope
                     or self.instruction_revision != str(self.binding.authority_revision)):
                 raise ValueError("key must match the bound session and authority revision")
@@ -140,9 +151,10 @@ class ContextKey:
             if type(self._bodies) is not tuple or len(self._bodies) != len(refs):
                 raise ValueError("bound passages require exact bodies")
             for ref, text in zip(refs, self._bodies, strict=True):
-                if not isinstance(text, str) or len(text) != ref.end - ref.start:
+                if not isinstance(text, str) or str.__len__(text) != ref.end - ref.start:
                     raise ValueError("bound body must match the passage range")
                 _scalar_text("context body", text)
+            object.__setattr__(self, "_bodies", tuple(map(str.__str__, self._bodies)))
 
     @classmethod
     def from_conversation(
@@ -151,11 +163,10 @@ class ContextKey:
         recent: Iterable[Passage] = (), current_input: Passage,
     ) -> "ContextKey":
         """Bind admitted quote pins and exact required passages to one snapshot."""
-        if not isinstance(binding, ConversationBinding):
-            raise TypeError("binding must be a ConversationBinding")
+        binding = _literal_binding(binding)
         if not isinstance(authority, Authority):
             raise TypeError("authority must be an Authority")
-        if authority.scope != binding.project_scope:
+        if str.__str__(authority.scope) != binding.project_scope:
             raise ValueError("authority scope must match the bound project")
         if authority.revision != binding.authority_revision:
             raise ValueError("authority revision must match the explicit binding")
@@ -189,8 +200,8 @@ class ContextKey:
 
         Stop at the first failure, chaining any cleanup error to the original.
         """
-        _label("scope", scope)
-        _label("instruction_revision", instruction_revision)
+        scope = _label("scope", scope)
+        instruction_revision = _label("instruction_revision", instruction_revision)
         return cls(
             scope, instruction_revision,
             _passage_revisions(scope, "instructions", instructions),
@@ -333,10 +344,10 @@ class ContextCache:
                     raise TypeError("context must contain ContextItem values")
                 kind, ref, text = expected[len(items)]
                 actual = PassageRevision.from_passage(item.passage)
-                if item.kind != kind or actual != ref:
+                if not isinstance(item.kind, str) or str.__str__(item.kind) != kind or actual != ref:
                     raise ValueError("context does not match key: kind, source or range")
                 _scalar_text("context body", item.passage.text)
-                if text is not None and text != item.passage.text:
+                if text is not None and not str.__eq__(text, item.passage.text):
                     raise ValueError("context does not match key: body")
                 items.append(item)
             if len(items) != len(expected):
