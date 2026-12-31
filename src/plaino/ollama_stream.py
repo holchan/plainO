@@ -71,7 +71,7 @@ def _events(records: Iterator[dict]) -> Iterator[dict]:
             raise ResponsesProtocolError("Premature Ollama completion reason")
         if done:
             reason = record.get("done_reason", "stop")
-            if reason not in ("stop", "length") or not (text or fragments):
+            if reason not in ("stop", "length") or (reason == "stop" and not (text or fragments)):
                 raise ResponsesProtocolError("Invalid Ollama terminal record")
             usage = _usage(record)
         if text:
