@@ -16,6 +16,7 @@ from plaino.response_tail import read_response_tail
 from plaino.store import TurnStore
 from plaino.streaming import SSEStreamTooLargeError
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from plaino.streaming_turn import NumberedStreamingTurnLimits
 from test_cli import installed_cli, saved_state_snapshot
 from test_responses import frame, provider, reply
 from test_session import prepared_drafts
@@ -31,6 +32,11 @@ COMPLETED = {"type": "response.completed", "sequence_number": 3, "response": {
         {"type": "message", "id": "msg_14", "role": "assistant", "status": "completed",
          "content": [{"type": "output_text", "text": "Python 3.14"}]}]}}
 WIRE = frame(DELTA) + frame(COMPLETED)
+NUMBERED_PREFIX = ({**CREATED, "sequence_number": 7}, {**PREVIEW, "sequence_number": 8})
+NUMBERED_DELTA = {**DELTA, "sequence_number": 9}
+NUMBERED_TERMINAL = {**COMPLETED, "sequence_number": 10,
+                     "response": {**COMPLETED["response"], "previous_response_id": None}}
+NUMBERED_WIRE = frame(NUMBERED_DELTA) + frame(NUMBERED_TERMINAL)
 PAGE = dict(limit=1, max_effects=3, max_bytes=100_000)
 
 
@@ -103,6 +109,157 @@ def test_atomic_tail_exact_split_bytes_and_combined_limits(interrupted):
 
 def forbidden(*args, **kwargs):
     pytest.fail("invalid recovery evidence opened transport")
+
+
+def numbered_interruption(tmp_path, *, parent=None):
+    created, preview = deepcopy(NUMBERED_PREFIX)
+    created["response"]["previous_response_id"] = parent
+
+    class Disconnected:
+        def stream(self, payload):
+            yield created
+            yield preview
+
+    state = tmp_path / "numbered.sqlite"
+    limits = NumberedStreamingTurnLimits(7, max_events=2, max_output_events=2, max_output_chars=7)
+    with TurnStore(state) as store:
+        store.create_session("release")
+        with pytest.raises(DurableStreamingTurnError, match="stream_unknown") as stopped:
+            DurableStreamingTurnRunner(Disconnected(), store, limits=limits).run("release", "Version?")
+        assert stopped.value.stream_result.raw_evidence == (created, preview)
+    with TurnStore(state, read_only=True) as store:
+        row, = store.recovery_page("release", **PAGE)["rows"]
+    return row, dict(session_id="release", turn_id=stopped.value.turn_id,
+                     effect_id=stopped.value.effect_id, limits=EventOutputLimits(max_events=4),
+                     max_stream_bytes=len(NUMBERED_WIRE))
+
+
+def test_saved_origin_and_limits_must_match_before_open(interrupted):
+    row, options = interrupted
+    saved = row["request"]["limits"]
+    for invalid in (7, False, -1, 0.0, None, "0"):
+        saved["first_sequence"] = invalid
+        with pytest.raises(ValueError):
+            read_response_tail(row, open_tail=forbidden, **options)
+    saved["first_sequence"] = 0
+    saved.pop("max_events")
+    with pytest.raises(ValueError):
+        read_response_tail(row, open_tail=forbidden, **options)
+
+
+def test_foreign_parent_in_retained_creation_prevents_open(tmp_path):
+    row, options = numbered_interruption(tmp_path, parent="foreign")
+    with pytest.raises(ValueError, match="^response tail parent mismatch$"):
+        read_response_tail(row, open_tail=forbidden, **options)
+
+
+def test_recorded_budgets_apply_only_to_retained_prefix(tmp_path):
+    row, options = numbered_interruption(tmp_path)
+    saved = row["request"]["limits"]
+    for key, bound in (("max_events", 1), ("max_output_events", 1), ("max_output_chars", 6),
+                       ("max_event_chars", 80), ("max_raw_evidence_chars", 160),
+                       ("max_depth", 1), ("max_nodes", 2)):
+        row["request"]["limits"] = {**saved, key: bound}
+        with pytest.raises(ValueError, match="budget"):
+            read_response_tail(row, open_tail=forbidden, **options)
+    row["request"]["limits"] = saved
+    reader = Reader([NUMBERED_WIRE])
+    tail = read_response_tail(row, open_tail=lambda *args, **kwargs: reader, **options)
+    assert tail.complete and tail.starting_after == 8 and reader.closes == 1
+
+
+def test_foreign_parent_precedes_terminal_output_validation(interrupted):
+    row, options = interrupted
+    foreign = deepcopy(COMPLETED)
+    foreign["response"]["previous_response_id"] = "unrequested-9"
+    del foreign["response"]["output"]
+    reader = Reader([frame(DELTA), frame(foreign)])
+    with pytest.raises(ValueError, match="^response tail parent mismatch$"):
+        read_response_tail(row, open_tail=lambda *args, **kwargs: reader, **options)
+    assert reader.closes == 1
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+@pytest.mark.parametrize("distinct", [False, True])
+def test_admission_error_survives_failed_cleanup(interrupted, foreign, distinct):
+    row, options = interrupted
+    terminal = deepcopy(COMPLETED)
+    if foreign:
+        terminal["response"]["previous_response_id"] = "unrequested-9"
+    options["max_stream_bytes"] = len(frame(DELTA) + frame(terminal))
+    releases = []
+
+    class Chunks:
+        def __init__(self):
+            self.events = iter([frame(DELTA), frame(terminal)])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.events)
+
+        def close(self):
+            releases.append("chunks")
+            raise ConnectionResetError("iterator close failed")
+
+    class FailingReader(Chunks):
+        def __iter__(self):
+            return Chunks() if distinct else self
+
+        def close(self):
+            releases.append("reader")
+            raise OSError("reader close failed")
+
+    result = None
+    message = "^response tail parent mismatch$" if foreign else "^reader close failed$"
+    with pytest.raises(ValueError if foreign else OSError, match=message) as stopped:
+        result = read_response_tail(row, open_tail=lambda *args, **kwargs: FailingReader(), **options)
+    assert result is None and releases == (["chunks", "reader"] if distinct else ["reader"])
+    cleanup = stopped.value.__cause__ if foreign else stopped.value
+    assert type(cleanup) is OSError and str(cleanup) == "reader close failed"
+    if distinct:
+        assert isinstance(cleanup.__context__, ConnectionResetError)
+
+
+def test_numbered_tail_limits_gaps_and_parent_close_reader(tmp_path):
+    row, options = numbered_interruption(tmp_path)
+    foreign = deepcopy(NUMBERED_TERMINAL)
+    foreign["response"]["previous_response_id"] = False
+    for body, tighter, error, message in (
+        (frame(NUMBERED_TERMINAL), {}, ValueError, "sequence gap: expected 9"),
+        (frame(NUMBERED_DELTA) + frame(foreign), {"max_stream_bytes": 4096}, ValueError,
+         "^response tail parent mismatch$"),
+        (NUMBERED_WIRE, {"limits": EventOutputLimits(max_events=3)}, ValueError, "event budget"),
+        (NUMBERED_WIRE, {"max_stream_bytes": len(NUMBERED_WIRE) - 1}, SSEStreamTooLargeError, None),
+    ):
+        reader = Reader([body])
+        with pytest.raises(error, match=message):
+            read_response_tail(row, open_tail=lambda *args, **kwargs: reader, **{**options, **tighter})
+        assert reader.closes == 1
+
+
+def test_nonzero_prefix_needs_saved_origin_and_matching_occurrences(tmp_path):
+    row, options = numbered_interruption(tmp_path)
+    observation = row["effects"][2]["tool_call"]["arguments"]["observation"]
+    created, preview = observation["raw_evidence"]
+    created["type"] = "response.in_progress"
+    with pytest.raises(ValueError, match="identity mismatch"):
+        read_response_tail(row, open_tail=forbidden, **options)
+    created["type"] = "response.created"
+    del preview["sequence_number"]
+    for change in ({}, {"sequence_number": 7}, {"sequence_number": 9}, {"sequence_number": 8.0}):
+        preview.update(change)
+        with pytest.raises(ValueError, match="sequence gap: expected 8"):
+            read_response_tail(row, open_tail=forbidden, **options)
+    preview["sequence_number"] = 8
+    del row["request"]["limits"]["first_sequence"]
+    with pytest.raises(ValueError, match="expected 0"):
+        read_response_tail(row, open_tail=forbidden, **options)
+    row["request"]["limits"]["first_sequence"] = 7
+    observation["output_events"][1]["event"]["reference"]["sequence"] = 1
+    with pytest.raises(ValueError, match="conflicting retained"):
+        read_response_tail(row, open_tail=forbidden, **options)
 
 
 def test_swapped_diagnostic_is_rejected_before_open(interrupted, tmp_path):
@@ -325,28 +482,56 @@ def test_cancellation_and_late_transport_failure_close_without_completion(interr
                            cancellation=token, **options)
 
 
-HOST = """
+BOOTSTRAP = """
 import sys
-import http.client, io, json
-from contextlib import closing
 from pathlib import Path
-from urllib.parse import urlsplit
 target = Path(sys.argv.pop(1))
 sys.path.insert(0, str(target))
 import plaino.response_tail
 assert Path(plaino.response_tail.__file__).resolve().is_relative_to(target.resolve())
-from plaino.event_output import EventOutputLimits
-from plaino.response_tail import read_response_tail
 from plaino.store import TurnStore
+"""
+
+
+NUMBERED_CHAT = BOOTSTRAP + """
+from plaino.responses import ResponsesClient
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+from plaino.streaming_turn import NumberedStreamingTurnLimits
+
+def preview(output):
+    if output.event_type == 'response.output_text.delta':
+        print(output.event.text, end='', flush=True)
 
 state, base = sys.argv[1:]
+with TurnStore(state) as store:
+    store.create_session('release')
+    runner = DurableStreamingTurnRunner(ResponsesClient(base, timeout=5), store,
+                                        limits=NumberedStreamingTurnLimits(first_sequence=7))
+    try:
+        runner.run('release', 'Version?', model='fixture-model', on_output=preview)
+    except DurableStreamingTurnError as error:
+        assert error.code == 'stream_unknown' and not error.evidence_write_failed
+        print(error.code, file=sys.stderr)
+        sys.exit(1)
+"""
+
+
+HOST = BOOTSTRAP + """
+import http.client, io, json
+from contextlib import closing
+from urllib.parse import urlsplit
+from plaino.event_output import EventOutputLimits
+from plaino.response_tail import read_response_tail
+
+state, base, expected_cursor = sys.argv[1:]
+expected_cursor = int(expected_cursor)
 with TurnStore(state, read_only=True) as store:
     row, = store.recovery_page('release', limit=1, max_effects=3, max_bytes=100_000)['rows']
 model, publication, evidence = row['effects']
 assert [item['status'] for item in row['effects']] == ['unknown', 'unknown', 'observed']
 
 def open_tail(response_id, *, starting_after):
-    assert (response_id, starting_after) == ('resp_14', 1)
+    assert (response_id, starting_after) == ('resp_14', expected_cursor)
     if not base:
         return io.BytesIO(sys.stdin.buffer.read())
     url = urlsplit(base)
@@ -366,26 +551,31 @@ try:
                                 limits=EventOutputLimits(max_events=4), max_stream_bytes=4096)
 except ValueError as error:
     if str(error) not in ('response tail sequence gap: expected 2',
+                          'response tail parent mismatch',
                           'completed response declares incomplete details'):
         raise
     print(error, file=sys.stderr)
     sys.exit(2)
-assert result.complete and result.starting_after == 1
+assert result.complete and result.starting_after == expected_cursor
+assert (result.session_id, result.turn_id, result.effect_id, result.response_id) == (
+    'release', row['turn_id'], model['effect_id'], 'resp_14')
 assert result.evidence_effect_id == evidence['effect_id']
 delta, = result.events
-for event, number in ((delta, 2), (result.terminal, 3)):
+assert delta.event_type == 'response.output_text.delta'
+for index, event in enumerate((delta, result.terminal), 2):
     source = event.event.reference
     assert (source.turn, source.origin) == (row['turn_id'], model['effect_id'])
-    assert (source.sequence, source.source) == (number, f'events/{number}')
+    assert (event.input_index, source.source) == (index, f'events/{index}')
+    assert source.sequence == expected_cursor + index - 1
     assert event.response_id == result.response_id
 print(json.dumps([result.response_id, delta.event.text, json.loads(delta.event.raw),
                   json.loads(result.terminal.event.raw)]))
 """
 
 
-def installed_host(target, cwd, filename, endpoint, payload=b""):
+def installed_host(target, cwd, filename, endpoint, payload=b"", cursor=1):
     return subprocess.run([sys.executable, "-I", "-B", "-W", "error", "-c", HOST,
-                           str(target), filename, endpoint], cwd=cwd, input=payload,
+                           str(target), filename, endpoint, str(cursor)], cwd=cwd, input=payload,
                           capture_output=True, timeout=20)
 
 
@@ -394,6 +584,26 @@ def test_installed_atomic_read(interrupted, installed_cli, tmp_path):
     observed = installed_host(target, tmp_path, "interrupted.sqlite", "", payload=WIRE)
     assert observed.returncode == 0 and not observed.stderr, observed.stderr
     assert json.loads(observed.stdout) == ["resp_14", "3.14", DELTA, COMPLETED]
+
+
+def run_cli(target, cwd, filename, *arguments):
+    return subprocess.run([
+        sys.executable, "-B", "-s", "-P", "-W", "error", "-m", "plaino.cli",
+        "--durable-stream", "--state", filename, "--session-id", "release", *arguments,
+    ], cwd=cwd, capture_output=True, timeout=20,
+        env={**os.environ, "PYTHONPATH": str(target), "OPENAI_API_KEY": "fixture-only"})
+
+
+def recovery_status(target, cwd, filename, original_page):
+    status = run_cli(target, cwd, filename, "--state-status")
+    assert status.returncode == 0 and not status.stderr, status
+    summary = json.loads(status.stdout)
+    turn, = summary["turns"]
+    original, = original_page["rows"]
+    assert turn["turn_id"] == original["turn_id"] and turn["status"] == "needs_reconciliation"
+    assert [effect["effect_id"] for effect in turn["effects"] if effect["status"] == "unknown"] == [
+        effect["effect_id"] for effect in original["effects"][:2]]
+    return summary
 
 
 def exercise_disconnect(tmp_path, target, route, filename, suffix):
@@ -405,16 +615,13 @@ def exercise_disconnect(tmp_path, target, route, filename, suffix):
         endpoint = f"{base}/{route}/v1"
 
         def chat(prompt):
-            return subprocess.run([
-                sys.executable, "-B", "-s", "-P", "-W", "error", "-m", "plaino.cli",
-                "--durable-stream", "--state", filename, "--session-id", "release",
-                "--model", "fixture-model", "--base-url", endpoint, "--timeout", "5", prompt,
-            ], cwd=tmp_path, capture_output=True, timeout=20,
-                env={**os.environ, "PYTHONPATH": str(target), "OPENAI_API_KEY": "fixture-only"})
+            return run_cli(target, tmp_path, filename, "--model", "fixture-model",
+                           "--base-url", endpoint, "--timeout", "5", prompt)
 
         first = chat("Version?")
         assert first.returncode == 1 and first.stdout.startswith(b"Python "), first
         assert b"displayed text is partial" in first.stderr
+        assert first.stdout.splitlines() == [b"Python "]
         state = tmp_path / filename
         before = saved_state_snapshot(state)
         with TurnStore(state, read_only=True) as store:
@@ -431,9 +638,11 @@ def exercise_disconnect(tmp_path, target, route, filename, suffix):
         assert diagnostic["raw_evidence"] == [CREATED, PREVIEW] and diagnostic["response_id"] == "resp_14"
         observed = installed_host(target, tmp_path, filename, endpoint)
         assert saved_state_snapshot(state) == before
+        status = recovery_status(target, tmp_path, filename, original_page)
         blocked = chat("Do not resend")
         assert blocked.returncode == 1 and not blocked.stdout, blocked
         assert b"retained outcomes require inspection" in blocked.stderr
+        assert json.loads(blocked.stderr.splitlines()[-1]) == status
         assert saved_state_snapshot(state) == before
         with TurnStore(state, read_only=True) as store:
             assert store.recovery_page("release", **PAGE) == original_page
@@ -444,6 +653,72 @@ def exercise_disconnect(tmp_path, target, route, filename, suffix):
                                               "input": [{"role": "user", "content": "Version?"}]}
     assert requests[1]["body"] == b""
     return observed
+
+
+def test_installed_read_tail_from_saved_nonzero_origin(tmp_path, installed_cli):
+    _, target = installed_cli
+    filename = "numbered-tail.sqlite"
+    state = tmp_path / filename
+
+    def respond(handler):
+        body = b"".join(map(frame, NUMBERED_PREFIX)) if handler.command == "POST" else NUMBERED_WIRE
+        reply(handler, body, media_type="text/event-stream")
+
+    with provider(respond) as (base, requests):
+        endpoint = base + "/v1"
+        first = subprocess.run([sys.executable, "-I", "-B", "-W", "error", "-c", NUMBERED_CHAT,
+                                str(target), filename, endpoint], cwd=tmp_path, capture_output=True, timeout=20)
+        assert first.returncode == 1 and first.stdout == b"Python ", first
+        assert first.stderr.splitlines() == [b"stream_unknown"], first
+        before = saved_state_snapshot(state)
+        with TurnStore(state, read_only=True) as store:
+            original_page = store.recovery_page("release", **PAGE)
+        row, = original_page["rows"]
+        diagnostic = row["effects"][2]["tool_call"]["arguments"]["observation"]
+        assert diagnostic["raw_evidence"] == list(NUMBERED_PREFIX) and diagnostic["response_id"] == "resp_14"
+        cursor = diagnostic["raw_evidence"][-1]["sequence_number"]
+        observed = installed_host(target, tmp_path, filename, endpoint, cursor=8)
+        assert observed.returncode == 0 and not observed.stderr, observed.stderr
+        assert saved_state_snapshot(state) == before
+        status = recovery_status(target, tmp_path, filename, original_page)
+        blocked = run_cli(target, tmp_path, filename, "--model", "fixture-model", "--base-url", endpoint,
+                          "--timeout", "5", "Do not resend")
+        assert blocked.returncode == 1 and not blocked.stdout, blocked
+        assert b"retained outcomes require inspection" in blocked.stderr
+        assert json.loads(blocked.stderr.splitlines()[-1]) == status
+        assert saved_state_snapshot(state) == before
+        with TurnStore(state, read_only=True) as store:
+            assert store.recovery_page("release", **PAGE) == original_page
+    assert [(request["method"], request["path"]) for request in requests] == [
+        ("POST", "/v1/responses"), ("GET", "/v1/responses/resp_14?stream=true&starting_after=8")]
+    assert json.loads(requests[0]["body"]) == {"model": "fixture-model", "stream": True,
+                                              "input": [{"role": "user", "content": "Version?"}]}
+    assert requests[1]["body"] == b""
+    response_id, text, delta, terminal = json.loads(observed.stdout)
+    assert (response_id, cursor, text, delta, terminal) == ("resp_14", 8, "3.14", NUMBERED_DELTA, NUMBERED_TERMINAL)
+    answer = terminal["response"]["output"][0]["content"][0]["text"]
+    with closing(sqlite3.connect(tmp_path / "numbered-tail.sqlite")) as database:
+        assert database.execute("SELECT json_extract(request_json, '$.limits.first_sequence') "
+                                "FROM turns WHERE session_id='release'").fetchall() == [(7,)]
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+    print(f"{response_id}: {answer} (after {cursor}; events {delta['sequence_number']}-{terminal['sequence_number']}); "
+          "needs_reconciliation")
+
+
+def test_installed_reject_foreign_parent_in_numbered_tail(tmp_path, installed_cli):
+    foreign = deepcopy(COMPLETED)
+    foreign["response"]["previous_response_id"] = "unrequested-9"
+    observed = exercise_disconnect(tmp_path, installed_cli[1], "foreign", "foreign-tail.sqlite",
+                                   frame(DELTA) + frame(foreign))
+    assert observed.returncode == 2 and not observed.stdout, observed
+    assert observed.stderr.splitlines() == [b"response tail parent mismatch"]
+    with closing(sqlite3.connect(tmp_path / "foreign-tail.sqlite")) as database:
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (0,)
+        assert database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+    print(observed.stderr.decode().strip(), file=sys.stderr)
 
 
 def test_read_only_tail_after_cli_disconnect(tmp_path, installed_cli):
