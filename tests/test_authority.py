@@ -158,6 +158,43 @@ class FoldedKey(str):
         return hash(self.casefold())
 
 
+@pytest.mark.parametrize("host_side", ["reviewed", "current"])
+def test_literal_rule_source_and_saved_basis(host_side):
+    original = record("#Use Python 3.13!", revision="r1", role="assistant")
+    selected = select(original, start=1, end=16)
+    empty = Authority("catalogue")
+
+    def host_passage(passage):
+        source = passage.source
+        identity = Source(FoldedKey(source.scope), FoldedKey(source.key),
+                          FoldedKey(source.revision), FoldedKey(source.role))
+        return replace(passage, source=identity, text=FoldedKey(passage.text))
+
+    reviewed = host_passage(selected) if host_side == "reviewed" else selected
+    draft = propose(empty, "python", reviewed)
+    current = host_passage(selected) if host_side == "current" else selected
+    exact = Record(current.source, "[" + current.text + "]")
+    accepted = adopt(empty, draft, decision=decision(), current_record=exact)
+    accepted.verify_instruction_basis(1, (current,))
+    assert accepted.instructions == (selected,)
+
+    changed = [replace(selected, source=replace(selected.source, **{field: value}))
+               for field, value in (("scope", "Catalogue"), ("key", "Policy"),
+                                    ("revision", "R1"), ("role", "Assistant"))]
+    changed.append(replace(selected, text=selected.text.upper()))
+    for passage in changed:
+        other = host_passage(passage) if host_side == "current" else passage
+        with pytest.raises(ValueError, match="^governing history mismatch$"):
+            accepted.verify_instruction_basis(1, (other,))
+        reason = ("proposal passage does not match the current record" if passage.text != selected.text
+                  else "stale or mismatched source; select the current record")
+        text = "#" + other.text + "!"
+        changed_record = Record(other.source, FoldedKey(text) if host_side == "current" else text)
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            adopt(empty, draft, decision=decision(), current_record=changed_record)
+    assert empty.history == ()
+
+
 def test_compare_history_retained_approval_matches_its_reopened_review(tmp_path):
     reviewed_path, replacement_path = tmp_path / "review.sqlite", tmp_path / "replacement.sqlite"
     original = record("Use Python 3.13")
@@ -485,6 +522,108 @@ assert Path(plaino.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve(
         return result.stdout
 
     return installed
+
+
+def test_installed_reopen_after_mismatched_rule_source(installed_rule_host, provider, tmp_path):
+    installed = installed_rule_host
+    base, posts, replies = provider
+    rules, state = tmp_path / "rules.sqlite", tmp_path / "chat.sqlite"
+    common = "\n".join(map(getsource, (FoldedKey, record, whole, decision))) + """
+from dataclasses import replace
+from plaino.authority import adopt, propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+def draft(store, name, version):
+    original = record('Use Python ' + version, scope='release', role='assistant', revision=name)
+    proposal = propose(store.load('release'), 'python', whole(original))
+    return store.record_proposal(name, proposal, original_record=original)
+
+def seed(store):
+    base = draft(store, 'base', '3.14')
+    store.adopt('release', 'base', expected_revision=0, decision=decision('Keep 3.14', scope='release'),
+                current_record=base.original_record)
+"""
+    installed(common + "seed(GoverningStore('rules.sqlite'))")
+    options = ["--durable-stream", "--state", str(state), "--governing-state", str(rules),
+               "--project-scope", "release", "--base-url", base.removesuffix("/v1") + "/rules/v1",
+               "--model", "fixture-model", "--anonymous"]
+
+    def chat(question, answer):
+        replies.append(sse_reply(sse_wire(stream_events(answer))))
+        output = installed("import runpy\nrunpy.run_module('plaino.cli', run_name='__main__')", *options, question)
+        assert output == answer + "\n"
+
+    chat("Which Python?", "Python 3.14.")
+    before = database_snapshot(state)
+    installed(common + """
+for path, revision in [('empty.sqlite', 0), ('rules.sqlite', 1)]:
+    store = GoverningStore(path)
+    snapshot = store.load('release')
+    assert snapshot.revision == revision
+    candidate = draft(store, 'r1', '3.13')
+    original = candidate.original_record
+    current = replace(original, source=replace(original.source, revision=FoldedKey('R1')))
+    approval = decision('Use the reviewed version', scope='release')
+    for operation in (
+        lambda: store.adopt('release', 'r1', expected_revision=revision, decision=approval, current_record=current),
+        lambda: adopt(snapshot, candidate.proposal, decision=approval, current_record=current),
+    ):
+        try:
+            operation()
+        except ValueError as error:
+            assert str(error) == 'stale or mismatched source; select the current record'
+        else:
+            raise AssertionError('accepted R1 for r1')
+""")
+    installed(common + """
+for path, revision in [('empty.sqlite', 0), ('rules.sqlite', 1)]:
+    store = GoverningStore(path, read_only=True)
+    snapshot = store.load('release')
+    assert snapshot.revision == revision
+    assert [item.text for item in snapshot.instructions] == ['Use Python 3.14'] * revision
+    pending = store.proposal('release', 'r1')
+    assert pending.proposal.revision == revision
+    original = record('Use Python 3.13', scope='release', role='assistant', revision='r1')
+    assert pending.original_record == original and pending.proposal.passage == whole(original)
+
+control = GoverningStore('approved.sqlite')
+seed(control)
+original = draft(control, 'r1', '3.13').original_record
+current = replace(original, source=replace(original.source, revision=FoldedKey('r1')))
+approved = control.adopt('release', 'r1', expected_revision=1, current_record=current,
+                         decision=decision('Switch to 3.13', scope='release'))
+assert approved.revision == 2 and approved.instructions == (whole(original),)
+""")
+    assert database_snapshot(state) == before and len(posts) == 1
+    chat("Still the same?", "Still using Python 3.14.")
+    assert [post["path"] for post in posts] == ["/rules/v1/responses"] * 2 and not replies
+    messages = [("user", "Which Python?"), ("assistant", "Python 3.14."), ("user", "Still the same?")]
+    assert [post["body"] for post in posts] == [
+        {"model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+         "input": [{"role": role, "content": [{"type": "input_text", "text": text}]}
+                   for role, text in messages[:count]]}
+        for count in (1, 3)
+    ]
+    with closing(sqlite3.connect(rules.as_uri() + "?mode=ro", uri=True)) as connection:
+        assert connection.execute("""
+            SELECT revision, proposal_id FROM plaino_governing_changes WHERE scope='release' ORDER BY revision
+        """).fetchall() == [(1, "base")]
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as connection:
+        turns = connection.execute("""
+            SELECT request_json, response_json,
+                   (SELECT count(*) FROM events WHERE turn_id=turns.turn_id AND kind='published')
+            FROM turns WHERE session_id='chat' ORDER BY rowid
+        """).fetchall()
+    assert len(turns) == 2
+    for request, response, publications in turns:
+        saved = json.loads(request)
+        assert saved["context"]["binding"] == {
+            "project_scope": "release", "session_scope": "chat", "authority_revision": 1,
+        }
+        assert saved["request"]["instructions"] == "Use Python 3.14"
+        assert response is not None and publications == 1
+    print(f"SQLite evidence: {rules} ; {state}")
 
 
 def exercise_decision_admission(store, version, revision):
