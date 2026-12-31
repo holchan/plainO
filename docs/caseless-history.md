@@ -24,14 +24,17 @@ with TemporaryDirectory() as directory:
     root = Path(directory)
     archive = EvidenceStore(root / "history.sqlite", allowed_scopes=("old",))
     source = Source("old", "notes", "r1", "user")
-    archive.archive([Record(source, "Release note: PYTHON 3.13 was tested. More details follow.")])
+    archive.archive([
+        Record(Source("old", "notes", "R1", "user"), "Python 3.13 for docs."),
+        Record(source, "Release note: PYTHON 3.13 was tested. More details follow."),
+    ])
     memory = MemoryContext(GoverningStore(root / "rules.sqlite"), archive)
-    limits = RetrievalLimits(max_records=1, max_archive_bytes=512, max_candidates=1,
+    limits = RetrievalLimits(max_records=2, max_archive_bytes=512, max_candidates=1,
                              max_results=1, max_context_bytes=11)
     query = RetrievalQuery("Python 3.13", ("old",), "pinned", limits, (source,),
                            allowed_roles=("user",))
     index = CaselessOccurrenceIndex()
-    index.rebuild([archive.get(source)], limits=limits)
+    index.rebuild(memory.records(query), limits=limits)
     result = memory.acquire_pinned(query, index).result
     quote, = result.passages
     print(quote.text, quote.start, quote.end, result.metrics.context_bytes)
@@ -59,8 +62,14 @@ decision. Later prompts do not automatically select it again.
   tailoring, accent stripping or fuzzy matching.
 - Rebuild explicitly from bounded originals. The in-memory index stores folded
   text and the positions inside expansions. A failed rebuild leaves the last
-  successful index intact. Scope, role and revision filters are exact and apply
-  before the candidate limit. `current` needs caller-supplied heads, not an
+  successful index intact. Rebuild uses literal labels for duplicate detection
+  and source ordering, so `R1` and `r1` can coexist in one reusable index.
+  Only the phrase folds:
+  scope, key, revision and role match their literal Unicode values before the
+  candidate limit, even if a host string subclass compares or displays them
+  differently. A pin for `r1` cannot spend its one candidate on `R1`. If only
+  `R1` is indexed, the search returns no match rather than falling back or
+  rebuilding. `current` needs caller-supplied heads, not an
   inferred latest revision. All matches score 1 in source then range order.
 - Use `retrieve` or `acquire_pinned` to validate claims against originals. The
   SHA-256 covers the entire original UTF-8 body. Offsets are half-open Python
