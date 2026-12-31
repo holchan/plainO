@@ -9,6 +9,7 @@ from .cancellation import CancellationToken
 from .context_request import _same_json
 from .event_output import EventOutputLimits, OutputEvent, ResponsesEventAdapter
 from .streaming import _close_chunks, iter_sse
+from .streaming_turn import NumberedStreamingTurnLimits, StreamingTurnLimits
 
 
 class TailReader(Iterable[bytes], Protocol):
@@ -76,6 +77,30 @@ def _initial_request(proposal: dict, session_id: str) -> dict:
     return request
 
 
+def _recorded_limits(saved: object) -> StreamingTurnLimits:
+    if type(saved) is not dict:
+        raise ValueError("expected recorded stream limits")
+    variant = NumberedStreamingTurnLimits if "first_sequence" in saved else StreamingTurnLimits
+    try:
+        limits = variant(**saved)
+    except TypeError:
+        raise ValueError("invalid recorded stream limits") from None
+    if not _same_json(asdict(limits), saved):
+        raise ValueError("invalid recorded stream limits")
+    return limits
+
+
+def _prefix_limits(saved: StreamingTurnLimits, read: EventOutputLimits) -> EventOutputLimits:
+    """Each retained nonterminal event has exactly one output occurrence."""
+    return EventOutputLimits(
+        max_events=min(read.max_events, saved.max_events, saved.max_output_events),
+        max_event_chars=min(read.max_event_chars, saved.max_event_chars, saved.max_raw_evidence_chars),
+        max_total_chars=min(read.max_total_chars, saved.max_raw_evidence_chars),
+        max_depth=min(read.max_depth, saved.max_depth),
+        max_nodes=min(read.max_nodes, saved.max_nodes),
+    )
+
+
 def _prefix(row: dict, session_id: str, turn_id: str, effect_id: str) -> tuple[str, str, list, list]:
     """Check the durable runner's three ordered calls, including both copies of each call ID."""
     try:
@@ -140,13 +165,16 @@ def _admit(adapter: ResponsesEventAdapter, event: dict, expected: int) -> Output
     number = event.get("sequence_number") if type(event) is dict else None
     if type(number) is not int or number != expected:
         raise ValueError(f"response tail sequence gap: expected {expected}")
+    response = event.get("response", {})
+    if type(response) is dict and response.get("previous_response_id") is not None:
+        raise ValueError("response tail parent mismatch")
     adapted = adapter.feed(event)
     occurrence = adapted[0]
     kind = occurrence.event_type
-    response = event.get("response", {})
-    if ((kind == "response.created") != (expected == 0)
+    initial = occurrence.input_index == 0
+    if ((kind == "response.created") != initial
             or event.get("response_id", adapter.response_id) != adapter.response_id
-            or (("response" in event or expected == 0 or kind in _TERMINALS)
+            or (("response" in event or initial or kind in _TERMINALS)
                 and response.get("id") != adapter.response_id)):
         raise ValueError("response tail identity mismatch")
     if kind in _PROGRESS or kind in _OUTPUT:
@@ -181,21 +209,31 @@ def read_response_tail(
     if cancellation is not None and not isinstance(cancellation, CancellationToken):
         raise TypeError("expected a CancellationToken or None")
     evidence_id, response_id, prefix, retained = _prefix(row, session_id, turn_id, effect_id)
+    saved = _recorded_limits(row["request"].get("limits"))
+    first_sequence = saved.first_sequence if isinstance(saved, NumberedStreamingTurnLimits) else 0
     adapter = ResponsesEventAdapter(response_id, origin=effect_id, turn=turn_id, limits=limits)
+    adapter.limits = _prefix_limits(saved, limits)
+    output_chars = 0
     for index, event in enumerate(prefix):
         if cancellation is not None:
             cancellation.checkpoint()
-        occurrence = _admit(adapter, event, index)
+        occurrence = _admit(adapter, event, first_sequence + index)
         if occurrence.event_type in _TERMINALS:
             raise ValueError("retained prefix already contains a terminal")
+        output_chars += len(occurrence.event.text or "")
+        if output_chars > saved.max_output_chars:
+            raise ValueError("retained prefix exceeds output character budget")
         if not _same_json(asdict(occurrence), retained[index]):
             raise ValueError("foreign or conflicting retained stream occurrence")
-    cursor = len(prefix) - 1
+    adapter.limits = limits
+    cursor = first_sequence + len(prefix) - 1
     events = []
     terminal = None
     if cancellation is not None:
         cancellation.checkpoint()
-    with closing(open_tail(response_id, starting_after=cursor)) as reader, ExitStack() as owned:
+    reader = open_tail(response_id, starting_after=cursor)
+    owned = ExitStack()
+    try:
         if cancellation is not None:
             cancellation.checkpoint()
         chunks = iter(reader)
@@ -204,14 +242,28 @@ def read_response_tail(
         parser = owned.enter_context(closing(iter_sse(
             chunks, cancellation=cancellation, max_stream_bytes=max_stream_bytes,
         )))
-        for index, event in enumerate(parser, cursor + 1):
+        for number, event in enumerate(parser, cursor + 1):
             if terminal is not None:
                 raise ValueError("event after response terminal")
-            occurrence = _admit(adapter, event, index)
+            occurrence = _admit(adapter, event, number)
             if occurrence.event_type in _TERMINALS:
                 terminal = occurrence
             else:
                 events.append(occurrence)
+    except BaseException as primary:
+        try:
+            try:
+                owned.close()
+            finally:
+                reader.close()
+        except BaseException as cleanup:
+            raise primary from cleanup
+        raise
+    else:
+        try:
+            owned.close()
+        finally:
+            reader.close()
     if cancellation is not None:
         cancellation.checkpoint()
     return ResponseTail(session_id, turn_id, effect_id, evidence_id, response_id,

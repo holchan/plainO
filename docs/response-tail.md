@@ -7,6 +7,9 @@ Supply a synchronous `open_tail(response_id, *, starting_after)` that performs
 one authorized read, handles authentication, ID encoding, HTTP status, media
 type and timeouts, and transfers a closeable iterable of bytes. The reader
 closes it and any distinct closeable iterator on success or failure.
+Each release is attempted once. An admission failure remains the primary error
+if cleanup also fails, with the cleanup failure chained as its cause. A cleanup
+failure on its own propagates; no tail is returned in either case.
 
 Serialize access to the session. Take a fresh, complete bounded recovery row;
 a detached row cannot establish freshness. For example, given one interrupted
@@ -25,22 +28,41 @@ tail = read_response_tail(
     open_tail=provider_specific_read_endpoint, limits=EventOutputLimits(max_events=500),
     max_stream_bytes=1_000_000,
 )
-for event in tail.events:
-    if event.event_type == "response.output_text.delta":
-        print(event.event.text, end="")
-if tail.terminal is not None:
+if tail.complete:
     observed = json.loads(tail.terminal.event.raw)["response"]
-    print(observed["id"], observed["status"])
+    for message in observed["output"]:
+        for part in message["content"]:
+            print(part["text"], end="")
 ```
 
 Before opening, plainO checks the initial no-tools chat (ordinary or prepared
 text ending in user input), unknown model and publication, committed diagnostic,
 and each retained occurrence against the turn, model effect, response and raw
-prefix from `response.created` #0. One event adapter bounds prefix and suffix;
-`max_stream_bytes` separately limits new SSE bytes. Only progress and assistant
-text output are supported. Gaps, duplicates, conflicting identities and invalid
-terminals raise rather than producing an answer. `cancellation` is cooperative:
-it cannot interrupt blocking I/O or cancel remote work.
+prefix. This request has no parent. Every `response.previous_response_id` must
+be absent or null. A conflict in the prefix prevents the read; a conflict in
+the suffix closes the reader and raises `ValueError` ("response tail parent
+mismatch") without returning any of the tail. After checking the sequence,
+the reader checks the parent before interpreting the response output.
+
+`response.created` must be the first local event. Its wire number comes from
+the saved `NumberedStreamingTurnLimits.first_sequence`, or zero for ordinary
+`StreamingTurnLimits`. The reader never guesses an offset from the events.
+For example, after creation #7 and preview `Python ` #8, the opener receives
+`starting_after=8`. The new delta `3.14` #9 and terminal #10 have local
+`input_index` values 2 and 3 and sources `events/2` and `events/3`.
+`event.reference.sequence` preserves 9 and 10. Read the answer `Python 3.14`
+from the terminal, not by joining previews.
+
+Before opening, the reader checks the prefix against the recorded stream
+limits, including event and output counts, raw and output characters, and
+JSON structure. These limits apply only to the saved evidence. The caller's
+`EventOutputLimits` cover the prefix and suffix together, without resetting
+the counters at the cursor. `max_stream_bytes` limits only new SSE bytes.
+
+Only progress and assistant text output are supported. Gaps, duplicates,
+conflicting identities and invalid terminals raise rather than producing an
+answer. `cancellation` is cooperative: it cannot interrupt blocking I/O or
+cancel remote work.
 
 `ResponseTail.events` contains only new nonterminal occurrences, linked by
 `event.reference`. EOF or `[DONE]` alone is incomplete. Only a separately
