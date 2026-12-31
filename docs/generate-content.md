@@ -32,6 +32,18 @@ Each user/assistant message maps to one user/model `contents` item. Strings, ord
 Completion requires a nonblank `responseId` and one unblocked index-zero `STOP` model
 candidate with visible text (`thought` absent or false). Thoughts and string `thoughtSignature`
 values stay only in full `provider_evidence`. With `usage=True`, only reported prompt,
-candidate and cached token counts map to usage, including zero. `MAX_TOKENS` is retained
-as incomplete, never published. Invalid or lost replies require reconciliation before
-another send, even through Responses. Tests use scripted loopback HTTP, not a live service.
+candidate and cached token counts map to usage, including zero.
+
+An otherwise valid `MAX_TOKENS` reply can omit `content`, send `{}` or send
+`{"parts": []}`. The adapter preserves the original shape, response ID and usage
+as evidence of an incomplete response. Direct chat stops without publishing or
+retrying. `--state-status` shows a `proposed` turn with an `observed` effect;
+the effect result holds the response. Ask a distinct question through direct
+Responses with the same state and session ID. Only published exchanges enter
+its history, not the interrupted question. Supply the current instructions again.
+This does not resume the cutoff or switch the session to streaming.
+
+A conflicting or null role, roleless nonempty parts, blocked evidence or a
+textless `STOP` is invalid. Invalid or lost replies leave an `unknown` effect
+and `needs_reconciliation` before another send, even through Responses.
+Tests use scripted loopback HTTP, not a live service.
