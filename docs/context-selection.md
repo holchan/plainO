@@ -12,6 +12,9 @@ conversion. `CI` and `ci` are distinct keys in either input order; an absent
 literal scope/key raises `MissingSourceError`, and a case-only different revision
 raises `StaleSourceError`. Equal roles and whole-body digests cannot substitute
 another discussion. No case folding or Unicode normalization is performed.
+Confirmed malformed aliases retain scope/key/revision diagnostic order across
+multiple fields. Comparison type/value errors preserve missing/stale lookup;
+cancellation and callback failures propagate, with cleanup failures as causes.
 
 ```python
 from plaino.context import Record, Source, assemble

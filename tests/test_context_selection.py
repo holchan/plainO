@@ -117,7 +117,6 @@ def test_installed_reopened_chat_selects_literal_source_pin(tmp_path, installed_
         from plaino.authority import propose
         from plaino.context import Record, Source, select
         from plaino.governing_state import GoverningStore
-
         revision, rule = sys.argv[1:]
         store = GoverningStore("rules.sqlite")
         current = store.load("project")
@@ -219,12 +218,19 @@ def test_installed_reopened_chat_selects_literal_source_pin(tmp_path, installed_
     copy.write_bytes(journal.read_bytes())
 
 
-@pytest.mark.parametrize("comparison_stage", ["equality", "truth"])
+@pytest.mark.parametrize("comparison_stage", ["equality", "truth", "callback"])
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_malformed_alias_cancellation_stays_primary(comparison_stage, cleanup_fails):
     token = CancellationToken(turn_id="read-7")
     cleanup = OSError("reader release failed") if cleanup_fails else None
     comparisons = []
+    callback_error = OSError("cancellation callback release failed")
+
+    def fail_release(reason):
+        raise callback_error
+
+    if comparison_stage == "callback":
+        token.subscribe(fail_release)
 
     class StopComparison:
         def __bool__(self):
@@ -238,16 +244,21 @@ def test_malformed_alias_cancellation_stays_primary(comparison_stage, cleanup_fa
             comparisons.append(other)
             assert len(comparisons) == 1, "comparison after cancellation"
             result = StopComparison()
-            return bool(result) if comparison_stage == "equality" else result
+            return result if comparison_stage == "truth" else bool(result)
 
     originals = [record("past", StoppingID(label), "r1", "quote", "user")
                  for label in ("bad\ud800", "later\ud800")]
     records = ObservedIterator(iter(originals))
     selections = ObservedIterator(iter((RecordSelection("past", "CI", "r1", 0, 1),) * 2), cleanup_error=cleanup)
     published = []
-    with pytest.raises(CancellationRequested, match="^stop read$") as caught:
+    error = ExceptionGroup if comparison_stage == "callback" else CancellationRequested
+    diagnostic = "^cancellation callbacks failed" if comparison_stage == "callback" else "^stop read$"
+    with pytest.raises(error, match=diagnostic) as caught:
         published.append(select_records(records, selections, cancellation=token))
-    assert caught.value.turn_id == "read-7" and caught.value.reason == "stop read"
+    if comparison_stage == "callback":
+        assert caught.value.exceptions == (callback_error,)
+    else:
+        assert caught.value.turn_id == "read-7" and caught.value.reason == "stop read"
     assert caught.value.__cause__ is cleanup
     assert not published and comparisons == ["CI"] and selections.next_calls == 1
     assert records.close_calls == selections.close_calls == 1
@@ -1540,6 +1551,7 @@ def test_pin_labels_reject_surrogates_without_displaying_private_context(field, 
     ("revision", "\ud800\udc00", 5), ("role", "\ud800", 5),
     ("scope", "\udfff", 0), ("key", "\ud800\udc00", 0),
     ("revision", "\ud800", 0), ("role", "\udfff", 0),
+    ("scope+key", "\ud800", 5), ("key+revision", "\udfff", 0),
 ])
 @pytest.mark.parametrize("confirmation", [True, 1])
 def test_selected_provenance_rejects_surrogates_before_body_or_later_selection(
@@ -1559,9 +1571,11 @@ def test_selected_provenance_rejects_surrogates_before_body_or_later_selection(
     labels = {"scope": "archive", "key": "note", "revision": "r1", "role": "document"}
     pin_labels = {name: labels[name] for name in ("scope", "key", "revision")}
     bad_label = "PRIVATE_LABEL" + invalid + "PRIVATE_TAIL"
-    labels[field] = bad_label if field == "role" else LabelAlias(bad_label)
-    if field != "role":
-        pin_labels[field] = "pin"
+    for name in field.split("+"):
+        labels[name] = bad_label if name == "role" else LabelAlias(bad_label)
+        if name != "role":
+            pin_labels[name] = "pin"
+    field = field.split("+")[0]
     bad = Record(Source(**labels), UnmaterializableText("PRIVATE_BODY"))
     valid = record("chat", "valid", "r1", "ok")
     records = (valid, bad)

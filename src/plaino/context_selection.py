@@ -8,7 +8,7 @@ import inspect
 import re
 from typing import Self, TypeVar
 
-from .cancellation import CancellationRequested, CancellationToken
+from .cancellation import CancellationToken
 from .context import Passage, Record, Source, select
 
 _Entry = TypeVar("_Entry")
@@ -141,23 +141,20 @@ def _check_malformed_aliases(
     by_identity: dict[tuple[str, str, str], Record], requested: tuple[str, str, str],
 ) -> None:
     """Retain invalid-label diagnostics without using aliases to select records."""
+    names = ("scope", "key", "revision")
     for identity, record in by_identity.items():
         differences = [index for index in range(3) if identity[index] != requested[index]]
-        if len(differences) != 1:
-            continue
-        index, = differences
-        name = ("scope", "key", "revision")[index]
-        label = getattr(record.source, name)
-        if type(label) is str or not re.search(r"[\ud800-\udfff]", identity[index]):
+        if not differences or any(
+            type(getattr(record.source, names[index])) is str
+            or not re.search(r"[\ud800-\udfff]", identity[index]) for index in differences
+        ):
             continue
         try:
-            confirmed = bool(label == requested[index])
-        except CancellationRequested:
-            raise
-        except Exception:
+            confirmed = all(getattr(record.source, names[index]) == requested[index] for index in differences)
+        except (TypeError, ValueError):
             continue
         if confirmed:
-            _scalar_text(f"source {name}", identity[index])
+            _scalar_text(f"source {names[differences[0]]}", identity[differences[0]])
 
 
 def select_records(
