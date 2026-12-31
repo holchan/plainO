@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import re
 
+from .answer_continuation import AnswerContinuation
 from .conversation_context import ConversationBinding
 from .event_output import EventOutputLimits, ResponsesEventAdapter
 from .file_tools import _FileError, _parts
@@ -183,10 +184,13 @@ def _round(row, session_id, turn_id, effect_id, call):
 def measure_read_continuation(
     row: dict, *, session_id: str, turn_id: str, effect_id: str, call: dict,
     reviewed: dict, reviewed_max_bytes: int, max_post_bytes: int,
+    presentation: AnswerContinuation | None = None,
 ) -> ReadContinuation:
-    """Pure POST-two forecast; ValueError on unsupported evidence, never authority."""
+    """Forecast POST two without granting or sending. Use the runner's answer adapter, if any."""
     if type(max_post_bytes) is not int or max_post_bytes <= 0:
         raise ValueError("max_post_bytes must be a positive integer")
+    if presentation is not None and type(presentation) is not AnswerContinuation:
+        raise ValueError("Expected an AnswerContinuation or None")
     for identity in (session_id, turn_id, effect_id):
         _identity(identity)
     try:
@@ -203,10 +207,17 @@ def measure_read_continuation(
         followup = {"model": request["model"], "previous_response_id": parent, "tools": request["tools"]}
         if "instructions" in request:
             followup["instructions"] = request["instructions"]
+        if presentation is not None and stream:
+            if row["request"]["max_tool_rounds"] != 1:
+                raise ValueError("AnswerContinuation requires one tool round")
+            followup["stream"] = True
 
         def size(result):
             output = {"type": "function_call_output", "call_id": call["call_id"], "output": _encode(result)}
-            return len(ResponsesClient._body({**followup, "input": [output]}, stream))
+            payload = {**followup, "input": [output]}
+            if presentation is not None:
+                payload = presentation.validate_request(payload, streaming=stream)
+            return len(ResponsesClient._body(payload, stream))
 
         return ReadContinuation(session_id, turn_id, effect_id, call["call_id"], parent, stream,
                                 max_post_bytes, size(reviewed), size(_refusal("no_grant")))
