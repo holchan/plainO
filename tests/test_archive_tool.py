@@ -17,7 +17,7 @@ from plaino.session import ToolObservations, prepare_conversation_history
 from plaino.store import TurnStore
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import WorldPreconditionError, WorldTools
-from test_cli import adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire
+from test_cli import adopt_cli_rule, completed, installed_cli, provider, sse_reply, sse_wire
 from test_evidence_store import installed_host
 from test_streaming_store import events, tool_call, tool_stream
 
@@ -176,22 +176,25 @@ def test_binding_covers_every_pin_field_and_rejects_invalid_configuration(tmp_pa
 
 
 RUN_HOST = '''
-from contextlib import closing
+from contextlib import closing, nullcontext
+from dataclasses import replace
 import sqlite3
 from plaino.archive_tool import archive_lines_tool, archive_range_tool
 from plaino.conversation_context import ConversationBinding, prepare_conversation_context
 from plaino.governing_state import GoverningStore
 from plaino.grant_store import GrantStore
 from plaino.responses import ResponsesClient
-from plaino.session import ToolObservations
+from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldTools
 
 endpoint, digest, case, mode, fault, *tools_requested = sys.argv[1:]
-name, = tools_requested or ["read_archived_lines"]
+name, *owners = tools_requested or ["read_archived_lines"]
+direct = owners == ["direct"]
 is_range = name == "read_archived_range"
+line_case = case.startswith("line_")
 ci_case = case in ("exact_ci", "cached_neighbor")
 grant_id = "quote-range" if is_range else "quote"
 authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
@@ -234,6 +237,16 @@ class ObservedArchive(EvidenceStore):
             print(json.dumps(arguments), file=entries)
         self.check_admission()
         passage = super().select_lines(source, **arguments)
+        if line_case:
+            assert passage == Passage(Source("old", "release-note", "r1", "user"),
+                                      16, 32, "Use Python 3.13\\n")
+            if case == "line_oversized":
+                return Passage(source, 0, 32, "Use Python 3.12\\nUse Python 3.13\\n")
+            fields = {"scope": "restricted", "key": "appendix", "revision": "r2", "role": "assistant"}
+            if case != "line_clean":
+                field = case.removeprefix("line_")
+                changed = fields if case == "line_foreign" else {field: fields[field]}
+                return Passage(replace(source, **changed), 0, 16, "CACHED PRIVATE!\\n")
         if case == "lost_result":
             assert (passage.start, passage.end) == (8, 24)
             if fault == "ValueError":
@@ -256,7 +269,8 @@ def world(revision):
         )
     else:
         definition = archive_lines_tool(
-            archive, source=Source("old", "discussion", revision, "user"),
+            archive, source=Source("old", "release-note", "r1", "user") if line_case else
+                            Source("old", "discussion", revision, "user"),
             binding="team:1", expected_sha256=digest, max_selected_bytes=16,
         )
     return WorldTools(session_id="review", store=store, grants=grants, tools=[definition],
@@ -274,11 +288,18 @@ with TurnStore("history.sqlite") as store:
                                        grant_id=grant_id, now=100, expires_at=200, one_use=True))
     if case == "other_source":
         tools = world("draft:8")
-    runner = DurableStreamingTurnRunner(ResponsesClient(endpoint, timeout=5), store,
-                                        tools=tools, tool_observations=observations)
+    client = ResponsesClient(endpoint, timeout=5)
+    runner = (TurnRunner(client, tools, store, tool_observations=observations) if direct else
+              DurableStreamingTurnRunner(client, store, tools=tools, tool_observations=observations))
     if mode == "restart":
-        turn, = runner.recover("review")
+        turn, = store.recover("review")
         assert turn["status"] == "needs_reconciliation" and not store.messages("review")
+        if line_case:
+            read, = [item for item in turn["effects"] if item["call_id"] == "quote-7"]
+            assert read["status"] == "unknown" and read["result"] is None
+            receipt = grants.get_receipt(read["effect_id"], "quote-7")
+            assert receipt.revision == 2 and receipt.grant.grant_id == "quote"
+            assert receipt.grant.consumed_at == 110
         if is_range and case == "disconnect":
             read, = [item for item in turn["effects"] if item["tool_call"]["call_id"] == "quote-7"]
             assert read["tool_call"]["name"] == name and read["tool_call"]["arguments"] == "{}"
@@ -290,12 +311,13 @@ with TurnStore("history.sqlite") as store:
                         and item["tool_call"]["type"] == "model_request"]
             assert pending["tool_call"]["arguments"]["input"] == [output]
     expected = ("needs_reconciliation" if mode == "restart" else
+                "needs_reconciliation" if line_case and case != "line_clean" else
                 {"disconnect": "stream_unknown", "lost_result": "needs_reconciliation",
                  "cached_neighbor": "needs_reconciliation"}.get(case))
-    with tools.bind_stream(runner):
+    with nullcontext() if direct else tools.bind_stream(runner):
         try:
             runner.run("review", prompt, model="comparison", prepared_context=prepared, authority=authority)
-        except DurableStreamingTurnError as error:
+        except (DurableStreamingTurnError, TurnError) as error:
             assert error.code == expected, error.code
         else:
             assert expected is None
@@ -715,3 +737,203 @@ def test_installed_exact_ci_range_reaches_continuation(tmp_path, installed_host,
 
 def test_installed_cached_neighbor_stops_granted_range(tmp_path, installed_host, provider):
     run_ci_range_turn(tmp_path, installed_host, provider, "cached_neighbor")
+
+
+def test_installed_lines_admit_plain_results_and_actual_utf8(installed_host):
+    result = installed_host(r'''
+from dataclasses import asdict, replace
+from hashlib import sha256
+from plaino import Record
+from plaino.archive_tool import archive_lines_tool
+
+source = Source("old", "release-note", "r1", "user")
+body = "Use Python 3.12\n\u00e9\U0001f680\n"
+good = Passage(source, 16, 19, "\u00e9\U0001f680\n")
+
+class CachedArchive(EvidenceStore):
+    calls = 0
+    returned = good
+
+    def select_lines(self, pin, **arguments):
+        self.calls += 1
+        assert super().select_lines(pin, **arguments) == good
+        return self.returned
+
+class OtherPassage(Passage):
+    pass
+
+class OtherSource(Source):
+    pass
+
+class OtherText(str):
+    pass
+
+archive = CachedArchive("original.sqlite", allowed_scopes=["old"])
+archive.archive([Record(source, body)])
+tool = archive_lines_tool(archive, source=source, binding="archive:1", max_selected_bytes=16,
+                          expected_sha256=sha256(body.encode()).hexdigest())
+arguments = dict(start_line=2, end_line=2, max_bytes=7)
+tool.preflight(**arguments)
+assert archive.calls == 0
+assert tool.execute(**arguments) == {"kind": "evidence", "source": asdict(source),
+                                    "start": 16, "end": 19, "text": "\u00e9\U0001f680\n"}
+bad = [None, {"text": "rejected payload"}, Record(source, good.text),
+       OtherPassage(source, 16, 19, good.text),
+       replace(good, source=OtherSource("old", "release-note", "r1", "user")),
+       replace(good, text="\ud800xx"), replace(good, text="xx\udfff"),
+       Passage(source, 16, 20, "\u00e9" * 4)]
+for field in ("scope", "key", "revision", "role"):
+    bad.append(replace(good, source=replace(source, **{field: "rejected payload"})))
+    malformed_source = replace(source)
+    object.__setattr__(malformed_source, field, OtherText(getattr(source, field)))
+    bad.append(replace(good, source=malformed_source))
+    malformed_source = replace(source)
+    object.__delattr__(malformed_source, field)
+    bad.append(replace(good, source=malformed_source))
+for field, value in [("start", True), ("end", True), ("start", 16.0), ("end", 19.0),
+                     ("start", -1), ("end", -1), ("start", 20), ("end", 16),
+                     ("text", OtherText(good.text)), ("text", b"bad"), ("text", "bad length")]:
+    malformed = replace(good)
+    object.__setattr__(malformed, field, value)
+    bad.append(malformed)
+for field in ("source", "start", "end", "text"):
+    malformed = replace(good)
+    object.__delattr__(malformed, field)
+    bad.append(malformed)
+for returned in bad:
+    archive.returned = returned
+    before = archive.calls
+    try:
+        tool.execute(**arguments)
+    except ValueError as error:
+        assert type(error) is ValueError and str(error) == "archive line result does not match approval"
+        assert error.__cause__ is None and error.__context__ is None
+    else:
+        raise AssertionError("disclosed an unapproved result")
+    assert archive.calls == before + 1
+archive.returned = Passage(source, 0, 16, "Use Python 3.12\n")
+assert tool.execute(**(arguments | {"max_bytes": 16}))["text"] == "Use Python 3.12\n"
+print("plain line results admitted; source, shape and UTF-8 overflow rejected; line mapping remains trusted")
+''')
+    assert result == ("plain line results admitted; source, shape and UTF-8 overflow rejected; "
+                      "line mapping remains trusted")
+
+
+def run_line_result_turn(tmp_path, installed_host, provider, owner, case):
+    pin = Source("old", "release-note", "r1", "user")
+    body = "Use Python 3.12\nUse Python 3.13\n"
+    digest = sha256(body.encode("utf-8")).hexdigest()
+    original = tmp_path / "original.sqlite"
+    EvidenceStore(original, allowed_scopes=["old"]).archive([Record(pin, body)])
+    original_before = original.read_bytes()
+    rules = tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    adopt_cli_rule(rules, "Use Python 3.14")
+    authority = GoverningStore(rules, read_only=True).load("catalogue")
+    base, posts, replies = provider
+    endpoint = base.removesuffix("/v1") + "/history/v1"
+    call = tool_call("quote-7", "read_archived_lines", json.dumps(ARGS))
+    valid = case == "line_clean"
+    replies.append(completed() | {"id": "parent-7", "output": [call]} if owner == "direct" else
+                   sse_reply(sse_wire(tool_stream(call, identity="parent-7"))))
+    if valid:
+        replies.append(completed(ANSWER) if owner == "direct" else sse_reply(sse_wire(events("final", ANSWER))))
+    observations = json.loads(installed_host(RUN_HOST, endpoint, digest, case, "first", "", call["name"], owner))
+    assert [post["path"] for post in posts] == ["/history/v1/responses"] * (2 if valid else 1)
+    assert posts[0]["body"]["input"] == [{"role": "user", "content": [{
+        "type": "input_text", "text": "Compare versions."}]}]
+    assert "previous_response_id" not in posts[0]["body"] and "3.13" not in json.dumps(posts[0])
+    assert all(post["body"]["instructions"] == "Use Python 3.14" and
+               post["body"]["stream"] == (owner == "stream") for post in posts)
+    assert [event["phase"] for event in observations] == ["attempted", "completed" if valid else "failed"]
+    assert observations[-1]["handler_started"] is True
+    output = observations[-1]["result"]
+    assert output["type"] == "function_call_output" and output["call_id"] == "quote-7"
+    history = tmp_path / "history.sqlite"
+    grants_path = tmp_path / "grant.sqlite"
+    with TurnStore(history, read_only=True) as store:
+        turn, = store.recover("review")
+        messages = prepare_conversation_history(store.messages("review"))
+    tool, = [effect for effect in turn["effects"] if effect["tool_call"] == call]
+    models = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "model_request"]
+    assert len(models) == (2 if valid else 1) and all(effect["status"] == "observed" for effect in models)
+    receipt = GrantStore(grants_path, read_only=True).get_receipt(tool["effect_id"], "quote-7")
+    assert receipt.revision == 2 and receipt.grant.grant_id == "quote" and receipt.grant.consumed_at == 110
+    with closing(sqlite3.connect(grants_path)) as database:
+        receipts = database.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts").fetchall()
+        grants_before = list(database.iterdump())
+    assert receipts == [("quote", "quote-7", 2)]
+    with closing(sqlite3.connect(history)) as database:
+        publications = database.execute(
+            "SELECT count(*) FROM events WHERE session_id='review' AND kind='published'").fetchone()[0]
+        assert publications == int(valid)
+        assert database.execute("SELECT count(*) FROM messages WHERE session_id='review'").fetchone() == (int(valid),)
+        assert database.execute("SELECT count(*) FROM effects WHERE call_id='quote-7' "
+                                "AND result_json IS NULL").fetchone() == (int(not valid),)
+        history_before = list(database.iterdump())
+    reads = (tmp_path / "entries").read_text().splitlines()
+    assert [json.loads(entry) for entry in reads] == [{"start_line": 2, "end_line": 2,
+                                                    "max_selected_bytes": 16, "expected_sha256": digest}]
+    if valid:
+        assert json.loads(output["output"]) == {"kind": "evidence", "source": asdict(pin),
+                                                "start": 16, "end": 32, "text": "Use Python 3.13\n"}
+        assert posts[1]["body"]["previous_response_id"] == "parent-7" and posts[1]["body"]["input"] == [output]
+        expected_result = output if owner == "direct" else {"result": output, "dispatch": observations[-1]}
+        assert tool["result"] == expected_result
+        assert messages == [{"role": "user", "content": "Compare versions."},
+                            {"role": "assistant", "content": ANSWER}]
+        answer = installed_host('''
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+with TurnStore("history.sqlite", read_only=True) as store:
+    print(prepare_conversation_history(store.messages("review"))[-1]["content"])
+''')
+        assert answer == ANSWER
+        print(answer)
+    else:
+        assert json.loads(output["output"]) == {"error": {
+            "code": "handler_error", "message": "Handler raised an exception; effects may have occurred.",
+            "exception_type": "ValueError"}}
+        assert turn["status"] == "needs_reconciliation" and turn["response"] is None and not messages
+        assert tool["status"] == "unknown" and tool["result"] is None
+        status = json.loads(installed_host('''
+import runpy
+extra = ["--durable-stream"] if sys.argv[1] == "stream" else []
+sys.argv = ["plaino.cli", "--state", "history.sqlite", "--session-id", "review", "--state-status", *extra]
+runpy.run_module("plaino.cli", run_name="__main__")
+''', owner))
+        retained, = status["turns"]
+        assert retained["turn_id"] == turn["turn_id"] and retained["status"] == "needs_reconciliation"
+        assert {"effect_id": tool["effect_id"], "call_id": "quote-7", "status": "unknown"} in retained["effects"]
+        prior_posts = len(posts)
+        for returning_owner in ("direct", "stream"):
+            assert json.loads(installed_host(RUN_HOST, endpoint, digest, case, "restart", "",
+                                            call["name"], returning_owner)) == []
+        assert len(posts) == prior_posts and (tmp_path / "entries").read_text().splitlines() == reads
+        with closing(sqlite3.connect(history)) as database:
+            assert list(database.iterdump()) == history_before
+        with closing(sqlite3.connect(grants_path)) as database:
+            assert list(database.iterdump()) == grants_before
+        rows = [statement for statement in history_before + grants_before if statement.startswith("INSERT")]
+        captured = json.dumps([posts, observations, rows, status])
+        for forbidden in ("CACHED PRIVATE!", "restricted", "appendix", "r2", "assistant", "Use Python 3.12", "Use Python 3.13"):
+            assert forbidden not in captured
+        raw_history = history.read_bytes()
+        for forbidden in (b"CACHED PRIVATE!", b"restricted", b"appendix", b"r2", b"Use Python 3.12", b"Use Python 3.13",
+                          b'"role":"assistant"', b'"role": "assistant"'):
+            assert forbidden not in raw_history
+        print(f"{retained['status']}: {len(reads)} read, {len(receipts)} receipt, {publications} publications; "
+              f"reentry requests={len(posts) - prior_posts}")
+    assert original.read_bytes() == original_before
+    assert GoverningStore(rules, read_only=True).load("catalogue") == authority
+
+
+@pytest.mark.parametrize("owner", ["direct", "stream"])
+def test_installed_archive_line_result_keeps_approved_pin(tmp_path, installed_host, provider, owner):
+    run_line_result_turn(tmp_path, installed_host, provider, owner, "line_clean")
+
+
+@pytest.mark.parametrize("owner", ["direct", "stream"])
+@pytest.mark.parametrize("case", ["line_scope", "line_key", "line_revision", "line_role", "line_foreign", "line_oversized"])
+def test_installed_invalid_archive_line_result_fences_reentry(tmp_path, installed_host, provider, owner, case):
+    run_line_result_turn(tmp_path, installed_host, provider, owner, case)

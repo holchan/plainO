@@ -113,7 +113,20 @@ def archive_lines_tool(
             start_line=start_line, end_line=end_line,
             max_selected_bytes=max_bytes, expected_sha256=expected_sha256,
         )
-        return {"kind": "evidence", **asdict(passage)}
+        if (type(passage) is not Passage or type(getattr(passage, "source", None)) is not Source
+                or any(type(getattr(passage.source, field, None)) is not str
+                       or getattr(passage.source, field) != getattr(source, field)
+                       for field in ("scope", "key", "revision", "role"))
+                or type(getattr(passage, "start", None)) is not int
+                or type(getattr(passage, "end", None)) is not int
+                or not 0 <= passage.start <= passage.end
+                or type(getattr(passage, "text", None)) is not str
+                or len(passage.text) != passage.end - passage.start
+                or re.search(r"[\ud800-\udfff]", passage.text)
+                or len(passage.text.encode("utf-8")) > max_bytes):
+            raise ValueError("archive line result does not match approval") from None
+        return {"kind": "evidence", "source": asdict(passage.source),
+                "start": passage.start, "end": passage.end, "text": passage.text}
 
     return WorldTool(
         name="read_archived_lines", effect="read",
