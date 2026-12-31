@@ -192,6 +192,7 @@ from plaino.world_tools import GrantSelection, WorldTools
 endpoint, digest, case, mode, fault, *tools_requested = sys.argv[1:]
 name, = tools_requested or ["read_archived_lines"]
 is_range = name == "read_archived_range"
+ci_case = case in ("exact_ci", "cached_neighbor")
 grant_id = "quote-range" if is_range else "quote"
 authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
 assert authority.revision == 2
@@ -222,6 +223,8 @@ class ObservedArchive(EvidenceStore):
             with closing(sqlite3.connect("original.sqlite")) as database, database:
                 database.execute("UPDATE plaino_evidence_records SET original_text=original_text || ' changed tail'")
         passage = super().select(source, **arguments)
+        if case == "cached_neighbor":
+            return Passage(source, 6, 17, "Python 3.12")
         if case == "lost_result":
             raise ValueError("unexpected failure after selection")
         return passage
@@ -247,7 +250,8 @@ observations = ToolObservations()
 def world(revision):
     if is_range:
         definition = archive_range_tool(
-            archive, source=Source("old", "note", "r1", "user"), start=10, end=21,
+            archive, source=Source("old", "note", "r1", "user"),
+            start=24 if ci_case else 10, end=35 if ci_case else 21,
             binding="team:1", expected_sha256=digest, max_selected_bytes=11,
         )
     else:
@@ -286,7 +290,8 @@ with TurnStore("history.sqlite") as store:
                         and item["tool_call"]["type"] == "model_request"]
             assert pending["tool_call"]["arguments"]["input"] == [output]
     expected = ("needs_reconciliation" if mode == "restart" else
-                {"disconnect": "stream_unknown", "lost_result": "needs_reconciliation"}.get(case))
+                {"disconnect": "stream_unknown", "lost_result": "needs_reconciliation",
+                 "cached_neighbor": "needs_reconciliation"}.get(case))
     with tools.bind_stream(runner):
         try:
             runner.run("review", prompt, model="comparison", prepared_context=prepared, authority=authority)
@@ -551,3 +556,162 @@ def test_range_denial_or_failure_discloses_nothing(tmp_path, installed_host, pro
     assert result["error"]["code"] == code
     if case == "lost_result":
         assert result["error"]["exception_type"] == "ValueError"
+
+
+def test_installed_range_checks_reader_results_before_serializing(installed_host):
+    result = installed_host(r'''
+from dataclasses import replace
+from hashlib import sha256
+from plaino import Record
+from plaino.archive_tool import archive_range_tool
+
+source = Source("old", "note", "r1", "user")
+body = "Docs: Python 3.12 | CI: Python 3.13"
+good = Passage(source, 24, 35, "Python 3.13")
+
+class CachedArchive(EvidenceStore):
+    calls = 0
+    returned = good
+
+    def select(self, pin, **arguments):
+        self.calls += 1
+        assert super().select(pin, **arguments) == good
+        return self.returned
+
+archive = CachedArchive("original.sqlite", allowed_scopes=["old"])
+archive.archive([Record(source, body)])
+tool = archive_range_tool(archive, source=source, binding="archive:1", start=24, end=35,
+                          max_selected_bytes=11, expected_sha256=sha256(body.encode()).hexdigest())
+tool.preflight()
+assert archive.calls == 0
+assert tool.execute() == {"kind": "evidence", "source": {
+    "scope": "old", "key": "note", "revision": "r1", "role": "user"},
+    "start": 24, "end": 35, "text": "Python 3.13"}
+bad = [Passage(source, 6, 17, "Python 3.12"), replace(good, text="\u00e9" * 11),
+       replace(good, text="\ud800" * 11), {"text": "rejected payload"}]
+for field in ("scope", "key", "revision", "role"):
+    bad.append(replace(good, source=replace(source, **{field: "rejected payload"})))
+for field, value in [("text", "rejected payload"), ("start", 24.0), ("end", 35.0)]:
+    malformed = replace(good)
+    object.__setattr__(malformed, field, value)
+    bad.append(malformed)
+for returned in bad:
+    archive.returned = returned
+    before = archive.calls
+    try:
+        tool.execute()
+    except ValueError as error:
+        assert type(error) is ValueError
+        assert str(error) == "archive range result does not match approval"
+        assert error.__cause__ is None and error.__context__ is None
+    else:
+        raise AssertionError("disclosed an unapproved result")
+    assert archive.calls == before + 1
+print("reader results rejected without disclosure")
+''')
+    assert result == "reader results rejected without disclosure"
+
+
+def run_ci_range_turn(tmp_path, installed_host, provider, case):
+    body = "Docs: Python 3.12 | CI: Python 3.13"
+    digest = "ee9c81981813611f81ed590796faa16dc837b0374838bd8cdd98e043e5ea6706"
+    assert sha256(body.encode("utf-8")).hexdigest() == digest
+    assert body[6:17] == "Python 3.12" and len(body[6:17].encode("utf-8")) == 11
+    assert body[24:35] == "Python 3.13" and len(body[24:35].encode("utf-8")) == 11
+    original = tmp_path / "original.sqlite"
+    EvidenceStore(original, allowed_scopes=["old"]).archive([Record(NOTE, body)])
+    before = original.read_bytes()
+    rules = tmp_path / "rules.sqlite"
+    adopt_cli_rule(rules, "Use Python 3.13")
+    adopt_cli_rule(rules, "Use Python 3.14")
+    current = GoverningStore(rules, read_only=True).load("catalogue")
+    base, posts, replies = provider
+    endpoint = base.removesuffix("/v1") + "/history/v1"
+    call = tool_call("quote-7", "read_archived_range", "{}")
+    replies.append(sse_reply(sse_wire(tool_stream(call, identity="parent-7"))))
+    if case == "exact_ci":
+        replies.append(sse_reply(sse_wire(events("final", RANGE_ANSWER))))
+    observations = json.loads(installed_host(RUN_HOST, endpoint, digest, case, "first", "", call["name"]))
+    if case == "cached_neighbor":
+        assert installed_host(RUN_HOST, endpoint, digest, case, "restart", "", call["name"]) == "needs_reconciliation"
+    assert original.read_bytes() == before
+    assert GoverningStore(rules, read_only=True).load("catalogue") == current
+    assert [post["path"] for post in posts] == ["/history/v1/responses"] * (2 if case == "exact_ci" else 1)
+    first = posts[0]["body"]
+    assert first["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "Compare versions."}]}]
+    assert "previous_response_id" not in first and "3.13" not in json.dumps(first)
+    spec, = first["tools"]
+    assert spec["name"] == call["name"]
+    assert spec["parameters"] == {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    for post in posts:
+        assert post["body"]["instructions"] == "Use Python 3.14"
+        assert post["body"]["stream"] is True and post["body"]["tools"] == [spec]
+    assert [event["phase"] for event in observations] == [
+        "attempted", "completed" if case == "exact_ci" else "failed"]
+    output = observations[-1]["result"]
+    assert output["type"] == "function_call_output" and output["call_id"] == "quote-7"
+    history = tmp_path / "history.sqlite"
+    with TurnStore(history, read_only=True) as store:
+        turn, = store.recover("review")
+        messages = prepare_conversation_history(store.messages("review"))
+    effects = turn["effects"]
+    tool, = [item for item in effects if item["tool_call"] == call]
+    models = [item for item in effects if item["tool_call"]["type"] == "model_request"]
+    assert [item["tool_call"]["arguments"] for item in models] == [post["body"] for post in posts]
+    assert all(item["status"] == "observed" for item in models)
+    reads = (tmp_path / "entries").read_text().splitlines()
+    assert [json.loads(entry) for entry in reads] == [{
+        "start": 24, "end": 35, "max_selected_bytes": 11, "expected_sha256": digest}]
+    grants = GrantStore(tmp_path / "grant.sqlite", read_only=True)
+    receipt = grants.get_receipt(tool["effect_id"], "quote-7")
+    assert receipt.revision == 2 and receipt.grant.consumed_at == 110
+    admission, = [item for item in effects if item["tool_call"]["type"] == "world_admission"]
+    evidence = admission["result"]["evidence"]
+    assert evidence["tool"] == call["name"] and evidence["arguments"] == {} and evidence["claim"] == asdict(receipt)
+    with closing(sqlite3.connect(tmp_path / "grant.sqlite")) as database:
+        assert database.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts").fetchall() == [
+            ("quote-range", "quote-7", 2)]
+    with closing(sqlite3.connect(history)) as database:
+        publications, = database.execute(
+            "SELECT count(*) FROM events WHERE session_id='review' AND kind='published'").fetchone()
+        assert publications == int(case == "exact_ci")
+        assert "Python 3.12" not in " ".join(database.iterdump())
+        if case == "exact_ci":
+            assert database.execute("SELECT json_extract(json_extract(result_json, '$.result.output'), '$.text') "
+                                    "FROM effects WHERE call_id='quote-7'").fetchall() == [("Python 3.13",)]
+        else:
+            assert database.execute("SELECT count(*) FROM effects WHERE call_id='quote-7' "
+                                    "AND result_json IS NULL").fetchone() == (1,)
+    captured = json.dumps([posts, observations, effects, messages])
+    for forbidden in ("Python 3.12", "Docs:", "original.sqlite", "team:1"):
+        assert forbidden not in captured
+    if case == "exact_ci":
+        assert json.loads(output["output"]) == PHRASE | {"start": 24, "end": 35}
+        assert tool["result"] == {"result": output, "dispatch": observations[-1]}
+        assert posts[1]["body"]["previous_response_id"] == "parent-7" and posts[1]["body"]["input"] == [output]
+        assert messages == [{"role": "user", "content": "Compare versions."},
+                            {"role": "assistant", "content": RANGE_ANSWER}]
+        assert installed_host('''
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+with TurnStore("history.sqlite", read_only=True) as store:
+    print(prepare_conversation_history(store.messages("review"))[-1]["content"])
+''') == RANGE_ANSWER
+        print(messages[-1]["content"])
+    else:
+        assert json.loads(output["output"]) == {"error": {
+            "code": "handler_error", "message": "Handler raised an exception; effects may have occurred.",
+            "exception_type": "ValueError"}}
+        assert tool["status"] == "unknown" and tool["result"] is None
+        publication, = [item for item in effects if item["tool_call"]["type"] == "stream_publication"]
+        assert publication["status"] == "unknown" and turn["response"] is None and not messages
+        assert "3.13" not in captured
+        print(f"{turn['status']}: {len(reads)} read, {publications} publications")
+
+
+def test_installed_exact_ci_range_reaches_continuation(tmp_path, installed_host, provider):
+    run_ci_range_turn(tmp_path, installed_host, provider, "exact_ci")
+
+
+def test_installed_cached_neighbor_stops_granted_range(tmp_path, installed_host, provider):
+    run_ci_range_turn(tmp_path, installed_host, provider, "cached_neighbor")

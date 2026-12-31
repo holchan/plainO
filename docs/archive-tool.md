@@ -66,6 +66,18 @@ with `kind="evidence"`, the original `source` and offsets 10 and 21. In a
 model turn **do not execute it first**. Offer only this tool and keep the
 current rule (for example `Use Python 3.14`) in the governing context.
 
+Before serialization, the range tool checks that the reader returned a plain
+`Passage` with the literal approved scope, key, revision, role and `[start, end)`.
+It checks the actual character length and UTF-8 byte allowance, and emits only
+`kind`, `source` (those four fields), `start`, `end` and `text`. A cached neighbor,
+different source, malformed passage or over-budget return raises the fixed,
+content-free `ValueError("archive range result does not match approval")`.
+The tool never relabels, trims or retries a rejected result. This check makes no
+second read: whole-body digest verification remains in the single bounded
+`EvidenceStore.select`. The archive implementation remains trusted to return the
+original bytes at matching offsets; the tool cannot independently authenticate
+text returned under an otherwise matching pin and range.
+
 ## Approve exactly one call
 
 Keep the configuration and reviewed arguments available to the approver.
@@ -139,3 +151,12 @@ For `needs_reconciliation`, match the saved tool effect and call ID to
 `grants.get_receipt(effect_id, call_id)`. A saved quote with an unknown next
 model request is evidence of a read, not a published answer.
 Do not issue another grant, replay the read or resubmit an unknown request.
+
+A rejected range return occurs **after reader entry**, not before the read.
+With `WorldTools` and the durable runner it follows the existing `handler_error`
+path: the one-use receipt remains spent, the tool result and publication remain
+unresolved, and no answer request is sent. The rejected text is not placed in
+tool output, diagnostics, requests or the journal. Reopening and attempted reentry
+retain `needs_reconciliation` without another grant claim, selection or request.
+This differs from a withheld grant (no read) and a checked `stale_source` refusal
+(a known refusal after admission).

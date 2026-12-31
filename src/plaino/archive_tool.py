@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 import re
 
-from .context import Source
+from .context import Passage, Source
 from .context_selection import MissingSourceError, StaleSourceError
 from .evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
 from .world_tools import WorldPreconditionError, WorldTool
@@ -36,7 +36,7 @@ def _binding_digest(
     return sha256(configuration.encode("ascii")).hexdigest()
 
 
-def _quote(select, source: Source, bounds_error: str, **selection) -> dict:
+def _select_quote(select, source: Source, bounds_error: str, **selection) -> Passage:
     try:
         passage = select(source, **selection)
     except (StaleSourceError, SourceConflictError):
@@ -49,7 +49,7 @@ def _quote(select, source: Source, bounds_error: str, **selection) -> dict:
         ):
             raise
         raise WorldPreconditionError("selection_refused") from None
-    return {"kind": "evidence", **asdict(passage)}
+    return passage
 
 
 def archive_range_tool(
@@ -66,10 +66,22 @@ def archive_range_tool(
         pass
 
     def execute() -> dict:
-        return _quote(
+        passage = _select_quote(
             archive.select, source, "selection must satisfy 0 <= start <= end <= text length",
             start=start, end=end, max_selected_bytes=max_selected_bytes, expected_sha256=expected_sha256,
         )
+        if (type(passage) is not Passage or type(passage.source) is not Source
+                or any(type(getattr(passage.source, field)) is not str
+                       or getattr(passage.source, field) != getattr(source, field)
+                       for field in ("scope", "key", "revision", "role"))
+                or type(passage.start) is not int or passage.start != start
+                or type(passage.end) is not int or passage.end != end
+                or type(passage.text) is not str or len(passage.text) != end - start
+                or re.search(r"[\ud800-\udfff]", passage.text)
+                or len(passage.text.encode("utf-8")) > max_selected_bytes):
+            raise ValueError("archive range result does not match approval") from None
+        return {"kind": "evidence", "source": asdict(passage.source),
+                "start": passage.start, "end": passage.end, "text": passage.text}
 
     return WorldTool(
         name="read_archived_range", effect="read",
@@ -96,11 +108,12 @@ def archive_lines_tool(
 
     def execute(*, start_line: int, end_line: int, max_bytes: int) -> dict:
         preflight(start_line=start_line, end_line=end_line, max_bytes=max_bytes)
-        return _quote(
+        passage = _select_quote(
             archive.select_lines, source, "selection exceeds stored line count",
             start_line=start_line, end_line=end_line,
             max_selected_bytes=max_bytes, expected_sha256=expected_sha256,
         )
+        return {"kind": "evidence", **asdict(passage)}
 
     return WorldTool(
         name="read_archived_lines", effect="read",
