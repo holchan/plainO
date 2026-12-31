@@ -29,11 +29,14 @@ def _check_safety(metadata):
 
 
 class GenerateContentProvider:
-    """Map the canonical text request to native contents/parts without HTTP."""
+    """Map native text replies, optionally including reported total/reasoning usage."""
 
     def __init__(self, client: GenerateContentClient, *, capabilities: ProviderCapabilities,
                  request_limits: SnapshotLimits = SnapshotLimits(),
-                 result_limits: SnapshotLimits = SnapshotLimits()):
+                 result_limits: SnapshotLimits = SnapshotLimits(),
+                 include_usage_details: bool = False):
+        if type(include_usage_details) is not bool:
+            raise TypeError("include_usage_details must be a bool")
         if not isinstance(capabilities, ProviderCapabilities):
             raise TypeError("capabilities must be ProviderCapabilities")
         if capabilities.message_roles - {"user", "assistant"}:
@@ -56,6 +59,7 @@ class GenerateContentProvider:
         self._capabilities = capabilities
         self._request_limits = request_limits
         self._result_limits = result_limits
+        self._include_usage_details = include_usage_details
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -209,6 +213,13 @@ class GenerateContentProvider:
             if "cachedContentTokenCount" in usage:
                 self._counter(usage["cachedContentTokenCount"])
                 mapped["input_tokens_details"] = {"cached_tokens": usage["cachedContentTokenCount"]}
+            if self._include_usage_details:
+                if usage.get("totalTokenCount") is not None:
+                    self._counter(usage["totalTokenCount"])
+                    mapped["total_tokens"] = usage["totalTokenCount"]
+                if usage.get("thoughtsTokenCount") is not None:
+                    self._counter(usage["thoughtsTokenCount"])
+                    mapped["output_tokens_details"] = {"reasoning_tokens": usage["thoughtsTokenCount"]}
             if mapped and self.capabilities.usage:
                 result["usage"] = mapped
         return result
