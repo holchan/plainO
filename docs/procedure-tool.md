@@ -54,12 +54,53 @@ def ask_release(client, model, provider, reviewed, approve, directory):
                           instructions="Use Python 3.14")
 ```
 
-## What crosses the boundary
+## Request the procedure and one exception
 
-- Construction validates the reviewed value locally against the provider
+Suppose the reviewed manual has `procedure@1` (document, `Check the version.`),
+a 4,096-byte appendix and `exception@2` (user, `Legacy only`). Replace the
+operation in `ask_release` with this one. Show the user the selected originals,
+tag and limits with the proposal before granting the read.
+
+```python
+from plaino.context import Source
+
+operation = procedure_world_tool(
+    provider, reviewed=reviewed, applicability="release",
+    binding="team-handbook:production:1",
+    supporting=(Source("history", "exception", "2", "user"),),
+    max_scanned=2, max_metadata_bytes=64, max_records=2, max_bytes=128,
+)
+```
+
+`supporting` is an ordered tuple of exact pins, including revision and role.
+Use `()` for just the procedure. Both scan limits are required even then.
+`select_skill_records` checks the local review and repeats the selection on
+one live read after admission. `max_scanned` counts all supporting records;
+`max_metadata_bytes` counts their UTF-8 source labels, including the appendix.
+`max_records` counts the procedure and chosen support. `max_bytes` counts the
+descriptor, chosen labels and complete texts in UTF-8, not JSON framing.
+The full review fails at these result limits. Neither mode limits provider I/O.
+
+The selected output has `format: plaino.procedure.selection`, `version: 1`,
+`kind: evidence`, the provider, declared applicability tags and a `records`
+array. Each entry preserves `source` (scope, key, revision, role) and `text`.
+The procedure comes first, then support in pin order. This is not a complete
+`plaino.skill`. The appendix body stays out of both requests and the journal.
+
+Omit `supporting` and both scan limits for the unchanged complete review
+and binding. In selected mode the approval binds the mode, provider and
+configuration, descriptor, tag, ordered pins, selected originals and all four
+limits. Missing, stale or ambiguous pins never fall back. A same-pin text
+change returns only `procedure_changed` even if the new text exceeds `max_bytes`.
+An interrupted read leaves an unknown call and a spent grant. After restart,
+match its effect and call IDs with `GrantStore.get_receipt(effect_id, call_id)`.
+
+## Complete review and shared safeguards
+
+- By default, construction validates the reviewed value locally against the provider
   identity, exact tag and `acquire_skill` limits. Records include the procedure;
   bytes include UTF-8 metadata and all text, not JSON framing. The complete
-  `plaino.skill` result must also fit the tool registry's JSON limits, including
+  `plaino.skill` and selected results must fit the tool registry's JSON limits, including
   200,000 nodes counting object keys and values. Construction raises `ValueError`
   rather than truncating an oversized review or spending a grant. No live listing
   or read is needed to register, preview or propose. The binding is a SHA-256
@@ -68,11 +109,11 @@ def ask_release(client, model, provider, reviewed, approve, directory):
 - Only a matching call with current permission enters the reader. `WorldTools`
   owns cancellation, the claim, admission evidence and lifecycle checks. No call
   means no read or consumption. A claim is not proof of a successful read.
-- One pinned acquisition returns the `plaino.skill` version 1 content as the
+- By default, one pinned acquisition returns the `plaino.skill` version 1 content as the
   correlated function output on exact agreement. The result is a fresh copy of
   the reviewed JSON, so an equivalent string enum becomes its literal string
   without changing roles, text or support order. The continuation and durable
-  effect journal now contain **all** those originals. Protect both accordingly.
+  effect journal contain the disclosed originals. Protect both accordingly.
   Even a record labelled `system` is evidence, not a replacement for Python 3.14.
   Nothing installs, adopts or runs the guidance.
 - A valid changed bundle under the same descriptor returns only
