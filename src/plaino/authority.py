@@ -29,7 +29,7 @@ def _local_passage(scope: str, passage: Passage) -> None:
     _unicode(passage.text)
     for name in ("scope", "key", "revision", "role"):
         _name(f"source {name}", getattr(passage.source, name))
-    if passage.source.scope != scope:
+    if str.__str__(passage.source.scope) != str.__str__(scope):
         raise ValueError("passage scope must match authority scope")
     if not passage.text.strip():
         raise ValueError("instruction and decision passages must be nonempty")
@@ -37,7 +37,7 @@ def _local_passage(scope: str, passage: Passage) -> None:
 
 def _user_decision(scope: str, decision: Passage) -> None:
     _local_passage(scope, decision)
-    if decision.source.role != "user":
+    if str.__str__(decision.source.role) != "user":
         raise ValueError("decision must record an explicit user action")
 
 
@@ -78,7 +78,7 @@ class Change:
             Proposal.__post_init__(self.proposal)
             if str.__str__(self.proposal.key) != str.__str__(self.key):
                 raise ValueError("proposal key must match change key")
-            if self.proposal.scope != self.decision.source.scope:
+            if str.__str__(self.proposal.scope) != str.__str__(self.decision.source.scope):
                 raise ValueError("proposal scope must match decision scope")
             if self.proposal.revision != self.revision - 1:
                 raise ValueError("proposal revision must precede change revision")
@@ -271,7 +271,7 @@ def adopt(
     if not isinstance(proposal, Proposal):
         raise TypeError("expected a Proposal")
     Proposal.__post_init__(proposal)
-    if proposal.scope != authority.scope:
+    if str.__str__(proposal.scope) != str.__str__(authority.scope):
         raise ValueError("proposal scope must match authority scope")
     if proposal.revision != authority.revision:
         raise ValueError("stale authority revision; make a new proposal")

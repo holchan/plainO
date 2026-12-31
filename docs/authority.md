@@ -89,6 +89,19 @@ assert originals[0].text == "Publish drafts."
   `Authority(scope, history)` checks contiguous revisions, scope, proposal/key
   consistency and revocation of active keys. It does not reauthenticate history.
 
+The authority, proposal, candidate passage and decision must name the same
+project in literal Unicode text. The decision role must be exactly `user`.
+Matching `str` subclasses work, but custom equality, case folding and Unicode
+normalization cannot make `Catalogue` count as `catalogue` or `USER` as `user`.
+Another project's material can still be selected as evidence.
+
+If a decision has the wrong scope or role, `adopt` and `revoke` raise
+`ValueError` without advancing the revision. `GoverningStore` keeps the draft
+and prior changes intact, so saved chat can continue with the last valid rule.
+Obtain a new user decision for the exact project. If the revision and source
+are still current, resubmit it at the same expected revision. This does not
+repair previously stored invalid history.
+
 Authority revisions are nonnegative integers; source revisions remain opaque
 strings. No lexical or numeric source revision ordering is inferred. A newer
 source record rejects an old proposal even if its text is identical. An unrelated
