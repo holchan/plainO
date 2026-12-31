@@ -3329,7 +3329,9 @@ def test_streamed_create_runtime_awaitables_before_tool_dispatch(boundary, kind)
     def stream(payload):
         requests.append(payload)
         if len(requests) == 2:
-            return ProviderStream([completed("3.14")])
+            terminal = completed("3.14")
+            terminal["response"]["id"] = "resp-2"
+            return ProviderStream([terminal])
         return ReaderStream(reader, releases) if boundary == "reader" else reader
 
     runner = read_runner(stream, lambda path: reads.append(path) or "3.14")
