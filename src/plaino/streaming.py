@@ -103,17 +103,22 @@ def _close_chunks(reader: Iterator[bytes]) -> None:
     seen: list[object] = []
     while not any(probe is previous for previous in seen):
         seen.append(probe)
+        if isinstance(probe, partial):
+            implementation = inspect.getattr_static(type(probe), "__call__")
+            if implementation is partial.__call__:
+                probe = partial.func.__get__(probe)
+                continue
+            if not inspect.isfunction(implementation):
+                break
+            probe = implementation
         if (inspect.iscoroutinefunction(probe) or inspect.isgeneratorfunction(probe)
                 or inspect.isasyncgenfunction(probe)):
             raise TypeError("SSE chunk reader close must complete synchronously")
-        if isinstance(probe, partial):
-            probe = probe.func
-        elif inspect.isroutine(probe):
+        if inspect.isroutine(probe):
             break
-        else:
-            probe = getattr(type(probe), "__call__", None)
-            if probe is None:
-                break
+        probe = getattr(type(probe), "__call__", None)
+        if probe is None:
+            break
     result = close()
     if (inspect.isawaitable(result) or inspect.isgenerator(result)
             or inspect.isasyncgen(result)):

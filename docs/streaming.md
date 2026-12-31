@@ -117,8 +117,16 @@ assert reader.closed
 Cleanup failures propagate instead of reporting successful release. When parsing
 or input and cleanup both fail, the parsing/input exception remains primary and
 its `__cause__` holds the cleanup exception. When closing a suspended parser,
-a cleanup failure propagates from `events.close()` as well. Cleanup must finish
-synchronously: recognizably async or generator close callables are rejected with
+a cleanup failure propagates from `events.close()` as well.
+
+The acquired reader's `close()` must finish synchronously. A host can assign a
+`functools.partial` subclass whose `__call__` completes release before returning,
+even if its stored target is async. What matters is the call bound to the
+instance, not what the class exposes. No forwarding function is needed. The host
+owns that bridge; plainO never runs an event loop or awaits cleanup. An ordinary
+partial of an async function still defers release and is rejected.
+
+Recognizably async or generator close callables are rejected with
 `TypeError("SSE chunk reader close must complete synchronously")` without running
 their bodies. Returned awaitables, generators and async generators are also
 rejected rather than treated as evidence of release. A returned fresh native

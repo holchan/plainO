@@ -14,7 +14,7 @@ import threading
 import traceback
 
 import pytest
-from test_cli import completed, installed_cli, saved_state_snapshot
+from test_cli import completed, installed_cli, provider, saved_state_snapshot
 
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.responses import ResponsesClient
@@ -998,6 +998,89 @@ for parts in ([b'data: {"index":1}\r\r'], [b'data: {"index":1}\r', b'\r']):
     assert result.returncode == 0, result.stderr
 
 
+_READER_BRIDGE = '''
+import asyncio
+from functools import partial
+import inspect
+import os
+from pathlib import Path
+import plaino.streaming
+from plaino.streaming import iter_sse
+
+assert Path(plaino.streaming.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+
+class SynchronousClose(partial):
+    def __call__(self):
+        return asyncio.run(super().__call__())
+
+class CloseBinding:
+    async def release(self, bridge):
+        result = partial.__call__(bridge)
+        if inspect.isawaitable(result):
+            await result
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self.release
+        return lambda: asyncio.run(self.release(instance))
+
+class BoundClose(partial):
+    __call__ = CloseBinding()
+'''
+
+
+def test_installed_owned_reader_uses_effective_close(installed_cli, tmp_path):
+    _, target = installed_cli
+    result = _installed_python(target, tmp_path, "-c", _READER_BRIDGE + r'''
+class Reader:
+    def __init__(self):
+        self.chunks = iter([b'event: response.completed\ndata: {}\n\n'])
+        self.acquired = self.releases = 0
+
+    def __iter__(self):
+        self.acquired += 1
+        return self
+
+    def __next__(self):
+        return next(self.chunks)
+
+    def release_now(self):
+        self.releases += 1
+
+    async def release(self):
+        self.release_now()
+
+for forward in (True, False):
+    for ending in ("close", "eof", "borrowed", "unstarted"):
+        reader = Reader()
+        bridge = SynchronousClose(reader.release)
+        reader.close = (lambda: bridge()) if forward else bridge
+        events = iter_sse(reader, close_chunks=ending != "borrowed", event_type_from_name=True)
+        if ending != "unstarted":
+            assert next(events) == {"type": "response.completed"}
+            assert reader.releases == 0
+        if ending == "eof":
+            assert list(events) == [] and reader.releases == 1
+        events.close()
+        events.close()
+        assert reader.acquired == int(ending != "unstarted")
+        assert reader.releases == int(ending in ("close", "eof"))
+
+for data, malformed in ((b'data: {}\n\n', False), (b'data: {bad}\n\n', True)):
+    reader = Reader()
+    reader.chunks = iter([data])
+    reader.close = BoundClose(reader.release_now)
+    try:
+        assert list(iter_sse(reader, close_chunks=True)) == [{}]
+        assert not malformed
+    except ValueError as error:
+        assert malformed and str(error) == "SSE data event is not valid JSON"
+        assert error.__cause__ is None
+    assert reader.releases == 1
+''')
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr
+
+
 _CREATED = {"type": "response.created", "response": {"id": "r-314", "status": "in_progress"}}
 _COMPLETED = {"type": "response.completed", "response": completed("Python 3.14.", response_id="r-314")}
 
@@ -1067,25 +1150,32 @@ def _assert_governed_request(root, endpoint, posts, proposal):
     assert question["source"] == {"scope": "chat", "key": "current-input", "revision": "current", "role": "user"}
 
 
+_GOVERNING_RULES = '''
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+
+rules = GoverningStore("rules.sqlite")
+
+def adopt_rule(revision, rule):
+    authority = rules.load("ci")
+    record = Record(Source("ci", "python", revision, "user"), rule)
+    decision = Record(Source("ci", "decision", revision, "user"), "Adopt.")
+    proposal = propose(authority, "python", select(record, start=0, end=len(rule)))
+    rules.record_proposal(revision, proposal, original_record=record)
+    rules.adopt("ci", revision, expected_revision=authority.revision, current_record=record,
+                decision=select(decision, start=0, end=len(decision.text)))
+'''
+
+
 @contextmanager
 def _governed_chat(installed_cli, root, endpoint, ending):
     _, target = installed_cli
     state = root / f"{endpoint}.sqlite"
     (root / "notes.txt").write_bytes(b"Python 3.13.\nNot selected.\n")
-    setup = _installed_python(target, root, "-c", '''
-from plaino.authority import propose
-from plaino.context import Record, Source, select
-from plaino.governing_state import GoverningStore
-
-store = GoverningStore("rules.sqlite")
-for revision, rule in [("1", "Use Python 3.13."), ("2", "Use Python 3.14.")]:
-    authority = store.load("ci")
-    record = Record(Source("ci", "python", revision, "user"), rule)
-    decision = Record(Source("ci", "decision", revision, "user"), "Adopt.")
-    proposal = propose(authority, "python", select(record, start=0, end=len(rule)))
-    store.record_proposal(revision, proposal, original_record=record)
-    store.adopt("ci", revision, expected_revision=authority.revision, current_record=record,
-                decision=select(decision, start=0, end=len(decision.text)))
+    setup = _installed_python(target, root, "-c", _GOVERNING_RULES + '''
+adopt_rule("1", "Use Python 3.13.")
+adopt_rule("2", "Use Python 3.14.")
 ''')
     assert setup.returncode == 0, setup.stderr
     cli = partial(_installed_python, target, root, "-m", "plaino.cli", "--state", state, "--durable-stream")
@@ -1149,6 +1239,231 @@ def test_installed_cli_keeps_unterminated_cr_reply_fenced(installed_cli, tmp_pat
         assert "retained outcomes require inspection; no work sent." in blocked.stderr
         assert json.loads(blocked.stderr.splitlines()[-1])["turns"] == [turn]
         print(blocked.stderr, file=sys.stderr, end="")
+
+
+_READER_CHAT = _READER_BRIDGE + _GOVERNING_RULES + '''
+from contextlib import closing, ExitStack
+from http.client import HTTPConnection
+import json
+import sys
+from urllib.parse import urlsplit
+from plaino.context_budget import OptionalEvidence
+from plaino.conversation_context import (
+    ConversationBinding, prepare_conversation_context, select_recent_exchanges,
+)
+from plaino.responses import ResponsesClient
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+
+base, mode, limit, tail_size = sys.argv[1:]
+
+class NamedClient:
+    def stream(self, payload):
+        connection = resources.enter_context(closing(HTTPConnection(urlsplit(base).netloc, timeout=5)))
+        connection.request("POST", "/named/v1/responses", json.dumps(payload),
+                           {"Content-Type": "application/json", "Accept": "text/event-stream"})
+        self.response = resources.enter_context(connection.getresponse())
+        assert self.response.status == 200
+        self.releases = 0
+        if mode in ("descriptor", "forwarded"):
+            bridge = BoundClose(self.release)
+            self.close = (lambda: bridge()) if mode == "forwarded" else bridge
+        else:
+            self.close = (partial if mode == "deferred" else SynchronousClose)(self.release)
+        return iter_sse(self, close_chunks=True, event_type_from_name=True, max_stream_bytes=int(limit))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self.response)
+
+    async def release(self):
+        self.releases += 1
+        assert not self.response.isclosed()
+        self.response.close()
+
+seed = mode == "typed"
+if not rules.load("ci").revision:
+    adopt_rule("1", "Use Python 3.13.")
+if not seed and mode != "retry":
+    adopt_rule("2", "Use Python 3.14.")
+authority = rules.load("ci")
+question = Record(Source("chat", "current-input", "current", "user"), "Before?" if seed else "Now?")
+note = Record(Source("ci", "notes.txt", "r1", "tool"), "Python 3.13. Not selected.")
+new_session = not Path("chat.sqlite").exists()
+with TurnStore("chat.sqlite") as store, ExitStack() as resources:
+    if new_session:
+        store.create_session("chat")
+    history = prepare_conversation_history(store.messages("chat"))
+    recent = select_recent_exchanges(history, session_scope="chat", max_exchanges=1,
+                                     max_messages=2, max_bytes=256)
+    prepared = prepare_conversation_context(
+        ConversationBinding("ci", "chat", authority.revision), authority=authority,
+        current_input=select(question, start=0, end=len(question.text)), recent=recent.recent,
+        selected=() if seed else (OptionalEvidence(select(note, start=0, end=12)),),
+        model="fixture-model", max_items=5, max_bytes=256, max_request_bytes=4096,
+    )
+    client = ResponsesClient(base + "/typed/v1", timeout=5) if seed else NamedClient()
+    runner = DurableStreamingTurnRunner(client, store)
+    try:
+        result = runner.run("chat", question.text, model="fixture-model",
+                            prepared_context=prepared, authority=authority)
+    except DurableStreamingTurnError as error:
+        if mode == "retry":
+            assert error.code == "needs_reconciliation"
+            print(error.code)
+        else:
+            assert mode == "deferred" and error.code == "stream_unknown"
+            assert error.stream_result.error == "stream_close_failure"
+            assert client.releases == 0 and not client.response.isclosed()
+            assert client.response.length == int(tail_size)
+    else:
+        assert mode in ("typed", "sync", "descriptor", "forwarded")
+        if not seed:
+            assert client.releases == 1 and client.response.closed and client.response.isclosed()
+            assert client.response.length == int(tail_size)
+        print(result.publication["messages"][1]["content"])
+'''
+
+
+def _check_reader_chat(installed_cli, root, provider, prior, mode):
+    _, target = installed_cli
+    assert not root.resolve().is_relative_to(Path(__file__).resolve().parents[1])
+    base, posts, replies = provider
+    state = root / "chat.sqlite"
+    terminal = completed("Python 3.14.", response_id="r-new")
+    events = [{"type": "response.created", "response": {"id": "r-new", "status": "in_progress"}},
+              {"type": "response.completed", "response": terminal}]
+    wire = b"".join(f'event: {event["type"]}\ndata: '.encode()
+                    + json.dumps({"response": event["response"]}).encode() + b"\n\n" for event in events)
+    tail = b"unread after the terminal\n"
+    attempts = []
+
+    def reply(handler, body, named=False):
+        if named:
+            with closing(sqlite3.connect(state)) as database:
+                attempts.extend(database.execute(
+                    "SELECT turn_id, effect_id, tool_call_json FROM effects WHERE result_json IS NULL"))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def host(action):
+        result = _installed_python(target, root, "-c", _READER_CHAT, base.removesuffix("/v1"),
+                                   action, str(len(wire)), str(len(tail)))
+        assert (result.returncode, result.stderr) == (0, ""), result.stderr
+        return result.stdout
+
+    history = []
+    if prior:
+        old = {"type": "response.completed", "response": completed("Python 3.13.", response_id="r-old")}
+        replies.append(partial(reply, body=b"data: " + json.dumps(old).encode() + b"\n\n"))
+        assert host("typed") == "Python 3.13.\n"
+        assert posts[0]["body"]["instructions"] == "Use Python 3.13."
+        history = [("user", "Before?"), ("assistant", "Python 3.13.")]
+    replies.append(partial(reply, body=wire + tail, named=True))
+    answer = host(mode)
+    published = mode in ("sync", "descriptor", "forwarded")
+    assert answer == ("Python 3.14.\n" if published else "")
+    print(answer, end="")
+    before = saved_state_snapshot(state)
+    status = _installed_python(target, root, "-m", "plaino.cli", "--state", "chat.sqlite",
+                               "--durable-stream", "--state-status")
+    assert (status.returncode, status.stderr) == (0, ""), status.stderr
+    print(status.stdout, end="")
+    report = json.loads(status.stdout)
+    assert report["session_id"] == "chat" and len(report["turns"]) == 1 + prior
+    turn = report["turns"][-1]
+    assert saved_state_snapshot(state) == before
+    if not published:
+        assert host("retry") == "needs_reconciliation\n"
+        assert saved_state_snapshot(state) == before
+    assert [post["path"] for post in posts] == ["/typed/v1/responses"] * prior + ["/named/v1/responses"]
+    assert len(attempts) == 2 and {row[0] for row in attempts} == {turn["turn_id"]}
+    original = {json.loads(call)["type"]: identity for _, identity, call in attempts}
+    assert set(original) == {"model_request", "stream_publication"}
+    with closing(sqlite3.connect(state)) as database:
+        turns = database.execute("SELECT turn_id, request_json, response_json FROM turns "
+                                 "WHERE session_id='chat' ORDER BY rowid").fetchall()
+        assert len(turns) == prior + 1 and turns[-1][0] == turn["turn_id"]
+        (proposal,), = database.execute("SELECT payload_json FROM events WHERE kind='proposal' AND turn_id=?",
+                                       (turn["turn_id"],))
+        assert json.loads(proposal) == json.loads(turns[-1][1])
+        _assert_reader_proposal(json.loads(proposal), posts[-1]["body"], history)
+        receipts = [json.loads(row[0]) for row in database.execute(
+            "SELECT content FROM messages WHERE session_id='chat' ORDER BY message_id")]
+        assert receipts == [json.loads(value) for _, _, value in turns if value is not None]
+        assert len(receipts) == prior + published
+        if prior:
+            assert receipts[0]["messages"] == [{"role": role, "content": text} for role, text in history]
+        assert (turns[-1][2] is not None) == published
+        _assert_reader_outcome(database, turn, original, receipts, events, published)
+
+
+def _assert_reader_proposal(proposal, body, history):
+    source = {"scope": "ci", "key": "notes.txt", "revision": "r1", "role": "tool"}
+    envelope = {"kind": "evidence", "source": source, "start": 0, "end": 12, "text": "Python 3.13."}
+    inputs = [("user", json.dumps(envelope, separators=(",", ":"))), *history, ("user", "Now?")]
+    expected = {"model": "fixture-model", "instructions": "Use Python 3.14.", "input": [
+        {"role": role, "content": [{"type": "input_text", "text": text}]} for role, text in inputs]}
+    assert proposal["request"] == body == {**expected, "stream": True}
+    context = proposal["context"]
+    assert context["request"] == expected
+    assert context["binding"] == {"project_scope": "ci", "session_scope": "chat", "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", *(["recent"] * len(history)), "current_input"]
+    rule, evidence, *recent, question = context["provenance"]
+    assert rule["source"] == {"scope": "ci", "key": "python", "revision": "2", "role": "user"}
+    assert (evidence["source"], evidence["start"], evidence["end"]) == (source, 0, 12)
+    assert [item["source"] for item in recent] == [
+        {"scope": "chat", "key": f"message-{index}", "revision": "published", "role": role}
+        for index, (role, _) in enumerate(history)]
+    assert question["source"] == {"scope": "chat", "key": "current-input", "revision": "current", "role": "user"}
+
+
+def _assert_reader_outcome(database, turn, original, receipts, events, published):
+    unknown = {row[0] for row in database.execute("SELECT effect_id FROM effects WHERE result_json IS NULL")}
+    assert unknown == {item["effect_id"] for item in turn["effects"] if item["status"] == "unknown"}
+    assert database.execute("SELECT count(*) FROM events WHERE turn_id=? AND kind='published'",
+                            (turn["turn_id"],)).fetchone() == (int(published),)
+    if published:
+        assert turn["status"] == "published" and not unknown
+        assert {item["effect_id"] for item in turn["effects"]} == set(original.values())
+        assert receipts[-1]["messages"] == [{"role": "user", "content": "Now?"},
+                                            {"role": "assistant", "content": "Python 3.14."}]
+        observation = receipts[-1]["stream"]
+        assert observation["status"] == "completed"
+    else:
+        assert turn["status"] == "needs_reconciliation" and unknown == set(original.values())
+        (identity, call), = database.execute("SELECT effect_id, tool_call_json FROM effects "
+                                            "WHERE turn_id=? AND result_json IS NOT NULL", (turn["turn_id"],))
+        diagnostic = json.loads(call)
+        assert diagnostic["type"] == "stream_evidence"
+        assert diagnostic["arguments"]["model_effect_id"] == original["model_request"]
+        assert [(item["effect_id"], item["response_id"]) for item in turn["effects"]
+                if "response_id" in item] == [(identity, "r-new")]
+        observation = diagnostic["arguments"]["observation"]
+        assert observation["status"] == "failed" and observation["cleanup_error"] == "stream_close_failure"
+    assert observation["terminal_status"] == "completed" and observation["response_id"] == "r-new"
+    assert observation["raw_evidence"] == events
+
+
+@pytest.mark.parametrize("prior", [False, True], ids=["fresh", "reopened"])
+def test_installed_chat_publishes_after_synchronous_reader_close(installed_cli, tmp_path, provider, prior):
+    _check_reader_chat(installed_cli, tmp_path, provider, prior, "sync")
+
+
+@pytest.mark.parametrize("mode", ["descriptor", "forwarded"])
+def test_installed_chat_uses_instance_bound_reader_close(installed_cli, tmp_path, provider, mode):
+    _check_reader_chat(installed_cli, tmp_path, provider, True, mode)
+
+
+@pytest.mark.parametrize("prior", [False, True], ids=["fresh", "reopened"])
+def test_installed_chat_keeps_deferred_reader_close_unresolved(installed_cli, tmp_path, provider, prior):
+    _check_reader_chat(installed_cli, tmp_path, provider, prior, "deferred")
 
 
 @pytest.mark.parametrize("tail", [
