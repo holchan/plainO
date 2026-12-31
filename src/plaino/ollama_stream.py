@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .providers import ProviderCapabilities, UnsupportedCapability
 from .responses import (ResponsesHTTPError, ResponsesProtocolError, ResponsesProviderError,
-                        ResponsesTransportError)
+                        ResponsesTransportError, _ResponsesHTTPResponse)
 
 
 def _unique_object(pairs):
@@ -234,6 +234,7 @@ class OllamaChatStream:
         url = urlsplit(self.endpoint)
         transport = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         connection = transport(url.hostname, url.port, timeout=self.timeout)
+        connection.response_class = _ResponsesHTTPResponse
         try:
             connection.request("POST", "/api/chat", body=body, headers={
                 "Content-Type": "application/json", "Accept": "application/x-ndjson",
