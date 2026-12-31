@@ -446,7 +446,6 @@ def installed_chat():
     from plaino.responses import ResponsesClient
     from plaino.session import TurnError, TurnRunner, prepare_conversation_history
     from plaino.store import TurnStore
-    from plaino.telemetry import summarize_usage
     from plaino.tools import ToolRegistry
 
     assert not Path.cwd().is_relative_to(checkout)
@@ -457,14 +456,6 @@ def installed_chat():
     if include_details:
         options = options[1:]
     runner = partial(TurnRunner, include_usage_details=True) if include_details else TurnRunner
-
-    if options[:1] == ["report"]:
-        session = options[1]
-        with TurnStore(session + ".sqlite") as store:
-            rounds = tuple((turn["response"]["responses"][0]["id"], turn["response"]["telemetry"])
-                           for turn in store.recover(session) if turn["status"] == "published")
-        print(json.dumps(summarize_usage(rounds, max_rounds=10)))
-        return
 
     class NativeHTTP:
         def __init__(self, *, base_url, api_key, timeout):
@@ -679,9 +670,9 @@ def installed_peer(tmp_path, target, replies, *, probe=installed_chat):
         try:
             base = f"http://127.0.0.1:{server.server_port}"
 
-            script = inspect.getsource(probe) + "\n" + probe.__name__ + "()"
-
             def run(*args):
+                entry = installed_usage_report if args[:1] == ("report",) else probe
+                script = inspect.getsource(entry) + "\n" + entry.__name__ + "()"
                 return subprocess.run([sys.executable, "-B", "-I", "-S", "-W", "error", "-c", script,
                                        target, root, base, *args], cwd=tmp_path, capture_output=True,
                                       text=True, encoding="utf-8", timeout=120)
@@ -831,6 +822,24 @@ def test_installed_generate_content_atomic_usage(tmp_path, installed_target):
         result = run()
         assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
     assert requests == []
+
+
+def installed_usage_report():
+    import json
+    from pathlib import Path
+    import sys
+
+    target, checkout, base, mode, session = sys.argv[1:]
+    sys.path.insert(0, target)
+    from plaino import store, telemetry
+
+    assert not Path.cwd().is_relative_to(checkout)
+    for module in (store, telemetry):
+        assert Path(module.__file__).resolve().is_relative_to(target)
+    with store.TurnStore(session + ".sqlite") as journal:
+        rounds = tuple((turn["response"]["responses"][0]["id"], turn["response"]["telemetry"])
+                       for turn in journal.recover(session) if turn["status"] == "published")
+    print(json.dumps(telemetry.summarize_usage(rounds, max_rounds=10)))
 
 
 def read_usage_report(run, session):
