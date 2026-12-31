@@ -44,9 +44,10 @@ def reply(response_id, text):
 
 
 @contextmanager
-def service(route, *, echo_stream=True, completion=None):
+def service(route, *, echo_stream=True, completion=None, echo_parent=False):
     requests = []
     parent = reply("r1", "Old.") | (completion or {})
+    retained = {"r1": parent}
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, value, *, streaming=False):
@@ -68,10 +69,12 @@ def service(route, *, echo_stream=True, completion=None):
 
         def do_GET(self):
             requests.append(("GET", self.path))
-            if self.path != f"/{route}/v1/responses/r1":
+            prefix = f"/{route}/v1/responses/"
+            response_id = self.path.removeprefix(prefix)
+            if not self.path.startswith(prefix) or response_id not in retained:
                 self.send_error(404)
             else:
-                self.respond(parent)
+                self.respond(retained[response_id])
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -86,7 +89,12 @@ def service(route, *, echo_stream=True, completion=None):
             elif route == "lost":
                 self.close_connection = True
             else:
-                self.respond(reply("r2", "Python 3.14 applies."))
+                response_id = f"r{len(retained) + 1}"
+                response = reply(response_id, "Python 3.14 applies.")
+                if echo_parent:
+                    response.update(stream=body["stream"], previous_response_id=body["previous_response_id"])
+                retained[response_id] = response
+                self.respond(response)
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, args=(0.05,))
@@ -196,6 +204,138 @@ def test_continue_cli_parent_on_user_only_endpoint(tmp_path):
         history = prepare_conversation_history(store.messages("release"))
         assert history == HISTORY
         print(history[-1]["content"])
+
+
+def test_installed_parent_readback_rejects_changed_ancestry(tmp_path, installed_cli, installed_quote_host):
+    path = tmp_path / "parent.sqlite"
+    endpoint = "/parent/v1/responses"
+    with service("parent") as (url, requests, parent):
+        turn_id = start_cli(path, url, installed=installed_cli)
+        journal = path.read_bytes()
+        parent["previous_response_id"] = "foreign-parent"
+        refused = installed_quote_host(r'''
+import sys
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.response_parent import prepare_parent_turn
+from plaino.responses import ResponsesClient, ResponsesProtocolError
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+
+path, url, turn_id = sys.argv[1:]
+client = ResponsesClient(url, api_key="loopback-only-token", timeout=5)
+provider = ResponsesProvider(client, inspect=client.retrieve, capabilities=ProviderCapabilities(
+    message_roles={"user"}, instructions=True, outcome_inspection=True))
+question = dict(session_id="release", user_input="Now?", model="text", instructions="Use 3.14")
+with TurnStore(path, read_only=True) as store:
+    saved = store.recover("release")
+    events = store.events("release")
+    adapter = None
+    try:
+        adapter = prepare_parent_turn(store, provider, turn_id=turn_id, response_id="r1",
+                                      limit=2, max_effects=2, max_bytes=16384, **question)
+    except ResponsesProtocolError as error:
+        assert str(error) == "Parent readback does not match the saved response"
+    else:
+        raise AssertionError("Changed ancestry accepted")
+    assert adapter is None
+    assert store.recover("release") == saved
+    assert store.events("release") == events
+    assert prepare_conversation_history(store.messages("release")) == [
+        {"role": "user", "content": "Prior?"}, {"role": "assistant", "content": "Old."}]
+    assert question["instructions"] == "Use 3.14"
+print("contradictory parent refused")
+''', str(path), url, turn_id)
+        assert refused == "contradictory parent refused\n"
+        print(refused, end="")
+        assert path.read_bytes() == journal
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1")]
+        parent["previous_response_id"] = None
+        answer = installed_quote_host(r'''
+import sys
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.response_parent import prepare_parent_turn
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner
+from plaino.store import TurnStore
+
+path, url, turn_id = sys.argv[1:]
+client = ResponsesClient(url, api_key="loopback-only-token", timeout=5)
+provider = ResponsesProvider(client, inspect=client.retrieve, capabilities=ProviderCapabilities(
+    message_roles={"user"}, instructions=True, outcome_inspection=True))
+question = dict(session_id="release", user_input="Now?", model="text", instructions="Use 3.14")
+with TurnStore(path, read_only=True) as store:
+    adapter = prepare_parent_turn(store, provider, turn_id=turn_id, response_id="r1",
+                                  limit=2, max_effects=2, max_bytes=16384, **question)
+with TurnStore(path) as store:
+    result = TurnRunner(adapter, store=store).run(**question)
+    print(result.messages[-1]["content"])
+''', str(path), url, turn_id)
+        assert answer == "Python 3.14 applies.\n"
+        print(answer, end="")
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1"),
+                            ("GET", endpoint + "/r1"), ("POST", endpoint, NATIVE | {"stream": False})]
+    with TurnStore(path, read_only=True) as store:
+        assert prepare_conversation_history(store.messages("release")) == HISTORY
+        assert [turn["request"] for turn in store.recover("release")] == [PRIOR, LOGICAL]
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute(
+            "SELECT count(*), count(response_json) FROM turns WHERE session_id='release'"
+        ).fetchone() == (2, 2)
+        assert database.execute("SELECT count(*), count(result_json) FROM effects").fetchone() == (2, 2)
+
+
+def test_installed_parent_continuation_preserves_matching_ancestry(tmp_path, installed_cli, installed_quote_host):
+    path = tmp_path / "parent-chain.sqlite"
+    endpoint = "/parent/v1/responses"
+    fresh = {"role": "user", "content": "Why?"}
+    with service("parent", completion={"previous_response_id": None}, echo_parent=True) as (url, requests, _):
+        turn_id = start_cli(path, url, installed=installed_cli)
+        for response_id, text, history in (("r1", "Now?", HISTORY[:3]), ("r2", "Why?", [*HISTORY, fresh])):
+            publication = installed_quote_host(r'''
+import json
+import sys
+from pathlib import Path
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.response_parent import prepare_parent_turn
+from plaino.responses import ResponsesClient
+from plaino.session import TurnRunner
+from plaino.store import TurnStore
+
+path, url, turn_id, response_id, text, history = sys.argv[1:]
+client = ResponsesClient(url, api_key="loopback-only-token", timeout=5)
+provider = ResponsesProvider(client, inspect=client.retrieve, capabilities=ProviderCapabilities(
+    message_roles={"user"}, instructions=True, outcome_inspection=True))
+question = dict(session_id="release", user_input=text, model="text", instructions="Use 3.14")
+before = Path(path).read_bytes()
+with TurnStore(path, read_only=True) as store:
+    adapter = prepare_parent_turn(store, provider, turn_id=turn_id, response_id=response_id,
+                                  limit=3, max_effects=3, max_bytes=32768, **question)
+    assert adapter.logical_request == dict(model="text", instructions="Use 3.14", input=json.loads(history))
+    assert adapter.native_request == dict(model="text", instructions="Use 3.14",
+        previous_response_id=response_id, input=[dict(role="user", content=text)])
+assert Path(path).read_bytes() == before
+with TurnStore(path) as store:
+    result = TurnRunner(adapter, store=store).run(**question)
+    assert result.messages[-1]["content"] == "Python 3.14 applies."
+    print(result.turn_id)
+''', str(path), url, turn_id, response_id, text, json.dumps(history))
+            turn_id = publication.strip()
+        assert requests == [("POST", endpoint, PRIOR | {"stream": False}), ("GET", endpoint + "/r1"),
+                            ("POST", endpoint, NATIVE | {"stream": False}), ("GET", endpoint + "/r2"),
+                            ("POST", endpoint, {"model": "text", "instructions": "Use 3.14",
+                                                "input": [fresh], "previous_response_id": "r2", "stream": False})]
+    with TurnStore(path, read_only=True) as store:
+        assert prepare_conversation_history(store.messages("release")) == [
+            *HISTORY, fresh, {"role": "assistant", "content": "Python 3.14 applies."}]
+        turns = store.recover("release")
+        assert [turn["status"] for turn in turns] == ["published"] * 3
+        assert [turn["effects"][0]["result"]["response"]["previous_response_id"] for turn in turns] == [None, "r1", "r2"]
+        assert turns[-1]["request"] == {"model": "text", "instructions": "Use 3.14", "input": [*HISTORY, fresh]}
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute(
+            "SELECT count(*), count(response_json) FROM turns WHERE session_id='release'"
+        ).fetchone() == (3, 3)
+    print("matching parent continued")
 
 
 def test_installed_independent_parent_after_other_stream_loss(
@@ -675,6 +815,47 @@ def test_preparation_admission_precedes_lookup(exchange):
     assert endpoint.lookups == []
     assert endpoint.posts == [PRIOR]
     assert store.events("release") == before
+
+
+@pytest.mark.parametrize("saved, echoed, accepted", [
+    ({}, {"previous_response_id": None}, True),
+    ({"previous_response_id": None}, {"previous_response_id": None}, True),
+    ({"previous_response_id": None}, {}, True),
+    ({"previous_response_id": "Root"}, {}, True),
+    ({"previous_response_id": "Root"}, {"previous_response_id": "Root"}, True),
+    ({}, {"previous_response_id": "foreign-parent"}, False),
+    ({"previous_response_id": "Root"}, {"previous_response_id": "foreign-parent"}, False),
+    ({"previous_response_id": "Root"}, {"previous_response_id": None}, False),
+    ({"previous_response_id": "Root"}, {"previous_response_id": "root"}, False),
+    ({"previous_response_id": "Root"}, {"previous_response_id": "r1"}, False),
+    ({}, {"previous_response_id": False}, False),
+    ({}, {"previous_response_id": 0}, False),
+    ({}, {"previous_response_id": []}, False),
+    ({}, {"previous_response_id": {}}, False),
+    ({"previous_response_id": 1}, {"previous_response_id": True}, False),
+    ({"previous_response_id": 1}, {"previous_response_id": 1.0}, False),
+])
+def test_parent_echo_matches_saved_observation(tmp_path, saved, echoed, accepted):
+    path = tmp_path / "ancestry.sqlite"
+    endpoint = Endpoint()
+    endpoint.parent.update(saved)
+    with TurnStore(path) as store:
+        store.create_session("release")
+        first = TurnRunner(endpoint, store=store).run("release", "Prior?", model="text", instructions="Use 3.13")
+    endpoint.parent = reply("r1", "Old.") | {"stream": False} | echoed
+    before = path.read_bytes()
+    with TurnStore(path, read_only=True) as store:
+        if accepted:
+            adapter = prepare(store, provider_for(endpoint), first.turn_id)
+            assert adapter.logical_request == LOGICAL
+            assert adapter.native_request == NATIVE
+        else:
+            with pytest.raises(ResponsesProtocolError) as rejected:
+                prepare(store, provider_for(endpoint), first.turn_id)
+            assert str(rejected.value) == "Parent readback does not match the saved response"
+    assert endpoint.posts == [PRIOR]
+    assert endpoint.lookups == ["r1"]
+    assert path.read_bytes() == before
 
 
 def test_unavailable_or_unconfirmed_parent_is_not_submitted(exchange):
