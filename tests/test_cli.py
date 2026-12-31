@@ -8,6 +8,7 @@ Separate product checks below run without any injected runtime components.
 from collections import deque
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import dataclass
 import importlib.util
 import hashlib
 import io
@@ -30,6 +31,66 @@ from plaino.cli import _ReplyClient, _prompts, main
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = Path(plaino.__file__).resolve().parents[1]
 KEY = "cli-fixture-credential-71d8b9"
+
+
+CLI_PIP_COMMANDS = []
+CLI_WHEEL_CACHE = pytest.StashKey()
+
+
+def _wheel_source_digest():
+    digest = hashlib.sha256()
+    paths = [ROOT / "pyproject.toml", ROOT / "README.md", ROOT / "LICENSE"]
+    paths.extend(path for path in (ROOT / "src").rglob("*")
+                  if path.is_file() and path.suffix in {".py", ".json", ".html", ".css", ".js"})
+    for path in sorted(paths):
+        relative = path.relative_to(ROOT).as_posix().encode("utf-8")
+        digest.update(relative + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class _BuiltCliWheel:
+    path: Path
+    source_digest: str
+    artifact_digest: str
+
+    def verify(self):
+        if _wheel_source_digest() != self.source_digest:
+            raise AssertionError("CLI wheel source changed after build")
+        if not self.path.is_file():
+            raise AssertionError("CLI wheel artifact is missing")
+        if hashlib.sha256(self.path.read_bytes()).hexdigest() != self.artifact_digest:
+            raise AssertionError("CLI wheel artifact changed after build")
+
+
+def _run_cli_pip(arguments, *, cwd):
+    command = [sys.executable, "-m", "pip", *map(str, arguments)]
+    CLI_PIP_COMMANDS.append(tuple(command))
+    audit = os.environ.get("PLAINO_CLI_PIP_AUDIT")
+    if audit:
+        audit_path = Path(audit)
+        existing = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.exists() else []
+        existing.append(command)
+        audit_path.write_text(json.dumps(existing), encoding="utf-8")
+    return subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=120, check=False)
+
+
+def _build_cli_wheel(destination):
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    source_digest = _wheel_source_digest()
+    result = _run_cli_pip(
+        ["wheel", "--no-cache-dir", "--no-index", "--no-deps", "--no-build-isolation",
+         "--wheel-dir", destination, ROOT],
+        cwd=destination,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    wheels = sorted(destination.glob("plaino-*.whl"))
+    assert len(wheels) == 1, f"expected one plaino wheel, found {wheels!r}"
+    wheel = wheels[0]
+    artifact = _BuiltCliWheel(wheel, source_digest, hashlib.sha256(wheel.read_bytes()).hexdigest())
+    artifact.verify()
+    return artifact
 
 
 @pytest.mark.parametrize("outcome", ["commit", "error", "cancel"])
@@ -1813,20 +1874,27 @@ def test_product_stream_ctrl_c_preserves_partial_output_and_closes_the_socket(
         assert store.recover("chat")[0]["status"] == "needs_reconciliation"
 
 
+def _cached_cli_wheel(request, tmp_path_factory):
+    wheel = request.config.stash.get(CLI_WHEEL_CACHE, None)
+    if wheel is None:
+        wheel = _build_cli_wheel(tmp_path_factory.mktemp("cli-wheel"))
+        request.config.stash[CLI_WHEEL_CACHE] = wheel
+    wheel.verify()
+    return wheel
+
+
 @pytest.fixture(scope="module")
-def installed_cli(tmp_path_factory):
+def installed_cli(request, tmp_path_factory):
+    wheel = _cached_cli_wheel(request, tmp_path_factory)
     destination = tmp_path_factory.mktemp("cli-package")
     target = destination / "installed"
-    for arguments in (
-        ["wheel", "--no-index", "--no-deps", "--no-build-isolation", "--wheel-dir", str(destination), str(ROOT)],
-        ["install", "--no-index", "--no-deps", "--target", str(target),
-         str(destination / "plaino-0.1.0-py3-none-any.whl")],
-    ):
-        result = subprocess.run([sys.executable, "-m", "pip", *arguments], cwd=destination,
-                                capture_output=True, text=True, timeout=120, check=False)
-        assert result.returncode == 0, result.stdout + result.stderr
+    result = _run_cli_pip(
+        ["install", "--no-cache-dir", "--no-index", "--no-deps", "--target", target,
+         wheel.path],
+        cwd=destination,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
     return destination, target
-
 
 @pytest.fixture
 def installed_quote_host(installed_cli, tmp_path):
