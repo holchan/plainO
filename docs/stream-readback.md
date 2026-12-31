@@ -150,8 +150,17 @@ blocks a successor until separate, explicit reconciliation. Keep replies private
 ## Prepare explicit terminal reconciliation
 
 For a dropped CLI stream, review the trusted lookup first. Only `completed`,
-`failed` and `cancelled` are terminal for this handoff. If you decide to allow a
-new turn, supply your name and a nonblank reference to the lookup. Preparation
+`failed` and `cancelled` are terminal for this handoff. A matching `completed`
+lookup that also reports a cutoff (for example, `max_output_tokens`) remains
+inspectable, but cannot yield a usable draft. `prepare_stream_reconciliation`
+checks the receipt again and raises a payload-free `ValueError` unless
+`incomplete_details` is absent or null on a completion. Any non-null value,
+including `{}`, `[]`, `false`, `0` or `""`, contradicts completion. Neither effect
+is settled; keep the original receipt and resolve the conflict before continuing
+that session. It is not reclassified as `incomplete`.
+
+If you decide to allow a new turn based on a consistent lookup, supply your
+name and a nonblank reference to the lookup. Preparation
 reads one fresh recovery page. It checks the session, turn, model and diagnostic
 effect and call IDs, recorded diagnostic link and remote response ID. It requires
 an unpublished `plaino.streaming.proposal/1` with exactly one unknown streamed
@@ -207,4 +216,12 @@ and a real SQLite reopen (no live credentials):
 ```console
 python -B -m pytest -q -s -o pythonpath=src tests/test_stream_readback.py::test_inspect_interrupted_second_round
 python -B -m pytest -q -s -W error -o pythonpath=src tests/test_stream_readback.py::test_terminal_inspection_to_explicit_cli_reconciliation
+python -B -W error -m pytest -q -s -p no:cacheprovider -o pythonpath=src tests/test_stream_readback.py::test_installed_cutoff_lookup_cannot_draft_stream_completion
 ```
+
+The last check uses an isolated wheel and scripted loopback HTTP, not a live
+model. It retains `.state/atdd-cutoff-readback.sqlite`: the earlier `3.13` answer
+stays published, the interrupted chat stays unresolved, and an independent
+rule-only question receives `3.14` under the corrected project rule. That request
+uses no tools, lost answer or shared effect; a new session ID alone would not
+establish independence. The run captures three POSTs and one GET.
