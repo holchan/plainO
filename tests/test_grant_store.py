@@ -2824,3 +2824,111 @@ def test_receipt_page_captures_boundary_in_its_own_read_snapshot(store, monkeypa
                                 cursor=old.boundary) == old
     fresh = reader.page_receipts("conversation-7", max_receipts=2, max_bytes=100_000)
     assert fresh.receipts == (third, first) and fresh.continuation is not None
+
+
+def install_grant_host(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    target = tmp_path / "installed"
+
+    def run(*arguments):
+        result = subprocess.run([str(argument) for argument in arguments], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps",
+        "--target", target, wheel)
+    return run, target
+
+
+def test_literal_grant_lifecycle_with_host_text_adapter(tmp_path):
+    run, target = install_grant_host(tmp_path)
+    probe = r'''
+from contextlib import closing
+from pathlib import Path
+import sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+sqlite3.register_adapter(str, str.lower)
+import plaino.grant_store as module
+from plaino.grant_store import GrantConflict, GrantStore
+from plaino.tool_permissions import PermissionProposal, grant_permission
+assert Path(module.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+call = PermissionProposal("review", "ReadVersion", "read")
+if sys.argv[2] == "create":
+    store = GrantStore("grants.sqlite")
+    for identity in ("CI", "ci"):
+        store.create(grant_permission(call, source="user", user_event_id="approve-" + identity,
+                                      grant_id=identity, now=100, expires_at=200))
+elif sys.argv[2] == "revoke":
+    store = GrantStore("grants.sqlite")
+    store.revoke("CI", expected_revision=1, source="user", user_event_id="stop-CI", now=120)
+    try:
+        store.claim("CI", call, expected_revision=1, attempt_id="Attempt", call_id="Read", now=130)
+    except GrantConflict:
+        pass
+    else:
+        raise AssertionError("stale claim did not conflict")
+else:
+    reader = GrantStore("grants.sqlite", read_only=True)
+    revoked, unused = reader.list_grants("review", max_grants=2, max_bytes=10000)
+    assert reader.get("CI") == revoked and reader.get("ci") == unused
+    assert (revoked.revision, revoked.revocation_user_event_id, revoked.grant.revoked_at) == (2, "stop-CI", 120)
+    assert (unused.revision, unused.grant.consumed_at, unused.grant.revoked_at) == (1, None, None)
+    assert reader.list_grants("REVIEW", max_grants=0, max_bytes=2) == ()
+    print("CI revoked at 2; ci unused at 1; REVIEW empty")
+with closing(sqlite3.connect(":memory:")) as host:
+    assert host.execute("SELECT ?", ("HOST",)).fetchone() == ("host",)
+'''
+    command = (sys.executable, "-I", "-B", "-S", "-W", "error", "-c", probe, target)
+    for action, revision, revocation in (("create", 1, None), ("revoke", 2, "stop-CI")):
+        run(*command, action)
+        with closing(sqlite3.connect(tmp_path / "grants.sqlite")) as db:
+            rows = db.execute("SELECT * FROM plaino_grants ORDER BY grant_id").fetchall()
+            assert [row[:4] + row[5:] for row in rows] == [
+                ("CI", "review", "approve-CI", revision, revocation), ("ci", "review", "approve-ci", 1, None)]
+            for identity, conversation, event, _, payload, stop in rows:
+                assert type(payload) is str
+                expected = grant_permission(PermissionProposal(conversation, "ReadVersion", "read"),
+                                            source="user", user_event_id=event, grant_id=identity,
+                                            now=100, expires_at=200)
+                assert json.loads(payload) == asdict(replace(expected, revoked_at=120 if stop else None))
+            assert db.execute("SELECT count(*) FROM plaino_grant_receipts").fetchone() == (0,)
+    print(run(*command, "inspect"), end="")
+
+
+def test_host_adapter_preserves_claim_snapshots_and_binary_page_positions(tmp_path):
+    path = tmp_path / "grants.sqlite"
+    child = run_child('''
+import sqlite3, sys
+from plaino.grant_store import GrantStore
+from plaino.tool_permissions import PermissionProposal, grant_permission
+sqlite3.register_adapter(str, str.lower)
+store = GrantStore(sys.argv[1])
+call = PermissionProposal("Review", "ReadVersion", "read")
+store.create(grant_permission(call, source="user", user_event_id="Approve", grant_id="CI",
+                              now=100, expires_at=200, one_use=False))
+receipts = []
+for revision, pair in enumerate([("A", "Read"), ("A", "read"), ("a", "read")], 1):
+    result = store.claim("CI", call, expected_revision=revision, attempt_id=pair[0], call_id=pair[1], now=110)
+    assert result.allowed and result.receipt.grant.proposal == call
+    receipts.append(result.receipt)
+reader = GrantStore(sys.argv[1], read_only=True)
+limits = dict(max_receipts=3, max_bytes=10000)
+assert reader.list_receipts("Review", **limits) == tuple(receipts)
+assert reader.inspect_approval("Review", "Approve", **limits).receipts == tuple(receipts)
+cursor = None
+for receipt in receipts:
+    page = reader.page_receipts("Review", max_receipts=1, max_bytes=10000, cursor=cursor)
+    assert page.receipts == (receipt,)
+    cursor = page.continuation
+assert cursor is None
+''', path)
+    assert child.returncode == 0, child.stdout + child.stderr
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT attempt_id, call_id, grant_id FROM plaino_grant_receipts ORDER BY revision")
+        assert rows.fetchall() == [("A", "Read", "CI"), ("A", "read", "CI"), ("a", "read", "CI")]

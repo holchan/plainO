@@ -87,6 +87,22 @@ class ClaimResult:
     receipt: ConsumptionReceipt | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _LiteralText:
+    """Supply SQLite TEXT directly, before a host's str adapter can rewrite it."""
+
+    value: str
+
+    def __conform__(self, protocol: object) -> str | None:
+        if protocol is sqlite3.PrepareProtocol:
+            return self.value
+        return None
+
+
+def _bindings(*values: str | int | float) -> tuple[_LiteralText | int | float, ...]:
+    return tuple(_LiteralText(value) if isinstance(value, str) else value for value in values)
+
+
 def _name(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")
@@ -263,7 +279,7 @@ class GrantStore:
                 if index[2] and not index[4]:
                     keys = db.execute(
                         "SELECT name, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno",
-                        (index[1].decode("utf-8"),),
+                        _bindings(index[1].decode("utf-8")),
                     ).fetchall()
                     unique_keys.add(tuple(keys))
             if not required_keys.get(table, set()).issubset(unique_keys):
@@ -302,7 +318,7 @@ class GrantStore:
         # Gate storage types; TEXT uses SQLite's UTF-8 interface, never a BLOB cast.
         row = db.execute(
             f"SELECT {_GRANT_COLUMNS} FROM plaino_grants WHERE grant_id = ? COLLATE BINARY",
-            (grant_id,),
+            _bindings(grant_id),
         ).fetchone()
         if row is None:
             raise KeyError(grant_id)
@@ -339,7 +355,7 @@ class GrantStore:
         row = db.execute(
             f"""SELECT {_RECEIPT_COLUMNS} FROM plaino_grant_receipts AS r
                 WHERE r.attempt_id = ? COLLATE BINARY AND r.call_id = ? COLLATE BINARY""",
-            (attempt_id, call_id),
+            _bindings(attempt_id, call_id),
         ).fetchone()
         if row is None:
             return None
@@ -378,7 +394,7 @@ class GrantStore:
         with self._transaction(write=True) as db:
             _exact_identities(db, grant.grant_id, grant.proposal.conversation_id, grant.user_event_id)
             try:
-                db.execute("INSERT INTO plaino_grants VALUES (?, ?, ?, 1, ?, NULL)", (
+                db.execute("INSERT INTO plaino_grants VALUES (?, ?, ?, 1, ?, NULL)", _bindings(
                     grant.grant_id, grant.proposal.conversation_id, grant.user_event_id, _encode(grant),
                 ))
             except sqlite3.IntegrityError as exc:
@@ -415,7 +431,7 @@ class GrantStore:
             with closing(db.execute(
                 f"""SELECT {_GRANT_COLUMNS} FROM plaino_grants
                     WHERE conversation_id = ? COLLATE BINARY ORDER BY grant_id COLLATE BINARY""",
-                (conversation_id,),
+                _bindings(conversation_id),
             )) as rows:
                 grants = []
                 for row in rows:
@@ -458,7 +474,7 @@ class GrantStore:
                 f"""SELECT {_GRANT_COLUMNS} FROM plaino_grants
                     WHERE conversation_id = ? COLLATE BINARY
                     AND user_event_id = ? COLLATE BINARY""",
-                (conversation_id, user_event_id),
+                _bindings(conversation_id, user_event_id),
             )) as rows:
                 row = rows.fetchone()
             if row is None:
@@ -473,7 +489,7 @@ class GrantStore:
             with closing(db.execute(
                 f"""SELECT {_RECEIPT_COLUMNS} FROM plaino_grant_receipts
                     WHERE grant_id = ? COLLATE BINARY ORDER BY revision""",
-                (current.grant.grant_id,),
+                _bindings(current.grant.grant_id),
             )) as rows:
                 for row in rows:
                     if len(receipts) >= max_receipts:
@@ -519,7 +535,7 @@ class GrantStore:
                         WHERE g.grant_id = r.grant_id COLLATE BINARY
                         AND g.conversation_id = ? COLLATE BINARY)
                     ORDER BY r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY""",
-                (conversation_id,),
+                _bindings(conversation_id),
             )) as rows:
                 receipts = []
                 for row in rows:
@@ -589,7 +605,7 @@ class GrantStore:
             with closing(db.execute(
                 f"SELECT {_RECEIPT_COLUMNS} {selection} "
                 "ORDER BY r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY LIMIT ?",
-                (*parameters, min(max_receipts, (1 << 63) - 1)),
+                _bindings(*parameters, min(max_receipts, (1 << 63) - 1)),
             )) as rows:
                 while len(receipts) < max_receipts and (not receipts or size + 1 < max_bytes):
                     row = rows.fetchone()
@@ -614,7 +630,7 @@ class GrantStore:
                     with closing(db.execute(
                         f"SELECT 1 {selection} AND "
                         "(r.attempt_id COLLATE BINARY, r.call_id COLLATE BINARY) > (?, ?) LIMIT 1",
-                        (*parameters, last.attempt_id, last.call_id),
+                        _bindings(*parameters, last.attempt_id, last.call_id),
                     )) as remaining:
                         if remaining.fetchone() is None:
                             return ReceiptPage(tuple(receipts), boundary, None)
@@ -655,7 +671,7 @@ class GrantStore:
             revision = stored.revision + 1
             db.execute("""UPDATE plaino_grants SET payload = ?, revision = ?,
                           revocation_user_event_id = ? WHERE grant_id = ? COLLATE BINARY""",
-                       (_encode(revoked), revision, user_event_id, grant_id))
+                       _bindings(_encode(revoked), revision, user_event_id, grant_id))
             return StoredGrant(revoked, revision, user_event_id)
 
     def claim(
@@ -691,8 +707,8 @@ class GrantStore:
             revision = stored.revision + 1
             payload = _encode(consumed)
             db.execute("UPDATE plaino_grants SET payload = ?, revision = ? WHERE grant_id = ? COLLATE BINARY",
-                       (payload, revision, grant_id))
+                       _bindings(payload, revision, grant_id))
             db.execute("INSERT INTO plaino_grant_receipts VALUES (?, ?, ?, ?, ?, ?)",
-                       (attempt_id, call_id, grant_id, revision, now, payload))
+                       _bindings(attempt_id, call_id, grant_id, revision, now, payload))
             receipt = ConsumptionReceipt(attempt_id, call_id, consumed, revision, now)
         return ClaimResult(True, "granted", revision, receipt)

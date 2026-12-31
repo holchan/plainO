@@ -374,3 +374,161 @@ def test_installed_trace_approval_after_read_and_revocation(tmp_path):
             peer.shutdown()
             worker.join(timeout=10)
             assert not worker.is_alive()
+
+
+LOST_ANSWER_PROBE = r'''
+from contextlib import closing
+from dataclasses import asdict
+import hashlib, json, pathlib, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+import plaino.grant_store as module
+from plaino.file_tools import ScopedFiles
+from plaino.grant_store import GrantStore
+from plaino.responses import ResponsesClient, ResponsesTransportError
+from plaino.session import ToolObservations, TurnError, TurnRunner
+from plaino.store import TurnStore
+from plaino.tool_permissions import grant_permission
+from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+root = pathlib.Path.cwd()
+assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]))
+path = root / "grants.sqlite"
+if sys.argv[2] == "execute":
+    files = ScopedFiles(root)
+    arguments = dict(path="version.txt", revision="sha256:" + hashlib.sha256(b"3.14").hexdigest(),
+                     start=0, end=4, max_bytes=4)
+    def read(**values):
+        with (root / "entries.txt").open("a", encoding="utf-8", newline="\n") as audit:
+            audit.write("read-ci\n")
+        return files.read_file(**values)
+    parameters = {"type": "object", "required": list(arguments), "additionalProperties": False,
+                  "properties": {name: {"type": "string" if isinstance(value, str) else "integer"}
+                                 for name, value in arguments.items()}}
+    grants = GrantStore(path)
+    with TurnStore(root / "turns.sqlite") as turns:
+        turns.create_session("review")
+        observations = ToolObservations()
+        tools = WorldTools(session_id="review", store=turns, grants=grants,
+            tools=[WorldTool("read_file", "Read pinned version", parameters, "read", "scoped-v1",
+                             lambda **values: None, read)],
+            select_grant=lambda call: GrantSelection("ci", 1),
+            observations=observations, clock=lambda: 110)
+        for identity in ("CI", "ci"):
+            grants.create(grant_permission(tools.proposal("read_file", arguments), source="user",
+                          user_event_id="approve-" + identity, grant_id=identity, now=100, expires_at=200))
+        runner = TurnRunner(ResponsesClient(sys.argv[3], timeout=5), tools, turns,
+                            tool_observations=observations)
+        try:
+            runner.run("review", "Read the pinned version", model="fixture")
+        except TurnError as error:
+            assert isinstance(error.__cause__, ResponsesTransportError)
+            assert turns.messages("review") == []
+        else:
+            raise AssertionError("lost continuation was reported as completed")
+        assert len(observations.events()) > 0
+else:
+    sqlite3.register_adapter(str, str.lower)
+    reader = GrantStore(path, read_only=True)
+    limits = dict(max_receipts=1, max_bytes=10000)
+    unused = reader.inspect_approval("review", "approve-CI", **limits)
+    used = reader.inspect_approval("review", "approve-ci", **limits)
+    assert (unused.current.grant.grant_id, unused.current.grant.user_event_id) == ("CI", "approve-CI")
+    assert (unused.current.revision, unused.current.grant.consumed_at, unused.receipts) == (1, None, ())
+    assert (used.current.grant.grant_id, used.current.grant.user_event_id) == ("ci", "approve-ci")
+    assert (used.current.revision, used.current.grant.consumed_at) == (2, 110)
+    receipt, = used.receipts
+    assert receipt.grant == used.current.grant and receipt.revision == 2
+    with TurnStore(root / "turns.sqlite", read_only=True) as turns:
+        turn, = turns.recover("review")
+        assert turn["status"] == "needs_reconciliation" and turn["response"] is None
+        assert turns.messages("review") == []
+        read, = [effect for effect in turn["effects"] if effect["call_id"] == "read-ci"]
+        assert read["status"] == "observed" and read["tool_call"]["name"] == "read_file"
+        attempt = read["effect_id"]
+        unknown, = [effect for effect in turn["effects"] if effect["status"] == "unknown"]
+        assert unknown["tool_call"]["type"] == "model_request" and unknown["result"] is None
+        continuation = unknown["tool_call"]["arguments"]
+        assert continuation["previous_response_id"] == "response-1"
+        output, = continuation["input"]
+        assert output["call_id"] == "read-ci" and json.loads(output["output"])["text"] == "3.14"
+    assert (receipt.attempt_id, receipt.call_id) == (attempt, "read-ci")
+    assert reader.get_receipt(attempt, "read-ci") == receipt
+    assert reader.get_receipt(attempt, "read-CI") is None
+    with closing(sqlite3.connect(path)) as independent:
+        assert independent.execute("SELECT ?", ("HOST",)).fetchone() == ("host",)
+        assert independent.execute("SELECT grant_id,user_event_id,revision FROM plaino_grants ORDER BY grant_id").fetchall() == [
+            ("CI", "approve-CI", 1), ("ci", "approve-ci", 2)]
+        row, = independent.execute("SELECT attempt_id,call_id,grant_id,revision,payload FROM plaino_grant_receipts")
+        assert row[:4] == (attempt, "read-ci", "ci", 2) and json.loads(row[4]) == asdict(receipt.grant)
+    print("approve-CI: unused; approve-ci: read-ci; read-CI: absent; needs_reconciliation")
+'''
+
+
+def test_installed_exact_approval_after_lost_answer_with_host_adapter(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+
+    def run(*arguments):
+        completed = subprocess.run([str(value) for value in arguments], cwd=tmp_path, capture_output=True,
+                                   text=True, encoding="utf-8", timeout=120)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return completed.stdout
+
+    wheels, target = tmp_path / "wheels", tmp_path / "installed"
+    wheels.mkdir()
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", wheels, root)
+    wheel, = wheels.glob("*.whl")
+    run(sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps", "--target", target, wheel)
+    (tmp_path / "version.txt").write_bytes(b"3.14")
+    arguments = dict(path="version.txt", revision="sha256:" + hashlib.sha256(b"3.14").hexdigest(),
+                     start=0, end=4, max_bytes=4)
+    expected = {"kind": "evidence", "source": {"path": "version.txt", "revision": arguments["revision"],
+        "encoding": "utf-8", "bytes": 4, "characters": 4}, "start": 0, "end": 4, "text": "3.14", "selected_bytes": 4}
+    requests, correlated = [], []
+
+    class Peer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, payload))
+            if len(requests) == 2:
+                output, = payload["input"]
+                correlated.append(payload.get("previous_response_id") == "response-1"
+                    and output.get("type") == "function_call_output" and output.get("call_id") == "read-ci"
+                    and json.loads(output["output"]) == expected)
+                self.close_connection = True
+                return
+            output = [{"type": "function_call", "name": "read_file", "call_id": "read-ci",
+                       "arguments": json.dumps(arguments)}]
+            raw = json.dumps({"id": "response-1", "status": "completed", "output": output}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *arguments):
+            return
+
+    with HTTPServer(("127.0.0.1", 0), Peer) as peer:
+        worker = Thread(target=peer.serve_forever)
+        worker.start()
+        try:
+            base = f"http://127.0.0.1:{peer.server_port}/approval/v1"
+            command = (sys.executable, "-I", "-B", "-S", "-W", "error", "-c", LOST_ANSWER_PROBE, target)
+            run(*command, "execute", base)
+            assert [path for path, payload in requests] == ["/approval/v1/responses"] * 2
+            assert correlated == [True]
+            before = records(tmp_path / "grants.sqlite")
+            journals = [tmp_path / name for name in ("grants.sqlite", "turns.sqlite")]
+            raw = [path.read_bytes() for path in journals]
+            observed = run(*command, "inspect", base)
+            print(observed, end="")
+            assert "approve-CI: unused; approve-ci: read-ci; read-CI: absent; needs_reconciliation" in observed
+            assert len(requests) == 2
+            assert (tmp_path / "entries.txt").read_bytes() == b"read-ci\n"
+            assert (tmp_path / "version.txt").read_bytes() == b"3.14"
+            assert records(tmp_path / "grants.sqlite") == before
+            assert [path.read_bytes() for path in journals] == raw
+        finally:
+            peer.shutdown()
+            worker.join(timeout=10)
+            assert not worker.is_alive()

@@ -119,11 +119,12 @@ and its traceback.
 
 `read_only=True` requires an existing compatible version-1 GrantStore database.
 It opens SQLite with read-only access, validates the schema without creating or
-migrating tables, and permits `get`, `get_receipt`, `list_grants`, `list_receipts`,
-and `page_receipts`. A missing, incompatible, or unavailable database fails
-visibly; no file or alternate store is created. `create`, `claim`, and `revoke`
-on that instance raise `PermissionError`. Reopen a normal `GrantStore(path)` when
-a current decision requires an existing mutation/CAS operation.
+migrating tables, and permits `get`, `get_receipt`, `inspect_approval`,
+`list_grants`, `list_receipts`, and `page_receipts`. A missing, incompatible, or
+unavailable database fails visibly; no file or alternate store is created.
+`create`, `claim`, and `revoke` on that instance raise `PermissionError`.
+Reopen a normal `GrantStore(path)` when a current decision requires an existing
+mutation/CAS operation.
 
 Schema validation requires the grant columns and version plus complete unique
 keys for `grant_id`, `(conversation_id, user_event_id)`, and the receipt pair
@@ -137,6 +138,14 @@ Grant and receipt lookups and grant updates explicitly use binary equality,
 including when compatible named indexes accompany columns with other default
 collations. Case-distinct identities remain distinct through inventory, readback,
 claim and revocation; a wrong-case lookup does not select an existing identity.
+
+GrantStore binds identifiers, receipt cursor positions and JSON payloads as
+literal SQLite `TEXT`. A host can keep `sqlite3.register_adapter(str, str.lower)`
+for its own queries without changing what GrantStore saves or looks up. For
+example, if `approve-ci` admitted `read-ci`, inspecting `approve-CI` still
+shows its own history, and `get_receipt(attempt_id, "read-CI")` does not find
+`read-ci`. A receipt cannot settle a lost answer or authorize a repeated read.
+This boundary does not repair values already rewritten before storage.
 
 Supply a real file path in an existing directory. A missing parent, unavailable
 database or SQLite failure raises an exception; no memory fallback is installed.
