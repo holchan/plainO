@@ -1,6 +1,6 @@
 """Optional, revision-pinned procedural source acquisition without activation."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 import inspect
@@ -408,6 +408,9 @@ def _inspect_catalogue(
     return tuple(descriptors)
 
 
+_SELECTION_OVERFLOW = "selection exceeds max_selected_bytes; select less text"
+
+
 def _validate_records(
     records: tuple[Record, ...], *, max_records: int, remaining: int,
     cancellation: CancellationToken | None,
@@ -449,7 +452,7 @@ def _validate_records(
             size += len(passage.text.encode("utf-8"))
         # As in select_records, invalid tails take precedence over byte overflow.
         if size > remaining:
-            raise ValueError("selection exceeds max_selected_bytes; select less text")
+            raise ValueError(_SELECTION_OVERFLOW)
         remaining -= size
     _checkpoint(cancellation)
 
@@ -477,9 +480,10 @@ def _acquisition_budget(
 
 def _read_skill(
     provider: SkillProvider, descriptor: SkillDescriptor, cancellation: CancellationToken | None,
+    *, read: Callable[[], Skill] | None = None,
 ) -> Skill:
     _checkpoint(cancellation)
-    skill = provider.read(descriptor.source)
+    skill = provider.read(descriptor.source) if read is None else read()
     _checkpoint(cancellation)
     if not isinstance(skill, Skill):
         raise TypeError("provider must return a Skill")
@@ -532,6 +536,20 @@ def select_skill_records(
     limits cover the descriptor, chosen labels and whole admitted texts. Neither
     limits provider I/O or allocations. No partial Skill or authority is created.
     """
+    return _select_skill_records(
+        provider, descriptor, read=lambda: provider.read(descriptor.source),
+        applicability=applicability, supporting=supporting, max_scanned=max_scanned,
+        max_metadata_bytes=max_metadata_bytes, max_records=max_records, max_bytes=max_bytes,
+        cancellation=cancellation,
+    )
+
+
+def _select_skill_records(
+    provider: SkillProvider, descriptor: SkillDescriptor, *, read: Callable[[], Skill],
+    applicability: str, supporting: tuple[Source, ...], max_scanned: int,
+    max_metadata_bytes: int, max_records: int, max_bytes: int,
+    cancellation: CancellationToken | None,
+) -> tuple[Record, ...]:
     _bound("max_scanned", max_scanned)
     _bound("max_metadata_bytes", max_metadata_bytes)
     if not isinstance(supporting, tuple):
@@ -558,7 +576,7 @@ def select_skill_records(
         pins.add(fields[:3])
     remaining -= label_budget - unused
 
-    skill = _read_skill(provider, descriptor, cancellation)
+    skill = _read_skill(provider, descriptor, cancellation, read=read)
     if len(skill.supporting) > max_scanned:
         raise ValueError("skill support exceeds max_scanned")
     by_pin = {_source_strings(skill.record.source)[:3]: skill.record}
@@ -584,7 +602,12 @@ def select_skill_records(
             raise StaleSourceError("requested supporting revision or role is unavailable")
         chosen.append(record)
     records = tuple(chosen)
-    _validate_records(records, max_records=max_records, remaining=remaining, cancellation=cancellation)
+    try:
+        _validate_records(records, max_records=max_records, remaining=remaining, cancellation=cancellation)
+    except ValueError as error:
+        if str(error) != _SELECTION_OVERFLOW:
+            raise
+        raise ValueError("selected skill records exceed max_bytes") from error
     _checkpoint(cancellation)
     return records
 
@@ -704,6 +727,37 @@ class TranscriptSkillProvider:
     def read(self, source: Source) -> Skill:
         return self._snapshot().read(source)
 
+    def _selected_skill(
+        self, identity: str, expected_revision: str, max_selected_bytes: int,
+        cancellation: CancellationToken | None,
+    ) -> Skill:
+        evidence, = select_jsonl(
+            self._path, limits=self._limits, identities=(identity,),
+            expected_revision=expected_revision, max_selected_count=1,
+            max_selected_bytes=max_selected_bytes, cancellation=cancellation,
+        )
+        return _skill_from_evidence(evidence)
+
+    def select_records(
+        self, *, identity: str, expected_revision: str, max_selected_bytes: int,
+        descriptor: SkillDescriptor, applicability: str, supporting: tuple[Source, ...],
+        max_scanned: int, max_metadata_bytes: int, max_records: int, max_bytes: int,
+        cancellation: CancellationToken | None = None,
+    ) -> tuple[Record, ...]:
+        """Select whole originals from one reviewed event in a pinned transcript.
+
+        max_selected_bytes covers the complete event row, including excluded
+        bodies. Scan and result allowances are the same as select_skill_records.
+        """
+        return _select_skill_records(
+            self, descriptor, read=lambda: self._selected_skill(
+                identity, expected_revision, max_selected_bytes, cancellation,
+            ),
+            applicability=applicability, supporting=supporting, max_scanned=max_scanned,
+            max_metadata_bytes=max_metadata_bytes, max_records=max_records, max_bytes=max_bytes,
+            cancellation=cancellation,
+        )
+
     def acquire_selected(
         self, *, identity: str, expected_revision: str, source: Source,
         applicability: str, max_selected_bytes: int, max_records: int = 100,
@@ -720,12 +774,7 @@ class TranscriptSkillProvider:
         _name("applicability", applicability)
         _bound("max_records", max_records)
         _bound("max_bytes", max_bytes)
-        evidence, = select_jsonl(
-            self._path, limits=self._limits, identities=(identity,),
-            expected_revision=expected_revision, max_selected_count=1,
-            max_selected_bytes=max_selected_bytes, cancellation=cancellation,
-        )
-        skill = _skill_from_evidence(evidence)
+        skill = self._selected_skill(identity, expected_revision, max_selected_bytes, cancellation)
         if skill.record.source != source:
             raise StaleSourceError("selected skill source changed; inspect the transcript")
         provider = MemorySkillProvider(self.identity, (skill,))
@@ -735,6 +784,6 @@ class TranscriptSkillProvider:
                 max_records=max_records, max_bytes=max_bytes, cancellation=cancellation,
             )
         except ValueError as error:
-            if str(error) != "selection exceeds max_selected_bytes; select less text":
+            if str(error) != _SELECTION_OVERFLOW:
                 raise
             raise ValueError("retained skill exceeds max_bytes") from error

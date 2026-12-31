@@ -422,6 +422,62 @@ def test_installed_interrupted_selected_procedure_not_replayed(tmp_path, selecti
     print(failure, "POST bytes:", len(posts[0]["wire"]))
 
 
+def _inspect_pending_selection(case, endpoint, restart):
+    from contextlib import closing
+    from dataclasses import replace
+    from hashlib import sha256
+    from pathlib import Path
+    import sqlite3
+
+    from plaino.context import Record, Source
+    from plaino.context_selection import StaleSourceError
+    from plaino.skills import SkillDescriptor, TranscriptSkillProvider
+    from plaino.store import TurnStore
+    from plaino.transcript import Limits
+
+    def snapshot(path):
+        with closing(sqlite3.connect(path)) as database:
+            return tuple(database.iterdump())
+
+    state, grants = case + ".sqlite", case + "-grants.sqlite"
+    before = snapshot(state), snapshot(grants)
+    with TurnStore(state, read_only=True) as store:
+        turn, = store.recover("release")
+        assert turn["status"] == "needs_reconciliation" and store.messages("release") == []
+    path = Path(case + ".jsonl")
+    raw = path.read_bytes()
+    procedure = Source("manual", "procedure", "1", "document")
+    exception = Source("history", "exception", "2", "user")
+    archive = TranscriptSkillProvider("team", path, limits=Limits(1, 8192, 8192))
+    request = dict(
+        identity="guide", expected_revision=sha256(raw).hexdigest(),
+        max_selected_bytes=len(raw.splitlines(keepends=True)[1]),
+        descriptor=SkillDescriptor("team", procedure, ("release", "audit")), applicability="release",
+        supporting=(exception,), max_scanned=2, max_metadata_bytes=64, max_records=2, max_bytes=128,
+    )
+    assert archive.select_records(**request) == (
+        Record(procedure, "Check the version."), Record(exception, "Legacy only"),
+    )
+    try:
+        archive.select_records(**(request | {"supporting": (replace(exception, revision="1"),)}))
+    except StaleSourceError:
+        pass
+    else:
+        raise AssertionError("accepted stale original while an unrelated effect was unresolved")
+    assert (snapshot(state), snapshot(grants)) == before and path.read_bytes() == raw
+    print("Original evidence inspected without dispatch or reconciliation.")
+
+
+def test_installed_pending_read_allows_independent_original_inspection(host, selection_peer):
+    run, posts = selection_peer
+    assert run("interrupted-selection") == "needs_reconciliation"
+    assert host("interrupted-selection", entry=_inspect_pending_selection) == (
+        "Original evidence inspected without dispatch or reconciliation."
+    )
+    assert run("interrupted-selection", restart=True) == "needs_reconciliation"
+    assert len(posts) == 1
+
+
 def test_unused_and_denied_selections_do_not_read(host, provider):
     _, requests, replies = provider
     replies.extend([completed("No lookup."), _request("denied-1"), completed("Not authorized.")])
