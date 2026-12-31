@@ -31,6 +31,9 @@ FIRST = "Which Python?"
 NEXT = "Compare the current rule with the quote."
 ANSWERS = {"typed": "Python 3.13.", "strings": "Current 3.14; historical 3.13.",
            "direct": "Direct answer.", "broken": "Partial text."}
+JSON_ANSWERS = {"scalarjson": ANSWERS["strings"], "fresh": "Fresh answer.", "safe": "Safe answer.",
+                "oversize": "x" * 500, "small": "OK", "queued": None}
+MARKER = {"operation": "responses.create", "stream": False}
 
 
 def typed(role, text):
@@ -142,22 +145,31 @@ def peer():
     posts = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            posts.append((self.path, b""))
+            self.send_error(405)
+
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             posts.append((self.path, body))
             profile = self.path.split("/")[1]
             request = json.loads(body)
             content_type = list if profile == "typed" else str
-            if (profile not in ANSWERS or self.path != f"/{profile}/v1/responses"
+            if (profile not in ANSWERS and profile not in JSON_ANSWERS
+                    or self.path != f"/{profile}/v1/responses"
+                    or profile in JSON_ANSWERS and (request.get("stream") is not False
+                                                    or self.headers.get("Accept") != "application/json")
                     or not all(isinstance(item["content"], content_type) for item in request["input"])):
                 self.send_error(422)
                 return
-            text = ANSWERS[profile]
+            text = JSON_ANSWERS.get(profile, ANSWERS.get(profile))
             response = {"id": profile, "status": "completed", "output": [
                 {"id": "answer", "type": "message", "role": "assistant", "status": "completed",
                  "content": [{"type": "output_text", "text": text}]}]}
             self.send_response(200)
-            if profile == "direct":
+            if profile == "queued":
+                response = {"id": "q-json", "status": "queued", "output": []}
+            if profile == "direct" or profile in JSON_ANSWERS:
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(encoded(response))
@@ -205,9 +217,10 @@ from pathlib import Path
 target = Path(sys.argv.pop(1))
 sys.path.insert(0, str(target))
 from plaino import cli, string_messages
-from plaino.providers import ProviderCapabilities, ResponsesProvider, UnsupportedCapability
-from plaino.responses import ResponsesClient
+from plaino.providers import ProviderCapabilities, ResponsesProvider, SnapshotLimits, UnsupportedCapability
+from plaino.responses import ResponsesClient, ResponsesProtocolError
 from plaino.session import TurnRunner
+from plaino.snapshot_events import SnapshotEvents
 from plaino.store import TurnStore
 from plaino.tools import ToolRegistry
 assert Path(string_messages.__file__).resolve().is_relative_to(target.resolve())
@@ -218,6 +231,16 @@ def strings(**options):
 
 def components(state):
     return strings, ToolRegistry, TurnRunner, TurnStore if state else None
+
+
+def snapshots(**options):
+    caps = ProviderCapabilities(message_roles={'user', 'assistant'}, instructions=True)
+    provider = ResponsesProvider(ResponsesClient(**options), capabilities=caps)
+    return SnapshotEvents(string_messages.StringMessageResponses(provider))
+
+
+def snapshot_components(state):
+    return snapshots, ToolRegistry, TurnRunner, TurnStore if state else None
 """
 
 
@@ -230,8 +253,8 @@ def host(target, directory, program, *args, stdin=""):
     )
 
 
-def chat(target, directory, url, session, prompt, *extra, strings=True):
-    selection = "components" if strings else "None"
+def chat(target, directory, url, session, prompt, *extra, strings=True, snapshot=False):
+    selection = "snapshot_components" if snapshot else "components" if strings else "None"
     result = host(target, directory, f"raise SystemExit(cli.main(components={selection}))",
                   "--api-key-env", "LOOPBACK_KEY", "--base-url", url, "--model", MODEL,
                   "--state", "switch.sqlite", "--session-id", session, *extra, prompt)
@@ -252,6 +275,195 @@ def adopt(directory, rule):
 
 
 GOVERNED = ("--durable-stream", "--governing-state", "rules.sqlite", "--project-scope", "project")
+PIN = {"scope": "past", "key": "note", "revision": "r1", "role": "user", "start": 4, "end": 8}
+QUOTE = ('{"kind":"evidence","source":{"scope":"past","key":"note","revision":"r1","role":"user"},'
+         '"start":4,"end":8,"text":"3.13"}')
+SELECTED = ("--evidence-archive", "archive.sqlite", "--evidence-scope", "past", "--archive-evidence", json.dumps(PIN))
+PUBLISHED = [("user", FIRST), ("assistant", "Python 3.13.")]
+
+
+@pytest.fixture
+def release(installed, peer, tmp_path):
+    url, posts = peer
+    adopt(tmp_path, OLD)
+    assert chat(installed, tmp_path, url + "/typed/v1", "release", FIRST, *GOVERNED, strings=False) == (
+        0, "Python 3.13.\n", "")
+    assert posts == [("/typed/v1/responses", encoded({
+        "model": MODEL, "instructions": OLD, "input": [typed("user", FIRST)], "stream": True,
+    }))]
+    adopt(tmp_path, NEW)
+    original = Record(Source("past", "note", "r1", "user"), "old 3.13 draft")
+    EvidenceStore(tmp_path / "archive.sqlite", allowed_scopes=["past"]).archive([original])
+    return tmp_path / "switch.sqlite"
+
+
+def scalar_post(profile, dialogue):
+    return f"/{profile}/v1/responses", encoded({
+        "model": MODEL, "instructions": NEW,
+        "input": [{"role": role, "content": text} for role, text in dialogue], "stream": False,
+    })
+
+
+def test_installed_governed_string_snapshot_switch(installed, peer, tmp_path, release):
+    url, posts = peer
+    fresh = [("user", QUOTE), ("user", "Now?")]
+    resumed = [("user", QUOTE), *PUBLISHED, ("user", "Now?")]
+    assert chat(installed, tmp_path, url + "/fresh/v1", "fresh", "Now?", *GOVERNED, *SELECTED,
+                snapshot=True) == (0, "Fresh answer.\n", "")
+    assert chat(installed, tmp_path, url + "/scalarjson/v1", "release", "Now?", *GOVERNED, *SELECTED,
+                snapshot=True) == (0, "Current 3.14; historical 3.13.\n", "")
+    assert posts[1:] == [scalar_post("fresh", fresh), scalar_post("scalarjson", resumed)]
+
+    with closing(sqlite3.connect(release)) as database:
+        first, second = [json.loads(row[0]) for row in database.execute(
+            "SELECT content FROM messages WHERE session_id='release' ORDER BY message_id")]
+        assert first["messages"] == [{"role": role, "content": text} for role, text in PUBLISHED]
+        assert second["messages"] == [{"role": "user", "content": "Now?"},
+                                      {"role": "assistant", "content": ANSWERS["strings"]}]
+        request, response = database.execute(
+            "SELECT request_json, response_json FROM turns WHERE session_id='release' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        assert json.loads(response) == second
+        proposal = json.loads(request)
+        assert proposal["request"] == {"model": MODEL, "instructions": NEW, "stream": True,
+                                       "input": [typed(*item) for item in resumed]}
+        context = proposal["context"]
+        assert context["binding"]["authority_revision"] == 2
+        pin, = [entry for entry in context["provenance"] if entry["kind"] == "evidence"]
+        assert {**pin["source"], "start": pin["start"], "end": pin["end"]} == PIN
+        assert second["stream"]["raw_evidence"] == [{
+            "type": "response.completed", "plaino_transport": MARKER,
+            "response": {"id": "scalarjson", "status": "completed", "output": [{
+                "id": "answer", "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": ANSWERS["strings"]}],
+            }]},
+        }]
+    checked = host(installed, tmp_path, """
+from plaino.context import Record, Source, select
+from plaino.context_request import read_submitted_passage
+with TurnStore('switch.sqlite', read_only=True) as store:
+    first, second = store.recovery_page('release', limit=2, max_effects=8, max_bytes=100_000)['rows']
+passage = read_submitted_passage(second, session_id='release', turn_id=second['turn_id'], item_index=1,
+                                 max_items=5, max_envelope_bytes=256, max_selected_bytes=4)
+assert passage == select(Record(Source('past', 'note', 'r1', 'user'), 'old 3.13 draft'), start=4, end=8)
+""")
+    assert (checked.returncode, checked.stderr) == (0, "")
+
+
+def test_installed_string_snapshot_queue_survives_reopen(installed, peer, tmp_path, release):
+    url, posts = peer
+    code, output, error = chat(installed, tmp_path, url + "/queued/v1", "release", "Now?", *GOVERNED,
+                               *SELECTED, snapshot=True)
+    assert (code, output) == (1, "") and "No automatic retry" in error
+    with TurnStore(release, read_only=True) as store:
+        before = store.recover("release")
+        published, pending = before
+        assert published["status"] == "published" and len(store.messages("release")) == 1
+        assert pending["status"] == "needs_reconciliation" and pending["response"] is None
+    unknown = [effect for effect in pending["effects"] if effect["status"] == "unknown"]
+    assert [effect["tool_call"]["type"] for effect in unknown] == ["model_request", "stream_publication"]
+    evidence, = [effect for effect in pending["effects"] if effect["tool_call"]["type"] == "stream_evidence"]
+    observation = evidence["tool_call"]["arguments"]["observation"]
+    assert observation["response_id"] == "q-json" and observation["terminal_status"] is None
+    assert observation["raw_evidence"] == [{"type": "response.queued", "plaino_transport": MARKER,
+                                           "response": {"id": "q-json", "status": "queued", "output": []}}]
+    inspection = host(installed, tmp_path, "raise SystemExit(cli.main())", "--state-status", "--durable-stream",
+                      "--state", "switch.sqlite", "--session-id", "release")
+    assert (inspection.returncode, inspection.stderr) == (0, "")
+    report = json.loads(inspection.stdout)
+    retained, = [turn for turn in report["turns"] if turn["status"] == "needs_reconciliation"]
+    assert report["session_id"] == "release" and retained["turn_id"] == pending["turn_id"]
+    assert [item["effect_id"] for item in retained["effects"] if item["status"] == "unknown"] == [
+        effect["effect_id"] for effect in unknown]
+    assert [(item["effect_id"], item["response_id"]) for item in retained["effects"] if "response_id" in item] == [
+        (evidence["effect_id"], "q-json")]
+    code, output, error = chat(installed, tmp_path, url + "/typed/v1", "release", "Again?", *GOVERNED, strings=False)
+    print(error, file=sys.stderr, end="")
+    assert (code, output) == (1, "") and "retained outcomes require inspection; no work sent" in error
+    assert chat(installed, tmp_path, url + "/safe/v1", "safe", "Hello", *GOVERNED, snapshot=True) == (
+        0, "Safe answer.\n", "")
+    assert posts[1:] == [scalar_post("queued", [("user", QUOTE), *PUBLISHED, ("user", "Now?")]),
+                         scalar_post("safe", [("user", "Hello")])]
+    with TurnStore(release, read_only=True) as store:
+        assert store.recover("release") == before and len(store.messages("release")) == 1
+        assert len(store.messages("safe")) == 1
+    with closing(sqlite3.connect(release)) as database:
+        assert database.execute("SELECT count(*) FROM messages WHERE session_id='release'").fetchone() == (1,)
+        assert database.execute(
+            "SELECT count(*) FROM effects JOIN turns USING(turn_id) "
+            "WHERE session_id='release' AND result_json IS NULL"
+        ).fetchone() == (2,)
+        assert database.execute(
+            "SELECT json_extract(tool_call_json,'$.arguments.observation.response_id') "
+            "FROM effects JOIN turns USING(turn_id) WHERE session_id='release' "
+            "AND json_extract(tool_call_json,'$.type')='stream_evidence'"
+        ).fetchall() == [("q-json",)]
+
+
+def test_installed_string_snapshot_admission_and_limits(installed, peer, tmp_path):
+    url, posts = peer
+    payload = {"model": MODEL, "instructions": NEW, "input": [typed("user", ""), typed("user", "Now?")]}
+    result = host(installed, tmp_path, """
+from unittest import TestCase
+check = TestCase()
+operations = []
+def remote(operation, identifier):
+    operations.append((operation, identifier))
+    return {'id': identifier}
+
+def direct(profile):
+    provider = ResponsesProvider(
+        ResponsesClient(sys.argv[1] + '/' + profile + '/v1'),
+        capabilities=ProviderCapabilities({'user', 'developer'}, instructions=True, function_calls=True,
+                                          cancellation=True, outcome_inspection=True),
+        snapshot_limits=SnapshotLimits(max_bytes=300),
+        inspect=lambda identifier: remote('inspect', identifier),
+        cancel=lambda identifier: remote('cancel', identifier),
+    )
+    return string_messages.StringMessageResponses(provider)
+
+payload = json.load(sys.stdin)
+adapter = direct('rejected')
+assert isinstance(adapter, ResponsesProvider) and adapter.snapshot_limits.max_bytes == 300
+assert adapter.capabilities == ProviderCapabilities({'user'}, instructions=True, cancellation=True,
+                                                   outcome_inspection=True)
+adapter.require(adapter.capabilities)
+with check.assertRaises(UnsupportedCapability) as caught:
+    adapter.require(ProviderCapabilities(streaming=True))
+assert caught.exception.capability == 'streaming'
+assert adapter.native_request(payload)['input'][0]['content'] == ''
+events = SnapshotEvents(adapter)
+closed = events.stream(payload)
+closed.close()
+assert list(closed) == [] and operations == []
+message = payload['input'][1]
+for change, capability in [
+    ({'input': [{**message, 'content': message['content'] * 2}]}, 'content_type'),
+    ({'input': [{**message, 'role': 'developer'}]}, 'message_roles'),
+    ({'input': [{**message, 'role': 'assistant'}]}, 'message_roles'),
+    ({'tools': [{'type': 'function'}]}, 'request_field'),
+    ({'previous_response_id': 'old'}, 'request_field'),
+]:
+    with check.assertRaises(UnsupportedCapability) as caught:
+        events.stream({**payload, **change})
+    assert caught.exception.capability == capability
+large = {'model': 'm', 'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'x' * 200}]}]}
+with check.assertRaisesRegex(ValueError, 'snapshot allowances'):
+    events.stream(large)
+assert adapter.inspect_response('known') == adapter.cancel_response('known') == {'id': 'known'}
+assert operations == [('inspect', 'known'), ('cancel', 'known')]
+valid = SnapshotEvents(direct('small')).stream(payload)
+oversize = SnapshotEvents(direct('oversize')).stream(payload)
+message['content'][0]['text'] = 'changed'
+assert next(valid)['type'] == 'response.completed'
+assert list(valid) == []
+valid.close()
+with check.assertRaisesRegex(ResponsesProtocolError, 'remote operation evidence'):
+    next(oversize)
+assert list(oversize) == []
+""", url, stdin=json.dumps(payload))
+    assert (result.returncode, result.stderr) == (0, "")
+    assert posts == [scalar_post(profile, [("user", ""), ("user", "Now?")]) for profile in ("small", "oversize")]
 
 
 def test_governed_switch_to_string_messages(installed, peer, tmp_path):

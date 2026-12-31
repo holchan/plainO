@@ -6,7 +6,7 @@ from dataclasses import replace
 from .providers import ProviderCapabilities, ResponsesProvider, SnapshotLimits, UnsupportedCapability
 
 
-class StringMessageResponses:
+class StringMessageResponses(ResponsesProvider):
     """Project admitted conversation messages without changing canonical context."""
 
     def __init__(self, provider: ResponsesProvider):
@@ -25,9 +25,6 @@ class StringMessageResponses:
     @property
     def snapshot_limits(self) -> SnapshotLimits:
         return self._provider.snapshot_limits
-
-    def require(self, required: ProviderCapabilities) -> None:
-        self.capabilities.require(required)
 
     def validate_request(self, payload: dict, *, streaming: bool = False) -> dict:
         """Admit a detached canonical request, including its original part arrays."""

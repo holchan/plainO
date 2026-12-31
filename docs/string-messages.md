@@ -36,6 +36,39 @@ current rules. An explicit `--archive-evidence` selection stays a literal JSON
 string in a user message, not a new instruction. Only select an endpoint
 authorized to receive this history, evidence and current instructions.
 
+## Use a JSON-only endpoint
+
+If the service also requires `stream: false`, replace the `components` function
+above with this composition for `--durable-stream`:
+
+```python
+from plaino.snapshot_events import SnapshotEvents
+
+def snapshots(**options):
+    capabilities = ProviderCapabilities(message_roles={"user", "assistant"}, instructions=True)
+    provider = ResponsesProvider(ResponsesClient(**options), capabilities=capabilities)
+    return SnapshotEvents(StringMessageResponses(provider))
+
+def components(state_enabled):
+    return snapshots, ToolRegistry, TurnRunner, TurnStore if state_enabled else None
+```
+
+`StringMessageResponses` is itself a `ResponsesProvider`. Configure roles,
+instructions and any `snapshot_limits` on the inner provider once.
+It preserves delegated inspection and cancellation when
+declared by that provider; neither operation is inferred from a receipt.
+Opening `snapshots(...).stream(request)` checks the full typed input and rejects
+multipart messages before returning a reader. Closing it unread sends nothing.
+The first read sends one scalar request. The same limits apply to the JSON
+receipt. Empty messages survive alongside usable text.
+
+The journal keeps the typed request and one `responses.create` observation,
+not synthetic text deltas. This does not enable native streaming, tools or
+response parents. A queued receipt preserves its response ID without publishing
+an answer or polling. Inspect the saved session as described below before
+attempting further work. For ordinary direct `create`, use the string provider
+without `SnapshotEvents`.
+
 ## Inspect before submitting
 
 ```python
