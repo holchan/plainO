@@ -2,13 +2,32 @@
 
 from array import array
 from bisect import bisect_left
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
 
 from .context import Record, Source
+from .context_selection import _literal_source
 from .retrieval import (
-    Candidate, RetrievalLimits, RetrievalQuery, _allowed, _literal_starts, _snapshot,
+    Candidate, RetrievalLimits, RetrievalQuery, _allowed, _close_iterator, _literal_starts, _snapshot,
 )
+
+
+class _LiteralRecords(Iterator[Record]):
+    """Expose literal identities to the snapshot while preserving its reader lifecycle."""
+
+    def __init__(self, records: Iterable[Record], max_records: int) -> None:
+        self._reader = iter(records)
+        self._remaining = max_records
+
+    def __next__(self) -> Record:
+        record = next(self._reader)
+        if not self._remaining or not isinstance(record, Record):
+            return record
+        self._remaining -= 1
+        return Record(_literal_source(record.source), record.text)
+
+    def close(self) -> None:
+        _close_iterator(self._reader, "original")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +58,13 @@ class _FoldedRecord:
         return offset - extra
 
 
+def _literal_filters(query: RetrievalQuery) -> RetrievalQuery:
+    scopes = tuple(map(str.__str__, query.allowed_scopes))
+    roles = None if query.allowed_roles is None else tuple(map(str.__str__, query.allowed_roles))
+    pins = tuple(_literal_source(pin) for pin in query.pins if str.__str__(pin.scope) in scopes)
+    return replace(query, allowed_scopes=scopes, allowed_roles=roles, pins=pins)
+
+
 class CaselessOccurrenceIndex:
     """Find overlapping, whole-scalar occurrences without normalizing originals."""
 
@@ -48,7 +74,7 @@ class CaselessOccurrenceIndex:
     def rebuild(self, records: Iterable[Record], *, limits: RetrievalLimits) -> None:
         if not isinstance(limits, RetrievalLimits):
             raise TypeError("limits must be RetrievalLimits")
-        originals = _snapshot(records, limits)
+        originals = _snapshot(_LiteralRecords(records, limits.max_records), limits)
         self._rows = tuple(_FoldedRecord.build(*originals[key]) for key in sorted(originals))
 
     def search(self, query: RetrievalQuery) -> list[Candidate]:
@@ -58,6 +84,7 @@ class CaselessOccurrenceIndex:
             raise ValueError("caseless query must be nonblank")
         if not query.limits.max_candidates:
             return []
+        query = _literal_filters(query)
         phrase = query.text.casefold()
         matches = []
         for row in self._rows:
