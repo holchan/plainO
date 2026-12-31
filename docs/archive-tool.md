@@ -40,6 +40,23 @@ and retain LF, CR or CRLF. All three arguments are positive integers;
 Selections are never truncated. Construction, preflight, specifications and
 permission proposals do not read the original.
 
+Before serialization, the line tool admits only a plain `Passage` with a plain
+`Source` whose scope, key, revision and role literally match the approved pin.
+Character bounds must be ordinary nonnegative integers in order, and ordinary
+Unicode scalar text must match their character length. The actual selected
+UTF-8 text must fit the call's `max_bytes`, not just the definition's ceiling.
+Only `kind`, `source` (the four approved fields), `start`, `end` and `text` are
+returned. A foreign cached source, malformed result or overflow raises the fixed,
+content-free `ValueError("archive line result does not match approval")`.
+Rejected values are never relabeled, trimmed, retried or serialized.
+
+This admission makes no second read. The single `EvidenceStore.select_lines`
+call still verifies the whole original digest. The archive remains responsible
+for the original bytes and line-to-character mapping: a `Passage` carries no
+authenticated line-number receipt. A matching-pin cached passage from a wrong
+line that otherwise meets these checks is not independently detected. Use the
+range tool below when review already establishes exact character offsets.
+
 ## Quote only a phrase
 
 When the rest of the line must stay private, use this alternative with the
@@ -152,11 +169,19 @@ For `needs_reconciliation`, match the saved tool effect and call ID to
 model request is evidence of a read, not a published answer.
 Do not issue another grant, replay the read or resubmit an unknown request.
 
-A rejected range return occurs **after reader entry**, not before the read.
-With `WorldTools` and the durable runner it follows the existing `handler_error`
+A rejected line or range return occurs **after reader entry**, not before the read.
+With `WorldTools` and either `TurnRunner` or `DurableStreamingTurnRunner`, a
+rejected line result follows the existing `handler_error`
 path: the one-use receipt remains spent, the tool result and publication remain
 unresolved, and no answer request is sent. The rejected text is not placed in
 tool output, diagnostics, requests or the journal. Reopening and attempted reentry
 retain `needs_reconciliation` without another grant claim, selection or request.
+Inspect the same retained turn with the installed CLI (add `--durable-stream`
+for durable inspection):
+
+```console
+python -m plaino.cli --state history.sqlite --session-id review --state-status
+```
+
 This differs from a withheld grant (no read) and a checked `stale_source` refusal
 (a known refusal after admission).
