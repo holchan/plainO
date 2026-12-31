@@ -46,10 +46,18 @@ Empty spans, split escapes, framing, metadata, required effects, instructions
 and messages raise `ValueError`. Nothing is truncated to fit a limit.
 
 The operation checks the retained items, ordered origins, binding, full request
-and provenance against the supplied authority and model. `max_items` and
-`max_request_bytes` cover the entire preview, not just the quote. Refresh the
-authority and prepare again if the rule changed. The check establishes internal
-consistency, not independent authentication of a caller's plan or archive.
+and provenance against the supplied authority and model. Text and source labels
+must match character for character, even for a `str` subclass with caseless
+comparison. No case folding or Unicode normalization is applied. Changing
+`Straße` to `STRASSE` before the highlight shifts the visible range and raises
+`ValueError`, even if the highlighted `3.13` looks unchanged. Prepare again
+from the saved passage, display the fresh part and select a new range. Don't
+reuse offsets from the edited preview. Refresh the authority first if the rule
+changed.
+
+`max_items` and `max_request_bytes` cover the entire preview, not just the
+quote. The check establishes internal consistency, not independent
+authentication of a caller's plan or archive.
 It never reads the file or a cache, adopts a rule, writes or sends. Inspect
 the new preview and explicitly submit it with the matching current authority
 only when ready.

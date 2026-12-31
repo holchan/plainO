@@ -16,7 +16,9 @@ from plaino.context import Passage, Record, Source
 from plaino.context_budget import OptionalEvidence
 from plaino.conversation_context import ConversationBinding, prepare_conversation_context
 from plaino.quote_selection import select_preview_quote
-from test_cli import adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire, stream_events
+from test_cli import (
+    adopt_cli_rule, installed_cli, installed_quote_host, provider, sse_reply, sse_wire, stream_events,
+)
 
 
 def _authority(rule):
@@ -268,3 +270,204 @@ def test_installed_narrow_governed_cli_quote_after_source_loss(tmp_path, install
     entry = later[0]["context"]["provenance"][1]
     quoted = json.loads(later[0]["request"]["input"][0]["content"][0]["text"])
     print(f"{quoted['text']} at [{entry['start']},{entry['end']}); current={later[0]['request']['instructions']}")
+
+
+class Caseless(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+    def __str__(self):
+        return self.casefold()
+
+
+def test_host_comparison_cannot_mask_source_or_governing_changes(preview):
+    prepared, _, options = preview
+    request = prepared.request
+    rule, selected, *rest = request.provenance
+    instruction, *others = prepared.plan.items
+    wrapped = replace(selected, source=replace(selected.source, key=Caseless("old")))
+    unchanged = replace(request, provenance=(rule, wrapped, *rest))
+    assert select_preview_quote(replace(prepared, request=unchanged), **options).text == "old"
+
+    passage = replace(instruction.passage, text=Caseless("use python 3.14"))
+    payload = deepcopy(request.payload)
+    payload["input"][-1]["content"][0]["text"] = Caseless("OLD")
+    invalids = [
+        replace(prepared, request=replace(request, payload=payload)),
+        replace(prepared, binding=replace(prepared.binding, project_scope=Caseless("PROJECT"))),
+        replace(prepared, binding=replace(prepared.binding, session_scope=Caseless("CHAT"))),
+        replace(prepared, plan=replace(prepared.plan, items=(
+            replace(instruction, passage=passage), *others,
+        ))),
+    ]
+    for field in ("scope", "key", "revision", "role"):
+        changed = replace(selected, source=replace(selected.source, **{
+            field: Caseless(getattr(selected.source, field).upper()),
+        }))
+        invalids.append(replace(prepared, request=replace(
+            request, provenance=(rule, changed, *rest),
+        )))
+    for invalid in invalids:
+        with pytest.raises(ValueError):
+            select_preview_quote(invalid, **options)
+
+
+def test_literal_wrapped_passages_keep_character_coordinates(preview):
+    prepared, _, options = preview
+    wrapped = tuple(replace(item, passage=replace(
+        item.passage, text=Caseless(item.passage.text), source=Source(*(
+            Caseless(getattr(item.passage.source, field))
+            for field in ("scope", "key", "revision", "role")
+        )),
+    )) for item in prepared.plan.items)
+    quote = select_preview_quote(replace(
+        prepared, plan=replace(prepared.plan, items=wrapped), binding=replace(
+            prepared.binding, project_scope=Caseless("project"), session_scope=Caseless("chat"),
+        ),
+    ), **options)
+    assert (quote.text, quote.start, quote.end) == ("old", 53, 56)
+    assert type(quote.text) is str
+    assert tuple(str.__str__(getattr(quote.source, field))
+                 for field in ("scope", "key", "revision", "role")) == ("archive", "old", "rev", "tool")
+
+
+def _returning_version_host(base_url, send):
+    from plaino.context import Passage, Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.context_request import read_submitted_passage
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.governing_state import GoverningStore
+    from plaino.quote_selection import select_preview_quote
+    from plaino.responses import ResponsesClient
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+
+    with TurnStore("preview.sqlite", read_only=True) as store:
+        page = store.recovery_page("original", limit=2, max_effects=4, max_bytes=100_000)
+        original, = page["rows"]
+        assert page["exhausted"] and original["status"] == "published"
+    saved = read_submitted_passage(
+        original, session_id="original", turn_id=original["turn_id"], item_index=1,
+        max_items=3, max_envelope_bytes=4096, max_selected_bytes=14,
+    )
+    assert (saved.text, saved.start, saved.end) == ("Straße: 3.13!", 4, 17)
+    authority = GoverningStore("rules.sqlite", read_only=True).load("catalogue")
+    assert authority.instructions[0].text == "Use Python 3.14"
+    prompt = "What changed?"
+    options = dict(authority=authority, model="quote-model", max_items=3, max_request_bytes=4096)
+
+    def prepare(passage):
+        return prepare_conversation_context(
+            ConversationBinding("catalogue", "later", authority.revision),
+            current_input=Passage(Source("later", "ask", "1", "user"), 0, len(prompt), prompt),
+            selected=[OptionalEvidence(passage)], max_bytes=1000, **options,
+        )
+
+    def highlight(preview, wrapper, *, edit=False, limit=4):
+        part = preview.request.payload["input"][0]["content"][0]
+        text = part["text"]
+        if edit:
+            text = text.replace("Straße", "STRASSE")
+        part["text"] = wrapper(text)
+        start = part["text"].index("3.13")
+        return select_preview_quote(
+            preview, request_path=preview.request.provenance[1].request_path,
+            start=start, end=start + 4, max_selected_bytes=limit, **options,
+        )
+
+    for wrapper in (str, Caseless):
+        for change in ({"edit": True}, {"limit": 3}):
+            try:
+                unexpected = highlight(prepare(saved), wrapper, **change)
+            except ValueError:
+                continue
+            raise AssertionError(f"{wrapper.__name__} {change} returned {unexpected!r}")
+        quote = highlight(prepare(saved), wrapper)
+        assert quote == Passage(saved.source, 12, 16, "3.13")
+    narrowed = prepare(quote)
+    if send:
+        with TurnStore("preview.sqlite") as store:
+            store.create_session("later")
+            runner = DurableStreamingTurnRunner(ResponsesClient(base_url, timeout=5), store)
+            runner.run("later", prompt, model="quote-model", prepared_context=narrowed,
+                       authority=authority)
+    print("changed preview rejected; quote=3.13 [12,16); current=Use Python 3.14")
+
+
+def test_installed_reject_shifted_preview_before_quoting_version(
+    tmp_path, installed_quote_host, provider,
+):
+    run = installed_quote_host
+    base_url, posts, replies = provider
+    replies.extend(sse_reply(sse_wire(stream_events(text))) for text in ("Noted.", "Compared."))
+    version = tmp_path / "version.txt"
+    journal = tmp_path / "preview.sqlite"
+    rules = tmp_path / "rules.sqlite"
+    initial = "old Straße: 3.13! end".encode("utf-8")
+    version.write_bytes(initial)
+    adopt_rule = inspect.getsource(adopt_cli_rule) + "\nadopt_cli_rule('rules.sqlite', sys.argv[1])"
+    run(adopt_rule, "Use Python 3.13")
+    answer = run(
+        "import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+        "--durable-stream", "--state", journal.name, "--session-id", "original",
+        "--governing-state", rules.name, "--project-scope", "catalogue",
+        "--evidence-root", str(tmp_path), "--evidence", "version.txt:4:17",
+        "--model", "quote-model", "--api-key-env", "CHAT_KEY", "--base-url", base_url, "Which?",
+    )
+    assert answer.strip() == "Noted." and len(posts) == 1
+    original = _publication(journal, "original")
+    assert original[1]["messages"][-1] == {"role": "assistant", "content": "Noted."}
+    version.unlink()
+    run(adopt_rule, "Use Python 3.14")
+    host = (inspect.getsource(Caseless) + inspect.getsource(_returning_version_host)
+            + "\n_returning_version_host(sys.argv[1], sys.argv[2] == 'send')")
+    before = _snapshot(journal), _snapshot(rules)
+    result = run(host, base_url, "preview")
+    assert result.strip() == "changed preview rejected; quote=3.13 [12,16); current=Use Python 3.14"
+    assert len(posts) == 1 and before == (_snapshot(journal), _snapshot(rules))
+    assert run(host, base_url, "send") == result
+    assert not version.exists() and _publication(journal, "original") == original
+    later = _publication(journal, "later")
+    assert later[1]["messages"][-1] == {"role": "assistant", "content": "Compared."}
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2
+    source = {"scope": tmp_path.as_uri(), "key": "version.txt", "role": "tool",
+              "revision": "sha256:" + hashlib.sha256(initial).hexdigest()}
+    for post, (proposal, _), session, revision, rule, prompt, start, end, text in (
+        (posts[0], original, "original", 1, "Use Python 3.13", "Which?", 4, 17, "Straße: 3.13!"),
+        (posts[1], later, "later", 2, "Use Python 3.14", "What changed?", 12, 16, "3.13"),
+    ):
+        body = post["body"]
+        assert body["stream"] is True and body["instructions"] == rule
+        evidence, question = body["input"]
+        assert question == {"role": "user", "content": [{"type": "input_text", "text": prompt}]}
+        part, = evidence["content"]
+        assert evidence["role"] == "user" and part["type"] == "input_text"
+        assert json.loads(part["text"]) == {
+            "kind": "evidence", "source": source, "start": start, "end": end, "text": text,
+        }
+        context = proposal["context"]
+        assert proposal["request"] == body
+        assert context["request"] == {key: value for key, value in body.items() if key != "stream"}
+        assert context["binding"] == {"project_scope": "catalogue", "session_scope": session,
+                                      "authority_revision": revision}
+        assert context["origins"] == ["governing", "selected", "current_input"]
+        assert context["provenance"][1] == {
+            "item_index": 1, "kind": "evidence", "source": source, "start": start, "end": end,
+            "request_path": list(_path(0)), "request_start": 0, "request_end": len(part["text"]),
+        }
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as database:
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (2,)
+        assert database.execute(
+            "SELECT json_extract(request_json,'$.context.provenance[1].start'), "
+            "json_extract(request_json,'$.context.provenance[1].end'), "
+            "json_extract(json_extract(request_json,'$.request.input[0].content[0].text'),'$.text'), "
+            "json_extract(request_json,'$.request.instructions') FROM turns "
+            "WHERE session_id='later' AND response_json IS NOT NULL",
+        ).fetchall() == [(12, 16, "3.13", "Use Python 3.14")]
+    print(result.strip())
