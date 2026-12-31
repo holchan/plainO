@@ -295,8 +295,8 @@ class ToolRegistry:
         }
         return _Tool(specification, handler, signature)
 
-    def snapshot(self) -> _ToolSnapshot:
-        """Pin the published map while sharing the lock, consumed IDs and observer.
+    def snapshot(self, *, names: tuple[str, ...] | None = None) -> _ToolSnapshot:
+        """Pin all tools or an ordered tuple of distinct registered names.
 
         Registration replaces the map. Share only the dispatch dependencies,
         without copying host state or invoking serialization hooks.
@@ -307,13 +307,28 @@ class ToolRegistry:
                 or type(self).__getattribute__ is not object.__getattribute__):
             raise TypeError("snapshot requires a base ToolRegistry; wrap its snapshot "
                             "for custom dispatch or specifications")
+        if names is not None and (type(names) is not tuple or any(type(name) is not str for name in names)):
+            raise ValueError("names must be a tuple of distinct registered tool names or None")
         bound = ToolRegistry()
         with self._lock:
-            bound._tools = self._tools
+            published = self._tools
             bound._lock = self._lock
             bound._call_ids = self._call_ids
             bound._observe = self._observe
             bound._max_argument_bytes = self._max_argument_bytes
+        if names is None:
+            bound._tools = published
+        elif names:
+            requested = set(names)
+            selected = {}
+            for name, tool in published.items():
+                if str.__str__(name) in requested:
+                    if type(name) is not str:
+                        raise ValueError("selected tools must be registered with plain string names")
+                    selected[name] = tool
+            if len(selected) != len(names):
+                raise ValueError("names must contain distinct registered tool names")
+            bound._tools = {name: selected[name] for name in names}
         return _ToolSnapshot(bound)
 
     def specifications(self) -> list[dict]:

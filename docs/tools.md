@@ -50,6 +50,22 @@ subclasses or replaced `dispatch` or `specifications` methods rather than
 copying custom state or silently dropping host policy. The original registry's
 public methods still work.
 
+To offer just metadata for one turn, register file and search operations once,
+then use `registry.snapshot(names=("inspect_file",))`. Pass that snapshot (or
+your authorization wrapper around it) to either runner. Each follow-up keeps
+the same definitions and handlers, even if the host changes its selection for
+the next turn. A proposed `read_file` gets `unknown_tool` without entering the
+handler. Its call ID is consumed across the parent and sibling snapshots.
+
+Omit `names` or pass `None` for the whole catalogue in registration order.
+Otherwise supply a tuple of distinct registered plain strings in the order to
+advertise; `()` selects nothing. Selection matches literal names, not aliases
+defined by string subclasses. An invalid selection, including a name registered
+as a string subclass, raises `ValueError` without dispatch or observation.
+Selection is not permission: check current session, operation and path
+and claim any required grant before handler entry. `ToolView` is a separate
+presentation and normalization API, not an executable binding.
+
 Here the host allows only the status read for A7 and can withdraw access
 between calls. Call `run_lookup` once with a configured client and a store
 containing an `orders` session to send the request.

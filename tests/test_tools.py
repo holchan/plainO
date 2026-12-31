@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import json
 from pathlib import Path
@@ -16,7 +17,8 @@ import pytest
 import plaino.tools
 from plaino.tools import ObservationError, ToolRegistry
 from plaino.session import MemoryTurnStore, ToolObservations, TurnRunner
-from test_cli import installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
+from test_cli import (completed, installed_cli, installed_quote_host as run_installed,
+                      provider as responses_server, sse_reply, sse_wire, stream_events)
 
 
 def parameters():
@@ -48,6 +50,8 @@ def test_snapshot_pins_whole_batches_and_shares_dispatch_checks():
     def batch():
         yield "increment", "Increment", parameters(), lambda amount: entries.append(amount)
         during.append(registry.snapshot())
+        with pytest.raises(ValueError):
+            registry.snapshot(names=("increment",))
         yield "other", "Other", parameters(), lambda value: entries.append(value)
 
     registry.register_many(batch())
@@ -77,6 +81,96 @@ def test_snapshot_pins_whole_batches_and_shares_dispatch_checks():
     assert entries == [2]
 
 
+def test_selected_snapshot_pins_order_and_shares_dispatch_with_parent_and_siblings():
+    entries, observations = [], []
+    registry = ToolRegistry(observe=observations.append, max_argument_bytes=14)
+    registry.register("increment", "Add", parameters(), lambda amount: entries.append(amount))
+    registry.register("hidden", "Subtract", parameters(), lambda amount: entries.append(-amount))
+    registry.register("other", "Other", parameters(), lambda value: entries.append(value))
+    whole = registry.snapshot(names=None)
+    assert whole.specifications() == registry.snapshot().specifications()
+    choices = ["other", "increment"]
+    selected = registry.snapshot(names=tuple(choices))
+    empty = registry.snapshot(names=())
+    choices.append("hidden")
+    sibling = registry.snapshot(names=tuple(choices))
+    exported = selected.specifications()
+    exported[1]["parameters"]["properties"]["amount"]["type"] = "number"
+    exported.append(whole.specifications()[1])
+    registry.register("later", "Later", parameters(), lambda amount: entries.append(amount))
+    assert selected.specifications() == [whole.specifications()[2], whole.specifications()[0]]
+    assert empty.specifications() == []
+    assert entries == observations == []
+
+    omitted = call("omitted", "hidden")
+    denial = selected.dispatch(omitted)
+    assert denial["call_id"] == "omitted" and error_code(denial) == "unknown_tool"
+    assert observations == [{"phase": "attempted", "call": omitted},
+                            {"phase": "failed", "call": omitted, "result": denial, "handler_started": False}]
+    for owner in (registry, sibling, whole):
+        assert error_code(owner.dispatch(omitted)) == "duplicate_call"
+    assert len(observations) == 2 and entries == []
+    assert error_code(empty.dispatch(call("empty"))) == "unknown_tool"
+    assert error_code(selected.dispatch(call("late", "later"))) == "unknown_tool"
+    assert error_code(selected.dispatch(call("size", arguments='   {"amount":2}'))) == "invalid_arguments"
+    assert error_code(selected.dispatch(call("schema", arguments='{"amount":0.5}'))) == "invalid_arguments"
+    assert error_code(selected.dispatch(call("signature", "other"))) == "invalid_arguments"
+    assert all(event["handler_started"] is False for event in observations[1::2])
+    assert sibling.dispatch(call("fresh", "hidden"))["output"] == "null"
+    assert error_code(selected.dispatch(call("fresh"))) == "duplicate_call"
+    assert selected.dispatch(call("allowed"))["output"] == "null"
+    assert entries == [-2, 2]
+
+
+def test_invalid_snapshot_selection_is_idle_and_all_or_nothing():
+    class Name(str):
+        pass
+
+    entries, observations = [], []
+    registry = ToolRegistry(observe=observations.append)
+    registry.register("increment", "Add", parameters(), lambda amount: entries.append(amount))
+    original = registry.specifications()
+    for names in ("increment", ["increment"], (Name("increment"),), ([],), ("",),
+                  ("increment", "increment"), ("increment", "absent")):
+        with pytest.raises(ValueError):
+            registry.snapshot(names=names)
+    with pytest.raises(TypeError):
+        registry.snapshot(("increment",))
+    assert registry.specifications() == original and entries == observations == []
+    assert registry.dispatch(call("increment"))["output"] == "null" and entries == [2]
+
+
+def test_snapshot_selection_never_calls_registered_name_hooks_or_accepts_aliases():
+    entries, observations, lookups = [], [], []
+    registry = ToolRegistry(observe=observations.append)
+    audit = call("check-1")
+
+    class CatalogName(str):
+        def __hash__(self):
+            lookups.append("hash")
+            return hash(self.casefold())
+
+        def __eq__(self, other):
+            lookups.append("compare")
+            registry.dispatch(audit)
+            return self.casefold() == other.casefold()
+
+    registry.register("increment", "Audit", parameters(), lambda amount: entries.append(amount))
+    registry.register(CatalogName("Read_File"), "Read", parameters(), lambda amount: entries.append(-amount))
+    lookups.clear()
+    registry.snapshot()
+    with pytest.raises(ValueError):
+        registry.snapshot(names=("read_file", "missing"))
+    assert lookups == entries == observations == []
+    for name in ("read_file", "Read_File"):
+        with pytest.raises(ValueError):
+            registry.snapshot(names=(name,))
+    selected = registry.snapshot(names=("increment",))
+    assert lookups == entries == observations == []
+    assert registry.dispatch(audit)["output"] == "null" and entries == [2]
+    assert error_code(selected.dispatch(audit)) == "duplicate_call"
+
+
 def test_snapshot_refuses_to_bypass_current_host_approval_before_submission():
     approved = {2}
     checks, entries, observations = [], [], []
@@ -92,6 +186,8 @@ def test_snapshot_refuses_to_bypass_current_host_approval_before_submission():
     registry.register("increment", "Increment", parameters(), lambda amount: entries.append(amount))
     with pytest.raises(TypeError, match="dispatch"):
         registry.snapshot()
+    with pytest.raises(TypeError, match="dispatch"):
+        registry.snapshot(names=("increment",))
     assert [tool["name"] for tool in registry.specifications()] == ["increment"]
     assert checks == entries == observations == []
     registry.dispatch(call("first"))
@@ -112,6 +208,8 @@ def test_snapshot_refuses_filtered_specifications_without_revealing_hidden_tools
     registry.register("hidden", "Hidden", parameters(), lambda amount: amount)
     with pytest.raises(TypeError, match="specifications"):
         registry.snapshot()
+    with pytest.raises(TypeError, match="specifications"):
+        registry.snapshot(names=("hidden",))
     assert [tool["name"] for tool in registry.specifications()] == ["increment"]
 
 
@@ -321,6 +419,235 @@ def test_installed_bound_lookup_stream_continuation(tmp_path, installed_cli, res
 
 def test_installed_bound_lookup_reopen_after_handler_loss(tmp_path, installed_cli, responses_server):
     exercise_installed_lookup(tmp_path, installed_cli, responses_server, "loss")
+
+
+def installed_manifest_host():
+    import json
+    import sys
+    import time
+
+    from plaino.file_tools import register_file_tools
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.search_tools import register_search_tools
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import PermissionProposal, grant_permission
+    from plaino.tools import ToolRegistry
+
+    base, mode = sys.argv[1:]
+    session, state = "release", "release.sqlite"
+    observations = ToolObservations()
+    grants = GrantStore(state)
+    permission = PermissionProposal("release", "inspect_file", "read")
+    if mode != "retry":
+        now = time.time()
+        grants.create(grant_permission(permission, source="user", user_event_id="approve-manifest",
+                                       grant_id="allow-meta", now=now, expires_at=now + 600))
+
+    def observe(event):
+        proposal = event["call"]
+        if event["phase"] == "attempted" and proposal["name"] == "inspect_file":
+            turn = store.recover(session)[-1]
+            attempt = turn["effects"][-1]
+            if (turn["session_id"] != permission.conversation_id or proposal["name"] != permission.tool_name
+                    or json.loads(proposal["arguments"]) != {"path": "pyproject.toml"}
+                    or attempt["call_id"] != proposal["call_id"] or attempt["status"] != "unknown"):
+                raise PermissionError("Not an approved manifest inspection")
+            claim = grants.claim("allow-meta", permission, expected_revision=grants.get("allow-meta").revision,
+                                 attempt_id=attempt["effect_id"], call_id=proposal["call_id"], now=time.time())
+            if not claim.allowed:
+                raise PermissionError(claim.reason)
+        observations(event)
+
+    registry = ToolRegistry(observe=observe)
+    files = register_file_tools(registry, allowed_root="project")
+    register_search_tools(registry, allowed_root="project")
+    selected = registry.snapshot(names=("inspect_file",))
+    entries = []
+
+    def record_entry(frame, event, arg):
+        if event == "call" and frame.f_code in (files.inspect_file.__code__, files.read_file.__code__):
+            receipts = grants.list_receipts(session, max_receipts=2, max_bytes=4096)
+            entries.append({"handler": frame.f_code.co_name,
+                            "admissions": [[item.grant.grant_id, item.call_id] for item in receipts]})
+
+    owner = TurnRunner if mode == "direct" else DurableStreamingTurnRunner
+    with TurnStore(state) as store:
+        if mode in ("direct", "lost"):
+            store.create_session(session)
+        runner = owner(ResponsesClient(base, timeout=5), store=store, tools=selected,
+                       tool_observations=observations)
+        sys.setprofile(record_entry)
+        try:
+            result = runner.run(session, "Inspect pyproject.toml metadata.", model="m",
+                                instructions="Metadata only.", max_tool_rounds=2)
+        except DurableStreamingTurnError as error:
+            assert error.code == {"lost": "stream_unknown", "retry": "needs_reconciliation"}[mode]
+            outcome = {"code": error.code, "turn_id": error.turn_id, "effect_id": error.effect_id}
+        else:
+            assert mode in ("direct", "stream")
+            messages = result.messages if mode == "direct" else result.publication["messages"]
+            outcome = {"answer": messages[-1]["content"]}
+        finally:
+            sys.setprofile(None)
+    with TurnStore(state, read_only=True) as reopened:
+        turns = reopened.recover(session)
+    print(json.dumps(dict(outcome, entries=entries, events=observations.events(),
+                          catalogue=registry.snapshot().specifications(), turns=turns)))
+
+
+def manifest_reply(requests, identity, *, tool=None, text=None, direct=False, interrupt=False):
+    events = stream_events(text) if text else stream_events()
+    response = events[-1]["response"]
+    events[0]["response"]["id"] = response["id"] = identity
+    if tool:
+        name, call_id, arguments = tool
+        response["output"] = [{"id": "item-" + identity, "type": "function_call", "status": "completed",
+                               "name": name, "call_id": call_id, "arguments": json.dumps(arguments)}]
+
+    def send(handler):
+        request = requests[-1]
+        request["wire_bytes"] = int(handler.headers["Content-Length"])
+        if request["wire_bytes"] > 1500:
+            handler.send_error(413)
+        elif direct:
+            payload = json.dumps(response).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+        else:
+            sse_reply(sse_wire(events[:-1] if interrupt else events))(handler)
+
+    return send
+
+
+def check_manifest_journal(state, report, bodies, mode):
+    turn = report["turns"][-1]
+    with closing(sqlite3.connect(state)) as database:
+        assert "PRIVATE_BODY" not in "".join(database.iterdump())
+        rows = database.execute("SELECT response_json FROM turns WHERE session_id='release' ORDER BY rowid").fetchall()
+        assert [json.loads(value) if value else None for value, in rows] == [
+            saved["response"] for saved in report["turns"]]
+        assert database.execute("SELECT grant_id FROM plaino_grants").fetchall() == [("allow-meta",)]
+        meta, = [effect for effect in turn["effects"] if effect["call_id"] == "meta-1"]
+        assert database.execute("SELECT grant_id, call_id, attempt_id FROM plaino_grant_receipts").fetchall() == [
+            ("allow-meta", "meta-1", meta["effect_id"])]
+        assert meta["status"] == "observed"
+        saved = meta["result"] if mode == "direct" else meta["result"]["result"]
+        assert [saved] == bodies[1]["input"]
+        if mode == "lost":
+            assert rows == [(None,)] and database.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+            assert turn["status"] == "needs_reconciliation" and turn["turn_id"] == report["turn_id"]
+            unknown, = [effect for effect in turn["effects"] if effect["status"] == "unknown"
+                        and effect["tool_call"]["type"] == "model_request"]
+            assert unknown["effect_id"] == report["effect_id"]
+            assert unknown["tool_call"]["arguments"] == bodies[1]
+        else:
+            assert all(saved["status"] == "published" for saved in report["turns"])
+            assert turn["response"]["messages"][1]["content"] == report["answer"]
+            if mode == "stream":
+                assert len(rows) == 2 and report["turns"][0]["response"]["messages"] == bodies[0]["input"][:2]
+                denial, = database.execute("SELECT result_json FROM effects WHERE call_id='body-1'").fetchone()
+                assert json.loads(denial) == {"result": bodies[2]["input"][0], "dispatch": report["events"][-1]}
+
+
+def exercise_selected_manifest(tmp_path, run_installed, responses_server, mode):
+    base, requests, replies = responses_server
+    root = base.removesuffix("/v1")
+    endpoint = f"{root}/{mode}/v1"
+    state = tmp_path / "release.sqlite"
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = project / "pyproject.toml"
+    content = '[project]\nname = "PRIVATE_BODY"\n# caf\u00e9\n'.encode()
+    manifest.write_bytes(content)
+    revision = "sha256:" + hashlib.sha256(content).hexdigest()
+    cli = "import runpy; runpy.run_module('plaino.cli', run_name='__main__')"
+    session = ("--state", state, "--session-id", "release")
+    direct, stream = mode == "direct", mode == "stream"
+    prompt = [{"role": "user", "content": "Inspect pyproject.toml metadata."}]
+    if stream:
+        replies.append(completed("Review CI."))
+        answer = run_installed(cli, *session, "--base-url", root + "/chat/v1", "--model", "m", "--anonymous", "Start.")
+        assert answer.strip() == "Review CI."
+        chat, = requests
+        assert chat["path"] == "/chat/v1/responses" and "tools" not in chat["body"]
+        prompt = [{"role": "user", "content": "Start."}, {"role": "assistant", "content": "Review CI."}] + prompt
+
+    inspection = ("inspect_file", "meta-1", {"path": manifest.name})
+    replies.append(manifest_reply(requests, "metadata", tool=inspection, direct=direct))
+    if stream:
+        read = {"path": manifest.name, "revision": revision, "start": 0,
+                "end": len(content.decode()), "max_bytes": len(content)}
+        replies.append(manifest_reply(requests, "body", tool=("read_file", "body-1", read)))
+    expected = "Metadata only. Body unavailable." if stream else "Manifest inspected."
+    replies.append(manifest_reply(requests, "answer", text=expected, direct=direct, interrupt=mode == "lost"))
+    host = inspect.getsource(installed_manifest_host) + "\ninstalled_manifest_host()"
+    report = json.loads(run_installed(host, endpoint, mode))
+    assert report["entries"] == [{"handler": "inspect_file", "admissions": [["allow-meta", "meta-1"]]}]
+    events = report["events"]
+    assert [event["phase"] for event in events] == ["attempted", "completed"] + (["attempted", "failed"] if stream else [])
+    assert events[1]["handler_started"] is True
+    if mode == "lost":
+        status = json.loads(run_installed(cli, *session, "--state-status", "--durable-stream"))
+        turn, = status["turns"]
+        assert status["session_id"] == "release" and turn["turn_id"] == report["turn_id"]
+        assert turn["status"] == "needs_reconciliation"
+        unknown, = [effect for effect in turn["effects"] if effect["effect_id"] == report["effect_id"]]
+        assert unknown["status"] == "unknown"
+        retry = json.loads(run_installed(host, endpoint, "retry"))
+        assert retry["code"] == "needs_reconciliation" and retry["turns"] == report["turns"]
+        assert retry["entries"] == retry["events"] == []
+        print(retry["code"])
+    else:
+        assert report["answer"] == expected
+        print(report["answer"])
+
+    assert "PRIVATE_BODY" not in json.dumps([requests, report])
+    tool_requests = requests[1:] if stream else requests
+    assert [request["path"] for request in tool_requests] == [f"/{mode}/v1/responses"] * (3 if stream else 2)
+    bodies = [request["body"] for request in tool_requests]
+    assert bodies[0]["input"] == prompt and "previous_response_id" not in bodies[0]
+    catalogue = report["catalogue"]
+    assert [item["name"] for item in catalogue] == ["inspect_file", "read_file", "discover_files", "search_text"]
+    for request in tool_requests:
+        body = request["body"]
+        assert body["tools"] == catalogue[:1] and body["instructions"] == "Metadata only."
+        assert body["stream"] is not direct
+        selected = request["wire_bytes"]
+        assert selected == len(json.dumps(body, ensure_ascii=False, allow_nan=False).encode())
+        full = len(json.dumps(dict(body, tools=catalogue), ensure_ascii=False, allow_nan=False).encode())
+        assert selected <= 1500 < full
+        print(f"{mode}: {selected} bytes selected vs {full} full")
+    assert bodies[1]["previous_response_id"] == "metadata"
+    metadata, = bodies[1]["input"]
+    assert metadata == events[1]["result"] and metadata["call_id"] == "meta-1"
+    assert metadata["type"] == "function_call_output"
+    assert json.loads(metadata["output"]) == {"kind": "file_metadata", "source": {
+        "path": manifest.name, "revision": revision, "encoding": "utf-8",
+        "bytes": manifest.stat().st_size, "characters": len(content.decode())}}
+    if stream:
+        assert bodies[2]["previous_response_id"] == "body"
+        denied, = bodies[2]["input"]
+        assert denied["call_id"] == "body-1" and error_code(denied) == "unknown_tool"
+        assert events[-1]["handler_started"] is False and events[-1]["result"] == denied
+    check_manifest_journal(state, report, bodies, mode)
+
+
+def test_installed_selected_manifest_direct(tmp_path, run_installed, responses_server):
+    exercise_selected_manifest(tmp_path, run_installed, responses_server, "direct")
+
+
+def test_installed_selected_manifest_reopen_stream(tmp_path, run_installed, responses_server):
+    exercise_selected_manifest(tmp_path, run_installed, responses_server, "stream")
+
+
+def test_installed_selected_manifest_interrupted(tmp_path, run_installed, responses_server):
+    exercise_selected_manifest(tmp_path, run_installed, responses_server, "lost")
 
 
 @pytest.mark.parametrize("invalid", [
