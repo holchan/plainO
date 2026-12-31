@@ -20,6 +20,25 @@ with TurnStore("conversation.sqlite") as store:
     })
 ```
 
+## Initialization
+
+The caller selects the SQLite file. Missing journal tables and indexes are
+created together in one explicit deferred transaction. Failed setup rolls back
+new schema objects and preserves preexisting schema and data; it does not migrate
+incompatible tables. The acquired connection is closed on failure. The original
+exception propagates unchanged when cleanup succeeds. If rollback or close also
+fails, a `BaseExceptionGroup` (an `ExceptionGroup` for ordinary exceptions)
+retains the original error and each cleanup failure, including their tracebacks.
+Cleanup failure is not evidence that rollback or resource release succeeded.
+
+A complete writable reopen does not start a schema transaction or reserve the
+writer. The schema read finishes before missing objects are created, allowing
+concurrent initialization without upgrading a retained read lock. Read-only
+reopening validates without creating or changing schema. Existing SQLite
+settings, the five-second busy timeout and subsequent publication transactions
+are unchanged. Construction and inspection never execute, replay, reconcile or
+publish an unresolved effect.
+
 ## Envelopes and boundaries
 
 Session IDs, turn IDs, effect IDs and tool `call_id` values are non-empty strings and are unique at their respective boundaries. Requests, tool calls, observations and responses are JSON objects. A tool call requires `call_id`, `name` and `arguments`; arguments may be a JSON object or a provider-compatible JSON string. User messages are stored as `{id, role: "user", content}`. Assistant messages contain the compact JSON response envelope as their content so reopening the database does not lose provider fields.
