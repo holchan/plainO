@@ -42,7 +42,7 @@ def _configure(files, limits):
         raise TypeError("Supply a ScopedFiles-compatible reader and TomlStringLimits.")
 
 
-def _arguments(path, revision, key_path, max_bytes, limits):
+def _arguments(path, revision, key_path, max_bytes, limits) -> list[str]:
     if (type(path) is not str or not path or len(path) > 4096
             or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF
                    or char in '\\:<>"|?*' for char in path)):
@@ -57,6 +57,7 @@ def _arguments(path, revision, key_path, max_bytes, limits):
         raise _Rejected("invalid_key_path")
     if len(key_path) > limits.max_path_depth:
         raise _Rejected("depth_limit")
+    key_path = key_path.copy()
     if any(type(part) is not str or not part or len(part) > limits.max_source_bytes
            or re.search(r"[\ud800-\udfff]", part) for part in key_path):
         raise _Rejected("invalid_key_path")
@@ -64,6 +65,7 @@ def _arguments(path, revision, key_path, max_bytes, limits):
         raise _Rejected("invalid_key_path")
     if type(max_bytes) is not int or not 0 <= max_bytes <= limits.max_result_bytes:
         raise _Rejected("invalid_byte_limit")
+    return key_path
 
 
 def _checked(result):
@@ -97,7 +99,7 @@ def read_toml_string(files: TomlReader, *, path: str, revision: str, key_path: l
     """Return a derived string selection, never neighboring text or raw offsets."""
     _configure(files, limits)
     try:
-        _arguments(path, revision, key_path, max_bytes, limits)
+        key_path = _arguments(path, revision, key_path, max_bytes, limits)
         source = _inspect(files, path, revision, limits)
         captured = _checked(files.read_file(path, revision, 0, source["characters"], source["bytes"]))
         if any(captured["source"][name] != value for name, value in source.items()):
@@ -122,7 +124,7 @@ def read_toml_string(files: TomlReader, *, path: str, revision: str, key_path: l
         size = len(selected.encode("utf-8"))
         if size > max_bytes:
             raise _Rejected("result_too_large")
-        return {"kind": "toml_string_selection", "source": source, "key_path": list(key_path),
+        return {"kind": "toml_string_selection", "source": source, "key_path": key_path,
                 "value": selected, "selected_bytes": size}
     except _Rejected as error:
         return {"error": {"code": str(error), "message": "Cannot select the pinned TOML string."}}
