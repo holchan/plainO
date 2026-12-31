@@ -1,6 +1,6 @@
 """Measure one reviewed WorldTools read before selecting a grant."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from hashlib import sha256
 import json
 import re
@@ -11,7 +11,7 @@ from .event_output import EventOutputLimits, ResponsesEventAdapter
 from .file_tools import _FileError, _parts
 from .responses import ResponsesClient
 from .session import TurnError, _validate_messages
-from .streaming_turn import StreamingTurnLimits
+from .streaming_turn import NumberedStreamingTurnLimits, StreamingTurnLimits
 from .tools import ToolRegistry, _arguments, _encode, _equal, _pairs
 from .world_tools import _refusal
 
@@ -99,12 +99,19 @@ def _stream_response(marker, model, turn_id, bounds):
     parent = observation["response_id"]
     if parent != response["id"]:
         raise ValueError("Stream response identity mismatch")
-    limits = StreamingTurnLimits(**bounds)
+    limits_type = NumberedStreamingTurnLimits if "first_sequence" in bounds else StreamingTurnLimits
+    if type(bounds) is not dict or set(bounds) != {field.name for field in fields(limits_type)}:
+        raise ValueError("Expected the complete recorded stream limits")
+    limits = limits_type(**bounds)
     adapter = ResponsesEventAdapter(parent, origin=model["effect_id"], turn=turn_id, limits=EventOutputLimits(
         max_events=limits.max_events, max_event_chars=min(limits.max_event_chars, limits.max_raw_evidence_chars),
         max_total_chars=limits.max_raw_evidence_chars, max_depth=limits.max_depth, max_nodes=limits.max_nodes))
     output_events = output_chars = 0
-    for event in events:
+    for index, event in enumerate(events):
+        if isinstance(limits, NumberedStreamingTurnLimits):
+            sequence = event.get("sequence_number")
+            if type(sequence) is not int or sequence != limits.first_sequence + index:
+                raise ValueError("Stream sequence discontinuity")
         outputs = adapter.feed(event)
         output_events += len(outputs)
         output_chars += sum(len(item.event.text or "") for item in outputs)
