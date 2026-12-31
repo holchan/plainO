@@ -247,13 +247,20 @@ class ChatCompletionsProvider:
         complete = reason == "stop"
         if complete and (message.get("tool_calls") or message.get("function_call")):
             raise ValueError
+        text, refusal = message.get("content"), message.get("refusal")
+        if complete and refusal is not None:
+            if text not in (None, ""):
+                raise ValueError
+            text = None
         content = []
-        for key, kind in (("content", "output_text"), ("refusal", "refusal")):
-            value = message.get(key)
-            if value is not None:
-                if type(value) is not str:
-                    raise ValueError
-                content.append({"type": kind, "text" if key == "content" else "refusal": value})
+        if text is not None:
+            if type(text) is not str:
+                raise ValueError
+            content.append({"type": "output_text", "text": text})
+        if refusal is not None:
+            if type(refusal) is not str:
+                raise ValueError
+            content.append({"type": "refusal", "refusal": refusal})
         if complete and not content:
             raise ValueError
         status = "completed" if complete else "incomplete"
@@ -429,15 +436,12 @@ class ChatCompletionsToolTurn(ChatCompletionsProvider):
             if (raw.get("error") is not None or message.get("function_call") is not None
                     or message.get("audio") is not None):
                 raise ValueError
+            if choice["finish_reason"] == "stop":
+                if message.get("tool_calls") not in (None, []):
+                    raise ValueError
+                return result
             has_text = message.get("content") not in (None, "")
             has_refusal = message.get("refusal") is not None
-            if choice["finish_reason"] == "stop":
-                if message.get("tool_calls") not in (None, []) or (has_text and has_refusal):
-                    raise ValueError
-                if has_refusal and message.get("content") == "":
-                    parts = result["output"][0]["content"]
-                    parts[:] = [part for part in parts if part["type"] == "refusal"]
-                return result
             if (continuing or choice["finish_reason"] != "tool_calls" or has_text or has_refusal
                     or message.get("annotations") not in (None, [])
                     or message.keys() - {"role", "content", "refusal", "tool_calls", "function_call",

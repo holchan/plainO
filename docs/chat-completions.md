@@ -78,11 +78,12 @@ calling `create`.
 ## Results and incomplete outcomes
 
 A reply must have a nonempty string `id`, exactly one choice at integer index
-zero, an assistant message, and a recognized finish reason. A `stop` reply with
-literal string content becomes a completed Responses-shaped message with an
-`output_text` part. A native string `refusal` becomes an explicit refusal part;
-null content is allowed when a refusal supplies the completed answer. There is
-no fabricated output-item ID or completion timestamp. The response ID is the
+zero, an assistant message, and a recognized finish reason. On `stop`, string
+`content` becomes an `output_text` part when `refusal` is absent or `null`.
+A string `refusal` with missing, `null` or empty `content` produces just one
+refusal part. Neither adapter combines nonempty `content` with a non-null
+`refusal`: these native fields compete, unlike ordered Responses content parts.
+There is no fabricated output-item ID or completion timestamp. The response ID is the
 exact native ID. The entire admitted decoded reply, including native model,
 creation time, extra fields and finish reason, remains separately under
 `provider_evidence`.
@@ -90,12 +91,14 @@ creation time, extra fields and finish reason, remains separately under
 The top-level `error` must be absent or `null`. Any other value, including
 `false`, `0`, an empty string or an empty container, contradicts a choice.
 For example, `finish_reason: "stop"` alongside `error: {"code": "overloaded"}`
-establishes neither completion nor a settled provider failure. After one call
-the adapter raises `ResponsesProtocolError` without a `response` receipt.
+establishes neither completion nor a settled provider failure. For either a
+contradictory error or competing answer and refusal, the adapter raises
+`ResponsesProtocolError` after one call without a `response` receipt.
 `TurnRunner` leaves the attempt unknown and publishes neither the question nor
 the answer. After restart, `--state FILE --state-status` identifies the attempt.
-The published conversation stays readable, but sending another prompt in that
-session requires [explicit reconciliation with evidence](session.md).
+The published conversation stays readable. `--durable-stream` blocks reentry
+with `needs_reconciliation`; the host must [reconcile the unknown attempt
+with evidence](session.md) before sending another prompt in that session.
 
 Reported `prompt_tokens`, `completion_tokens` and
 `prompt_tokens_details.cached_tokens` map to input, output and cached counters.
