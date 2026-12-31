@@ -14,6 +14,15 @@ retained `response.incomplete` diagnostic and one reconciliation marker. The
 session, turn, response, ordered original effect pair, publication status,
 operator decision and retained reconciliation results must agree.
 
+The CLI request has no parent. Every retained response snapshot, from creation
+through the incomplete terminal, must omit `previous_response_id` or set it to
+`null`. An explicit `response_id` on an event item or a response output item
+must match the observed response. Text and metadata are not protocol links.
+Neither a later matching snapshot nor the operator's receipt resolves a conflict.
+If the fact is required, stop before submitting the follow-up and inspect the
+original stream evidence and reconciliation marker. The local settlement stays
+intact; unrelated conversations can continue.
+
 The projection contains only a compact JSON fact with `response_id`, `status`,
 `publication` and `readback_id`. Its source is the reconciliation marker, with
 the marker effect ID as the source revision. The full UTF-8 fact is charged to

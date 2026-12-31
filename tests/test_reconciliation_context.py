@@ -128,6 +128,32 @@ def test_rejects_duplicate_terminal_and_embedded_tool_call_even_when_links_match
         project(row)
 
 
+def test_checks_only_protocol_links_across_the_entire_retained_stream():
+    row = reconciled_row()
+    expected = project(row)
+    foreign = {"previous_response_id": "private-parent", "response_id": "private-response"}
+    request = row["request"]["request"]
+    request["input"][0]["content"] = json.dumps(foreign)
+    row["effects"][0]["tool_call"]["arguments"] = copy.deepcopy(request)
+    raw = row["effects"][2]["tool_call"]["arguments"]["observation"]["raw_evidence"]
+    created = {"id": "resp-1", "previous_response_id": None, "metadata": foreign}
+    item = {"type": "reasoning", "response_id": "resp-1"}
+    terminal = raw[-1]["response"]
+    message = terminal["output"][0]
+    message.update(response_id="resp-1", text=json.dumps(foreign))
+    raw[:0] = [{"type": "response.created", "response": created},
+               {"type": "response.output_item.done", "item": item}]
+    assert project(row) == expected
+
+    for target, field in ((created, "previous_response_id"), (terminal, "previous_response_id"),
+                          (item, "response_id"), (message, "response_id")):
+        with pytest.MonkeyPatch.context() as change:
+            change.setitem(target, field, foreign[field])
+            with pytest.raises(ValueError) as rejected:
+                project(row)
+            assert "private" not in str(rejected.value)
+
+
 def returning_host():
     import json
     import sys
@@ -286,3 +312,129 @@ def test_installed_reuse_reconciled_incomplete_cli_outcome(installed_cli, provid
     }
     fact = json.loads(text)
     print(f"response={fact['response_id']}; {fact['status']}; {fact['publication']}; next={answer}")
+
+
+def retain_legacy_parent(database, diagnostic_id, call):
+    raw = call["arguments"]["observation"]["raw_evidence"]
+    assert raw[0]["type"] == "response.created" and raw[-1]["type"] == "response.incomplete"
+    assert raw[0]["response"]["id"] == raw[-1]["response"]["id"]
+    raw[-1]["response"]["previous_response_id"] = "other-project"
+    values = json.dumps(call), diagnostic_id
+    with database:
+        effect = database.execute("UPDATE effects SET tool_call_json=? WHERE effect_id=?", values)
+        attempt = database.execute(
+            "UPDATE events SET payload_json=? WHERE effect_id=? AND kind='attempt'", values,
+        )
+        assert effect.rowcount == attempt.rowcount == 1
+
+
+def conflicting_host():
+    import json
+    import sys
+    from plaino.reconciliation_context import read_reconciled_effect
+    from plaino.responses import ResponsesClient
+    from plaino.session import prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnRunner
+
+    state, turn_id, url = sys.argv[1:]
+    client = ResponsesClient(url, api_key="fixture-key")
+    with TurnStore(state, read_only=True) as store:
+        runner = DurableStreamingTurnRunner(client, store)
+        prior, row = runner.recovery_page("release", limit=2, max_effects=8,
+                                          max_bytes=1_000_000)["rows"]
+        assert prior["status"] == "published" and row["status"] == "reconciled"
+        assert row["turn_id"] == turn_id and row["response"] is None
+        assert prepare_conversation_history(store.messages("release")) == [
+            {"role": "user", "content": "Which runtime?"},
+            {"role": "assistant", "content": "Use 3.13."},
+        ]
+        try:
+            read_reconciled_effect(row, session_id="release", turn_id=turn_id,
+                                   max_effects=4, max_bytes=512)
+        except ValueError as error:
+            assert "other-project" not in str(error) and "Discarded preview" not in str(error)
+            assert DurableStreamingTurnRunner(client, store).recover("unrelated") == []
+            print("release: conflicting response; follow-up not sent")
+            return
+    raise AssertionError("foreign response was projected")
+
+
+def test_installed_refuse_foreign_reconciled_effect(installed_cli, provider, tmp_path):
+    destination, target = installed_cli
+    state, governing = tmp_path / "release.sqlite", tmp_path / "rules.sqlite"
+    url = provider[0].removesuffix("/v1") + "/release/v1"
+    requests, replies = provider[1:]
+
+    def installed(program, *args):
+        bootstrap = f"import sys; sys.path.insert(0, {str(target)!r})\n"
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + program, *args],
+            cwd=destination, env={**os.environ, "CHAT_KEY": "fixture-key"},
+            input="", capture_output=True, encoding="utf-8", timeout=20,
+        )
+
+    def cli(*args):
+        return installed("import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+                         "--state", state, "--session-id", "release", *args)
+
+    chat = ("--durable-stream", "--governing-state", governing, "--project-scope", "catalogue",
+            "--base-url", url, "--api-key-env", "CHAT_KEY", "--model", "fixture-model")
+    adopt_cli_rule(governing, "Use Python 3.13.")
+    replies.append(sse_reply(sse_wire(stream_events("Use 3.13."))))
+    first = cli(*chat, "Which runtime?")
+    assert first.returncode == 0 and "Use 3.13." in first.stdout, first.stderr
+    adopt_cli_rule(governing, "Use Python 3.14.")
+    events = stream_events("Discarded preview", status="incomplete")
+    for event in (events[0], events[-1]):
+        event["response"]["id"] = "release-cutoff"
+    replies.append(sse_reply(sse_wire(events)))
+    second = cli(*chat, "Which runtime now?")
+    assert second.returncode == 1 and "Discarded preview" in second.stdout, second.stderr
+    assert [post["body"]["instructions"] for post in requests] == ["Use Python 3.13.", "Use Python 3.14."]
+    assert "previous_response_id" not in requests[1]["body"]
+    with closing(sqlite3.connect(state)) as database:
+        (turn_id,), = database.execute("SELECT turn_id FROM turns WHERE response_json IS NULL")
+        model, publication, diagnostic = database.execute(
+            "SELECT effect_id, tool_call_json FROM effects WHERE turn_id=? ORDER BY rowid", (turn_id,),
+        )
+    receipt = {
+        "session_id": "release", "turn_id": turn_id, "effect_ids": [model[0], publication[0]],
+        "provider": {"status": "incomplete", "response_id": "release-cutoff", "readback_id": "review-1"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "operator", "decision": "allow_new_turn"},
+    }
+    receipt_path = tmp_path / "readback.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    settled = cli("--reconcile-turn", turn_id, "--reconciliation", receipt_path)
+    assert settled.returncode == 0 and '"status": "reconciled"' in settled.stdout, settled.stderr
+    with closing(sqlite3.connect(state)) as database:
+        retain_legacy_parent(database, diagnostic[0], json.loads(diagnostic[1]))
+
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        earlier, cutoff = database.execute(
+            "SELECT turn_id, response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        )
+        assert earlier[1] is not None and cutoff == (turn_id, None)
+        (saved,), = database.execute("SELECT content FROM messages WHERE session_id='release'")
+        assert saved == earlier[1] and "Discarded preview" not in saved
+        settled_model, settled_publication, retained, marker = database.execute(
+            "SELECT effect_id, tool_call_json, result_json FROM effects WHERE turn_id=? ORDER BY rowid", (turn_id,),
+        )
+        assert settled_model[:2] == model and settled_publication[:2] == publication
+        assert retained[0] == diagnostic[0]
+        raw = json.loads(retained[1])["arguments"]["observation"]["raw_evidence"]
+        assert raw[-1]["response"]["id"] == receipt["provider"]["response_id"]
+        assert raw[-1]["response"]["previous_response_id"] == "other-project"
+        assert json.loads(marker[1])["type"] == "stream_reconciliation"
+        assert json.loads(marker[2])["evidence"] == receipt
+        assert settled_model[2] == settled_publication[2] == marker[2]
+        before = tuple(database.iterdump())
+    host = inspect.getsource(conflicting_host) + "\nconflicting_host()"
+    refused = installed(host, state, turn_id, url)
+    assert refused.returncode == 0, refused.stderr
+    assert refused.stdout.strip() == "release: conflicting response; follow-up not sent"
+    assert [post["path"] for post in requests] == ["/release/v1/responses"] * 2
+    with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+        assert tuple(database.iterdump()) == before
+    print(refused.stdout.strip())
