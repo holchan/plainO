@@ -550,11 +550,13 @@ def test_malformed_native_reply_has_fixed_payload_free_error(change):
     assert len(client.requests) == 1
 
 
-@pytest.mark.parametrize("failure", ["lost_ack", "malformed"])
+@pytest.mark.parametrize("failure", ["lost_ack", "malformed", "competing"])
 def test_unknown_attempt_fences_fresh_adapter_after_sqlite_reopen(tmp_path, failure):
     client = NativeClient(error=TimeoutError("private payload") if failure == "lost_ack" else None)
     if failure == "malformed":
         client.reply["choices"][0]["message"]["content"] = {"bad": "private payload"}
+    if failure == "competing":
+        client.reply["choices"][0]["message"]["refusal"] = "I cannot verify this."
     path = tmp_path / "unknown.sqlite"
     with TurnStore(path) as store:
         store.create_session("s")
@@ -932,3 +934,156 @@ with TurnStore("chat.sqlite", read_only=True) as store:
         ("/v1/responses", {"model": MODEL, "stream": False, "input": history[:1]}),
         ("/v1/chat/completions", {"model": MODEL, "stream": False, "messages": messages}),
     ]
+
+
+def test_incomplete_native_fragments_are_not_competing_completed_answers():
+    raw = native_reply()
+    choice = raw["choices"][0]
+    choice["finish_reason"] = "length"
+    choice["message"].update(content="Partial", refusal="Cannot")
+    result = adapter(NativeClient(raw)).create({"model": MODEL, "input": "Q"})
+    assert result["status"] == "incomplete" and result["incomplete_details"] == {"reason": "length"}
+    assert result["provider_evidence"] == raw
+    assert result["output"][0]["content"] == [
+        {"type": "output_text", "text": "Partial"}, {"type": "refusal", "refusal": "Cannot"}]
+
+
+def test_installed_native_stop_has_one_source_of_text(installed_chat):
+    installed_chat('''
+from copy import deepcopy
+
+class Client:
+    def __init__(self, reply):
+        self.reply = reply
+        self.calls = 0
+
+    def create(self, request):
+        self.calls += 1
+        return self.reply
+
+from plaino.session import TurnRunner
+
+reply = json.loads(sys.argv[1])
+message = reply["choices"][0]["message"]
+for refusal in ("I cannot verify this.", ""):
+    message["refusal"] = refusal
+    client = Client(reply)
+    try:
+        adapter(client).create({"model": "fixture-model", "input": "Verify CI."})
+    except ResponsesProtocolError as exc:
+        assert exc.args == ("Invalid Chat Completions response",)
+        assert not hasattr(exc, "response")
+    else:
+        raise AssertionError("competing answer and refusal accepted")
+    assert client.calls == 1
+
+refusal = "I cannot verify this."
+for fields in ({"content": "Yes"}, {"content": "Yes", "refusal": None},
+               {"refusal": refusal}, {"content": None, "refusal": refusal},
+               {"content": "", "refusal": refusal}):
+    reply["choices"][0]["message"] = {"role": "assistant", **fields}
+    client = Client(deepcopy(reply))
+    turn = TurnRunner(adapter(client)).run("fresh", "Verify CI.", model="fixture-model")
+    assert client.calls == 1
+    client.reply["choices"][0]["message"].clear()
+    response, = turn.responses
+    assert response["provider_evidence"] == reply
+    assert turn.telemetry["usage"] == {"input_tokens": 11, "output_tokens": 4, "cached_tokens": 3}
+    text = fields.get("refusal") or "Yes"
+    part = ({"type": "refusal", "refusal": refusal} if fields.get("refusal")
+            else {"type": "output_text", "text": "Yes"})
+    assert response["output"][0]["content"] == [part]
+    assert turn.messages == ({"role": "user", "content": "Verify CI."}, {"role": "assistant", "content": text})
+''', json.dumps(native_reply()))
+
+
+def test_installed_competing_native_answer_and_refusal_fence_cli(installed_chat, provider, tmp_path):
+    base, posts, replies = provider
+    reply = native_reply()
+    reply["choices"][0]["message"].update(content="Use Python 3.13.", refusal="I cannot verify this.")
+    replies.extend([completed("3.14"), reply])
+    state = tmp_path / "chat.sqlite"
+    cli = "import runpy; runpy.run_module('plaino.cli', run_name='__main__')"
+    options = ("--state", state, "--model", MODEL, "--base-url", base, "--api-key-env", "CHAT_KEY")
+    first = installed_chat(cli, *options, "Which version?")
+    assert first.stdout == "3.14\n"
+    _, baseline = saved_state_snapshot(state)
+    history = [{"role": "user", "content": "Which version?"}, {"role": "assistant", "content": "3.14"}]
+    messages = [*history, {"role": "user", "content": "Verify CI."}]
+    request = {"model": MODEL, "input": messages, "instructions": RULE}
+    host = installed_chat('''
+from urllib.request import Request, urlopen
+from plaino.session import TurnError, TurnRunner
+from plaino.store import TurnStore
+
+class LoopbackClient:
+    def create(self, payload):
+        request = Request(sys.argv[1] + "/chat/completions", data=json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            assert response.status == 200
+            return json.load(response)
+
+with TurnStore("chat.sqlite") as store:
+    try:
+        TurnRunner(adapter(LoopbackClient()), store=store).run(
+            "chat", "Verify CI.", model="fixture-model", instructions="Use Python 3.14")
+    except TurnError as exc:
+        assert isinstance(exc.__cause__, ResponsesProtocolError)
+        assert not hasattr(exc.__cause__, "response")
+        assert exc.result.telemetry["status"] == "unknown"
+        assert exc.result.telemetry["tool_calls"] == 0
+        assert not exc.result.telemetry["response_ids"] and exc.pending_observation is None
+        assert not (exc.result.responses or exc.result.output or exc.result.messages)
+        print(exc.result.turn_id)
+    else:
+        raise AssertionError("competing answer and refusal published")
+''', base)
+    turn_id = host.stdout.strip()
+    retained = saved_state_snapshot(state)
+    _, rows = retained
+    assert rows["messages"] == baseline["messages"]
+    assert [event[4] for event in rows["events"]] == [
+        "proposal", "attempt", "observation", "published", "proposal", "attempt"]
+    original, disputed = rows["turns"]
+    assert [original] == baseline["turns"]
+    assert disputed[:2] == (turn_id, "chat") and disputed[3] is None
+    assert json.loads(disputed[2]) == request
+    observed, pending = rows["effects"]
+    assert [observed] == baseline["effects"]
+    effect_id, owner, call_id, call, result = pending
+    assert owner == turn_id and result is None
+    attempt = json.loads(call)
+    assert attempt["type"] == "model_request" and attempt["call_id"] == call_id
+    assert attempt["arguments"] == request
+
+    inspected = installed_chat(cli, "--state", state, "--state-status")
+    print(inspected.stdout, end="")
+    status = json.loads(inspected.stdout)
+    assert status["session_id"] == "chat"
+    published, unknown = status["turns"]
+    assert published["turn_id"] == original[0] and published["status"] == "published"
+    assert unknown == {"turn_id": turn_id, "status": "needs_reconciliation", "effects": [
+        {"effect_id": effect_id, "call_id": call_id, "status": "unknown"}]}
+    reopened = installed_chat('''
+from plaino.session import prepare_conversation_history
+from plaino.store import TurnStore
+with TurnStore("chat.sqlite", read_only=True) as store:
+    print(json.dumps(prepare_conversation_history(store.messages("chat"))))
+''')
+    assert json.loads(reopened.stdout) == history
+    assert saved_state_snapshot(state) == retained
+    blocked = installed_chat(cli, *options, "--durable-stream", "And now?", exit_code=1)
+    print(blocked.stderr, end="", file=sys.stderr)
+    assert blocked.stdout == "" and "retained outcomes require inspection; no work sent." in blocked.stderr
+    assert json.loads(blocked.stderr.splitlines()[-1]) == status
+    assert saved_state_snapshot(state) == retained
+    assert [(post["path"], post["body"]) for post in posts] == [
+        ("/v1/responses", {"model": MODEL, "stream": False, "input": history[:1]}),
+        ("/v1/chat/completions", {"model": MODEL, "stream": False, "messages": [
+            {"role": "developer", "content": RULE}, *messages]}),
+    ]
+    export = Path(__file__).resolve().parents[1] / ".state" / "atdd-chat-refusal.sqlite"
+    export.parent.mkdir(exist_ok=True)
+    export.write_bytes(state.read_bytes())
+    assert saved_state_snapshot(export) == retained
