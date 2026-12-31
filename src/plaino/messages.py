@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 if TYPE_CHECKING:
     from .authority import Authority
     from .conversation_context import ConversationBinding
+    from .grant_store import ConsumptionReceipt
 
 
 Role: TypeAlias = Literal["user", "assistant", "tool"]
@@ -408,7 +409,7 @@ def _exchange_question(proposal: dict) -> dict:
 
 
 def _same_json(left: object, right: object) -> bool:
-    """Compare retained JSON without equating booleans and numbers."""
+    """Compare retained JSON without losing numeric types or the sign of zero."""
     pending = [(left, right)]
     while pending:
         left, right = pending.pop()
@@ -423,6 +424,8 @@ def _same_json(left: object, right: object) -> bool:
                 return False
             pending.extend(zip(left, right))
         elif left != right:
+            return False
+        elif type(left) is float and math.copysign(1, left) != math.copysign(1, right):
             return False
     return True
 
@@ -480,7 +483,7 @@ def _exchange_answer(item: dict) -> str:
     return "".join(part["text"] for part in content)
 
 
-def _exchange_effects(row: dict, session_id: str, turn_id: str, call_id: str) -> list[dict]:
+def _exchange_effects(row: dict, session_id: str, turn_id: str, count: int) -> list[dict]:
     if (type(row) is not dict or set(row) != {
             "id", "session_id", "turn_id", "status", "request", "response", "effects"}
             or type(row["id"]) is not int or row["id"] <= 0
@@ -488,18 +491,53 @@ def _exchange_effects(row: dict, session_id: str, turn_id: str, call_id: str) ->
             or row["status"] != "published"):
         raise ValueError("expected the selected published recovery row")
     effects = row["effects"]
-    if type(effects) is not list or len(effects) != 3:
-        raise ValueError("expected exactly three effects")
+    if type(effects) is not list or len(effects) != count:
+        expected = "three" if count == 3 else "four"
+        raise ValueError(f"expected exactly {expected} effects")
     for effect in effects:
         if (type(effect) is not dict or set(effect) != {
                 "effect_id", "call_id", "status", "tool_call", "result"}
-                or effect["status"] != "observed"):
+                or type(effect["call_id"]) is not str or effect["status"] != "observed"):
             raise ValueError("expected complete observed effects")
         _bounded_name(effect["effect_id"], "effect_id")
-    if (len({effect["effect_id"] for effect in effects}) != 3
-            or call_id in (f"{turn_id}:model:0", f"{turn_id}:model:1")):
+    if any(len({effect[key] for effect in effects}) != count for key in ("effect_id", "call_id")):
         raise ValueError("ambiguous exchange identities")
     return effects
+
+
+def _check_read_admission(
+    entry: dict, receipt: ConsumptionReceipt, session_id: str, effect_id: str,
+    function: FunctionCallPart, proposal: dict,
+) -> None:
+    from .grant_store import ConsumptionReceipt
+    from .tool_permissions import PermissionGrant
+    from .tools import _arguments, _schema
+    from .world_tools import _admission_call, _permission
+
+    if not isinstance(receipt, ConsumptionReceipt):
+        raise TypeError("admission_receipt must be a ConsumptionReceipt")
+    try:
+        definition, = [tool for tool in proposal["tools"] if tool.get("name") == function.name]
+        evidence = entry["tool_call"]["arguments"]
+        binding = evidence["binding"]
+        if (definition["type"] != "function" or definition["strict"] is not False
+                or type(binding) is not str or not binding.strip()
+                or entry["effect_id"] != effect_id + ":world-admission" or entry["call_id"] != entry["effect_id"]
+                or receipt.attempt_id != effect_id or receipt.call_id != function.call_id
+                or type(receipt.revision) is not int or receipt.revision < 2
+                or type(receipt.claimed_at) not in (int, float)
+                or not isinstance(receipt.grant, PermissionGrant) or receipt.grant.revoked_at is not None):
+            raise ValueError("invalid read admission identity")
+        parameters, arguments = definition["parameters"], json.loads(function.arguments)
+        permission = _permission(session_id, function.name, binding, parameters, "read", arguments)
+        _schema(parameters)
+        _arguments(arguments, parameters)
+        expected = _admission_call(function.name, binding, arguments, receipt, evidence["claim"]["claimed_at"], None)
+        if (receipt.grant.proposal != permission or not _same_json(entry["tool_call"], expected)
+                or not _same_json(entry["result"], {"type": "world_admission", "evidence": expected["arguments"]})):
+            raise ValueError("inconsistent read admission")
+    except (KeyError, OverflowError, TypeError, ValueError):
+        raise ValueError("expected a matching observed world read admission and receipt") from None
 
 
 def _governed_exchange(
@@ -591,10 +629,12 @@ def published_tool_exchange(
     row: dict, *, session_id: str, turn_id: str, call_id: str,
     max_messages: int, max_bytes: int,
     binding: ConversationBinding | None = None, authority: Authority | None = None,
+    admission_receipt: ConsumptionReceipt | None = None,
 ) -> tuple[Message, ...]:
     """Select one finished direct tool exchange from a recovery row.
 
     Governed rows require the saved binding and the current authority together.
+    A WorldTools read additionally requires its independent grant receipt.
     References locate journal effects, not authority. This projection neither
     reads a store nor continues a response; the host owns subsequent submission.
     """
@@ -603,7 +643,8 @@ def published_tool_exchange(
     _bounded_name(call_id, "call_id", max_chars=MAX_CALL_ID_CHARS)
     if (binding is None) != (authority is None):
         raise ValueError("binding and authority must be supplied together")
-    first, tool, last = _exchange_effects(row, session_id, turn_id, call_id)
+    count = 3 if admission_receipt is None else 4
+    first, tool, *admissions, last = _exchange_effects(row, session_id, turn_id, count)
     proposal = row["request"]
     if binding is not None or authority is not None:
         proposal, question = _governed_exchange(proposal, binding, authority, session_id)
@@ -621,6 +662,8 @@ def published_tool_exchange(
             or type(result["output"]) is not str):
         raise ValueError("expected the selected function call and its exact output")
     function = FunctionCallPart(call_id, call.get("name"), call["arguments"])
+    if admission_receipt is not None:
+        _check_read_admission(admissions[0], admission_receipt, session_id, tool["effect_id"], function, proposal)
     continuation = {**proposal, "previous_response_id": initial["id"], "input": [result]}
     final = _exchange_response(last, f"{turn_id}:model:1", continuation)
     answer = final["output"][0]

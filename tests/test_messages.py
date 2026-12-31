@@ -1,6 +1,6 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 from copy import deepcopy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 import gc
 import hashlib
 import inspect
@@ -1318,6 +1318,141 @@ READ_SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}},
                "required": ["path"], "additionalProperties": False}
 
 
+PINNED_ARGUMENTS = {"path": "version.txt", "revision": "sha256:" + hashlib.sha256(b"3.13").hexdigest(),
+                    "start": 0, "end": 4, "max_bytes": 4}
+PINNED_CALL = {**READ_CALL, "call_id": "read_1",
+               "arguments": json.dumps(PINNED_ARGUMENTS).replace(".txt", r"\u002etxt")}
+PINNED_SCHEMA = {"type": "object", "additionalProperties": False, "required": list(PINNED_ARGUMENTS),
+                 "properties": {key: {"type": "string" if isinstance(value, str) else "integer"}
+                                for key, value in PINNED_ARGUMENTS.items()}}
+
+
+def _publish_world_read(tmp_path, reader, arguments, call, session_id):
+    from plaino.grant_store import GrantStore
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTools
+
+    replies = iter([{**FIRST_RESPONSE, "output": [call]}, FINAL_RESPONSE])
+
+    class Client:
+        def create(self, payload):
+            return next(replies)
+
+    journal = tmp_path / "ci.db"
+    grants, observations = GrantStore(journal), ToolObservations()
+    with TurnStore(journal) as store:
+        store.create_session(session_id)
+        tools = WorldTools(session_id=session_id, store=store, grants=grants, tools=[reader], observations=observations,
+                           select_grant=lambda call: GrantSelection("g1", 1), clock=lambda: 110)
+        grants.create(grant_permission(tools.proposal(reader.name, arguments), source="user",
+                                       user_event_id="review", grant_id="g1", now=100, expires_at=200))
+        TurnRunner(Client(), tools, store, tool_observations=observations).run(session_id, "Read it. \u00e9", model="original")
+    with TurnStore(journal, read_only=True) as store:
+        row, = store.recovery_page(session_id, limit=1, max_effects=4, max_bytes=65536)["rows"]
+    receipt = GrantStore(journal, read_only=True).get_receipt(row["effects"][1]["effect_id"], call["call_id"])
+    return row, receipt, tools
+
+
+@pytest.mark.parametrize("effect", ["read", "write"])
+def test_published_world_read_requires_matching_admission_and_receipt(tmp_path, effect):
+    from plaino.file_tools import ScopedFiles
+    from plaino.world_tools import WorldTool
+
+    (tmp_path / "version.txt").write_bytes(b"3.13")
+    reader = WorldTool("read_file", "Read version", PINNED_SCHEMA, effect, "ci-root/1",
+                       lambda **args: None, ScopedFiles(tmp_path).read_file)
+    row, receipt, _ = _publish_world_read(tmp_path, reader, PINNED_ARGUMENTS, PINNED_CALL, "ci")
+    turn_id = row["turn_id"]
+    first, tool, admission, last = row["effects"]
+    selection = dict(session_id="ci", turn_id=turn_id, call_id="read_1", max_messages=4, max_bytes=8192)
+    with pytest.raises(ValueError, match="three effects"):
+        published_tool_exchange(row, **selection)
+    selection["admission_receipt"] = receipt
+    with pytest.raises(ValueError, match="four effects"):
+        published_tool_exchange({**row, "effects": [first, tool, last]}, **selection)
+    assert receipt.grant.proposal.effect == effect
+    if effect != "read":
+        with pytest.raises(ValueError, match="world read admission"):
+            published_tool_exchange(row, **selection)
+        return
+    history = published_tool_exchange(row, **selection)
+    assert [message.source_references for message in history] == [
+        (SourceReference("ci", turn_id, effect["effect_id"], role),)
+        for effect, role in zip((first, first, tool, last), ("user", "assistant", "tool", "assistant"), strict=True)]
+    items = to_responses_input(history)
+    assert items[1]["arguments"] == PINNED_CALL["arguments"] and items[2] == tool["result"]
+    size = len(json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode())
+    assert published_tool_exchange(row, **{**selection, "max_bytes": size}) == history
+    for override in ({"max_messages": 3}, {"max_bytes": size - 1},
+                     {"admission_receipt": replace(receipt, attempt_id="other")},
+                     {"admission_receipt": replace(receipt, revision=receipt.revision + 1)},
+                     {"admission_receipt": replace(receipt, grant=replace(receipt.grant, grant_id="other"))}):
+        with pytest.raises(ValueError):
+            published_tool_exchange(row, **{**selection, **override})
+    for effects in ([first, admission, tool, last], [first, tool, admission, admission, last],
+                    [first, tool, {**admission, "effect_id": "other"}, last],
+                    [first, tool, {**admission, "call_id": "other"}, last],
+                    [first, tool, {**admission, "status": "unknown"}, last],
+                    [first, tool, admission, {**last, "effect_id": first["effect_id"]}]):
+        with pytest.raises(ValueError):
+            published_tool_exchange({**row, "effects": effects}, **selection)
+    candidate = deepcopy(row)
+    for request in (candidate["request"], candidate["effects"][0]["tool_call"]["arguments"],
+                    candidate["effects"][-1]["tool_call"]["arguments"]):
+        request["tools"][0]["parameters"]["additionalProperties"] = True
+    with pytest.raises(ValueError):
+        published_tool_exchange(candidate, **selection)
+    for change in (lambda evidence: evidence.update(binding="ci-root/2"),
+                   lambda evidence: evidence.update(active_publication={}),
+                   lambda evidence: evidence["claim"].update(claimed_at=111),
+                   lambda evidence: evidence["arguments"].update(start=False),
+                   lambda evidence: evidence.update(attempt_id="foreign")):
+        candidate = deepcopy(row)
+        entry = candidate["effects"][2]
+        change(entry["tool_call"]["arguments"])
+        change(entry["result"]["evidence"])
+        with pytest.raises(ValueError):
+            published_tool_exchange(candidate, **selection)
+    for field, value in (("revision", "sha256:" + "0" * 64), ("end", 3), ("path", "other.txt")):
+        candidate = deepcopy(row)
+        initial, read, entry, _ = candidate["effects"]
+        arguments = {**PINNED_ARGUMENTS, field: value}
+        for call in (initial["result"]["response"]["output"][0], read["tool_call"],
+                     candidate["response"]["responses"][0]["output"][0], candidate["response"]["output"][0]):
+            call["arguments"] = json.dumps(arguments)
+        entry["tool_call"]["arguments"]["arguments"] = entry["result"]["evidence"]["arguments"] = arguments
+        with pytest.raises(ValueError):
+            published_tool_exchange(candidate, **selection)
+    admission["result"]["evidence"]["binding"] = "other"
+    with pytest.raises(ValueError):
+        published_tool_exchange(row, **selection)
+
+
+def test_world_read_preserves_signed_zero_in_both_admission_copies(tmp_path):
+    from plaino.world_tools import WorldTool
+
+    call = {**READ_CALL, "name": "sample", "arguments": '{"offset":-0.0}'}
+    schema = {"type": "object", "properties": {"offset": {"type": "number"}},
+              "required": ["offset"], "additionalProperties": False}
+    reader = WorldTool("sample", "Read offset", schema, "read", "meter:1",
+                       lambda **args: None, lambda offset: repr(offset))
+    row, receipt, tools = _publish_world_read(tmp_path, reader, {"offset": -0.0}, call, "meter")
+    assert receipt.grant.proposal == tools.proposal("sample", {"offset": -0.0})
+    assert receipt.grant.proposal != tools.proposal("sample", {"offset": 0.0})
+    selection = dict(session_id="meter", turn_id=row["turn_id"], call_id=call["call_id"],
+                     max_messages=4, max_bytes=8192, admission_receipt=receipt)
+    items = to_responses_input(published_tool_exchange(row, **selection))
+    assert len(items) == 4 and items[1]["arguments"] == call["arguments"]
+    assert json.loads(items[2]["output"]) == "-0.0"
+    admission = row["effects"][2]
+    for evidence in (admission["result"]["evidence"], admission["tool_call"]["arguments"]):
+        evidence["arguments"]["offset"] = 0.0
+        with pytest.raises(ValueError, match="world read admission"):
+            published_tool_exchange(row, **selection)
+
+
 @pytest.fixture
 def published_read(tmp_path, request):
     from plaino.session import ToolObservations, TurnRunner
@@ -1962,3 +2097,253 @@ def test_installed_transfer_governed_read_after_rule_correction(installed_cli, t
 
 def test_installed_lost_governed_followup_is_not_transferable(installed_cli, tmp_path):
     _check_installed_governed_transfer(installed_cli, tmp_path, True)
+
+
+def _world_read_transfer_host():
+    from contextlib import redirect_stdout
+    from copy import deepcopy
+    from dataclasses import asdict, replace
+    import io
+    import json
+    from pathlib import Path
+    import sys
+    from unittest import TestCase
+    from plaino.authority import propose
+    from plaino.cli import main
+    from plaino.context import Passage, Record, Source
+    from plaino.context_budget import OptionalEvidence
+    from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+    from plaino.file_tools import ScopedFiles
+    from plaino.governing_state import GoverningStore
+    from plaino.grant_store import GrantStore
+    from plaino.messages import Message, SourceReference, TextPart, published_tool_exchange, to_responses_input
+    from plaino.providers import ProviderCapabilities, ResponsesProvider
+    from plaino.responses import ResponsesClient
+    from plaino.session import ToolObservations, TurnError, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tool_permissions import grant_permission
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    config = json.load(sys.stdin)
+    mode, endpoint, journal = sys.argv[1:]
+    project, session = "build", "ci"
+    governing = GoverningStore("project.sqlite")
+    prior = governing.load(project)
+    rule = "Use Python 3.13" if mode == "record" else "Use Python 3.14"
+    source = Source(project, "python", str(prior.revision + 1), "user")
+    passage = Passage(source, 7, 7 + len(rule), rule)
+    proposal = propose(prior, "python", passage)
+    governing.record_proposal(source.revision, proposal, original_record=Record(source, "prefix:" + rule))
+    governing.adopt(project, source.revision, expected_revision=prior.revision,
+                    decision=passage, current_record=Record(source, "prefix:" + rule))
+    authority = GoverningStore("project.sqlite", read_only=True).load(project)
+    assert authority.revision == (1 if mode == "record" else 2)
+    binding = ConversationBinding(project, session, authority.revision)
+    question = Passage(Source(session, "draft", "r1", "user"), 5, 22, "Read the version.")
+    prepared = prepare_conversation_context(
+        binding, authority=authority, current_input=question, model="original",
+        selected=(OptionalEvidence(Passage(Source("archive", "private", "r1", "user"), 0, 14, "PRIVATE choice")),),
+        recent=(Passage(Source(session, "earlier", "r1", "user"), 0, 8, "Earlier?"),
+                Passage(Source(session, "reply", "r1", "assistant"), 0, 8, "Earlier.")),
+        max_items=10, max_bytes=4096, max_request_bytes=16384)
+    if mode == "record":
+        Path("binding.json").write_text(json.dumps(asdict(binding)), encoding="utf-8")
+        files = ScopedFiles(Path.cwd())
+        revision = files.inspect_file("version.txt")["source"]["revision"]
+
+        def read_file(path, **options):
+            assert path == "version.txt"
+            with Path("entries").open("a", encoding="utf-8") as entries:
+                entries.write(path + "\n")
+            return files.read_file(path, **options)
+
+        observations = ToolObservations()
+        with TurnStore(journal) as store:
+            store.create_session(session)
+            store.append_user_message(session, "Unselected stored history")
+            grants = GrantStore(journal)
+            reader = WorldTool("read_file", "Read pinned version", config["schema"], "read", "ci-root/1",
+                               lambda **args: None, read_file)
+            tools = WorldTools(session_id=session, store=store, grants=grants, tools=[reader],
+                               select_grant=lambda call: GrantSelection("g1", 1), observations=observations,
+                               clock=lambda: 110)
+            args = dict(path="version.txt", revision=revision, start=0, end=4, max_bytes=4)
+            grants.create(grant_permission(tools.proposal("read_file", args), source="user", user_event_id="review",
+                                           grant_id="g1", now=100, expires_at=200, one_use=True))
+            runner = TurnRunner(ResponsesClient(endpoint, timeout=3), tools, store, tool_observations=observations)
+            if config["lost"]:
+                with TestCase().assertRaises(TurnError) as failure:
+                    runner.run(session, question.text, model="original", prepared_context=prepared, authority=authority)
+                assert failure.exception.__cause__.__class__.__name__ == "ResponsesTransportError"
+            else:
+                runner.run(session, question.text, model="original", prepared_context=prepared, authority=authority)
+            row, = store.recovery_page(session, limit=1, max_effects=4, max_bytes=65536)["rows"]
+        assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+        print(row["turn_id"])
+        return
+    saved = ConversationBinding(**json.loads(Path("binding.json").read_text(encoding="utf-8")))
+    with TurnStore(journal, read_only=True) as store:
+        row, = store.recovery_page(session, limit=1, max_effects=4, max_bytes=65536)["rows"]
+        pending = store.unobserved_page(limit=1, max_metadata_bytes=4096)
+    selection = dict(session_id=session, turn_id=row["turn_id"], call_id="read_1", max_messages=4,
+                     max_bytes=8192, binding=saved, authority=authority)
+    grants = GrantStore(journal, read_only=True)
+    receipt = grants.get_receipt(row["effects"][1]["effect_id"], "read_1")
+    assert receipt.grant.grant_id == "g1" and receipt.grant.one_use
+    assert grants.get("g1").grant.consumed_at == receipt.claimed_at == 110
+    selection["admission_receipt"] = receipt
+    fresh = ResponsesProvider(ResponsesClient(endpoint, timeout=3), capabilities=ProviderCapabilities(
+        message_roles=frozenset({"user", "assistant"}), instructions=True, function_calls=True))
+    accesses = []
+
+    def audit(event, args):
+        if (event in ("socket.connect", "sqlite3.connect")
+                or event == "open" and isinstance(args[0], str) and Path(args[0]).name == "version.txt"):
+            accesses.append(event)
+
+    sys.addaudithook(audit)
+    if config["lost"]:
+        assert pending["exhausted"] and row["status"] == "needs_reconciliation" and row["response"] is None
+        unknown, = pending["rows"]
+        assert unknown["effect_id"] == row["effects"][-1]["effect_id"]
+        with TestCase().assertRaises(ValueError):
+            published_tool_exchange(row, **selection)
+        assert not accesses
+        with TurnStore(journal) as store, TestCase().assertRaises(TurnError) as failure:
+            TurnRunner(ResponsesClient(endpoint), store=store).run(
+                session, question.text, model="original", prepared_context=prepared, authority=authority)
+        assert failure.exception.code == "needs_reconciliation"
+        status = io.StringIO()
+        with redirect_stdout(status):
+            assert main(["--state-status", "--state", journal, "--session-id", session]) == 0
+        inspected, = json.loads(status.getvalue())["turns"]
+        assert inspected["turn_id"] == row["turn_id"] and inspected["status"] == "needs_reconciliation"
+        assert [(effect["effect_id"], effect["call_id"], effect["status"]) for effect in inspected["effects"]] == [
+            (effect["effect_id"], effect["call_id"], effect["status"]) for effect in row["effects"]]
+        assert "socket.connect" not in accesses and "open" not in accesses
+        print(status.getvalue().strip())
+        return
+    assert pending["exhausted"] and not pending["rows"]
+    for change in (
+        lambda item: item["request"]["context"]["provenance"][-1]["source"].update(scope="foreign"),
+        lambda item: item["effects"][1]["result"].update(output="3.14"),
+        lambda item: item["effects"][-1]["tool_call"]["arguments"].update(previous_response_id="foreign"),
+    ):
+        candidate = deepcopy(row)
+        change(candidate)
+        with TestCase().assertRaises(ValueError):
+            published_tool_exchange(candidate, **selection)
+    with TestCase().assertRaises(ValueError):
+        published_tool_exchange(row, **{**selection, "binding": replace(saved, authority_revision=2)})
+    history = published_tool_exchange(row, **selection)
+    for message, index in zip(history, (0, 0, 1, -1), strict=True):
+        assert message.source_references == (
+            SourceReference(session, row["turn_id"], row["effects"][index]["effect_id"], message.role),)
+    payload = to_responses_input(history)
+    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert published_tool_exchange(row, **{**selection, "max_bytes": size}) == history
+    with TestCase().assertRaises(ValueError):
+        published_tool_exchange(row, **{**selection, "max_bytes": size - 1})
+    assert not accesses
+    if mode != "share":
+        raise PermissionError("Disclosure to the new endpoint was not approved")
+    next_question = Message("user", (TextPart("Which version was recorded?"),))
+    reply = fresh.create({"model": "fresh", "instructions": authority.instructions[0].text,
+                          "input": to_responses_input((*history, next_question))})
+    assert accesses == ["socket.connect"]
+    print(reply["output"][0]["content"][0]["text"])
+
+
+def _check_installed_world_transfer(installed_cli, tmp_path, lost):
+    _, target = installed_cli
+    journal = tmp_path / "ci.db"
+    project, session, call = "build", "ci", PINNED_CALL
+    version = tmp_path / "version.txt"
+    version.write_bytes(b"3.13")
+    replies = iter([{**FIRST_RESPONSE, "output": [call]}, None if lost else FINAL_RESPONSE])
+
+    def respond(handler):
+        response = next(replies)
+        if response is None:
+            handler.close_connection = True
+        else:
+            json_reply(response)(handler)
+
+    answer = "Recorded 3.13; current 3.14"
+    response = {"id": "fresh-1", "status": "completed", "output": [{"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": answer}]}]}
+    config = {"schema": PINNED_SCHEMA, "lost": lost}
+    with provider(respond) as (old, original_posts), provider(json_reply(response)) as (new, fresh_posts):
+        turn = _installed_host(target, tmp_path, _world_read_transfer_host, "record", old + "/original/v1",
+                               str(journal), data=config)
+        assert not fresh_posts
+        assert [(post["method"], post["path"]) for post in original_posts] == [("POST", "/original/v1/responses")] * 2
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as database:
+            saved, = database.execute("SELECT session_id, turn_id, request_json, response_json FROM turns")
+            assert saved[:2] == (session, turn)
+            proposal = json.loads(saved[2])
+            assert proposal["schema"] == "plaino.session.proposal/1"
+            assert proposal["context"]["binding"] == {
+                "project_scope": project, "session_scope": session, "authority_revision": 1}
+            initial = proposal["request"]
+            assert initial["instructions"] == "Use Python 3.13" and initial["model"] == "original"
+            assert [item["content"][0]["text"] for item in initial["input"]][1:] == [
+                "Earlier?", "Earlier.", "Read the version."]
+            assert json.loads(initial["input"][0]["content"][0]["text"])["text"] == "PRIVATE choice"
+            effects = database.execute(
+                "SELECT call_id,tool_call_json,result_json,effect_id FROM effects ORDER BY rowid").fetchall()
+            call_ids = [turn + ":model:0", call["call_id"]]
+            attempt = effects[1][3]
+            call_ids.append(attempt + ":world-admission")
+            receipts = database.execute("SELECT attempt_id,call_id,grant_id,revision FROM plaino_grant_receipts")
+            assert receipts.fetchall() == [(attempt, "read_1", "g1", 2)]
+            assert json.loads(effects[2][1])["type"] == "world_admission"
+            assert json.loads(effects[2][2])["evidence"]["arguments"] == PINNED_ARGUMENTS
+            call_ids.append(turn + ":model:1")
+            assert [item[0] for item in effects] == call_ids
+            assert [item[2] is not None for item in effects] == [True] * (len(call_ids) - 1) + [not lost]
+            assert json.loads(effects[1][1]) == call
+            output = json.loads(effects[1][2])
+            evidence = json.loads(output["output"])
+            assert evidence == {"kind": "evidence", "text": "3.13", "start": 0, "end": 4, "selected_bytes": 4,
+                                "source": {"path": "version.txt", "revision": PINNED_ARGUMENTS["revision"],
+                                           "encoding": "utf-8", "bytes": 4, "characters": 4}}
+            continuation = {**initial, "previous_response_id": "original-1", "input": [output]}
+            assert json.loads(effects[-1][1])["arguments"] == continuation
+            assert (saved[3] is None) is lost
+        assert [json.loads(post["body"]) for post in original_posts] == [
+            {**initial, "stream": False}, {**continuation, "stream": False}]
+        before = journal.read_bytes()
+        version.write_bytes(b"3.14")
+        mode, endpoint = ("inspect", old + "/original/v1") if lost else ("share", new + "/fresh/v1")
+        returned = _installed_host(target, tmp_path, _world_read_transfer_host, mode, endpoint, str(journal), data=config)
+    assert len(original_posts) == 2 and len(fresh_posts) == (0 if lost else 1)
+    if lost:
+        status = json.loads(returned)
+        inspected = status["turns"][0]["effects"]
+        assert [item["effect_id"] for item in inspected] == [item[3] for item in effects]
+        assert [item["call_id"] for item in inspected] == call_ids
+        assert [item["status"] for item in inspected] == ["observed"] * (len(call_ids) - 1) + ["unknown"]
+    else:
+        assert returned == answer and fresh_posts[0]["path"] == "/fresh/v1/responses"
+        assert fresh_posts[0]["method"] == "POST"
+        assert json.loads(fresh_posts[0]["body"]) == {
+            "model": "fresh", "instructions": "Use Python 3.14", "stream": False, "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Read the version."}]},
+                {key: call[key] for key in ("type", "name", "call_id", "arguments")},
+                output, {"role": "assistant", "content": [{"type": "input_text", "text": "Read completed."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Which version was recorded?"}]}]}
+    assert (tmp_path / "entries").read_text(encoding="utf-8").splitlines() == ["version.txt"]
+    assert version.read_bytes() == b"3.14" and journal.read_bytes() == before
+    (tmp_path / "posts.json").write_text(json.dumps({
+        "original": [json.loads(post["body"]) for post in original_posts],
+        "fresh": [json.loads(post["body"]) for post in fresh_posts]}, indent=2), encoding="utf-8")
+    print(returned)
+
+
+def test_installed_share_published_world_read_after_rule_change(installed_cli, tmp_path):
+    _check_installed_world_transfer(installed_cli, tmp_path, False)
+
+
+def test_installed_withhold_granted_read_after_answer_loss(installed_cli, tmp_path):
+    _check_installed_world_transfer(installed_cli, tmp_path, True)
