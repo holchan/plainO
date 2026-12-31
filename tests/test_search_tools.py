@@ -721,6 +721,61 @@ def test_discovery_is_not_content_evidence(tmp_path, invoke, monkeypatch):
     assert [m["source"]["path"] for m in result["results"]] == ["other.txt"]
 
 
+SETTINGS = b'{"staging":{"python":"3.14"}}'
+DISCOVERY = dict(query="settings", max_files=1, max_bytes=64, max_results=1)
+
+
+def test_settings_discovery_returns_only_metadata(tmp_path, invoke):
+    file = tmp_path / "settings.json"
+    file.write_bytes(SETTINGS)
+    result = invoke("discover_files", **DISCOVERY)
+    assert result["status"] == "complete" and result["bytes_read"] == 0
+    candidate, = result["results"]
+    assert candidate["path"] == file.name and candidate["bytes"] == file.stat().st_size == 29
+    assert candidate["revision"] is None and candidate["content_inspected"] is False
+
+
+class ReadingIndexer:
+    def __init__(self):
+        self.calls = []
+        self.snapshots = []
+
+    def execute(self, sources, request):
+        self.calls.append(request.operation)
+        candidate, = sources.paths()
+        assert candidate["path"] == "settings.json" and candidate["bytes"] == 29
+        self.snapshots.append(sources.read(candidate["path"]))
+        return sources.outcome([candidate])
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["direct", "registry"])
+def test_discovery_refuses_indexer_read_before_leaf_open(tmp_path, registered, monkeypatch):
+    (tmp_path / "settings.json").write_bytes(SETTINGS)
+    indexer = ReadingIndexer()
+    registry = ToolRegistry()
+    original_open = SearchSources._open
+
+    def directories_only(sources, parts, *, directory):
+        assert directory, "discovery opened a leaf for content"
+        return original_open(sources, parts, directory=directory)
+
+    def forbidden(*args):
+        pytest.fail("unexpected source read or fallback")
+
+    monkeypatch.setattr(SearchSources, "_open", directories_only)
+    monkeypatch.setattr(os, "read", forbidden)
+    monkeypatch.setattr(StandardSearchProvider, "execute", forbidden)
+    search = register_search_tools(registry, allowed_root=tmp_path, provider=indexer)
+    assert indexer.calls == []
+    if registered:
+        result = dispatch(registry, "discover_files", **DISCOVERY)
+    else:
+        result = search.discover_files(**DISCOVERY)
+    assert indexer.calls == ["file_discovery"] and indexer.snapshots == []
+    assert result["status"] == "unavailable" and result["error"]["code"] == "provider_unavailable"
+    assert "results" not in result and "3.14" not in json.dumps(result)
+
+
 def test_discovery_reports_real_identities_for_distinct_files_and_hard_links(tmp_path, invoke, monkeypatch):
     nested = tmp_path / "notes"
     nested.mkdir()
@@ -1925,6 +1980,130 @@ def test_documented_example_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     for example in examples:
         exec(compile(example, str(guide), "exec"), {"root": tmp_path})
+
+
+def installed_discovery_host():
+    import json
+    import os
+    from pathlib import Path
+    import sys
+    from unittest.mock import patch
+
+    target, base, payload, pin = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.search_tools
+    from plaino.grant_store import GrantStore
+    from plaino.responses import ResponsesClient
+    from plaino.search_tools import ScopedSearch, register_search_tools
+    from plaino.session import ToolObservations, TurnRunner
+    from plaino.store import TurnStore
+    from plaino.tool_permissions import grant_permission
+    from plaino.tools import ToolRegistry
+    from plaino.world_tools import GrantSelection, WorldTool, WorldTools
+
+    assert Path(plaino.search_tools.__file__).resolve().is_relative_to(target)
+    root = Path("project").resolve()
+    arguments = json.loads(payload)
+    limits = {key: value for key, value in arguments.items() if key != "query"}
+    indexer = ReadingIndexer()
+    registry = ToolRegistry()
+    search = register_search_tools(registry, allowed_root=root, provider=indexer, **limits)
+    specs = {spec["name"]: spec for spec in registry.specifications()}
+    reader = ScopedSearch(root, **limits)
+    grants = GrantStore("discovery.sqlite")
+    observations = ToolObservations()
+    reads = []
+    real_read = os.read
+
+    def counted(fd, size):
+        data = real_read(fd, size)
+        reads.append(len(data))
+        return data
+
+    def preflight(**options):
+        assert root.is_dir() and options == arguments
+
+    def select(name, binding, handler):
+        spec = specs[name]
+        tool = WorldTool(name, spec["description"], spec["parameters"], "read",
+                         f"{binding}:{root}:1:64:1", preflight, handler)
+        return WorldTools(session_id="chat", store=journal, grants=grants, tools=[tool],
+                          observations=observations, clock=lambda: 110,
+                          select_grant=lambda call: GrantSelection("names", 1))
+
+    with TurnStore("discovery.sqlite") as journal:
+        journal.create_session("chat")
+        world = select("discover_files", "indexer", search.discover_files)
+        proposal = world.proposal("discover_files", arguments)
+        grants.create(grant_permission(proposal, source="user", user_event_id="approve-names",
+                                       grant_id="names", now=100, expires_at=120))
+        text_world = select("search_text", "literal", reader.search_text)
+        denied = grants.claim("names", text_world.proposal("search_text", arguments),
+                              expected_revision=1, attempt_id="other", call_id="text", now=105)
+        assert not denied.allowed and denied.reason == "scope_mismatch"
+        assert indexer.calls == []
+        runner = TurnRunner(ResponsesClient(base, timeout=5), world, journal, tool_observations=observations)
+        with patch.object(os, "read", counted):
+            turn = runner.run("chat", "Find the settings filename.", model="loopback")
+        assert turn.response_ids == ("proposal", "answer")
+        assert indexer.calls == ["file_discovery"] and indexer.snapshots == []
+        discovery_bytes = sum(reads)
+        assert reads == []
+
+    with patch.object(os, "read", counted):
+        text = reader.search_text("3.14", expected_revisions={"settings.json": pin}, **limits)
+    assert text["status"] == "complete" and text["bytes_read"] == sum(reads) == 29
+    match, = text["results"]
+    assert match["text"] == "3.14" and match["source"]["revision"] == pin
+    print(discovery_bytes)
+
+
+def test_installed_discovery_grant_denies_source_read(tmp_path, installed_cli, responses_server):
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "settings.json").write_bytes(SETTINGS)
+    payload = json.dumps(DISCOVERY)
+    call = {"type": "function_call", "call_id": "names-only", "name": "discover_files", "arguments": payload}
+    replies.extend([{"id": "proposal", "status": "completed", "output": [call]},
+                    completed("Done.", response_id="answer")])
+    probe = "\n".join([inspect.getsource(ReadingIndexer), inspect.getsource(installed_discovery_host),
+                       "installed_discovery_host()"])
+    host = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                           str(target), base, payload, revision(SETTINGS)], cwd=tmp_path,
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert host.returncode == 0 and not host.stderr, (host.stdout, host.stderr)
+    measured = int(host.stdout)
+    assert measured == 0
+    assert [request["path"] for request in requests] == ["/v1/responses"] * 2
+    initial, followup = [request["body"] for request in requests]
+    assert [tool["name"] for tool in initial["tools"]] == ["discover_files"]
+    assert followup["previous_response_id"] == "proposal" and "3.14" not in json.dumps(followup)
+    wire, = followup["input"]
+    assert wire["type"] == "function_call_output" and wire["call_id"] == "names-only"
+    refusal = json.loads(wire["output"])
+    assert refusal == {"status": "unavailable", "error": {"code": "provider_unavailable",
+                       "message": "Search provider unavailable; choose a provider or try a new explicit request."}}
+
+    state = tmp_path / "discovery.sqlite"
+    with TurnStore(state) as reopened:
+        turn, = reopened.recover("chat")
+    assert turn["status"] == "published" and turn["response"]["telemetry"]["tool_calls"] == 1
+    assert [item["tool_call"]["type"] for item in turn["effects"]] == [
+        "model_request", "function_call", "world_admission", "model_request",
+    ]
+    _, effect, admission, _ = turn["effects"]
+    assert effect["tool_call"] == call and effect["result"] == wire
+    evidence = admission["result"]["evidence"]
+    assert evidence["tool"] == "discover_files" and evidence["arguments"] == DISCOVERY
+    receipt = GrantStore(state).get_receipt(effect["effect_id"], "names-only")
+    assert receipt.grant.consumed_at == 110 and evidence["claim"] == asdict(receipt)
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT grant_id, call_id, revision FROM plaino_grant_receipts").fetchall() == [
+            ("names", "names-only", 2),
+        ]
+    print(f"Discovery {refusal['status']}; {measured} source bytes read.")
 
 
 def installed_occurrence_host():
