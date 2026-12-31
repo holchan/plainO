@@ -1,10 +1,11 @@
 """Loopback protocol and saved-turn composition tests for OllamaChatStream."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -28,6 +29,7 @@ def line(record):
 @contextmanager
 def peer(*chunks, status=200, drop=False, wire_requests=None, chunked=True,
          first_separator=b"\r\n", extension=b"", disconnected=None, sent_chunks=None):
+    """Keep server errors fatal except disconnects after sending a damaged separator."""
     requests = []
     errors = []
 
@@ -69,13 +71,22 @@ def peer(*chunks, status=200, drop=False, wire_requests=None, chunked=True,
                 return
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            for index, chunk in enumerate(chunks):
-                separator = first_separator if index == 0 else b"\r\n"
-                self.wfile.write(b"%x" % len(chunk) + extension + b"\r\n" + chunk + separator)
-                if sent_chunks is not None:
-                    sent_chunks.append(chunk)
-            if not drop:
-                self.wfile.write(b"0\r\n\r\n")
+            malformed_sent = False
+            try:
+                for index, chunk in enumerate(chunks):
+                    separator = first_separator if index == 0 else b"\r\n"
+                    self.wfile.write(b"%x" % len(chunk) + extension + b"\r\n" + chunk + separator)
+                    malformed_sent = malformed_sent or separator != b"\r\n"
+                    if sent_chunks is not None:
+                        sent_chunks.append(chunk)
+                if not drop:
+                    self.wfile.write(b"0\r\n\r\n")
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                if not malformed_sent:
+                    raise
+                if disconnected is not None:
+                    disconnected.append(True)
+                return
             if disconnected is not None:
                 self.connection.settimeout(5)
                 try:
@@ -279,6 +290,56 @@ def test_damaged_textless_length_record_cannot_become_evidence():
         result = StreamingTurn(OllamaChatStream(endpoint), {'model': 'm', 'input': 'x'}).run()
         assert result.status == 'failed' and result.terminal_status is None
         assert result.raw_evidence == () and len(requests) == 1
+
+
+@pytest.mark.parametrize('separator, fail_first_chunk, error, expected_disconnect', [
+    pytest.param(b'XX', False, ConnectionAbortedError(10053, 'client disconnected'), True,
+                 id='abort-after-rejection'),
+    pytest.param(b'XX', False, ConnectionResetError('client disconnected'), True,
+                 id='reset-after-rejection'),
+    pytest.param(b'XX', False, BrokenPipeError('client disconnected'), True,
+                 id='broken-pipe-after-rejection'),
+    pytest.param(b'XX', True, ConnectionAbortedError(10053, 'client disconnected'), False,
+                 id='abort-before-damage-is-fatal'),
+    pytest.param(b'\r\n', True, ConnectionAbortedError(10053, 'client disconnected'), False,
+                 id='abort-without-damage-is-fatal'),
+    pytest.param(b'XX', False, RuntimeError('unexpected server failure'), False,
+                 id='unexpected-error-after-rejection-is-fatal'),
+])
+def test_peer_distinguishes_rejected_stream_disconnects_from_server_failures(
+        monkeypatch, separator, fail_first_chunk, error, expected_disconnect):
+    wire = line(done('', done_reason='length', prompt_eval_count=17, eval_count=0))
+    first, remaining = wire[:20], wire[20:]
+    failed_frame = (b'%x' % len(first) + b'\r\n' + first + separator if fail_first_chunk
+                    else b'%x' % len(remaining) + b'\r\n' + remaining + b'\r\n')
+    client_finished = threading.Event()
+    failures = []
+    sendall = socket.socket.sendall
+
+    def fail_write(connection, body, flags=0):
+        if body == failed_frame:
+            if not fail_first_chunk:
+                assert client_finished.wait(5), 'Client did not reject the damaged separator'
+            failures.append(error)
+            raise error
+        return sendall(connection, body, flags)
+
+    monkeypatch.setattr(socket.socket, 'sendall', fail_write)
+    outcome = (nullcontext() if expected_disconnect else
+               pytest.raises(AssertionError, match=type(error).__name__))
+    disconnected = []
+    with outcome:
+        with peer(first, remaining, first_separator=separator,
+                  disconnected=disconnected) as (endpoint, requests):
+            try:
+                result = StreamingTurn(OllamaChatStream(endpoint, timeout=5),
+                                       {'model': 'm', 'input': 'x'}).run()
+                assert result.status == 'failed' and result.terminal_status is None
+                assert result.raw_evidence == () and len(requests) == 1
+            finally:
+                client_finished.set()
+    assert failures == [error]
+    assert disconnected == ([True] if expected_disconnect else [])
 
 
 @pytest.fixture(scope="module")
