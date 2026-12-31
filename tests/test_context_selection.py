@@ -37,6 +37,233 @@ def pin(source, start, end):
     return RecordSelection(source.scope, source.key, source.revision, start, end)
 
 
+class HostID(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+    def __str__(self):
+        raise AssertionError("host display conversion must not be used")
+
+
+@pytest.mark.parametrize("host_side", ["pin", "record"])
+def test_literal_source_identity_controls_selection_and_duplicates(host_side):
+    pin_label, record_label = (HostID, str) if host_side == "pin" else (str, HostID)
+    reviewed = Source(pin_label("TEAM"), pin_label("CI"), pin_label("R1"), "user")
+    criterion = RecordSelection.from_source(
+        reviewed, start=11, end=15, expected_sha256=hashlib.sha256(b"Use Python 3.13").hexdigest(),
+    )
+
+    def original(scope, key, revision):
+        return record(record_label(scope), record_label(key), record_label(revision), "Use Python 3.13", "user")
+
+    exact = original("TEAM", "CI", "R1")
+    others = (original("team", "CI", "R1"), original("TEAM", "ci", "R1"), original("TEAM", "CI", "r1"))
+    for records in ((exact, *others), (*others, exact)):
+        passage, = select_records(records, [criterion], max_selected_bytes=4)
+        assert passage.source is exact.source
+        assert (passage.source.role, passage.start, passage.end, passage.text) == ("user", 11, 15, "3.13")
+    duplicate = record("TEAM", "CI", "R1", "Use Python 3.13", "user")
+    with pytest.raises(ValueError, match="duplicate record identity"):
+        select_records([exact, duplicate], [criterion])
+
+    for other, error in zip(others, (MissingSourceError, MissingSourceError, StaleSourceError), strict=True):
+        first = record("past", "first", "r1", "ok")
+        records = ObservedIterator(iter((first, other)))
+        selections = ObservedIterator(iter((pin(first.source, 0, 2), criterion, criterion)))
+        published = []
+        with pytest.raises(error):
+            published.append(select_records(records, selections))
+        assert not published and selections.next_calls == 2
+        assert records.close_calls == selections.close_calls == 1
+
+
+@pytest.mark.parametrize("revision", ["r0", "r1"])
+def test_malformed_host_key_cannot_replace_literal_lookup_errors(revision):
+    comparisons = []
+
+    class Utf8ID(HostID):
+        __hash__ = HostID.__hash__
+
+        def __eq__(self, other):
+            comparisons.append(other)
+            return self.casefold().encode("utf-8") == other.casefold().encode("utf-8")
+
+    unrelated = record("past", Utf8ID("unrelated\ud800"), revision, "unselected", "user")
+    older = record("past", "CI", "R1", "Use Python 3.13", "user")
+    criterion = RecordSelection("past", "CI", "r1", 11, 15)
+    for originals, error in [([unrelated], MissingSourceError),
+                             ([unrelated, older], StaleSourceError),
+                             ([older, unrelated], StaleSourceError)]:
+        records = ObservedIterator(iter(originals))
+        selections = ObservedIterator(iter((criterion, criterion)))
+        with pytest.raises(error) as caught:
+            select_records(records, selections)
+        assert caught.value.__context__ is None
+        assert selections.next_calls == 1
+        assert records.close_calls == selections.close_calls == 1
+    if revision == "r0":
+        assert comparisons == []
+
+
+def test_installed_reopened_chat_selects_literal_source_pin(tmp_path, installed_quote_host, provider):
+    base_url, posts, replies = provider
+    chat = ("--model", "fixture-model", "--base-url", base_url, "--api-key-env", "CHAT_KEY",
+            "--durable-stream", "--state", "release.sqlite", "--session-id", "release",
+            "--governing-state", "rules.sqlite", "--project-scope", "project")
+    adopt = dedent('''
+        from plaino.authority import propose
+        from plaino.context import Record, Source, select
+        from plaino.governing_state import GoverningStore
+        revision, rule = sys.argv[1:]
+        store = GoverningStore("rules.sqlite")
+        current = store.load("project")
+        original = Record(Source("project", "runtime", revision, "user"), rule)
+        decision = Record(Source("project", "approval", revision, "user"), "Adopt.")
+        proposal = propose(current, "runtime", select(original, start=0, end=len(rule)))
+        store.record_proposal(revision, proposal, original_record=original)
+        store.adopt("project", revision, expected_revision=current.revision,
+                    decision=select(decision, start=0, end=6), current_record=original)
+    ''')
+    installed_quote_host(adopt, "r1", "Use Python 3.13")
+    replies.append(sse_reply(sse_wire(stream_events("First saved."))))
+    first = installed_quote_host('import runpy; runpy.run_module("plaino.cli", run_name="__main__")',
+                                 *chat, "Version?")
+    print(first, end="")
+    assert first == "First saved.\n" and len(posts) == 1
+    journal = tmp_path / "release.sqlite"
+    before = journal.read_bytes()
+    installed_quote_host(adopt, "r2", "Use Python 3.14")
+    installed_quote_host(dedent('''
+        from plaino.context import Record, Source
+        from plaino.evidence_store import EvidenceStore
+
+        for path, keys in [("missing.sqlite", ("ci",)), ("past.sqlite", ("ci", "CI"))]:
+            archive = EvidenceStore(path, allowed_scopes=("past",))
+            originals = [Record(Source("past", key, "r1", "user"), "Use Python 3.13") for key in keys]
+            assert archive.archive(originals) == len(keys)
+    '''))
+    handoff = inspect.getsource(HostID) + dedent('''
+        from dataclasses import asdict
+        import hashlib, json, runpy
+        from plaino.context import Source
+        from plaino.context_selection import MissingSourceError, RecordSelection, select_records
+        from plaino.evidence_store import EvidenceStore
+
+        path, budget = sys.argv[1:3]
+        archive = EvidenceStore(path, allowed_scopes=("past",))
+        records = archive.records("past", max_records=2, max_archive_bytes=128)
+        pin = RecordSelection.from_source(Source("past", HostID("CI"), "r1", "user"), start=11, end=15,
+                                          expected_sha256=hashlib.sha256(b"Use Python 3.13").hexdigest())
+        try:
+            passage, = select_records(records, [pin], max_selected_bytes=int(budget))
+        except (MissingSourceError, ValueError) as error:
+            print(type(error).__name__, error)
+        else:
+            evidence = json.dumps({**asdict(passage.source), "start": passage.start, "end": passage.end})
+            sys.argv = ["plaino.cli", *sys.argv[3:], "--evidence-archive", path, "--evidence-scope", "past",
+                        "--max-evidence-bytes", budget, "--archive-evidence", evidence, "Which version?"]
+            runpy.run_module("plaino.cli", run_name="__main__")
+    ''')
+    for path, budget, error in [("missing.sqlite", "4", "MissingSourceError"),
+                                ("past.sqlite", "3", "ValueError selection exceeds max_selected_bytes")]:
+        assert installed_quote_host(handoff, path, budget, *chat).startswith(error)
+        assert len(posts) == 1 and journal.read_bytes() == before
+    replies.append(sse_reply(sse_wire(stream_events("Quote saved."))))
+    second = installed_quote_host(handoff, "past.sqlite", "4", *chat)
+    print(second, end="")
+    assert second == "Quote saved.\n"
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    source = {"scope": "past", "key": "CI", "revision": "r1", "role": "user"}
+    quote = {"kind": "evidence", "source": source, "start": 11, "end": 15, "text": "3.13"}
+    envelope = json.dumps(quote, separators=(",", ":"))
+    question = message("user", "Version?")
+    expected = [
+        {"model": "fixture-model", "stream": True, "instructions": "Use Python 3.13", "input": [question]},
+        {"model": "fixture-model", "stream": True, "instructions": "Use Python 3.14", "input": [
+            message("user", envelope), question, message("assistant", "First saved."),
+            message("user", "Which version?")]},
+    ]
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2
+    assert [post["body"] for post in posts] == expected
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT session_id,request_json,response_json FROM turns ORDER BY rowid").fetchall()
+        receipts = db.execute("SELECT session_id,role,content FROM messages ORDER BY message_id").fetchall()
+    assert all(session == "release" and response is not None for session, _, response in rows)
+    assert receipts == [("release", "assistant", response) for _, _, response in rows]
+    assert [json.loads(content)["messages"] for _, _, content in receipts] == [
+        [{"role": "user", "content": "Version?"}, {"role": "assistant", "content": "First saved."}],
+        [{"role": "user", "content": "Which version?"}, {"role": "assistant", "content": "Quote saved."}],
+    ]
+    proposals = [json.loads(request) for _, request, _ in rows]
+    assert [proposal["request"] for proposal in proposals] == expected
+    assert [proposal["context"]["binding"]["authority_revision"] for proposal in proposals] == [1, 2]
+    context = proposals[1]["context"]
+    assert context["request"] == {key: value for key, value in expected[1].items() if key != "stream"}
+    assert context["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 11, "end": 15,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    with closing(sqlite3.connect((tmp_path / "rules.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT scope,proposal_id FROM plaino_governing_changes ORDER BY revision").fetchall() == [
+            ("project", "r1"), ("project", "r2")]
+    copy = Path(__file__).resolve().parents[1] / ".state" / "atdd-literal-pin.sqlite"
+    copy.parent.mkdir(exist_ok=True)
+    copy.write_bytes(journal.read_bytes())
+
+
+@pytest.mark.parametrize("comparison_stage", ["equality", "truth", "callback"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_malformed_alias_cancellation_stays_primary(comparison_stage, cleanup_fails):
+    token = CancellationToken(turn_id="read-7")
+    cleanup = OSError("reader release failed") if cleanup_fails else None
+    comparisons = []
+    callback_error = OSError("cancellation callback release failed")
+
+    def fail_release(reason):
+        raise callback_error
+
+    if comparison_stage == "callback":
+        token.subscribe(fail_release)
+
+    class StopComparison:
+        def __bool__(self):
+            token.request("stop read")
+            token.checkpoint()
+
+    class StoppingID(HostID):
+        __hash__ = HostID.__hash__
+
+        def __eq__(self, other):
+            comparisons.append(other)
+            assert len(comparisons) == 1, "comparison after cancellation"
+            result = StopComparison()
+            return result if comparison_stage == "truth" else bool(result)
+
+    originals = [record("past", StoppingID(label), "r1", "quote", "user")
+                 for label in ("bad\ud800", "later\ud800")]
+    records = ObservedIterator(iter(originals))
+    selections = ObservedIterator(iter((RecordSelection("past", "CI", "r1", 0, 1),) * 2), cleanup_error=cleanup)
+    published = []
+    error = ExceptionGroup if comparison_stage == "callback" else CancellationRequested
+    diagnostic = "^cancellation callbacks failed" if comparison_stage == "callback" else "^stop read$"
+    with pytest.raises(error, match=diagnostic) as caught:
+        published.append(select_records(records, selections, cancellation=token))
+    if comparison_stage == "callback":
+        assert caught.value.exceptions == (callback_error,)
+    else:
+        assert caught.value.turn_id == "read-7" and caught.value.reason == "stop read"
+    assert caught.value.__cause__ is cleanup
+    assert not published and comparisons == ["CI"] and selections.next_calls == 1
+    assert records.close_calls == selections.close_calls == 1
+
+
 def test_source_pin_preserves_positional_and_omitted_role_contracts():
     source = Source("archive", "runtime", "r1", "user")
     digest = hashlib.sha256(b"quote").hexdigest()
@@ -1324,9 +1551,11 @@ def test_pin_labels_reject_surrogates_without_displaying_private_context(field, 
     ("revision", "\ud800\udc00", 5), ("role", "\ud800", 5),
     ("scope", "\udfff", 0), ("key", "\ud800\udc00", 0),
     ("revision", "\ud800", 0), ("role", "\udfff", 0),
+    ("scope+key", "\ud800", 5), ("key+revision", "\udfff", 0),
 ])
+@pytest.mark.parametrize("confirmation", [True, 1])
 def test_selected_provenance_rejects_surrogates_before_body_or_later_selection(
-    field, invalid, end, capsys, caplog,
+    field, invalid, end, confirmation, capsys, caplog,
 ):
     caplog.set_level("DEBUG")
 
@@ -1334,7 +1563,7 @@ def test_selected_provenance_rejects_surrogates_before_body_or_later_selection(
     # that the actual retained source label contains usable Unicode.
     class LabelAlias(str):
         def __eq__(self, other):
-            return str.__eq__("pin", other)
+            return confirmation if str.__eq__("pin", other) else False
 
         def __hash__(self):
             return hash("pin")
@@ -1342,9 +1571,11 @@ def test_selected_provenance_rejects_surrogates_before_body_or_later_selection(
     labels = {"scope": "archive", "key": "note", "revision": "r1", "role": "document"}
     pin_labels = {name: labels[name] for name in ("scope", "key", "revision")}
     bad_label = "PRIVATE_LABEL" + invalid + "PRIVATE_TAIL"
-    labels[field] = bad_label if field == "role" else LabelAlias(bad_label)
-    if field != "role":
-        pin_labels[field] = "pin"
+    for name in field.split("+"):
+        labels[name] = bad_label if name == "role" else LabelAlias(bad_label)
+        if name != "role":
+            pin_labels[name] = "pin"
+    field = field.split("+")[0]
     bad = Record(Source(**labels), UnmaterializableText("PRIVATE_BODY"))
     valid = record("chat", "valid", "r1", "ok")
     records = (valid, bad)

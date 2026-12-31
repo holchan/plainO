@@ -6,6 +6,16 @@ keys are opaque identifiers, never paths to open. It does not determine which
 record is authoritative, read archives or files, or treat quoted text as an
 instruction.
 
+Source identity uses the literal Unicode values of scope, key and revision on
+both records and pins, not a host string subclass's equality, hashing or display
+conversion. `CI` and `ci` are distinct keys in either input order; an absent
+literal scope/key raises `MissingSourceError`, and a case-only different revision
+raises `StaleSourceError`. Equal roles and whole-body digests cannot substitute
+another discussion. No case folding or Unicode normalization is performed.
+Confirmed malformed aliases retain scope/key/revision diagnostic order across
+multiple fields. Comparison type/value errors preserve missing/stale lookup;
+cancellation and callback failures propagate, with cleanup failures as causes.
+
 ```python
 from plaino.context import Record, Source, assemble
 from plaino.context_selection import RecordSelection, select_records
@@ -81,6 +91,16 @@ A host can convert only a verified passage into the existing CLI
 Use `--evidence-archive`, `--evidence-scope` and governed `--durable-stream`
 options to submit it as historical evidence, not current instructions. This
 handoff is not atomic with a later replacement of the archive before CLI use.
+
+For example, reopen governed chat after explicitly adopting `Use Python 3.14`.
+Given past user records `past/CI@r1` and `past/ci@r1`, both containing
+`Use Python 3.13`, pin the reviewed `CI` source and whole-body digest, then select
+`[11,15)` with `max_selected_bytes=4`. The returned passage retains `CI`, role
+`user` and text `3.13`, even with a case-insensitive host ID. Serialize only that
+passage's source and offsets into `--archive-evidence`. A missing exact `CI` or
+three-byte allowance must fail selection before invoking the CLI; no new send or
+journal change occurs. The quotation remains evidence under the corrected rule,
+not a governing adoption or an extra copy of conversation history.
 
 `expected_sha256` must be exactly 64 lowercase hexadecimal characters representing SHA-256
 of the original text encoded as strict UTF-8, with no normalization. Malformed
