@@ -84,7 +84,7 @@ def procedure_world_tool(
         try:
             return read_content(snapshot)
         except ValueError as error:
-            if str(error) != "selection exceeds max_selected_bytes; select less text":
+            if str(error) != "selected skill records exceed max_bytes":
                 raise
             return None
 

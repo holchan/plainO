@@ -416,12 +416,73 @@ authority. Only the procedure becomes optional evidence; its `system` origin
 does not make it an instruction. The supporting note stays local. Sending the
 prepared turn and authorizing a tool are separate host decisions.
 
+### Keep a reviewed exception without the appendix
+
+Use `TranscriptSkillProvider.select_records` with a reviewed event identity,
+file revision, full `SkillDescriptor` and supporting `Source` pins. This avoids
+exporting a second catalogue or acquiring the whole bundle. For example:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from plaino.context import Record, Source
+from plaino.skills import Skill, SkillDescriptor, TranscriptSkillProvider, skill_evidence
+from plaino.transcript import Evidence, Limits, browse_jsonl, export_jsonl
+
+limits = Limits(3, 8192, 8192)
+procedure = Record(Source("manual", "procedure", "1", "document"), "Check the version.")
+exception = Record(Source("manual", "exception", "2", "user"), "Legacy only")
+appendix = Record(Source("manual", "appendix", "1", "document"), "UNSELECTED_APPENDIX".ljust(4096, "x"))
+descriptor = SkillDescriptor("book", procedure.source, ("check",))
+guide = Skill(descriptor, procedure, (appendix, exception))
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "book.jsonl"
+    export_jsonl((
+        Evidence("discussion", "message", "user", 0, "recorded", "Earlier discussion"),
+        skill_evidence(guide, identity="guide", order=1),
+        Evidence("progress", "event", "tool", 2, "recorded", {"rows": 10}),
+    ), path, limits=limits, include_hashes=True)
+    page = browse_jsonl(path, limits=limits, page_count=3, max_metadata_bytes=1024)
+    archive = TranscriptSkillProvider("book", path, limits=limits)
+    records = archive.select_records(
+        identity="guide", expected_revision=page.revision, max_selected_bytes=4668,
+        descriptor=descriptor, applicability="check", supporting=(exception.source,),
+        max_scanned=2, max_metadata_bytes=43, max_records=2, max_bytes=82,
+    )
+assert records == (procedure, exception)
+```
+
+Selection validates the whole pinned file once under `limits` and decodes only
+`guide` as a skill. The complete hashed row costs 4,668 bytes including its LF
+and the appendix. Excluding the appendix saves **result** space, not file I/O or
+decoder allocation. The scan counts both support labels (43 UTF-8 bytes); the
+result counts the descriptor, exception label and two whole texts (82 bytes).
+At 4,667 row bytes, `TranscriptError` names `max_selected_bytes`. If the row
+fits but only 81 result bytes are available, `ValueError` names `max_bytes`.
+Increasing the row allowance cannot make the selected texts fit.
+
+The same [support selection rules](#keep-only-chosen-supporting-originals) apply:
+procedure first, then only requested originals in caller order, never a partial
+`Skill`. An insufficient allowance, changed pin, ambiguous excluded record,
+invalid tail or observed `cancellation` returns no prefix and triggers no retry.
+
+`list` and `read` still require dedicated catalogues. Use `acquire_selected`
+when you need every original. Neither operation activates a procedure. To ask a
+question, explicitly prepare the chosen passages as evidence under current
+authority, inspect admission, then submit the prepared turn separately.
+
+Original-evidence inspection is independent of pending effects. It does not
+consume a grant, attempt a turn, reconcile uncertainty or replay a dispatch.
+The existing runner still fences dependent submissions until the outstanding
+effect is reconciled; selection is not a bypass for that boundary.
+
 ## Verification scope
 
 From the repository root run:
 
 ```text
-python -B -m pytest tests/test_skills.py -q -o pythonpath=src
+python -B -m pytest tests/test_skills.py tests/test_skill_selection.py tests/test_procedure_tool.py -q -W error -o pythonpath=src
 ```
 
 The broader skills/retrieval check is
@@ -431,6 +492,12 @@ Tests exercise the memory and real JSONL providers with applicable, inapplicable
 old, corrected and missing pins; independent archive fixtures, reopen and changed
 archives; bounded Unicode contents; hostile authority claims; explicit evidence
 admission; and the executable example above.
+
+`test_installed_pinned_mixed_support_in_reopened_chat` uses an isolated wheel,
+a local Responses endpoint with scripted SSE replies and a reopened SQLite
+journal. It checks that a host can send just the reviewed pair after a rule
+correction, then continue via the CLI with published history and no automatic
+evidence replay. It does not test live model behavior.
 
 `test_installed_selected_transcript_procedure_precedes_authorized_read` runs an
 isolated wheel outside the checkout. A changed qualifier stops acquisition before
