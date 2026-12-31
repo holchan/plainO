@@ -8,7 +8,7 @@ import inspect
 import re
 from typing import Self, TypeVar
 
-from .cancellation import CancellationToken
+from .cancellation import CancellationRequested, CancellationToken
 from .context import Passage, Record, Source, select
 
 _Entry = TypeVar("_Entry")
@@ -133,6 +133,33 @@ def _verify_original(
     return size
 
 
+def _literal_identity(source: Source | RecordSelection) -> tuple[str, str, str]:
+    return str.__str__(source.scope), str.__str__(source.key), str.__str__(source.revision)
+
+
+def _check_malformed_aliases(
+    by_identity: dict[tuple[str, str, str], Record], requested: tuple[str, str, str],
+) -> None:
+    """Retain invalid-label diagnostics without using aliases to select records."""
+    for identity, record in by_identity.items():
+        differences = [index for index in range(3) if identity[index] != requested[index]]
+        if len(differences) != 1:
+            continue
+        index, = differences
+        name = ("scope", "key", "revision")[index]
+        label = getattr(record.source, name)
+        if type(label) is str or not re.search(r"[\ud800-\udfff]", identity[index]):
+            continue
+        try:
+            confirmed = bool(label == requested[index])
+        except CancellationRequested:
+            raise
+        except Exception:
+            continue
+        if confirmed:
+            _scalar_text(f"source {name}", identity[index])
+
+
 def select_records(
     records: Iterable[Record],
     selections: Iterable[RecordSelection],
@@ -144,7 +171,7 @@ def select_records(
 ) -> tuple[Passage, ...]:
     """Return explicitly allowlisted ranges in selection order.
 
-    Each selection pins a scope, key, revision and half-open character range.
+    Each selection pins a literal scope, key, revision and half-open character range.
     Its explicit scope permits deliberate cross-scope evidence; no other record
     is selected. Selection order controls output order, independent of record
     iteration order. Repeated selections are preserved. Duplicate records with
@@ -199,13 +226,11 @@ def select_records(
             count += 1
             if not isinstance(record, Record):
                 raise TypeError("records must contain Record values")
-            source = record.source
-            source_identity = (source.scope, source.key)
-            identity = (*source_identity, source.revision)
+            identity = _literal_identity(record.source)
             if identity in by_identity:
                 raise ValueError("duplicate record identity makes source selection ambiguous")
             by_identity[identity] = record
-            revisions_by_source.setdefault(source_identity, set()).add(source.revision)
+            revisions_by_source.setdefault(identity[:2], set()).add(identity[2])
 
     passages: list[Passage] = []
     selected_bytes = 0
@@ -229,10 +254,11 @@ def select_records(
             count += 1
             if not isinstance(selection, RecordSelection):
                 raise TypeError("selections must contain RecordSelection values")
-            source_identity = (selection.scope, selection.key)
-            record = by_identity.get((*source_identity, selection.revision))
+            identity = _literal_identity(selection)
+            record = by_identity.get(identity)
             if record is None:
-                revisions = revisions_by_source.get(source_identity)
+                _check_malformed_aliases(by_identity, identity)
+                revisions = revisions_by_source.get(identity[:2])
                 if revisions is None:
                     raise MissingSourceError("no caller-supplied record matches the requested scope and key")
                 raise StaleSourceError("requested pinned revision is unavailable")
