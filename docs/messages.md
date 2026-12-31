@@ -197,7 +197,7 @@ tool output and completed assistant text. Session, turn, effect ID and role are
 local source locators, not authority. Earlier prompts, instructions, definitions,
 metadata and references stay off the wire.
 
-Selection checks the three observed effects, parent, continuation and publication,
+For a registry-only call, selection checks three observed effects, the parent, continuation and publication,
 including JSON types, timing and usage (a missing counter makes its sum unknown).
 Mixed, streamed, reconciled, contradictory or over-budget rows fail without a
 prefix. Inspect the journal; do not replay the tool. Ordinary history is unchanged.
@@ -238,3 +238,35 @@ outstanding-effect inspection, current authority loading and explicit sending.
 Unknown/unpublished follow-ups cannot be selected and must be reconciled, not
 retried as another read. Ordinary flat proposals still require neither option;
 the governed options are not a way to reinterpret an ordinary proposal.
+
+### Reuse a WorldTools read without spending another grant
+
+For an approved `WorldTools` read, allow four effects in `recovery_page` and
+look up the receipt independently by the **function** effect ID, not the admission ID:
+
+```python
+from plaino.grant_store import GrantStore
+
+receipt = GrantStore("ci.db", read_only=True).get_receipt(row["effects"][1]["effect_id"], "read_1")
+if receipt is None:
+    raise ValueError("Missing admission receipt; inspect the original attempt")
+exchange = published_tool_exchange(
+    row, session_id="ci", turn_id=turn_id, call_id="read_1",
+    admission_receipt=receipt, binding=saved_binding, authority=current_authority,
+    max_messages=4, max_bytes=8192,
+)
+```
+
+Omit `binding` and `authority` together for an ordinary read. With the receipt,
+the observed order must be model request, function call, world admission, model
+request. Selection checks the claim at admission time against the read scope:
+session, tool, provider binding, advertised parameters and decoded arguments.
+Both admission copies must match exactly, including floating-point zero signs
+(`-0.0` and `0.0` identify different read scopes). Without a receipt it never skips
+an admission. A receipt proves neither execution nor sharing permission and grants no new read.
+
+Only the four messages count toward the compact UTF-8 input limit. Authorize disclosure
+before calling `fresh.create` above; keep the grant and admission local. A recorded 3.13
+read stays historical under a current 3.14 rule. A lost final reply blocks selection even
+with a spent grant and observed read. Inspect `--state ci.db --session-id ci --state-status`
+and reconcile the unknown model attempt instead of resubmitting or sharing a partial exchange.
