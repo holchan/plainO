@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import asdict
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
@@ -13,23 +14,29 @@ from threading import Thread
 
 import pytest
 
+from plaino.answer_continuation import AnswerContinuation
+from plaino.providers import ProviderCapabilities, ResponsesProvider, SnapshotLimits
 from plaino.read_continuation import measure_read_continuation
+from plaino.responses import ResponsesClient
 from test_cli import installed_cli
 from test_streaming_store import events, tool_call, tool_stream, wire
 
 
 def _host():
+    from copy import deepcopy
     from dataclasses import asdict
     import json
     from pathlib import Path
     import sys
     from plaino import read_continuation
+    from plaino.answer_continuation import AnswerContinuation
     from plaino.authority import Authority, adopt, propose
     from plaino.cancellation import CancellationToken
     from plaino.context import Passage, Record, Source
     from plaino.conversation_context import ConversationBinding, prepare_conversation_context
     from plaino.file_tools import ScopedFiles
     from plaino.grant_store import GrantStore
+    from plaino.providers import ProviderCapabilities
     from plaino.responses import ResponsesClient
     from plaino.session import ToolObservations, TurnError, TurnRunner
     from plaino.store import TurnStore
@@ -41,6 +48,11 @@ def _host():
     args, case = config["args"], config["case"]
     token, observations = CancellationToken(), ToolObservations()
     client = ResponsesClient(config["base"], timeout=5)
+    presentation = None
+    if config["answer"]:
+        presentation = AnswerContinuation(client, capabilities=ProviderCapabilities(
+            message_roles={"user", "assistant"}, instructions=True, function_calls=True, streaming=True))
+        client = presentation
     files, grants = ScopedFiles("."), GrantStore("ci.db")
     report = {"executions": []}
     def execute(**arguments):
@@ -54,7 +66,7 @@ def _host():
                       max_post_bytes=config["limit"])
         fault = config["fault"]
         if fault or case in ("mismatch", "bad_path"):
-            clean = read_continuation.measure_read_continuation(**inputs)
+            clean = read_continuation.measure_read_continuation(**inputs, presentation=presentation)
             assert clean.refusal_fits
         if fault:
             report["clean_bytes"] = [clean.success_bytes, clean.refusal_bytes]
@@ -65,6 +77,15 @@ def _host():
             elif fault == "definition":
                 for request in requests:
                     request["tools"][1] = {"name": "inspect_file"}
+            elif fault == "proposal":
+                requests[0]["tools"][0]["description"] = "Different read contract."
+            elif fault == "stream":
+                for request in requests:
+                    request["stream"] = not config["stream"]
+            elif fault == "range":
+                inputs["reviewed"] = {**reviewed, "end": reviewed["end"] - 1}
+            elif fault == "source":
+                inputs["reviewed"] = {**reviewed, "source": {**reviewed["source"], "path": "other.toml"}}
             else:
                 raw = row["effects"][0]["result"]["raw_evidence"]
                 raw.insert(-1, dict(type="response.output_item.done", output_index=0,
@@ -79,12 +100,15 @@ def _host():
             else:
                 assert clean.success_fits
                 inputs["reviewed"] = {**reviewed, "source": {**reviewed["source"], "path": "../project.toml"}}
+        before = deepcopy(inputs)
         try:
-            decision = read_continuation.measure_read_continuation(**inputs)
+            decision = read_continuation.measure_read_continuation(**inputs, presentation=presentation)
         except ValueError:
             report["validation_error"] = True
             token.request("unsupported continuation")
             return None
+        finally:
+            assert inputs == before
         report.update(inputs=inputs, decision=asdict(decision), success=decision.success_fits,
                       refusal=decision.refusal_fits)
         if not decision.refusal_fits:
@@ -161,10 +185,12 @@ def run_host(installed_cli, tmp_path, stream):
         assert result.returncode == 0, result.stdout + result.stderr
         assert not result.stderr
         return json.loads(result.stdout)
-    def run(end, limit, case="normal", fault=None):
+    def run(end, limit, case="normal", fault=None, *, answer=False):
         text = 'python = "3.14"\n' + '# notes\n' * 16
         instructions, parent, call_id = "Report the Python version.", "resp_1", "read_1"
-        if case.startswith("unicode"):
+        if case == "unicode_cancel":
+            parent += "é" * 125
+        elif case.startswith("unicode"):
             text = 'py="3.14" #é\\🙂\n' + text
             instructions, parent, call_id = 'Résume "CI"\n', '親\\1', 'lire"🙂'
         if case == "no_instructions":
@@ -205,7 +231,8 @@ def run_host(installed_cli, tmp_path, stream):
         script = inspect.getsource(_host) + "\n_host()"
         with HTTPServer(("127.0.0.1", 0), Peer) as peer:
             config = dict(base=f"http://127.0.0.1:{peer.server_port}/v1", stream=stream,
-                          args=args, instructions=instructions, case=case, limit=limit, fault=fault)
+                          args=args, instructions=instructions, case="cancel" if case == "unicode_cancel" else case,
+                          limit=limit, fault=fault, answer=answer)
             thread = Thread(target=peer.serve_forever, args=(0.02,))
             thread.start()
             try:
@@ -220,10 +247,11 @@ def run_host(installed_cli, tmp_path, stream):
                 peer.shutdown()
                 thread.join()
         invalid = case in ("mismatch", "bad_path") or fault is not None
-        stopped = invalid or case == "cancel"
+        stopped = invalid or config["case"] == "cancel"
         assert [path for path, body in posts] == ["/v1/responses"] * (1 if stopped else 2)
         assert all(len(body) <= limit for path, body in posts)
         initial, turn = json.loads(posts[0][1]), report["turn"]
+        assert initial["tools"][0]["name"] == "read_file"
         assert initial["stream"] is stream and initial.get("instructions") == instructions
         prompt = "Check CI file"
         content = [{"type": "input_text", "text": prompt}] if case == "prepared" else prompt
@@ -248,11 +276,20 @@ def run_host(installed_cli, tmp_path, stream):
                 assert not any(effect["tool_call"]["type"] == "world_admission" for effect in effects)
                 print("SSE" if stream else "JSON", fault or case, "ValueError; cancelled before claim and POST two")
                 return report
-        decision = report["decision"]
+        decision = asdict(measure_read_continuation(**report["inputs"])) if answer else report["decision"]
         if not case.startswith("unicode") and case not in ("no_instructions", "prepared"):
             assert len(posts[0][1]) == 533 - stream
             assert decision["success_bytes"] == (1037 if end == 144 else 875) - stream
             assert decision["refusal_bytes"] == 687 - stream
+        if case == "unicode_cancel":
+            assert len(posts[0][1]) == 533 - stream
+            assert decision["success_bytes"] == 1287 - stream
+            assert decision["refusal_bytes"] == 937 - stream
+        if answer:
+            decision = report["decision"]
+            parent_extra = len(parent.encode("utf-8")) - len("resp_1")
+            assert decision["success_bytes"] == 638 - stream + parent_extra
+            assert decision["refusal_bytes"] == 288 - stream + parent_extra
         assert decision["stream"] is stream and decision["max_post_bytes"] == limit
         assert decision["session_id"] == "ci" and decision["turn_id"] == turn["turn_id"]
         assert decision["call_id"] == call_id and decision["previous_response_id"] == parent
@@ -262,7 +299,7 @@ def run_host(installed_cli, tmp_path, stream):
         print("SSE" if stream else "JSON", "POST bytes", [len(body) for path, body in posts],
               "success/refusal", decision["success_bytes"], decision["refusal_bytes"],
               "executions", len(report["executions"]))
-        if case == "cancel":
+        if config["case"] == "cancel":
             return report
         _check_followup(posts[1][1], initial, report, read, executed, config, text, parent)
         return report
@@ -282,6 +319,7 @@ def _check_dispatch(tmp_path, config, report, call):
     assert len(admissions) == len(report["receipts"]) == int(executed)
     if executed:
         receipt, = report["receipts"]
+        assert receipt["revision"] == 2
         assert (receipt["grant"]["grant_id"], receipt["attempt_id"], receipt["call_id"]) == (
             "g1", read["effect_id"], call_id)
         assert admissions[0]["result"]["evidence"]["claim"] == receipt
@@ -291,6 +329,10 @@ def _check_dispatch(tmp_path, config, report, call):
         def count(query, *params):
             return database.execute(query, params).fetchone()[0]
         assert count("SELECT count(*) FROM plaino_grant_receipts WHERE grant_id='g1'") == int(executed)
+        assert count("SELECT count(*) FROM plaino_grant_receipts r JOIN effects e "
+                     "ON e.effect_id=r.attempt_id AND e.call_id=r.call_id "
+                     "WHERE r.grant_id='g1' AND r.call_id=? AND r.revision=2 AND e.result_json IS NOT NULL",
+                     call_id) == int(executed)
         assert count("SELECT count(*) FROM effects WHERE call_id=? AND result_json IS NOT NULL", call_id) == 1
         assert count("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')="
                      "'world_admission'") == int(executed)
@@ -308,6 +350,13 @@ def _check_followup(body, initial, report, read, executed, config, text, parent)
     end, call_id = args["end"], read["call_id"]
     raw, selected = text.encode(), text[:end]
     output, = followup["input"]
+    first, second = [effect["tool_call"]["arguments"] for effect in turn["effects"]
+                     if effect["tool_call"]["type"] == "model_request"]
+    assert first == (initial if stream else {key: value for key, value in initial.items() if key != "stream"})
+    assert second == {**first, "previous_response_id": parent, "input": [output]}
+    if config["answer"]:
+        assert "tools" not in followup
+        initial = {key: value for key, value in initial.items() if key != "tools"}
     assert followup == {**initial, "previous_response_id": parent, "input": [output]}
     assert output == (read["result"]["result"] if stream else read["result"])
     assert output["type"] == "function_call_output" and output["call_id"] == call_id
@@ -338,6 +387,67 @@ def test_installed_oversize_read_keeps_approval(run_host):
     assert not report["success"] and report["refusal"] and report["usable"]
 
 
+def test_installed_answer_projection_fits_reviewed_read(run_host, tmp_path):
+    report = run_host(144, 1024, answer=True)
+    assert report["success"] and not report["usable"]
+    with closing(sqlite3.connect(tmp_path / "ci.db")) as database:
+        assert database.execute(
+            "SELECT json_extract(response_json, '$.messages[#-1].content') FROM turns WHERE session_id='ci'"
+        ).fetchall() == [("Python 3.14",)]
+
+
+@pytest.mark.parametrize("shortfall", [0, 1])
+def test_installed_answer_projection_limit(run_host, stream, shortfall):
+    report = run_host(144, 638 - stream - shortfall, answer=True)
+    assert report["refusal"] and report["success"] is (shortfall == 0)
+    assert report["usable"] is (shortfall == 1)
+
+
+def test_installed_answer_refusal_over_limit_cancels_before_claim(run_host, stream):
+    report = run_host(144, 537 - stream, "unicode_cancel", answer=True)
+    assert not report["refusal"] and report["usable"]
+
+
+@pytest.mark.parametrize("case", ["stale", "changed"])
+def test_installed_answer_fit_does_not_authorize_read(run_host, case):
+    assert run_host(144, 1024, case, answer=True)["success"]
+
+
+@pytest.mark.parametrize("case,fault", [("bad_path", None), ("prepared", "source"),
+                                        ("prepared", "range"), ("prepared", "stream"),
+                                        ("prepared", "instructions"), ("prepared", "definition"),
+                                        ("prepared", "proposal")])
+def test_installed_answer_projection_requires_matching_evidence(run_host, case, fault):
+    assert run_host(144, 1500, case, fault, answer=True)["validation_error"]
+
+
+def test_answer_forecast_requires_an_admitted_presentation(run_host, stream, tmp_path):
+    inputs = run_host(144, 1024)["inputs"]
+    (tmp_path / "ci.toml").rename(tmp_path / "unavailable.toml")
+    client = ResponsesClient("http://127.0.0.1/v1", timeout=1)
+    capabilities = ProviderCapabilities(instructions=True, function_calls=True, streaming=stream)
+    answer = AnswerContinuation(client, capabilities=capabilities)
+    inputs["max_post_bytes"] = 287 - stream
+    original = deepcopy(inputs)
+    decision = measure_read_continuation(**inputs, presentation=answer)
+    assert (decision.success_bytes, decision.refusal_bytes) == (638 - stream, 288 - stream)
+    assert not decision.success_fits and not decision.refusal_fits
+    unsupported = [ResponsesProvider(client, capabilities=capabilities),
+                   AnswerContinuation(client, capabilities=ProviderCapabilities(function_calls=True, streaming=stream)),
+                   AnswerContinuation(client, capabilities=capabilities, snapshot_limits=SnapshotLimits(max_bytes=700))]
+    if stream:
+        unsupported.append(AnswerContinuation(client, capabilities=ProviderCapabilities(
+            instructions=True, function_calls=True)))
+    for presentation in unsupported:
+        with pytest.raises(ValueError):
+            measure_read_continuation(**inputs, presentation=presentation)
+    assert inputs == original
+    if stream:
+        inputs["row"]["request"]["max_tool_rounds"] = 2
+        with pytest.raises(ValueError):
+            measure_read_continuation(**inputs, presentation=answer)
+
+
 def test_installed_read_at_exact_followup_limit(run_host, stream):
     assert run_host(16, 875 - stream)["success"]
 
@@ -360,8 +470,9 @@ def test_installed_decision_boundaries(run_host, stream, case, limit, success, f
         assert report["clean_bytes"][0] > 1000 >= report["clean_bytes"][1]
 
 
-def test_installed_dropped_read_followup_stays_fenced(run_host, stream):
-    report = run_host(16, 1024, "drop")
+@pytest.mark.parametrize("answer", [False, True], ids=["ordinary", "answer"])
+def test_installed_dropped_read_followup_stays_fenced(run_host, stream, answer):
+    report = run_host(144 if answer else 16, 1024, "drop", answer=answer)
     turn, status, repeat = report["turn"], report["status"], report["repeat"]
     assert report["failure"] == ("stream_unknown" if stream else "boundary_error")
     assert turn["response"] is None and status["turn_id"] == turn["turn_id"]
