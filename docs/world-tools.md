@@ -349,6 +349,14 @@ Missing, stale, foreign, inconsistent or changed-binding evidence refuses withou
 Opaque bindings have no 512-character limit; both stream-limit variants are checked; unobserved diagnostics stay unknown.
 Serialize with execution: stores are not one snapshot, and later target/grant changes settle neither obligation.
 
+For read-only lookup, reopen both `TurnStore` and `GrantStore` with `read_only=True`.
+Like direct calls, streamed calls remain identifiable if only `WorldTool.description`
+changes (for example, `Read version` becomes `Read CI version`). Inspection uses the
+nonblank description saved in the proposal and checks the entire original catalogue
+against every recorded model request. The operation, binding, parameter schema
+(including nested descriptions), effect and exact arguments must still match the grant.
+Finding the admission neither settles the read nor authorizes a resend.
+
 ## Verification scope
 
 From the repository root, with the configured Python environment:
