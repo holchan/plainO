@@ -2,6 +2,7 @@
 
 import ast
 from bisect import bisect_right
+import hashlib
 import keyword
 import re
 from typing import TYPE_CHECKING
@@ -77,6 +78,41 @@ def _declarations(text: str, name: str, class_name: str | None):
             yield hit
 
 
+def _file_error_only(result: dict) -> bool:
+    error = result.get("error")
+    return (result.keys() == {"error"} and isinstance(error, dict) and error.keys() == {"code", "message"}
+            and all(type(value) is str and value.strip() for value in error.values()))
+
+
+def _source_matches(source: object, path: str, revision: str) -> bool:
+    return (isinstance(source, dict) and source.keys() == {"path", "revision", "encoding", "bytes", "characters"}
+            and source["path"] == path and source["revision"] == revision and source["encoding"] == "utf-8"
+            and type(source["characters"]) is int and type(source["bytes"]) is int
+            and 0 <= source["characters"] <= source["bytes"])
+
+
+def _verified_text(read: dict, source: dict, max_bytes: int) -> str | None:
+    receipt = read.get("source")
+    text = read.get("text")
+    if not (read.keys() == {"kind", "source", "start", "end", "selected_bytes", "text"}
+            and read["kind"] == "evidence" and _source_matches(receipt, source["path"], source["revision"])
+            and receipt["characters"] == source["characters"] and receipt["bytes"] == source["bytes"]
+            and type(read.get("start")) is int and read["start"] == 0
+            and type(read.get("end")) is int and read["end"] == source["characters"]
+            and type(read.get("selected_bytes")) is int and read["selected_bytes"] == source["bytes"]
+            and type(text) is str and len(text) == source["characters"]):
+        return None
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(raw) != source["bytes"] or len(raw) > max_bytes:
+        return None
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != source["revision"]:
+        return None
+    return text
+
+
 def find_python_definitions(files: ScopedFiles, *, path: str, revision: str, name: str,
                             max_bytes: int, max_results: int, class_name: str | None = None) -> dict:
     """Find literal declaration spans or return an error without partial evidence."""
@@ -86,21 +122,32 @@ def find_python_definitions(files: ScopedFiles, *, path: str, revision: str, nam
                         max_bytes=max_bytes, max_results=max_results):
         return {"error": {"code": "invalid_arguments",
                           "message": "Use a .py path, revision, identifier and bounded limits."}}
+    stale = {"error": {"code": "stale_revision", "message": "Inspect the changed source before searching."}}
     inspected = files.inspect_file(path)
+    if not isinstance(inspected, dict):
+        return stale
     if "error" in inspected:
-        return inspected
-    source = inspected["source"]
-    if source["revision"] != revision:
-        return {"error": {"code": "stale_revision", "message": "Inspect the changed source before searching."}}
+        return inspected if _file_error_only(inspected) else stale
+    metadata = inspected.get("source")
+    if not (inspected.keys() == {"kind", "source"} and inspected["kind"] == "file_metadata"
+            and _source_matches(metadata, path, revision)):
+        return stale
+    source = {"path": path, "revision": revision, "encoding": "utf-8",
+              "bytes": metadata["bytes"], "characters": metadata["characters"]}
     if source["bytes"] > max_bytes:
         return {"error": {"code": "read_too_large", "message": "The entire module must fit max_bytes."}}
     read = files.read_file(path, revision, 0, source["characters"], max_bytes)
+    if not isinstance(read, dict):
+        return stale
     if "error" in read:
-        return read
+        return read if _file_error_only(read) else stale
+    text = _verified_text(read, source, max_bytes)
+    if text is None:
+        return stale
     results = []
     status = "complete"
     try:
-        for declaration in _declarations(read["text"], name, class_name):
+        for declaration in _declarations(text, name, class_name):
             if len(results) == max_results:
                 status = "truncated"
                 break
