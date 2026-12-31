@@ -40,6 +40,19 @@ partial answer. Genuine incomplete responses retain their existing semantics.
 Inspect retained attempts before resubmitting; use the existing explicit
 reconciliation path for unresolved effects, not an automatic retry.
 
+Each completed model reply in one `TurnRunner.run` must have a distinct
+nonblank `id`. The runner compares exact strings across all rounds, separately
+from tool call IDs. A matching or omitted `previous_response_id` does not make
+reuse valid. For example, if a second reply repeats `a` and requests another
+read, both replies remain in the journal but `invalid_response` stops the turn
+before the second attempt or grant selection. The first read and its claim
+remain recorded. A repeated-ID text answer is not published either.
+
+An unpublished prepared turn still blocks new submissions after reopen. Inspect
+the retained observations and reconcile explicitly with `TurnRunner.reconcile`
+before sending new work. Reconciliation does not replay reads or add the
+disputed reply to history. A separate run may use the same response ID.
+
 ## Explicit current instructions
 
 Pass `instructions: str | None = None` separately from ordinary user text:
