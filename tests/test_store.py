@@ -9,6 +9,7 @@ import sys
 import threading
 import traceback
 from contextlib import closing
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -751,6 +752,235 @@ def test_read_unobserved_attempt_rejects_published_or_damaged_evidence(paged_dat
         connection.execute("UPDATE effects SET tool_call_json = CAST(x'ff' AS TEXT) WHERE effect_id = 'unknown'")
         with pytest.raises(ValueError, match="invalid stored turn text"):
             store.read_unobserved_attempt(locator, max_bytes=1024)
+
+
+@pytest.fixture
+def dispatch_store(tmp_path):
+    path = tmp_path / "dispatch.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn", {"input": "x" * 70_000})
+        store.record_attempt("turn", "model", {**tool_call("request"), "type": "model_request",
+                                               "arguments": {"input": "x" * 70_000}})
+        store.record_observation("turn", "model", {"response": "ok"})
+        for identity in ("manual", "settings"):
+            call = {**tool_call(identity), "arguments": '{ "key": "caf\u00e9" }', "trace": [identity]}
+            store.record_attempt("turn", identity, call)
+            output = {"type": "function_call_output", "call_id": identity, "output": "\U0001f680"}
+            terminal = {"phase": "failed", "handler_started": True, "call": call, "result": output}
+            store.record_attempt("turn", "diag-" + identity, {
+                "type": "dispatch_observation", "call_id": "turn:dispatch:" + identity,
+                "name": "tools.dispatch.observation", "arguments": {"effect_id": identity, "observation": terminal},
+            })
+            store.record_observation("turn", "diag-" + identity, terminal)
+        locator, = [item for item in store.unobserved_page(limit=5, max_metadata_bytes=512)["rows"]
+                    if item["call_id"] == "settings"]
+    return path, locator
+
+
+def bounded_dispatch_row(cursor, values):
+    assert not any(isinstance(value, (str, bytes)) and len(value) > 4096 for value in values)
+    return sqlite3.Row(cursor, values)
+
+
+@pytest.mark.parametrize("members,first,second", [
+    ('"type":"dispatch_observation","name":"tools.dispatch.observation","arguments":{"effect_id":"manual"},%s',
+     '"call_id":"other"', '"call_id":"turn:dispatch:settings"'),
+    ('"name":"other","arguments":{"effect_id":"settings"},%s',
+     '"type":"other"', '"type":"dispatch_observation"'),
+    ('"type":"other","arguments":{"effect_id":"settings"},%s',
+     '"name":"other"', '"name":"tools.dispatch.observation"'),
+    ('"type":"dispatch_observation","name":"tools.dispatch.observation",%s',
+     '"arguments":{"effect_id":"manual"}', '"arguments":{"effect_id":"settings"}'),
+    ('"type":"dispatch_observation","name":"tools.dispatch.observation","arguments":{%s}',
+     '"effect_id":"manual"', '"effect_id":"settings"'),
+], ids=["call_id", "type", "name", "arguments", "effect_id"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pending_dispatch_rejects_ambiguous_sibling_links(dispatch_store, members, first, second, reverse):
+    path, locator = dispatch_store
+    pair = (second, first) if reverse else (first, second)
+    prefix = "" if first.startswith('"call_id"') else '"call_id":"other",'
+    raw = "{" + prefix + members % ",".join(pair) + "}"
+    with closing(sqlite3.connect(path)) as sql, sql:
+        sql.execute("INSERT INTO effects VALUES ('other','turn','other',?,?)", (raw, json.dumps({"data": "x" * 70_000})))
+    with TurnStore(path, read_only=True) as reader:
+        reader._connection.row_factory = bounded_dispatch_row
+        with pytest.raises(ValueError):
+            reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=6)
+
+
+@pytest.mark.parametrize("field", ["arguments", "effect_id"])
+@pytest.mark.parametrize("shadow_first", [True, False])
+def test_pending_dispatch_checks_exact_sibling_keys(dispatch_store, field, shadow_first):
+    path, locator = dispatch_store
+    with closing(sqlite3.connect(path)) as sql:
+        original, = sql.execute("SELECT tool_call_json FROM effects WHERE effect_id='diag-settings'").fetchone()
+    call = json.loads(original)
+    call["call_id"] = "competing"
+    parent = call if field == "arguments" else call["arguments"]
+    parent[field + "\0note"] = {"effect_id": "manual"} if field == "arguments" else "manual"
+    if shadow_first:
+        parent[field] = parent.pop(field)
+    with TurnStore(path) as store:
+        store.record_attempt("turn", "competing", call)
+        store.record_observation("turn", "competing", call["arguments"]["observation"])
+    with TurnStore(path, read_only=True) as reader:
+        reader._connection.row_factory = bounded_dispatch_row
+        with pytest.raises(ValueError, match="inconsistent dispatch identity"):
+            reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=6)
+
+
+def test_pending_dispatch_excludes_pending_model_request(tmp_path):
+    path = tmp_path / "pending.sqlite"
+    request = {"call_id": "turn:model:0", "type": "model_request", "name": "responses.create",
+               "arguments": {"input": [{"role": "user", "content": "x" * 70_000}]}}
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn", request["arguments"])
+        store.record_attempt("turn", "model", request)
+    with TurnStore(path, read_only=True) as reader:
+        locator, = reader.unobserved_page(limit=1, max_metadata_bytes=512)["rows"]
+        assert reader.read_unobserved_attempt(locator, max_bytes=80_000)["tool_call"] == request
+        reader._connection.row_factory = bounded_dispatch_row
+        with pytest.raises(ValueError):
+            reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=1)
+
+
+@pytest.mark.parametrize("collision", ["foreign", "model", "type", "name", "effect_id", "shadow", "[]", "{}"])
+def test_pending_dispatch_rejects_collision_before_loading_bodies(tmp_path, collision):
+    path = tmp_path / "collision.sqlite"
+    identity = collision if collision in ("[]", "{}") else "id"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        store.begin_turn("chat", "turn", {})
+        store.record_attempt("turn", identity, {**tool_call("settings"), "arguments": "{}"})
+        owner = "turn"
+        if collision == "foreign":
+            owner = "foreign"
+            store.create_session("other")
+            store.begin_turn("other", owner, {})
+        call = {"type": "dispatch_observation", "name": "tools.dispatch.observation",
+                "call_id": "turn:dispatch:" + identity,
+                "arguments": {"effect_id": identity, "observation": {"input": "x" * 70_000}}}
+        if collision == "model":
+            call.update(type="model_request", name="model", arguments={"input": "x" * 70_000})
+        elif collision in ("[]", "{}"):
+            call["arguments"]["effect_id"] = json.loads(identity)
+        elif collision == "shadow":
+            call["arguments"] = {"effect_id\0note": identity, **call["arguments"], "effect_id": "other"}
+        elif collision == "effect_id":
+            call["arguments"]["effect_id"] = "other"
+        elif collision != "foreign":
+            call[collision] = "other"
+        store.record_attempt(owner, "collision", call)
+        store.record_observation(owner, "collision", {"output": "y" * 80_000})
+    with TurnStore(path, read_only=True) as reader:
+        locator, = reader.unobserved_page(limit=1, max_metadata_bytes=512)["rows"]
+        reader._connection.row_factory = bounded_dispatch_row
+        with pytest.raises(ValueError):
+            reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=2)
+
+
+def test_pending_dispatch_bounds_detached_report_not_other_payloads(dispatch_store):
+    path, locator = dispatch_store
+    with closing(sqlite3.connect(path)) as sql, sql:
+        sql.execute("UPDATE turns SET request_json='invalid'")
+        sql.execute("UPDATE effects SET result_json=x'ff' WHERE effect_id IN ('manual', 'diag-manual')")
+        sql.execute("UPDATE events SET payload_json='invalid'")
+
+    with TurnStore(path, read_only=True) as store:
+        store._connection.row_factory = bounded_dispatch_row
+        read = store.read_pending_dispatch
+        report = read(locator, max_bytes=4096, max_effects=5)
+        assert report.diagnostic_effect_id == "diag-settings" and report.handler_started is True
+        encoded = json.dumps(asdict(report), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        assert read(locator, max_bytes=len(encoded), max_effects=5) == report
+        report.tool_call["trace"].clear()
+        report.output.clear()
+        fresh = read(locator, max_bytes=len(encoded), max_effects=5)
+        assert fresh.tool_call["trace"] == ["settings"] and fresh.output["output"] == "\U0001f680"
+        for budget in (len(encoded) - 1, 0, -1, True, 4096.0):
+            with pytest.raises(ValueError, match="max_bytes"):
+                read(locator, max_bytes=budget, max_effects=5)
+        for count in (4, 0, -1, True, 5.0):
+            with pytest.raises(ValueError, match="max_effects"):
+                read(locator, max_bytes=4096, max_effects=count)
+        assert not store._connection.in_transaction
+
+
+def test_pending_dispatch_does_not_borrow_sibling_or_commit_caller_changes(dispatch_store):
+    path, locator = dispatch_store
+    with TurnStore(path) as store:
+        sql = store._connection
+        sql.execute("SAVEPOINT caller")
+        sql.execute("UPDATE effects SET result_json=NULL WHERE effect_id='diag-settings'")
+        unknown = store.read_pending_dispatch(locator, max_bytes=4096, max_effects=5)
+        assert unknown.diagnostic_effect_id == "diag-settings" and unknown.diagnostic_status == "unknown"
+        sql.execute("DELETE FROM events WHERE effect_id='diag-settings'")
+        sql.execute("DELETE FROM effects WHERE effect_id='diag-settings'")
+        missing = store.read_pending_dispatch(locator, max_bytes=4096, max_effects=4)
+        assert missing.diagnostic_effect_id is missing.diagnostic_status is None
+        for report in (unknown, missing):
+            assert report.diagnostic is report.phase is report.handler_started is report.output is None
+            assert report.action == "await_readback" and report.call_id == "settings"
+        with pytest.raises(ValueError, match="max_bytes"):
+            store.read_pending_dispatch(locator, max_bytes=1, max_effects=4)
+        sql.execute("ROLLBACK TO caller")
+        sql.execute("RELEASE caller")
+    with TurnStore(path, read_only=True) as reader:
+        report = reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=5)
+        assert report.diagnostic_status == "observed"
+
+
+def test_pending_dispatch_rechecks_locator_and_fences_concurrent_settlement(dispatch_store):
+    path, locator = dispatch_store
+    with TurnStore(path) as writer, TurnStore(path, read_only=True) as reader:
+        assert writer._connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        for key, value in locator.items():
+            changed = value + 1 if type(value) is int else value + " "
+            with pytest.raises(ValueError):
+                reader.read_pending_dispatch({**locator, key: changed}, max_bytes=4096, max_effects=5)
+        selects = []
+
+        def settle_after_first_select(statement):
+            if statement.startswith("SELECT"):
+                selects.append(statement)
+                if len(selects) == 2:
+                    writer.record_observation("turn", "settings", {"readback": "confirmed"})
+                    writer.record_attempt("turn", "later", tool_call("later"))
+
+        reader._connection.set_trace_callback(settle_after_first_select)
+        try:
+            report = reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=5)
+        finally:
+            reader._connection.set_trace_callback(None)
+        assert report.diagnostic_status == "observed" and len(selects) >= 2
+        with pytest.raises(ValueError, match="no matching"):
+            reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=6)
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE turns SET response_json='{}'",
+    "UPDATE effects SET tool_call_json=json_set(tool_call_json,'$.type','stream_publication') WHERE effect_id='settings'",
+    "UPDATE effects SET tool_call_json=json_set(tool_call_json,'$.arguments.effect_id','manual') "
+    "WHERE effect_id='diag-settings'",
+    "UPDATE effects SET tool_call_json=json_set(tool_call_json,'$.arguments.effect_id','settings') "
+    "WHERE effect_id='diag-manual'",
+    "UPDATE effects SET turn_id='foreign' WHERE effect_id='diag-settings'",
+    "UPDATE effects SET result_json=json_set(result_json,'$.handler_started',1) WHERE effect_id='diag-settings'",
+    "UPDATE effects SET result_json='{}' WHERE effect_id='diag-settings'",
+    "UPDATE effects SET result_json=x'ff' WHERE effect_id='diag-settings'",
+    "UPDATE effects SET tool_call_json='{\"name\":1,\"name\":2}' WHERE effect_id='diag-settings'",
+])
+def test_pending_dispatch_rejects_damaged_selection(dispatch_store, damage):
+    path, locator = dispatch_store
+    with closing(sqlite3.connect(path)) as sql, sql:
+        sql.execute("INSERT INTO turns(turn_id,session_id,request_json) VALUES ('foreign','chat','{}')")
+        sql.execute(damage)
+    with TurnStore(path, read_only=True) as reader:
+        with pytest.raises(ValueError):
+            reader.read_pending_dispatch(locator, max_bytes=4096, max_effects=5)
+        assert not reader._connection.in_transaction
 
 
 def test_recovery_page_boundary_fences_membership_but_not_later_observations(recovery_pages_database):
@@ -2404,6 +2634,98 @@ assert pathlib.Path(plaino.store.__file__).resolve().is_relative_to(sys.argv[1])
     assert turn["status"] == "needs_reconciliation" and turn["turn_id"] == expected["turn_id"]
     assert [item["call_id"] for item in turn["effects"] if item["status"] == "unknown"] == [
         row["call_id"] for row in rows]
+
+
+@pytest.mark.parametrize("mode", ["direct", "sse"])
+def test_installed_bounded_pending_dispatch_after_large_result(
+    tmp_path, installed_store, installed_python, journal_http, mode,
+):
+    test_installed_pending_target_after_large_result(tmp_path, installed_store, mode)
+    database, grants = tmp_path / (mode + "-pins.sqlite"), tmp_path / "grants.sqlite"
+    before = raw_database_snapshot(database), raw_database_snapshot(grants)
+    inspected = installed_python("""
+import json
+from dataclasses import asdict
+from plaino.store import TurnStore
+with TurnStore(sys.argv[1], read_only=True) as store:
+    rows = store.unobserved_page(limit=10, max_metadata_bytes=1024)["rows"]
+    locator, = [row for row in rows if row["call_id"] == "settings"]
+    report = store.read_pending_dispatch(locator, max_effects=16, max_bytes=4096)
+    print(json.dumps(asdict(report)))
+""", database)
+    report = json.loads(inspected.stdout)
+    origin, posts, replies = journal_http
+    installed_python("\n" + inspect.getsource(_run_pin_host) + "\n_run_pin_host(*sys.argv[1:])",
+                     origin + "/v1", mode, "reenter", send=True)
+    assert posts == []
+    assert before == (raw_database_snapshot(database), raw_database_snapshot(grants))
+    with closing(sqlite3.connect(database)) as sql:
+        sql.row_factory = sqlite3.Row
+        attempt, = sql.execute(
+            "SELECT session_id, turn_id, effect_id, call_id, tool_call_json FROM effects "
+            "JOIN turns USING(turn_id) WHERE call_id='settings' AND result_json IS NULL AND response_json IS NULL"
+        )
+        call = json.loads(attempt["tool_call_json"])
+        diagnostic, = sql.execute(
+            "SELECT effect_id, tool_call_json, result_json FROM effects WHERE turn_id=? AND call_id=?",
+            (attempt["turn_id"], attempt["turn_id"] + ":dispatch:" + attempt["effect_id"]),
+        )
+        evidence = json.loads(diagnostic["result_json"])
+        assert json.loads(diagnostic["tool_call_json"])["arguments"] == {
+            "effect_id": attempt["effect_id"], "observation": evidence,
+        }
+        terminal = evidence["dispatch"] if mode == "sse" else evidence
+        assert terminal["call"] == {key: call[key] for key in ("call_id", "name", "arguments")}
+        assert report == {
+            **{key: attempt[key] for key in ("session_id", "turn_id", "effect_id", "call_id")},
+            "tool_call": call, "diagnostic_effect_id": diagnostic["effect_id"],
+            "diagnostic_status": "observed", "diagnostic": evidence, "phase": "failed",
+            "handler_started": True, "output": terminal["result"], "action": "await_readback",
+        }
+    target = json.loads(call["arguments"])
+    failure = json.loads(report["output"]["output"])["error"]
+    assert target == {"path": "ci.toml", "revision": "r7"} and failure["exception_type"] == "TimeoutError"
+    assert report["output"]["call_id"] == report["call_id"] == "settings"
+    print(f"{mode} settings ci.toml@r7 diagnostic=observed phase=failed "
+          "handler_started=true TimeoutError await_readback")
+
+
+@pytest.mark.parametrize("mode", ["direct", "sse"])
+def test_independent_chat_after_pending_dispatch(
+    tmp_path, installed_store, installed_python, journal_http, mode,
+):
+    test_installed_bounded_pending_dispatch_after_large_result(
+        tmp_path, installed_store, installed_python, journal_http, mode,
+    )
+    database, grants = tmp_path / (mode + "-pins.sqlite"), tmp_path / "grants.sqlite"
+    before = raw_database_snapshot(grants)
+    origin, posts, replies = journal_http
+    with closing(sqlite3.connect(database)) as sql:
+        turn_id, = sql.execute("SELECT turn_id FROM effects WHERE call_id='settings'").fetchone()
+
+    def pending_snapshot():
+        with closing(sqlite3.connect(database)) as sql:
+            return [sql.execute(f"SELECT * FROM {table} WHERE turn_id=? ORDER BY rowid",
+                                (turn_id,)).fetchall() for table in ("turns", "effects", "events")]
+
+    pending = pending_snapshot()
+    instructions = "Current Python is 3.14. Reply with the version only."
+    question = "What is the current Python version?"
+    answer = {"type": "message", "role": "assistant", "status": "completed",
+              "content": [{"type": "output_text", "text": "3.14"}]}
+    replies.append(("application/json", json.dumps({"id": "independent", "status": "completed",
+                                                    "output": [answer]}).encode()))
+    result = installed_python("import runpy; runpy.run_module('plaino.cli', run_name='__main__')",
+                              "--base-url", origin + "/v1", "--model", "loopback", "--state", database,
+                              "--session-id", "ordinary", "--instructions", instructions, question, send=True)
+    assert result.stdout.strip() == "3.14" and pending_snapshot() == pending
+    assert raw_database_snapshot(grants) == before
+    assert (tmp_path / "reads.log").read_text(encoding="ascii") == "manual.txt r7 70000\nci.toml r7 7\n"
+    (path, body), = posts
+    request = json.loads(body)
+    assert path == "/v1/responses" and not request.get("tools") and "previous_response_id" not in request
+    assert request["input"] == [{"role": "user", "content": question}] and request["instructions"] == instructions
+    print(mode, result.stdout.strip())
 
 
 def tool_call(call_id="call-1"):

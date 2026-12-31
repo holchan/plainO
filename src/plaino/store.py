@@ -6,9 +6,11 @@ import json
 import math
 import sqlite3
 from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from . import recovery
 from .transcript import Evidence, Limits, export_jsonl
 
 
@@ -143,6 +145,13 @@ _RECOVERY_COLUMNS = (
     "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
 )
 
+_EFFECT_COLUMNS = (
+    "CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
+    "CAST(call_id AS BLOB) AS call_id, typeof(call_id) AS call_id_type, "
+    "CAST(tool_call_json AS BLOB) AS tool_call_json, typeof(tool_call_json) AS tool_call_json_type, "
+    "CAST(result_json AS BLOB) AS result_json, typeof(result_json) AS result_json_type "
+)
+
 _ATTEMPT_IDS = ("session_id", "turn_id", "effect_id", "call_id")
 _ATTEMPT_COLUMNS = (
     "e.rowid AS id, t.rowid AS turn_position, "
@@ -157,6 +166,43 @@ _UNOBSERVED_SELECT = (
     "WHERE e.result_json IS NULL AND e.rowid > ? AND e.rowid <= ? "
     "ORDER BY e.rowid LIMIT ?"
 )
+
+_FUNCTION_FILTER = """
+    AND CASE WHEN typeof(e.tool_call_json) = 'text' AND json_valid(e.tool_call_json) THEN (
+        SELECT count(*) = 1 AND min(atom) = 'function_call'
+        FROM json_each(e.tool_call_json) WHERE key = 'type'
+    ) END
+"""
+
+_DISPATCH_CONFLICT = """
+    SELECT 1 FROM effects
+    WHERE (turn_id = :turn_id OR call_id = :dispatch_id) AND CASE
+        WHEN turn_id IS NOT :turn_id OR typeof(tool_call_json) != 'text' OR NOT json_valid(tool_call_json) THEN 1
+        ELSE (
+            WITH fields AS (
+                SELECT key, type, atom, value FROM json_each(tool_call_json)
+                WHERE key IN ('call_id', 'type', 'name', 'arguments')
+            ), arguments AS (
+                SELECT key, type, atom FROM json_each((
+                    SELECT value FROM fields WHERE key = 'arguments' AND type = 'object'
+                )) WHERE key IN ('effect_id', 'observation')
+            ), link AS (
+                SELECT (SELECT atom FROM fields WHERE key = 'type') IS 'dispatch_observation' AS kind_matches,
+                       (SELECT atom FROM fields WHERE key = 'name') IS 'tools.dispatch.observation' AS name_matches,
+                       EXISTS (SELECT 1 FROM arguments WHERE key = 'effect_id' AND type = 'text'
+                               AND atom = :effect_id) AS effect_matches
+            )
+            SELECT (SELECT count(*) != count(DISTINCT key) FROM fields)
+                OR (SELECT count(*) != count(DISTINCT key) FROM arguments)
+                OR NOT EXISTS (SELECT 1 FROM fields WHERE key = 'call_id' AND type = 'text' AND atom = call_id)
+                OR CASE WHEN call_id = :dispatch_id THEN
+                    NOT (kind_matches AND name_matches AND effect_matches)
+                    OR NOT EXISTS (SELECT 1 FROM arguments WHERE key = 'observation' AND type = 'object')
+                ELSE (kind_matches OR name_matches) AND effect_matches END
+            FROM link
+        )
+    END LIMIT 1
+"""
 
 
 def _validate_metadata_page(limit: int, max_metadata_bytes: int, after_id: int, upper_id: int | None) -> None:
@@ -877,6 +923,12 @@ class TurnStore:
         """Read only the original call for a still-unobserved effect in this database."""
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("max_bytes must be a nonnegative integer")
+        attempt = self._unobserved_attempt(locator)
+        if _compact_json_bytes(attempt) > max_bytes:
+            raise ValueError("unobserved attempt exceeds max_bytes")
+        return attempt
+
+    def _unobserved_attempt(self, locator: dict[str, Any], *, function_only: bool = False) -> dict[str, Any]:
         if type(locator) is not dict or locator.keys() != {"id", "turn_position", *_ATTEMPT_IDS}:
             raise ValueError("invalid attempt locator")
         locator = locator.copy()
@@ -897,7 +949,8 @@ class TurnStore:
             "WHERE e.rowid = :id AND t.rowid = :turn_position "
             "AND t.session_id = :session_id AND t.turn_id = :turn_id "
             "AND e.effect_id = :effect_id AND e.call_id = :call_id "
-            "AND e.result_json IS NULL AND t.response_json IS NULL", locator,
+            "AND e.result_json IS NULL AND t.response_json IS NULL"
+            + (_FUNCTION_FILTER if function_only else ""), locator,
         )) as cursor:
             row = cursor.fetchone()
         if row is None:
@@ -912,10 +965,60 @@ class TurnStore:
             raise ValueError("invalid stored tool call") from None
         if call["call_id"] != stored["call_id"]:
             raise ValueError("inconsistent stored call identity")
-        attempt = {**stored, "status": "unknown", "tool_call": call}
-        if _compact_json_bytes(attempt) > max_bytes:
-            raise ValueError("unobserved attempt exceeds max_bytes")
-        return attempt
+        return {**stored, "status": "unknown", "tool_call": call}
+
+    def read_pending_dispatch(
+        self, locator: dict[str, Any], *, max_bytes: int, max_effects: int,
+    ) -> recovery.PendingDispatch:
+        """Inspect one pending function and its diagnostic without loading the turn."""
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a nonnegative integer")
+        if type(max_effects) is not int or max_effects < 1:
+            raise ValueError("max_effects must be a positive integer")
+        owns_snapshot = not self._connection.in_transaction
+        if owns_snapshot:
+            self._connection.execute("SAVEPOINT plaino_pending_dispatch").close()
+        try:
+            attempt = self._unobserved_attempt(locator, function_only=True)
+            turn_id, effect_id = attempt["turn_id"], attempt["effect_id"]
+            effects = [{**attempt, "result": None}]
+            diagnostic = self._dispatch_diagnostic(turn_id, effect_id, max_effects)
+            if diagnostic is not None:
+                effects.append(diagnostic)
+        finally:
+            if owns_snapshot:
+                self._connection.execute("RELEASE SAVEPOINT plaino_pending_dispatch").close()
+        report = recovery._inspect_dispatch_effects(
+            recovery._json_value(effects), session_id=attempt["session_id"], turn_id=turn_id, effect_id=effect_id,
+        )
+        if _compact_json_bytes(asdict(report)) > max_bytes:
+            raise ValueError("pending dispatch exceeds max_bytes")
+        return report
+
+    def _dispatch_diagnostic(self, turn_id: str, effect_id: str, max_effects: int) -> dict[str, Any] | None:
+        """Check for competing links before fetching only the named diagnostic body."""
+        with closing(self._connection.execute(
+            "SELECT 1 FROM effects WHERE turn_id = ? LIMIT 1 OFFSET ?",
+            (turn_id, min(max_effects, 2**63 - 1)),
+        )) as cursor:
+            if cursor.fetchone() is not None:
+                raise ValueError("pending dispatch exceeds max_effects")
+        dispatch_id = f"{turn_id}:dispatch:{effect_id}"
+        with closing(self._connection.execute(
+            _DISPATCH_CONFLICT, {"turn_id": turn_id, "dispatch_id": dispatch_id, "effect_id": effect_id},
+        )) as cursor:
+            if cursor.fetchone() is not None:
+                raise ValueError("inconsistent dispatch identity")
+        with closing(self._connection.execute(
+            f"SELECT {_EFFECT_COLUMNS} FROM effects WHERE turn_id = ? AND call_id = ?",
+            (turn_id, dispatch_id),
+        )) as cursor:
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            if cursor.fetchone() is not None:
+                raise ValueError("duplicate dispatch observation")
+            return self._recovery_effect(row)
 
     def recover(self, session_id: str | None = None) -> list[dict[str, Any]]:
         """Project turns and effects from one snapshot without replaying effects."""
@@ -958,27 +1061,12 @@ class TurnStore:
         request = _stored_json(_stored_text(turn, "request_json", self._text_encoding))
         response_text = _stored_text(turn, "response_json", self._text_encoding, nullable=True)
         response = _stored_json(response_text) if response_text is not None else None
-        effects.execute(
-            "SELECT CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
-            "CAST(call_id AS BLOB) AS call_id, typeof(call_id) AS call_id_type, "
-            "CAST(tool_call_json AS BLOB) AS tool_call_json, typeof(tool_call_json) AS tool_call_json_type, "
-            "CAST(result_json AS BLOB) AS result_json, typeof(result_json) AS result_json_type "
-            "FROM effects WHERE turn_id = ? ORDER BY rowid", (turn_id,),
-        )
+        effects.execute(f"SELECT {_EFFECT_COLUMNS} FROM effects WHERE turn_id = ? ORDER BY rowid", (turn_id,))
         effect_values = []
         for effect in effects:
             if max_effects is not None and len(effect_values) >= max_effects:
                 raise ValueError("recovery page exceeds max_effects")
-            effect_id = _stored_text(effect, "effect_id", self._text_encoding)
-            call_id = _stored_text(effect, "call_id", self._text_encoding)
-            call = _stored_json(_stored_text(effect, "tool_call_json", self._text_encoding))
-            result_text = _stored_text(effect, "result_json", self._text_encoding, nullable=True)
-            effect_values.append({
-                "effect_id": effect_id, "call_id": call_id,
-                "status": "observed" if result_text is not None else "unknown",
-                "tool_call": call,
-                "result": _stored_json(result_text) if result_text is not None else None,
-            })
+            effect_values.append(self._recovery_effect(effect))
         status = "published" if response is not None else "proposed"
         if any(effect["status"] == "unknown" for effect in effect_values):
             status = "needs_reconciliation"
@@ -986,6 +1074,16 @@ class TurnStore:
             "turn_id": turn_id, "session_id": stored_session_id, "status": status,
             "request": request, "response": response,
             "effects": effect_values,
+        }
+
+    def _recovery_effect(self, effect: sqlite3.Row) -> dict[str, Any]:
+        result_text = _stored_text(effect, "result_json", self._text_encoding, nullable=True)
+        return {
+            "effect_id": _stored_text(effect, "effect_id", self._text_encoding),
+            "call_id": _stored_text(effect, "call_id", self._text_encoding),
+            "status": "observed" if result_text is not None else "unknown",
+            "tool_call": _stored_json(_stored_text(effect, "tool_call_json", self._text_encoding)),
+            "result": _stored_json(result_text) if result_text is not None else None,
         }
 
     def close(self) -> None:

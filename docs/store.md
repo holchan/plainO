@@ -121,7 +121,8 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
 ```
 
 Read-only stores support `sessions`, `session_page`, `messages`, `events`, `message_page`,
-`event_page`, `publication`, `recovery_page`, `unobserved_page`, `read_unobserved_attempt`, `recover` and `export_transcript`
+`event_page`, `publication`, `recovery_page`, `unobserved_page`, `read_unobserved_attempt`,
+`read_pending_dispatch`, `recover` and `export_transcript`
 with their normal detached return values and ordering. Except for `sessions`,
 `session_page` and `unobserved_page`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
@@ -463,8 +464,43 @@ malformed selected evidence and over-budget envelopes raise `ValueError`.
 An existing caller transaction keeps its snapshot; on a fresh read a committed
 observation invalidates the old locator. Restart discovery rather than replaying
 the call. This is attempted input, not evidence of execution or authority to
-retry. Seek independent readback; `inspect_pending_dispatch` still requires a
-complete `recovery_page` row to correlate diagnostics.
+retry. Seek independent readback.
+
+To check whether that function reached its handler, use the same locator with
+`read_pending_dispatch`. For example, after a 70,000-byte manual read, a
+65,536-byte `recovery_page` cannot return the whole turn. The recorded timeout
+for the subsequent `settings` call fits a 4,096-byte report in both direct and
+streamed runs:
+
+```python
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    page = store.unobserved_page(limit=20, max_metadata_bytes=4096)
+    locator, = [item for item in page["rows"]
+                if item["session_id"] == "chat" and item["call_id"] == "settings"]
+    report = store.read_pending_dispatch(locator, max_bytes=4096, max_effects=16)
+    print(report.phase, report.handler_started, report.action.value)
+    # failed True await_readback
+```
+
+The same six locator checks, unpublished owner and unknown result are required
+in one SQLite snapshot, including the diagnostic lookup. `max_effects` is a
+positive integer bounding all effect identities in the owning turn, including
+observed siblings. SQLite's JSON functions check the function kind and diagnostic
+ownership, type, name and link before returning their bodies. Keys match exactly
+after decoding, and `arguments.effect_id` must be a JSON string. Repeated link
+keys (including `arguments` or its `effect_id`), competing links and collisions with another
+call are errors, not missing diagnostics. Python decodes only the selected call
+and its diagnostic, not other results, model requests, events or turn bodies.
+Neither bound limits SQLite's internal work or the memory needed to decode
+selected evidence.
+
+`max_bytes` is a nonnegative integer counting the complete detached
+`dataclasses.asdict(report)` encoded as strict UTF-8 JSON with `ensure_ascii=False`,
+`allow_nan=False` and `separators=(",", ":")`. Exact fits succeed. Neither
+limit accepts booleans. Overruns, stale locators, non-function attempts and
+inconsistent links raise `ValueError`, not a partial report. See
+[pending dispatch recovery](recovery.md#inspect-a-pending-function-dispatch)
+for missing and unobserved diagnostics.
 
 The `unobserved_page` dictionary contains `rows`, `upper_id`, `next_after_id`
 and `exhausted`. Its cursor and snapshot rules match `session_page`: `limit` is
