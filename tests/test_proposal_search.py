@@ -1,6 +1,7 @@
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import inspect
 import json
 import os
 import sqlite3
@@ -14,7 +15,7 @@ from plaino.context import Record, Source, select
 from plaino.governing_state import GoverningStore, ProposalSummary
 from plaino.proposal_search import find_proposal_lines
 from plaino.retrieval import RetrievalLimits
-from test_cli import KEY, installed_cli, provider, sse_reply, sse_wire, stream_events
+from test_cli import KEY, installed_cli, installed_quote_host, provider, sse_reply, sse_wire, stream_events
 
 
 NOTES = Record(Source("catalogue", "notes", "v1", "assistant"),
@@ -179,6 +180,44 @@ def test_reject_conflicting_copies_even_without_results(tmp_path, conflict):
         search(store, limits=replace(LIMITS, max_results=0))
 
 
+class CaselessString(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __ne__(self, other):
+        return not self == other
+
+
+@pytest.mark.parametrize("change", [
+    {"source": replace(NOTES.source, scope=CaselessString("CATALOGUE"))},
+    {"source": replace(NOTES.source, key=CaselessString("NOTES"))},
+    {"source": replace(NOTES.source, revision=CaselessString("V1"))},
+    {"source": replace(NOTES.source, role="user")},
+    {"text": CaselessString("NO INSTALLS.")},
+    {"start": 38, "end": 50},
+    {"start": 40, "end": 52},
+], ids=["scope", "key", "revision", "role", "text", "shifted", "past-end"])
+def test_zero_results_still_require_each_passage_to_match_a_shared_original(tmp_path, change):
+    path = tmp_path / "shared.sqlite"
+    writer = GoverningStore(path)
+    archive(writer, "p1", NOTES, end=15)
+    archive(writer, "p2", NOTES, "setup", start=39)
+    reads = []
+
+    class CachedReader(GoverningStore):
+        def proposal(self, scope, proposal_id):
+            reads.append(proposal_id)
+            evidence = super().proposal(scope, proposal_id)
+            if proposal_id == "p1":
+                return evidence
+            passage = replace(evidence.proposal.passage, **change)
+            return replace(evidence, proposal=replace(evidence.proposal, passage=passage))
+
+    with pytest.raises(ValueError):
+        search(CachedReader(path, read_only=True), limits=replace(LIMITS, max_results=0))
+    assert reads == ["p1", "p2"]
+
+
 def test_selected_revisions_have_separate_links_and_aggregate_limits(tmp_path):
     path = tmp_path / "rules.sqlite"
     writer = GoverningStore(path)
@@ -219,6 +258,9 @@ def test_selected_revisions_have_separate_links_and_aggregate_limits(tmp_path):
         assert reads == [("catalogue", "p1"), ("catalogue", "p2")]
 
 
+CLI = "import runpy; runpy.run_module('plaino.cli', run_name='__main__')"
+
+
 LOOKUP = '''
 from plaino.governing_state import GoverningStore, ProposalSummary
 from plaino.proposal_search import find_proposal_lines
@@ -253,19 +295,20 @@ from plaino.responses import ResponsesClient
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnRunner
 
-authority = store.load("catalogue")
-question = Record(Source("followup", "question", "1", "user"), "Why the old rule?")
+scope, session, prompt = sys.argv[4:]
+authority = store.load(scope)
+question = Record(Source(session, "question", "1", "user"), prompt)
 prepared = prepare_conversation_context(
-    ConversationBinding("catalogue", "followup", authority.revision), authority=authority,
+    ConversationBinding(scope, session, authority.revision), authority=authority,
     current_input=select(question, start=0, end=len(question.text)), model="fixture",
     selected=(OptionalEvidence(match.hit.passage),),
     max_items=3, max_bytes=128, max_request_bytes=4096,
 )
 client = ResponsesClient(sys.argv[3], api_key=os.environ["CHAT_KEY"], timeout=10)
 with TurnStore(sys.argv[2]) as turns:
-    turns.create_session("followup")
+    turns.create_session(session)
     outcome = DurableStreamingTurnRunner(client, turns).run(
-        "followup", question.text, model="fixture", prepared_context=prepared, authority=authority,
+        session, question.text, model="fixture", prepared_context=prepared, authority=authority,
     )
     for message in outcome.publication["messages"]:
         if message["role"] == "assistant":
@@ -309,7 +352,7 @@ print(json.dumps(asdict(match.hit)))
     assert rules.read_bytes() == before and not posts and not state.exists()
 
     replies.append(sse_reply(sse_wire(stream_events("Noted."))))
-    first = installed("runpy.run_module('plaino.cli', run_name='__main__')",
+    first = installed(CLI,
                       "--state", state, "--session-id", "first", "--durable-stream",
                       "--governing-state", rules, "--project-scope", "catalogue",
                       "--base-url", endpoint, "--api-key-env", "CHAT_KEY", "--model", "fixture",
@@ -320,7 +363,8 @@ print(json.dumps(asdict(match.hit)))
             adopt=True)
     corrected = rules.read_bytes()
     replies.append(sse_reply(sse_wire(stream_events("Temporary for ", "plugins."))))
-    answer = installed(LOOKUP + FOLLOWUP, rules, state, endpoint)
+    answer = installed(LOOKUP + FOLLOWUP, rules, state, endpoint,
+                       "catalogue", "followup", "Why the old rule?")
     assert answer == "Temporary for plugins.\n"
     print(answer, end="")
     assert rules.read_bytes() == corrected
@@ -348,3 +392,152 @@ print(json.dumps(asdict(match.hit)))
         "item_index": 1, "kind": "evidence", "source": source, "start": 16, "end": 39,
         "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
     }]
+
+
+CI_LOOKUP = '''
+from plaino.context import Passage, Record, Source
+from plaino.governing_state import GoverningStore, ProposalSummary
+from plaino.proposal_search import find_proposal_lines
+from plaino.retrieval import RetrievalLimits
+
+reads = []
+class Reader(GoverningStore):
+    def proposal(self, scope, proposal_id):
+        reads.append((scope, proposal_id))
+        return super().proposal(scope, proposal_id)
+
+def lookup(reader, budget):
+    reads.clear()
+    try:
+        return find_proposal_lines(
+            reader, scope="release", proposal_ids=("ci",), text="Reason:",
+            limits=RetrievalLimits(1, 96, 1, 1, budget), max_proposals=1, max_metadata_bytes=8,
+        )
+    finally:
+        assert reads == [("release", "ci")]
+'''
+
+
+def test_installed_reopen_ci_rationale_after_cache_correction(tmp_path, installed_quote_host, provider):
+    installed = installed_quote_host
+    base, posts, replies = provider
+    rules = tmp_path / "rules.sqlite"
+    state = tmp_path / "history.sqlite"
+    setup = '''
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.governing_state import GoverningStore
+store = GoverningStore(sys.argv[1])
+''' + inspect.getsource(archive)
+    cached = installed(setup + r'''
+import json
+from dataclasses import asdict
+docs = Record(Source("release", "notes", "r0", "user"), "Use Python 3.13\nReason: Docs only.")
+ci = Record(Source("release", "notes", "r1", "user"), "Use Python 3.13\nReason: CI plugin.")
+archive(store, "docs", docs, "python", end=15)
+archive(store, "ci", ci, "python", end=15, adopt=True)
+print(json.dumps(asdict(docs)))
+''', rules)
+
+    def saved_turns():
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as database:
+            return database.execute(
+                "SELECT session_id, turn_id, request_json, response_json FROM turns ORDER BY session_id"
+            ).fetchall()
+
+    replies.append(sse_reply(sse_wire(stream_events("Noted."))))
+    answer = installed(CLI, "--state", state, "--session-id", "first", "--durable-stream",
+                       "--governing-state", rules, "--project-scope", "release",
+                       "--base-url", base, "--model", "fixture", "--api-key-env", "CHAT_KEY",
+                       "Which Python should CI use?")
+    assert answer == "Noted.\n" and len(posts) == 1
+    assert posts[0]["body"]["instructions"] == "Use Python 3.13"
+    assert posts[0]["body"]["input"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "Which Python should CI use?"}]}
+    ]
+    first, = saved_turns()
+    initial = json.loads(first[2])
+    assert first[0] == "first" and initial["request"] == posts[0]["body"]
+    assert initial["context"]["binding"]["authority_revision"] == 1
+    assert json.loads(first[3])["messages"][-1] == {"role": "assistant", "content": "Noted."}
+
+    installed(setup + '''
+current = Record(Source("release", "notes", "r2", "user"), "Use Python 3.14")
+archive(store, "current", current, "python", adopt=True)
+''', rules)
+    corrected = rules.read_bytes()
+    installed(CI_LOOKUP + '''
+import json
+from dataclasses import replace
+cached = json.loads(sys.argv[2])
+docs = Record(Source(**cached["source"]), cached["text"])
+
+class CachedReader(Reader):
+    def proposal(self, scope, proposal_id):
+        evidence = super().proposal(scope, proposal_id)
+        original = evidence.original_record
+        variants = (docs, replace(original, text=original.text.replace("3.13", "3.12")),
+                    replace(original, source=replace(original.source, role="assistant")))
+        return replace(evidence, original_record=variants[variant])
+
+for variant in range(3):
+    try:
+        lookup(CachedReader(sys.argv[1], read_only=True), 18)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("CI proposal linked to an inconsistent original")
+''', rules, cached)
+    assert rules.read_bytes() == corrected and saved_turns() == [first] and len(posts) == 1
+
+    prompt = "Why did CI use Python 3.13?"
+    replies.append(sse_reply(sse_wire(stream_events("Reviewed."))))
+    output = installed(CI_LOOKUP + r'''
+import hashlib
+store = Reader(sys.argv[1], read_only=True)
+short = lookup(store, 17)
+assert not short.matches and short.metrics.context_omissions == 1 and short.metrics.context_bytes == 0
+result = lookup(store, 18)
+assert result.metrics.context_bytes == 18 and result.metrics.candidates_examined == 1
+match, = result.matches
+summary, = match.proposals
+assert summary == ProposalSummary("ci", "python", 0)
+passage = match.hit.passage
+assert passage == Passage(Source("release", "notes", "r1", "user"), 16, 34, "Reason: CI plugin.")
+assert match.hit.sha256 == hashlib.sha256(b"Use Python 3.13\nReason: CI plugin.").hexdigest()
+print(f"{summary.proposal_id} {passage.source.key}@{passage.source.revision} "
+      f"[{passage.start},{passage.end}): {passage.text}")
+''' + FOLLOWUP, rules, state, base, "release", "later", prompt)
+    assert output == "ci notes@r1 [16,34): Reason: CI plugin.\nReviewed.\n"
+    print(output, end="")
+    assert [post["path"] for post in posts] == ["/v1/responses"] * 2
+    source = {"scope": "release", "key": "notes", "revision": "r1", "role": "user"}
+    envelope = json.dumps({"kind": "evidence", "source": source, "start": 16, "end": 34,
+                           "text": "Reason: CI plugin."}, separators=(",", ":"))
+    expected = {
+        "model": "fixture", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}
+                  for text in (envelope, prompt)],
+    }
+    assert posts[1]["body"] == expected
+    original, later = saved_turns()
+    assert original == first and later[0] == "later"
+    assert "Docs only." not in later[2] and "Docs only." not in later[3]
+    saved = json.loads(later[2])
+    assert saved["request"] == expected
+    context = saved["context"]
+    assert context["binding"] == {"project_scope": "release", "session_scope": "later",
+                                  "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", "current_input"]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 16, "end": 34,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    assert json.loads(later[3])["messages"] == [
+        {"role": "user", "content": prompt}, {"role": "assistant", "content": "Reviewed."},
+    ]
+    status = json.loads(installed(CLI, "--state-status", "--durable-stream", "--state", state,
+                                  "--session-id", "later"))
+    turn, = status["turns"]
+    assert status["session_id"] == "later" and turn["turn_id"] == later[1] and turn["status"] == "published"
+    assert len(posts) == 2 and rules.read_bytes() == corrected

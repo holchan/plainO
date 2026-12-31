@@ -49,6 +49,21 @@ authority with `store.load("catalogue")` and bind its revision to the new
 session. Preparation does not send anything. Only an explicit submission of
 that preparation uses the quote as evidence under the current rule.
 
+## When a cache returns the wrong original
+
+Suppose `ci` proposes `Use Python 3.13` from `release/notes@r1`, but a cache
+returns the documentation record `release/notes@r0` with the same first line.
+Search raises `ValueError` instead of linking `ci` to the documentation reason.
+For **each** ID, the passage must match the original's literal scope, key,
+revision and role, and its exact text at the recorded half-open character range.
+This check also applies to shared originals and zero-result searches. It cannot
+authenticate a fabricated but internally consistent pair.
+
+Search does not retry or submit a question. Explicitly choose a coherent reader
+and search `("ci",)` again for `Reason:`. With the correct original, you can
+select `notes@r1 [16,34): Reason: CI plugin.` even though it follows the proposed
+sentence. Submit just that line as evidence under the current Python 3.14 rule.
+
 ## Limits and failures
 
 - Supply a tuple of distinct, nonblank IDs. Search uses exact, case-sensitive
@@ -64,9 +79,10 @@ that preparation uses the quote as evidence under the current rule.
   `max_metadata_bytes` counts strict UTF-8 bytes of each
   selected ID and instruction key. The count, all IDs and query (literal text
   plus scope against `max_query_bytes`) are checked before any proposal read.
-- Each `proposal(scope, id)` is a separate read that **materializes one full
-  original** before admission. This is not a streaming database byte limit or
-  a single transaction across IDs. `max_records` counts unique revisions;
+- Search calls `proposal(scope, id)` once per selected ID. Each read
+  **materializes one full original** before admission. This is not a streaming
+  database byte limit or a single transaction across IDs. `max_records` counts
+  unique revisions;
   `max_archive_bytes` counts scope, source key, revision, role and body in
   UTF-8 once per unique original. The index is temporary.
 - Missing IDs raise `KeyError`. Conflicting roles or bodies for one

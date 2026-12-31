@@ -3,7 +3,8 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .context import Record, Source
+from .authority import Proposal
+from .context import Record, Source, select
 from .governing_state import GoverningStore, ProposalSummary
 from .retrieval import (
     LiteralIndex, RetrievalHit, RetrievalLimits, RetrievalMetrics, RetrievalQuery, retrieve,
@@ -28,6 +29,27 @@ def _plain_string(value: str) -> str:
     if not isinstance(value, str):
         raise TypeError("scope, query and proposal IDs must be strings")
     return str.__str__(value)
+
+
+def _literal_source(source: Source) -> Source:
+    return Source(str.__str__(source.scope), str.__str__(source.key),
+                  str.__str__(source.revision), str.__str__(source.role))
+
+
+def _checked_original(scope: str, proposal: Proposal, original: Record) -> Record:
+    if not isinstance(original, Record):
+        raise ValueError("stored proposal requires an original record")
+    source = _literal_source(original.source)
+    if _plain_string(proposal.scope) != scope or source.scope != scope:
+        raise ValueError("stored proposal or original scope does not match the requested scope")
+    passage = proposal.passage
+    if _literal_source(passage.source) != source:
+        raise ValueError("stored proposal passage source does not match its original")
+    record = Record(source, str.__str__(original.text))
+    selected = select(record, start=passage.start, end=passage.end)
+    if selected.text != str.__str__(passage.text):
+        raise ValueError("stored proposal passage text does not match its original")
+    return record
 
 
 def _remaining_bytes(value: str, remaining: int) -> int:
@@ -92,10 +114,8 @@ def find_proposal_lines(
             if type(stored_id) is not str or stored_id != proposal_id:
                 raise ValueError("stored proposal ID does not match the requested ID")
             proposal = evidence.proposal
-            record = evidence.original_record
+            record = _checked_original(scope, proposal, evidence.original_record)
             source = record.source
-            if proposal.scope != scope or source.scope != scope:
-                raise ValueError("stored proposal or original scope does not match the requested scope")
             available = _remaining_bytes(proposal.key, available)
             identity = source.scope, source.key, source.revision
             if identity not in originals:
