@@ -1,14 +1,39 @@
 """Literal same-line retrieval with explicit historical qualifiers."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 from .cancellation import CancellationToken
 from .context import Record
+from .context_selection import _literal_source
 from .retrieval import (
     Candidate, RetrievalLimits, RetrievalQuery, _DEFAULT_CANCELLATION, _DefaultCancellation,
-    _allowed, _bound, _checkpoint, _chunks, _lines, _literal_starts, _snapshot, _text, _validate_cancellation,
+    _bound, _checkpoint, _chunks, _close_iterator, _lines, _literal_starts, _snapshot, _text, _validate_cancellation,
 )
+
+
+class _LiteralRecords(Iterator[Record]):
+    def __init__(
+        self, records: Iterable[Record], max_records: int, cancellation: CancellationToken | None,
+    ) -> None:
+        self._records = records
+        self._reader: Iterator[Record] | None = None
+        self._cancellation = cancellation
+        self._remaining = max_records
+
+    def __next__(self) -> Record:
+        if self._reader is None:
+            self._reader = iter(self._records)
+            _checkpoint(self._cancellation)
+        record = next(self._reader)
+        if not self._remaining or not isinstance(record, Record):
+            return record
+        self._remaining -= 1
+        return Record(_literal_source(record.source), record.text)
+
+    def close(self) -> None:
+        if self._reader is not None:
+            _close_iterator(self._reader, "original")
 
 
 def _validate_phrase(name: str, value: str) -> None:
@@ -117,7 +142,7 @@ class QualifiedLineIndex:
         cancellation = self._operation_cancellation(cancellation)
         if not isinstance(limits, RetrievalLimits):
             raise TypeError("limits must be RetrievalLimits")
-        originals = _snapshot(records, limits, cancellation)
+        originals = _snapshot(_LiteralRecords(records, limits.max_records, cancellation), limits, cancellation)
         qualifiers = self._qualifiers
         if self._ignore_case:
             qualifiers = tuple(phrase.casefold() for phrase in qualifiers)
@@ -146,13 +171,18 @@ class QualifiedLineIndex:
         if not isinstance(query, RetrievalQuery):
             raise TypeError("query must be RetrievalQuery")
         _validate_phrase("query text", query.text)
+        scopes = tuple(map(str.__str__, query.allowed_scopes))
+        roles = None if query.allowed_roles is None else tuple(map(str.__str__, query.allowed_roles))
+        pins = tuple(_literal_source(pin) for pin in query.pins)
         phrase = query.text.casefold() if self._ignore_case else query.text
         matches = []
         for row, line in self._rows:
             _checkpoint(cancellation)
             if len(matches) == query.limits.max_candidates:
                 break
-            if not _allowed(row.source, query):
+            if (row.source.scope not in scopes
+                    or (roles is not None and row.source.role not in roles)
+                    or (query.revision_policy != "all" and row.source not in pins)):
                 continue
             if line.contains(phrase, cancellation):
                 matches.append(row)

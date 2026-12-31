@@ -19,6 +19,17 @@ spending a candidate. Both ends must fall on original character boundaries:
 accepts only booleans. It does not normalize Unicode, change source identities,
 loosen role or revision checks, or alter the text charged to the byte budget.
 
+Source scope, key, revision and role filters compare literal Unicode values
+before the candidate cap, in both matching modes. Host `str` subclasses may
+customize equality, hashing or display without making `R1` eligible for an `r1`
+pin. One shared index can serve different pins without caller coercion or a
+per-selection rebuild. A missing literal revision returns no claim; acquisition
+does not substitute another revision, widen limits, send work or adopt a rule.
+
+Rebuild owns acquired readers through cancellation and cleanup. If cancellation
+arrives while a reader opens, it closes once without pulling a record; the prior
+index survives. A close failure remains chained to the cancellation exception.
+
 ## Find and inspect
 
 With plainO installed, run this Python example in an empty working directory.
@@ -95,3 +106,16 @@ text. Only the current rule governs. The next request includes ordinary
 published chat history, not the evidence envelope. For a local demonstration
 using scripted loopback replies, run `python -B -W error -m pytest -p no:cacheprovider -q -s tests/test_qualified_lines.py::test_installed_caseless_qualified_line_in_governed_chat`
 from the checkout with the test and build dependencies installed.
+
+To reproduce the shared-index revision-pin correction from an isolated installed
+wheel, run from the checkout with the same dependencies:
+
+```sh
+python -B -W error -m pytest -p no:cacheprovider -q -s -o pythonpath=src tests/test_qualified_lines.py::test_installed_reopened_chat_keeps_qualified_revision_pin
+```
+
+This starts a saved conversation under Python 3.13, adopts Python 3.14, and
+deliberately sends only the literal `r1` CI line within one candidate and 35
+original bytes. Reopening without selection retains published history without
+reinjecting evidence. Scripted loopback replies establish protocol, selection
+and persistence, not real-model competence or live-provider behavior.

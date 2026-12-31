@@ -24,6 +24,47 @@ from test_cli import KEY, adopt_cli_rule, installed_cli, provider, sse_reply, ss
 ARCHIVE_LIMITS = RetrievalLimits(10, 2_000, 10, 10, 100)
 
 
+class HostLabel(str):
+    def __eq__(self, other):
+        return isinstance(other, str) and self.casefold() == other.casefold()
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+    def __str__(self):
+        return "display-only"
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+@pytest.mark.parametrize("host_side", ["query", "original"])
+def test_source_labels_are_literal_before_candidate_cap(field, host_side):
+    target = Source("old-chat", "plan", "r1", "user")
+    denied = replace(target, **{field: getattr(target, field).upper()})
+    if field == "role":
+        denied = replace(denied, key="a")
+    selected = replace(target, **{field: HostLabel(getattr(target, field))})
+    denied_pin = replace(denied, role=selected.role) if field == "role" else selected
+    sources = (target, denied)
+    if host_side == "original":
+        sources = tuple(replace(source, **{field: HostLabel(getattr(source, field))}) for source in sources)
+        selected, denied_pin = target, replace(denied_pin, **{field: getattr(target, field)})
+    originals = tuple(Record(source, "CI: Python 3.13\r\n") for source in sources)
+    limits = replace(ARCHIVE_LIMITS, max_candidates=1)
+    for ignore_case in (False, True):
+        index = QualifiedLineIndex(("CI",), ignore_case=ignore_case)
+        index.rebuild(originals, limits=limits)
+        policies = ("pinned", "current", "all") if field in ("scope", "role") else ("pinned", "current")
+        for policy in policies:
+            pins = (selected, denied_pin) if field == "role" else (selected,)
+            if policy == "all":
+                pins = ()
+            request = RetrievalQuery("Python 3.13", (selected.scope,), policy, limits, pins, (selected.role,))
+            match, = index.search(request)
+            assert match.source == target
+            assert all(type(getattr(match.source, name)) is str for name in ("scope", "key", "revision", "role"))
+            assert (match.start, match.end) == (0, 17)
+
+
 def record(key, text, *, revision="r1", role="user"):
     return Record(Source("old-chat", key, revision, role), text)
 
@@ -192,6 +233,58 @@ def test_bounded_cancelled_rebuild_closes_iterator_and_keeps_snapshot():
     assert index.search(request, cancellation=None)[0].source == original.source
     index.rebuild((), limits=ARCHIVE_LIMITS, cancellation=None)
     assert index.search(request, cancellation=None) == []
+
+
+@pytest.mark.parametrize("cleanup_fails", (False, True))
+def test_cancellation_during_reader_acquisition_closes_once(tmp_path, cleanup_fails):
+    original = record("plan", "CI: Python 3.13\n")
+    index = QualifiedLineIndex(("CI",), ignore_case=True)
+    index.rebuild((original,), limits=ARCHIVE_LIMITS)
+    request = query(pins=(original.source,))
+    previous = index.search(request)
+    token = CancellationToken()
+    path = tmp_path / "original.txt"
+    path.write_bytes(original.text.encode("utf-8"))
+
+    class ArchiveReader:
+        def __init__(self):
+            self.handle = None
+            self.acquisitions = 0
+            self.close_calls = 0
+            self.pulls = 0
+
+        def __iter__(self):
+            self.acquisitions += 1
+            self.handle = path.open("rb")
+            token.request("cancel during reader acquisition")
+            return self
+
+        def __next__(self):
+            self.pulls += 1
+            pytest.fail("cancelled reader must not be pulled")
+
+        def close(self):
+            self.close_calls += 1
+            self.handle.close()
+            if cleanup_fails:
+                raise OSError("reader close failed")
+
+    reader = ArchiveReader()
+    try:
+        with pytest.raises(CancellationRequested, match="cancel during reader acquisition") as caught:
+            index.rebuild(reader, limits=ARCHIVE_LIMITS, cancellation=token)
+        assert reader.close_calls == 1
+        assert reader.handle.closed
+        assert reader.acquisitions == 1 and reader.pulls == 0
+        if cleanup_fails:
+            assert isinstance(caught.value.__cause__, OSError)
+            assert str(caught.value.__cause__) == "reader close failed"
+        else:
+            assert caught.value.__cause__ is None
+        assert index.search(request) == previous
+    finally:
+        if reader.handle is not None and not reader.handle.closed:
+            reader.handle.close()
 
 
 def test_one_candidate_governed_cli(installed_cli, provider, tmp_path):
@@ -395,7 +488,8 @@ def installed(installed_cli, tmp_path):
     checkout = Path(__file__).resolve().parents[1]
     assert not tmp_path.resolve().is_relative_to(checkout)
     assert not target.resolve().is_relative_to(checkout)
-    bootstrap = f"import sys, runpy; sys.path.insert(0, {str(target)!r})\n"
+    bootstrap = (f"import sys, runpy; from pathlib import Path; sys.path.insert(0, {str(target)!r})\n"
+                 f"import plaino; assert Path(plaino.__file__).resolve().parent == Path({str(target / 'plaino')!r})\n")
 
     def run(script, *args, refused=False):
         result = subprocess.run(
@@ -476,6 +570,168 @@ print(json.dumps([asdict(claim), asdict(memory.acquire_pinned(query, index).resu
     authority = GoverningStore(tmp_path / "rules.sqlite", read_only=True).load("catalogue")
     assert authority.revision == 2
     check_governed_chat(installed, provider, tmp_path, chosen, authority)
+
+
+def test_installed_reopened_chat_keeps_qualified_revision_pin(installed, provider, tmp_path):
+    adopt = """
+from plaino import Record, Source, select
+from plaino.authority import propose
+from plaino.governing_state import GoverningStore
+rules = GoverningStore("rules.sqlite")
+current = rules.load("catalogue")
+revision = str(current.revision + 1)
+rule = Record(Source("catalogue", "runtime", revision, "user"), sys.argv[1])
+decision = Record(Source("catalogue", "approval", revision, "user"), "Adopt.")
+rules.record_proposal(revision, propose(current, "runtime", select(rule, start=0, end=len(rule.text))), original_record=rule)
+rules.adopt("catalogue", revision, expected_revision=current.revision,
+            decision=select(decision, start=0, end=len(decision.text)), current_record=rule)
+"""
+    installed(adopt, "Use Python 3.13")
+    original = "ci: pin PYTHON 3.13 until Friday.\r\n"
+    installed("""
+import json
+from plaino import Record, Source
+from plaino.evidence_store import EvidenceStore
+store = EvidenceStore("originals.sqlite", allowed_scopes=("old-chat",))
+assert store.archive(tuple(Record(Source("old-chat", "plan", revision, "user"), text)
+                           for revision, text in json.loads(sys.argv[1]))) == 2
+""", json.dumps([["R1", "CI: Python 3.13 for docs.\n"], ["r1", original]]))
+    base_url, posts, replies = provider
+    cli = "runpy.run_module('plaino.cli', run_name='__main__')"
+    state, rules, archive = (tmp_path / name for name in ("chat.sqlite", "rules.sqlite", "originals.sqlite"))
+    chat = ["--durable-stream", "--state", str(state), "--session-id", "release",
+            "--governing-state", str(rules), "--project-scope", "catalogue",
+            "--base-url", base_url.replace("/v1", "/qualified/v1"), "--model", "fixture",
+            "--api-key-env", "CHAT_KEY"]
+
+    def relay(handler):
+        body = posts[-1]["body"]
+        if len(posts) == 2:
+            envelope = json.loads(body["input"][0]["content"][0]["text"])
+            text = f"Source: {envelope['source']['revision']} / {envelope['text'].rstrip(chr(13) + chr(10))}"
+        else:
+            text = body["instructions"]
+        sse_reply(sse_wire(stream_events(text)))(handler)
+
+    replies.extend((relay, relay, relay))
+    assert installed(cli, *chat, "Start release.") == "Use Python 3.13\n"
+    installed(adopt, "Use Python 3.14")
+
+    def snapshot():
+        snapshots = []
+        for path in (archive, rules, state):
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as database:
+                snapshots.append(tuple(database.iterdump()))
+        return snapshots
+
+    before = snapshot()
+    trials = json.loads(installed("""
+from dataclasses import asdict, replace
+import json
+from plaino import Source
+from plaino.evidence_store import EvidenceStore
+from plaino.governing_state import GoverningStore
+from plaino.memory_context import MemoryContext
+from plaino.qualified_lines import QualifiedLineIndex
+from plaino.retrieval import RetrievalLimits, RetrievalQuery
+class HostLabel(str):
+    def __eq__(self, other):
+        return isinstance(other, str) and self.casefold() == other.casefold()
+    def __hash__(self):
+        return hash(self.casefold())
+    def __str__(self):
+        return "display-only"
+store = EvidenceStore("originals.sqlite", allowed_scopes=("old-chat",))
+memory = MemoryContext(GoverningStore("rules.sqlite", read_only=True), store)
+limits = RetrievalLimits(2, 512, 1, 1, 35)
+originals = store.records("old-chat", max_records=2, max_archive_bytes=512)
+index = QualifiedLineIndex(("CI",), ignore_case=True)
+index.rebuild(originals, limits=limits)
+wrong = QualifiedLineIndex(("CI",), ignore_case=True)
+wrong.rebuild((store.get(Source("old-chat", "plan", "R1", "user")),), limits=limits)
+trials = []
+for policy in ("pinned", "current"):
+    for revision in ("r1", HostLabel("r1")):
+        query = RetrievalQuery("Python 3.13", ("old-chat",), policy, limits,
+                               (Source("old-chat", "plan", revision, "user"),), ("user",))
+        short = replace(query, limits=replace(limits, max_context_bytes=34))
+        trials.append({
+            "claims": [asdict(claim) for claim in index.search(query)],
+            "results": [asdict(acquire(query, index).result) for acquire in (memory.acquire, memory.acquire_pinned)],
+            "short": [asdict(acquire(short, index).result) for acquire in (memory.acquire, memory.acquire_pinned)],
+            "wrong_claims": [asdict(claim) for claim in wrong.search(query)],
+            "wrong": [asdict(acquire(query, wrong).result) for acquire in (memory.acquire, memory.acquire_pinned)],
+        })
+print(json.dumps(trials))
+"""))
+    assert len(trials) == 4
+    assert trials[0] == trials[1] == trials[2] == trials[3]
+    source = {"scope": "old-chat", "key": "plan", "revision": "r1", "role": "user"}
+    chosen = {"source": source, "start": 0, "end": 35, "text": original}
+    digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
+    for trial in trials:
+        assert trial["claims"] == [{"source": source, "start": 0, "end": 35, "sha256": digest, "score": 1}]
+        for result in trial["results"]:
+            assert len(result["hits"]) == 1
+            assert result["hits"][0]["passage"] == chosen
+            assert result["hits"][0]["sha256"] == digest
+            assert result["metrics"]["candidates_examined"] == 1
+            assert result["metrics"]["context_bytes"] == 35
+            assert result["metrics"]["stale_candidates"] == 0
+        for result in trial["short"]:
+            assert result["hits"] == [] and result["metrics"]["context_bytes"] == 0
+            assert result["metrics"]["context_omissions"] == 1
+        assert trial["wrong_claims"] == []
+        for result in trial["wrong"]:
+            assert result["hits"] == [] and result["metrics"]["candidates_examined"] == 0
+            assert result["metrics"]["stale_candidates"] == result["metrics"]["context_bytes"] == 0
+    assert snapshot() == before and len(posts) == 1
+    selected = trials[1]["results"][1]["hits"][0]["passage"]
+    pin = {**selected["source"], "start": selected["start"], "end": selected["end"]}
+    selection = ["--evidence-archive", str(archive), "--evidence-scope", "old-chat", "--archive-evidence", json.dumps(pin)]
+    installed(cli, *chat, *selection, "--max-evidence-bytes", "34", "Historical target?", refused=True)
+    assert snapshot() == before and len(posts) == 1
+    answer = installed(cli, *chat, *selection, "--max-evidence-bytes", "35", "Historical target?")
+    assert answer == "Source: r1 / ci: pin PYTHON 3.13 until Friday.\n"
+    print(answer, end="")
+    current = installed(cli, *chat, "Current target?")
+    assert current == "Use Python 3.14\n"
+    print(current, end="")
+    assert [post["path"] for post in posts] == ["/qualified/v1/responses"] * 3
+    assert not replies
+    first, quoted, reopened = (post["body"] for post in posts)
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "input_text", "text": text}]}
+
+    history = [message("user", "Start release."), message("assistant", "Use Python 3.13")]
+    assert first["input"] == history[:1] and first["instructions"] == "Use Python 3.13"
+    envelope = quoted["input"][0]["content"][0]["text"]
+    assert json.loads(envelope) == {"kind": "evidence", **chosen}
+    question = message("user", "Historical target?")
+    assert quoted["input"] == [message("user", envelope), *history, question]
+    assert reopened["input"] == [*history, question, message("assistant", answer.rstrip("\n")), message("user", "Current target?")]
+    assert quoted["instructions"] == reopened["instructions"] == "Use Python 3.14"
+    assert all(post["body"]["stream"] is True for post in posts)
+    with closing(sqlite3.connect(state)) as database:
+        saved = database.execute("SELECT request_json, response_json FROM turns WHERE session_id='release' ORDER BY rowid").fetchall()
+        assert len(saved) == 3 and all(response is not None for _, response in saved)
+        assert database.execute("SELECT count(*) FROM events WHERE session_id='release' AND kind='published'").fetchone() == (3,)
+    for position, ((request, _), post) in enumerate(zip(saved, posts, strict=True)):
+        proposal = json.loads(request)
+        assert proposal["request"]["input"] == post["body"]["input"]
+        assert proposal["request"]["instructions"] == post["body"]["instructions"]
+        assert proposal["context"]["binding"] == {
+            "project_scope": "catalogue", "session_scope": "release", "authority_revision": 1 if position == 0 else 2,
+        }
+    context = json.loads(saved[1][0])["context"]
+    assert context["origins"] == ["governing", "selected", "recent", "recent", "current_input"]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 0, "end": 35,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
+    }
+    assert json.loads(saved[2][0])["context"]["origins"] == ["governing", *["recent"] * 4, "current_input"]
+    assert snapshot()[:2] == before[:2]
 
 
 def check_governed_chat(installed, provider, tmp_path, chosen, authority):
