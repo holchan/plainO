@@ -14,7 +14,7 @@ from plaino.session import ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tools import ToolRegistry
-from test_cli import installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
+from test_cli import completed, installed_cli, provider as responses_server, sse_reply, sse_wire, stream_events
 
 
 def reviewed_substitute():
@@ -64,6 +64,36 @@ def test_patch_world_definition_captures_review_without_provider_access():
     rejected = {"status": "rejected", "operation_id": original["operation_id"],
                 "applied_edits": [], "requires_readback": False, "error": {"code": "stale_revision"}}
     assert definition.settled(call, dict(result, output=json.dumps(rejected))) is True
+
+
+@pytest.mark.parametrize("text, sizes, expected", [
+    ("blue\n", {"characters": 4, "bytes": 4}, False),
+    ("blue\n", {"characters": 5, "bytes": 6}, False),
+    ("blue\n", {"characters": 5, "bytes": 5}, True),
+    ("blue\r\n\u00e9", {"characters": 6}, False),
+    ("blue\r\n\u00e9", {"bytes": 7}, False),
+    ("blue\r\n\u00e9", {"bytes": 8}, True),
+    ("blue\r\n\u00e9", {"characters": 7}, True),
+    ("", {"bytes": 1}, False),
+    ("", {"characters": 0, "bytes": 0}, True),
+    (None, {"characters": 5, "bytes": 6}, True),
+])
+def test_reviewed_sizes_use_only_captured_whole_text(text, sizes, expected):
+    provider, request, preview = reviewed_substitute()
+    if text is None:
+        del preview["text"]
+    else:
+        preview["text"] = text
+    if text == "":
+        request["edits"][0]["replacement"] = preview["edits"][0]["replacement"] = ""
+    definition = patch_world_tool(provider, binding="root-v1", request=request, preview=preview)
+    preview["text"] = "blue"
+    call = edit_call(request, request["edits"])
+    native = definition.execute(**request)
+    native["observed_source"] = {"revision": "opaque:r2", **sizes}
+    result = dict(type="function_call_output", call_id=call["call_id"], output=json.dumps(native))
+    assert definition.settled(call, result) is expected
+    assert provider.calls == ["apply"]
 
 
 @pytest.mark.parametrize("change", [
@@ -376,6 +406,232 @@ def queue_edit(replies, call, *, stream):
     created, terminal = stream_events()
     terminal["response"]["output"] = [call]
     replies.append(sse_reply(sse_wire([created, terminal])) if stream else terminal["response"])
+
+
+def installed_size_probe():
+    from contextlib import closing, nullcontext
+    from copy import deepcopy
+    from dataclasses import replace
+    import hashlib
+    import json
+    from pathlib import Path
+    import sqlite3
+    import sys
+
+    target, origin, mode, wire_call = sys.argv[1:]
+    sys.path.insert(0, target)
+    import plaino.patch_tools
+    from plaino.cli import main
+    from plaino.grant_store import GrantStore
+    from plaino.patch_tools import LocalPatchProvider, patch_world_tool
+    from plaino.responses import ResponsesClient
+    from plaino.search_tools import ScopedSearch
+    from plaino.session import ToolObservations, TurnError, TurnRunner, prepare_conversation_history
+    from plaino.store import TurnStore
+    from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
+    from plaino.tool_permissions import PermissionGrant
+    from plaino.world_tools import GrantSelection, WorldTools
+
+    assert Path(plaino.patch_tools.__file__).is_relative_to(target)
+    stream = mode == "stream"
+    root = Path.cwd() / "project"
+    note = root / "note.txt"
+    turn_path = Path(f"atdd-patch-size-{mode}.sqlite")
+    grant_path = Path(f"atdd-patch-size-{mode}-grants.sqlite")
+    expected = b"blue\n" if stream else b"blue\r\n\xc3\xa9"
+    call = json.loads(wire_call)
+    request = json.loads(call["arguments"])
+    prior = []
+    with TurnStore(turn_path) as store:
+        store.create_session("chat")
+        if mode == "direct":
+            seed = TurnRunner(ResponsesClient(origin + "/size-seed/v1", timeout=5), store=store)
+            seed.run("chat", "Remember the color.")
+            prior = [{"role": "user", "content": "Remember the color."},
+                     {"role": "assistant", "content": "The color is red."}]
+
+    entries, replacements, receipts, claims = [], [], [], []
+
+    class CountedPatch(LocalPatchProvider):
+        def _replace(self, directory, stage, target):
+            super()._replace(directory, stage, target)
+            replacements.append(target)
+
+        def apply_edit(self, **arguments):
+            entries.append(arguments)
+            result = super().apply_edit(**arguments)
+            observed = result["observed_source"]
+            assert (observed["characters"], observed["bytes"]) == ((5, 5) if stream else (7, 8))
+            if stream:
+                observed.pop("bytes")
+                observed["characters"] = 4
+            elif mode == "direct":
+                observed.pop("characters")
+                observed["bytes"] = 7
+            receipts.append(deepcopy(result))
+            return result
+
+    class CountedGrants(GrantStore):
+        def claim(self, *args, **kwargs):
+            claims.append((kwargs["attempt_id"], kwargs["call_id"]))
+            return super().claim(*args, **kwargs)
+
+    provider = CountedPatch(root)
+    search = ScopedSearch(root).search_text("red", max_files=1, max_bytes=16, max_results=1)
+    hit, = search["results"]
+    assert not search["issues"] and (hit["start"], hit["end"], hit["text"]) == (0, 3, "red")
+    source = provider.inspect_edit_file(hit["source"]["path"])["source"]
+    assert source["revision"] == hit["source"]["revision"] == request["revision"]
+    assert request == dict(operation_id="change-1", path="note.txt", identity=source["identity"],
+                           revision=source["revision"], edits=[dict(start=0, end=3, expected="red", replacement="blue")])
+    preview = provider.preview_edit(**request)
+    projected = "sha256:" + hashlib.sha256(expected).hexdigest()
+    assert preview["text"].encode() == expected and preview["new_revision"] == projected
+    prompt = "Apply the reviewed color change."
+
+    def compose(store, grants, provider):
+        definition = patch_world_tool(provider, binding="reviewed:" + str(root), request=request, preview=preview)
+        observations = ToolObservations()
+        tools = WorldTools(session_id="chat", store=store, grants=grants, tools=[definition],
+                           select_grant=lambda current: GrantSelection("edit-once", 1),
+                           observations=observations, clock=lambda: 110)
+        client = ResponsesClient(origin + f"/size-{mode}/v1", timeout=5)
+        runner_type = DurableStreamingTurnRunner if stream else TurnRunner
+        runner = runner_type(client, store=store, tools=tools, tool_observations=observations)
+        return tools, runner, observations
+
+    def submit(tools, runner, text, *, blocked):
+        with tools.bind_stream(runner) if stream else nullcontext():
+            try:
+                outcome = runner.run("chat", text, max_tool_rounds=1)
+            except (TurnError, DurableStreamingTurnError) as error:
+                assert blocked and error.code == "needs_reconciliation", error
+            else:
+                assert not blocked, outcome
+                print(outcome.messages[-1]["content"])
+
+    with TurnStore(turn_path) as store:
+        assert prepare_conversation_history(store.messages("chat")) == prior
+        grants = CountedGrants(grant_path)
+        tools, runner, observations = compose(store, grants, provider)
+        grant = PermissionGrant("edit-once", tools.proposal("apply_edit", request), "user", "review", 100, 200)
+        grants.create(grant)
+        submit(tools, runner, prompt, blocked=mode != "match")
+        attempted, terminal = observations.events()
+        assert attempted["call"] == terminal["call"] == {key: call[key] for key in ("name", "arguments", "call_id")}
+        native, = receipts
+        assert native["status"] == "applied" and native["operation_id"] == "change-1"
+        assert native["edits"] == native["applied_edits"] == request["edits"]
+        assert native["old_revision"] == request["revision"]
+        assert native["new_revision"] == native["observed_source"]["revision"] == projected
+        result = terminal["result"]
+        assert result["type"] == "function_call_output" and result["call_id"] == "edit-1"
+        assert json.loads(result["output"]) == native
+
+    with TurnStore(turn_path) as store:
+        grants = CountedGrants(grant_path)
+        turns = store.recover("chat")
+        saved = turns[-1]
+        edit, = [item for item in saved["effects"] if item["tool_call"]["type"] == "function_call"]
+        assert edit["call_id"] == "edit-1"
+        assert edit["tool_call"] == call
+        receipt = grants.get_receipt(edit["effect_id"], "edit-1")
+        assert receipt.grant == grants.get("edit-once").grant == replace(grant, consumed_at=110)
+        assert (receipt.attempt_id, receipt.call_id) == (edit["effect_id"], "edit-1")
+        admission, = [item for item in saved["effects"] if item["tool_call"]["type"] == "world_admission"]
+        evidence = admission["result"]["evidence"]
+        assert evidence["effect_id"] == edit["effect_id"] and evidence["arguments"] == request
+        assert evidence["claim"]["grant"]["grant_id"] == "edit-once"
+        history = prepare_conversation_history(store.messages("chat"))
+        if mode == "match":
+            assert len(turns) == 1 and saved["status"] == "published"
+            assert edit["status"] == "observed" and edit["result"] == result
+            assert history == [{"role": "user", "content": prompt},
+                               {"role": "assistant", "content": "Changed red to blue."}]
+            print(json.dumps(result))
+        else:
+            assert history == prior
+            assert [turn["status"] for turn in turns[:-1]] == (["published"] if prior else [])
+            assert saved["status"] == "needs_reconciliation" and saved["response"] is None
+            assert edit["status"] == "unknown" and edit["result"] is None
+            diagnostic, = [item for item in saved["effects"] if item["tool_call"]["type"] == "dispatch_observation"]
+            assert diagnostic["tool_call"]["arguments"]["effect_id"] == edit["effect_id"]
+            retained = diagnostic["result"]["dispatch"] if stream else diagnostic["result"]
+            assert retained == terminal and terminal["phase"] == "failed" and terminal["handler_started"] is True
+            completed = terminal["registry_observation"]
+            assert completed["phase"] == "completed" and completed["result"] == result
+            assert terminal == dict(completed, phase="failed", registry_observation=completed)
+            fresh = CountedPatch(root)
+            assert fresh.compare_edit(request, preview)["observed_state"] == "expected"
+            tools, runner, observations = compose(store, grants, fresh)
+            submit(tools, runner, "Retry and verify this change.", blocked=True)
+            assert not observations.events() and store.recover("chat") == turns
+    assert entries == [request] and replacements == ["note.txt"] and note.read_bytes() == expected
+    assert claims == [(edit["effect_id"], "edit-1")]
+    with closing(sqlite3.connect(grant_path)) as database:
+        assert database.execute("SELECT grant_id,call_id FROM plaino_grant_receipts").fetchall() == [
+            ("edit-once", "edit-1")]
+    if mode != "match":
+        assert main(["--state", str(turn_path), "--state-status"] + (["--durable-stream"] if stream else [])) == 0
+
+
+def run_installed_size_case(tmp_path, installed_cli, responses_server, mode):
+    from pathlib import Path
+    import shutil
+
+    _, target = installed_cli
+    base, requests, replies = responses_server
+    root = tmp_path / "project"
+    root.mkdir()
+    stream = mode == "stream"
+    (root / "note.txt").write_bytes(b"red\n" if stream else b"red\r\n\xc3\xa9")
+    call = edit_call(LocalPatchProvider(root).inspect_edit_file("note.txt")["source"])
+    if mode == "direct":
+        replies.append(completed("The color is red.", response_id="seed"))
+    queue_edit(replies, call, stream=stream)
+    if mode == "match":
+        replies.append(completed("Changed red to blue.", response_id="answer"))
+    probe = inspect.getsource(installed_size_probe) + "\ninstalled_size_probe()"
+    run = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+                          str(target), base.removesuffix("/v1"), mode, json.dumps(call)],
+                         cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=45)
+    print(run.stdout, end="")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stderr == "" and not replies
+    if mode == "direct":
+        assert requests.pop(0)["path"] == "/size-seed/v1/responses"
+        assert requests[0]["body"]["input"][:-1] == [
+            {"role": "user", "content": "Remember the color."},
+            {"role": "assistant", "content": "The color is red."}]
+    assert [item["path"] for item in requests] == [f"/size-{mode}/v1/responses"] * (2 if mode == "match" else 1)
+    first = requests[0]["body"]
+    assert first.get("stream", False) is stream and [tool["name"] for tool in first["tools"]] == ["apply_edit"]
+    if mode == "match":
+        answer, output = run.stdout.splitlines()
+        assert answer == "Changed red to blue."
+        assert requests[1]["body"]["previous_response_id"] == "resp_fixture"
+        assert requests[1]["body"]["input"] == [json.loads(output)]
+    else:
+        status = json.loads(run.stdout)["turns"][-1]
+        assert status["status"] == "needs_reconciliation"
+        assert [item["status"] for item in status["effects"] if item["call_id"] == "edit-1"] == ["unknown"]
+    retained = Path(__file__).resolve().parents[1] / ".state"
+    retained.mkdir(exist_ok=True)
+    for suffix in (".sqlite", "-grants.sqlite"):
+        name = f"atdd-patch-size-{mode}{suffix}"
+        shutil.copyfile(tmp_path / name, retained / name)
+
+
+def test_installed_streamed_patch_conflicts_with_reviewed_characters(tmp_path, installed_cli, responses_server):
+    run_installed_size_case(tmp_path, installed_cli, responses_server, "stream")
+
+
+def test_installed_reopened_patch_conflicts_with_reviewed_utf8_bytes(tmp_path, installed_cli, responses_server):
+    run_installed_size_case(tmp_path, installed_cli, responses_server, "direct")
+
+
+def test_installed_matching_reviewed_patch_sizes_continue(tmp_path, installed_cli, responses_server):
+    run_installed_size_case(tmp_path, installed_cli, responses_server, "match")
 
 
 class SubstitutePatch:

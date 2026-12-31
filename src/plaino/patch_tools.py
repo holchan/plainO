@@ -802,11 +802,12 @@ def patch_world_tool(provider: PatchProvider, *, binding: str,
             raise ValueError("invalid reviewed preview")
         for edit in edits:
             edit["expected"].encode("utf-8")
+        reviewed_sizes = {}
         if "text" in preview:
             text, shift = preview["text"], 0
             if type(text) is not str:
                 raise ValueError("invalid reviewed text")
-            text.encode("utf-8")
+            reviewed_sizes = {"characters": len(text), "bytes": _utf8_size(text)}
             for edit in edits:
                 start = edit["start"] + shift
                 end = start + len(edit["replacement"])
@@ -844,8 +845,13 @@ def patch_world_tool(provider: PatchProvider, *, binding: str,
             return False
         arguments = json.loads(call["arguments"], object_pairs_hook=_unique_fields)
         native = json.loads(result["output"], object_pairs_hook=_unique_fields)
-        return (encoded(arguments) == pinned_request and
-                (native["status"] == "rejected" or native["new_revision"] == preview["new_revision"]))
+        if encoded(arguments) != pinned_request:
+            return False
+        if native["status"] == "rejected":
+            return True
+        observed = native.get("observed_source", {})
+        return (native["new_revision"] == preview["new_revision"]
+                and all(observed.get(field, size) == size for field, size in reviewed_sizes.items()))
 
     name, description, parameters, _ = _patch_definitions(provider)[2]
     return WorldTool(name, description, parameters, "write", binding, preflight, execute, settled=settled)

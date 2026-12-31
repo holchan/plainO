@@ -450,9 +450,16 @@ the grant unused; a change after claim can spend it without entering apply.
 
 Use the definition's settlement predicate through `WorldTools`, not a second
 `patch_turn_observer`. Correlated definite native refusals settle as refusals.
-An applied result must pass the existing patch settlement checks **and** match
-the reviewed projected revision. A spent grant proves admission only. Unknown,
-contradictory, mismatched or readback-required receipts retain the original
+An applied result must pass the existing patch settlement checks and match
+the reviewed projected revision. If the preview includes `text` (even `""`),
+each supplied `observed_source.characters` or `observed_source.bytes` must
+match the entire captured result, including untouched text and line endings.
+For example, `blue\r\n\u00e9` has 7 Python characters and 8 strict UTF-8 bytes.
+Both counts are optional and checked independently. Without preview text,
+only the general size checks above apply. Settlement does not reread the file.
+
+A spent grant proves admission only. Unknown, contradictory, mismatched or
+readback-required receipts retain the original
 unknown attempt and completed registry diagnostic, without continuation or
 answer publication. Fresh providers and matching `compare_edit` observations
 cannot settle that journal or authorize replay. Inspect recovery and explicitly
@@ -475,6 +482,10 @@ with one explicit grant. It checks successful publication, both sides of claim,
 final native refusal, lost acknowledgement and contradictory projected output.
 It retains the closed lost-acknowledgement journals in
 `.state/atdd-edit-lost.sqlite` and `.state/atdd-edit-grants.sqlite` (not in Git).
+The reviewed-size cases change only the returned size metadata after a real
+replacement, check CLI recovery and blocked retries, and compare with a matching
+receipt that permits one answer request. Their closed turn and grant journals
+are retained under `.state/atdd-patch-size-*` (not in Git).
 
 The suite uses literal byte fixtures and real file publication/readback. It covers
 revision and identity conflicts, ambiguous ranges, root boundaries, UTF-8 and
