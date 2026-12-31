@@ -224,6 +224,23 @@ def test_pending_dispatch_detaches_evidence_and_keeps_generic_alias_protection(p
         TurnRecord.from_mapping(row)
 
 
+def test_pending_dispatch_distinguishes_admission_from_conflicting_link(pending_dispatch_row):
+    row = pending_dispatch_row
+    admission = {"type": "world_admission", "name": "world.admission", "call_id": "admission",
+                 "arguments": {"effect_id": "edit"}}
+    row["effects"].append({"effect_id": "receipt", "call_id": "admission", "tool_call": admission,
+                           "status": "observed", "result": {"accepted": True}})
+    selection = dict(session_id="chat", turn_id="turn", effect_id="edit", max_effects=3)
+    report = inspect_pending_dispatch(row, **selection)
+    assert report.diagnostic_effect_id == "diagnostic" and report.action == "await_readback"
+    row["effects"].pop(1)
+    missing = inspect_pending_dispatch(row, **selection)
+    assert missing.diagnostic_status is missing.handler_started is None
+    admission["name"] = "tools.dispatch.observation"
+    with pytest.raises(ValueError, match="mismatched dispatch observation"):
+        inspect_pending_dispatch(row, **selection)
+
+
 def test_pending_dispatch_accepts_direct_terminal_metadata(pending_dispatch_row):
     row = deepcopy(pending_dispatch_row)
     diagnostic = row["effects"][1]
@@ -463,6 +480,7 @@ def _inspect_lookup_diagnostics(base):
             assert row == original["row"]
             report = inspect_pending_dispatch(row, session_id=session, turn_id=locator["turn_id"],
                                               effect_id=locator["effect_id"], max_effects=4)
+            assert store.read_pending_dispatch(locator, max_effects=4, max_bytes=4096) == report
             call = {"type": "function_call", "name": "lookup", "call_id": "read-" + session,
                     "arguments": '{ "order":42 }', "id": "item-" + session, "status": "completed"}
             assert report.tool_call == call and report.call_id == locator["call_id"]

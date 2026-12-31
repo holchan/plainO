@@ -9,7 +9,14 @@ actions at its durability boundary.
 ## Inspect a pending function dispatch
 
 After restart, use `TurnStore.unobserved_page` to locate unresolved effects
-without loading turn payloads. Pass the complete row from one bounded
+without loading turn payloads. For one pending function, call
+`store.read_pending_dispatch(locator, max_effects=16, max_bytes=4096)` on the
+reopened store. This [bounded lookup](store.md) returns `PendingDispatch`
+without a live registry or a complete turn. A recorded `TimeoutError` with
+`phase="failed"` and `handler_started=True` tells you the handler ran, not
+whether the external operation took effect. Keep dependent work fenced.
+
+If you already need the complete row, pass it from one bounded
 `TurnStore.recovery_page` read to `inspect_pending_dispatch`. A complete row may
 contain several independently attempted calls; `effect_id` selects exactly one
 of them and the other calls remain evidence in the admitted row. The turn's `id`

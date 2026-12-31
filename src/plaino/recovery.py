@@ -845,11 +845,18 @@ def inspect_pending_dispatch(
             or not isinstance(row.get("request"), dict)):
         raise ValueError("expected the selected unpublished turn")
 
+    return _inspect_dispatch_effects(row["effects"], session_id=session_id, turn_id=turn_id, effect_id=effect_id)
+
+
+def _inspect_dispatch_effects(
+    effects: list[dict[str, Any]], *, session_id: str, turn_id: str, effect_id: str,
+) -> PendingDispatch:
+    """Check detached effects including every possible link to the selected attempt."""
     effect_ids: set[str] = set()
     call_ids: set[str] = set()
     selected = diagnostic = None
     diagnostic_call_id = f"{turn_id}:dispatch:{effect_id}"
-    for effect in row["effects"]:
+    for effect in effects:
         if not isinstance(effect, dict) or not isinstance(effect.get("tool_call"), dict):
             raise ValueError("invalid recovery effect")
         identity = _text(effect.get("effect_id"), name="effect_id")
