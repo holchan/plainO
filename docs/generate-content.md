@@ -38,9 +38,10 @@ An otherwise valid `MAX_TOKENS` reply can omit `content`, send `{}` or send
 `{"parts": []}`. The adapter preserves the original shape, response ID and usage
 as evidence of an incomplete response. Direct chat stops without publishing or
 retrying. `--state-status` shows a `proposed` turn with an `observed` effect;
-the effect result holds the response. Ask a distinct question through Responses
-with the same state and session ID. Only published exchanges enter its history,
-not the interrupted question. Supply the current instructions again.
+the effect result holds the response. Ask a distinct question through direct
+Responses with the same state and session ID. Only published exchanges enter
+its history, not the interrupted question. Supply the current instructions again.
+This does not resume the cutoff or switch the session to streaming.
 
 A conflicting or null role, roleless nonempty parts, blocked evidence or a
 textless `STOP` is invalid. Invalid or lost replies leave an `unknown` effect
