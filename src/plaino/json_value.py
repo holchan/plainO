@@ -1,11 +1,12 @@
 """Select one original JSON scalar from a revision-pinned scoped file."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import re
 
-from plaino.file_tools import ScopedFiles
+from plaino.file_tools import ScopedFiles, _FileError, _parts
 from plaino.world_tools import WorldPreconditionError, WorldTool
 
 
@@ -40,6 +41,10 @@ def _location(path, revision, pointer, limits):
         raise _Rejected("depth_limit")
     if re.search(r"~(?![01])|[\ud800-\udfff]", pointer):
         raise _Rejected("invalid_pointer")
+    try:
+        _parts(path)
+    except _FileError as error:
+        raise _Rejected(error.code) from None
     return tuple(part.replace("~1", "/").replace("~0", "~") for part in pointer.split("/")[1:])
 
 
@@ -154,24 +159,62 @@ def _configure(files, limits):
         raise ValueError("ScopedFiles max_source_bytes must not exceed the JSON source limit.")
 
 
+def _source_sizes(result, kind, path, revision):
+    if type(result) is not dict:
+        raise _Rejected("stale_revision")
+    if "error" in result:
+        error = result["error"]
+        code = error.get("code") if type(error) is dict else None
+        if type(code) is str and code in {
+            "invalid_arguments", "invalid_path", "invalid_range", "unsafe_path", "not_regular_file",
+            "source_changed", "source_too_large", "read_too_large", "invalid_encoding", "not_found",
+            "stale_revision", "file_unavailable",
+        }:
+            raise _Rejected(code)
+        raise _Rejected("file_unavailable")
+    source = result.get("source")
+    if (result.get("kind") != kind or type(source) is not dict
+            or source.get("path") != path or source.get("revision") != revision
+            or source.get("encoding") != "utf-8"
+            or type(source.get("bytes")) is not int or type(source.get("characters")) is not int
+            or not 0 <= source["characters"] <= source["bytes"] <= 4 * source["characters"]):
+        raise _Rejected("stale_revision")
+    return source["characters"], source["bytes"]
+
+
+def _verified_text(files, path, revision, max_source_bytes):
+    inspected = files.inspect_file(path)
+    characters, size = _source_sizes(inspected, "file_metadata", path, revision)
+    if size > max_source_bytes or size > files._max_source_bytes:
+        raise _Rejected("source_too_large")
+    if size > files._max_read_bytes:
+        raise _Rejected("read_too_large")
+    captured = files.read_file(path, revision, 0, characters, size)
+    if _source_sizes(captured, "evidence", path, revision) != (characters, size):
+        raise _Rejected("stale_revision")
+    text = captured.get("text")
+    if (type(captured.get("start")) is not int or captured["start"] != 0
+            or type(captured.get("end")) is not int or captured["end"] != characters
+            or type(captured.get("selected_bytes")) is not int or captured["selected_bytes"] != size
+            or type(text) is not str or len(text) != characters):
+        raise _Rejected("stale_revision")
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _Rejected("stale_revision") from None
+    if len(raw) != size or "sha256:" + hashlib.sha256(raw).hexdigest() != revision:
+        raise _Rejected("stale_revision")
+    return text
+
+
 def read_json_value(files: ScopedFiles, *, path: str, revision: str, pointer: str,
                     limits: JsonValueLimits) -> dict:
     """Return a scalar with its exact character range, or a content-free error."""
     _configure(files, limits)
     try:
         parts = _location(path, revision, pointer, limits)
-        inspected = files.inspect_file(path)
-        if "error" in inspected:
-            return inspected
-        source = inspected["source"]
-        if source["revision"] != revision:
-            raise _Rejected("stale_revision")
-        if source["bytes"] > limits.max_source_bytes:
-            raise _Rejected("source_too_large")
-        captured = files.read_file(path, revision, 0, source["characters"], source["bytes"])
-        if "error" in captured:
-            return captured
-        selected = _Selection(captured["text"], parts, limits).resolve()
+        text = _verified_text(files, path, revision, limits.max_source_bytes)
+        selected = _Selection(text, parts, limits).resolve()
         return {"path": path, "revision": revision, "pointer": pointer, **selected}
     except _Rejected as error:
         return {"error": {"code": str(error), "message": "Cannot select the pinned JSON scalar."}}

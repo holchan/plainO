@@ -16,7 +16,7 @@ from plaino.grant_store import GrantStore
 from plaino.session import ToolObservations
 from plaino.store import TurnStore
 from plaino.tool_permissions import grant_permission
-from plaino.world_tools import GrantSelection, WorldTools
+from plaino.world_tools import GrantSelection, WorldPreconditionError, WorldTools
 
 
 LIMITS = JsonValueLimits()
@@ -98,6 +98,71 @@ def test_stale_revision_never_returns_replacement_value(tmp_path):
     assert "prod-secret" not in json.dumps(result)
 
 
+def test_reopened_setting_requires_the_reviewed_bytes_even_with_current_labels(tmp_path):
+    previous = '{"staging":{"python":"3.13"}}'
+    files, old_revision = source(tmp_path, previous)
+    cached = files.read_file("settings.json", old_revision, 0, 29, 29)
+    assert cached["text"] == previous
+    reopened, revision = source(tmp_path, previous.replace("3.13", "3.14"))
+    current = reopened.inspect_file("settings.json")["source"]
+    assert current["revision"] == revision != old_revision
+    calls = []
+
+    class CachedFiles(ScopedFiles):
+        def read_file(self, *args):
+            calls.append(args)
+            return self.capture
+
+    reader = CachedFiles(tmp_path, max_source_bytes=29, max_read_bytes=29)
+    for capture in (cached, {**cached, "source": current}):
+        reader.capture = capture
+        assert read(reader, revision, "/staging/python") == {
+            "error": {"code": "stale_revision", "message": "Cannot select the pinned JSON scalar."}}
+    assert calls == [("settings.json", revision, 0, 29, 29)] * 2
+    selected = read(reopened, revision, "/staging/python")
+    assert selected == {"path": "settings.json", "revision": revision, "pointer": "/staging/python",
+                        "start": 21, "end": 27, "text": '"3.14"', "value": "3.14"}
+    assert (tmp_path / "settings.json").read_bytes()[21:27] == selected["text"].encode()
+
+
+def test_incomplete_or_inconsistent_evidence_cannot_disclose_a_scalar(tmp_path):
+    text = '{"x":"\u00e9"}'
+    files, revision = source(tmp_path, text)
+    metadata = files.inspect_file("settings.json")
+    size = len(text.encode())
+    capture = files.read_file("settings.json", revision, 0, len(text), size)
+    assert capture["text"] == text
+
+    class Reader(ScopedFiles):
+        def inspect_file(self, path):
+            return self.metadata
+
+        def read_file(self, *args):
+            assert self.metadata is metadata
+            return self.capture
+
+    reader = Reader(tmp_path, max_source_bytes=size)
+    refusal = {"error": {"code": "stale_revision", "message": "Cannot select the pinned JSON scalar."}}
+    for changes in ({"path": "another.json"}, {"encoding": "ascii"}, {"characters": False}, {"bytes": 1.0}):
+        wrong = {**metadata["source"], **changes}
+        reader.metadata = {**metadata, "source": wrong}
+        assert read(reader, revision, "/x") == refusal
+        reader.metadata = metadata
+        reader.capture = {**capture, "source": wrong}
+        assert read(reader, revision, "/x") == refusal
+    for changes in ({"kind": "file_metadata"}, {"start": False}, {"end": len(text) - 1},
+                    {"selected_bytes": len(text)}, {"source": None}, {"text": text + " "},
+                    {"source": {**capture["source"], "characters": len(text) - 1}},
+                    {"text": text.replace("\u00e9", "\ud800")}):
+        reader.capture = {**capture, **changes}
+        assert read(reader, revision, "/x") == refusal
+    reader.capture = {"error": {"code": text, "message": text}, "text": text}
+    assert read(reader, revision, "/x") == {
+        "error": {"code": "file_unavailable", "message": "Cannot select the pinned JSON scalar."}}
+    limited = ScopedFiles(tmp_path, max_source_bytes=size, max_read_bytes=size - 1)
+    assert read(limited, revision, "/x")["error"]["code"] == "read_too_large"
+
+
 def test_limits_include_later_siblings_and_count_original_bytes(tmp_path):
     text = '{"x":"\u00e9","other":[1]}'
     files, revision = source(tmp_path, text)
@@ -117,6 +182,27 @@ def test_limits_include_later_siblings_and_count_original_bytes(tmp_path):
     assert over["error"]["code"] == "source_too_large"
 
 
+def test_inspection_cannot_widen_the_json_source_budget(tmp_path):
+    document = '{"staging":{"python":"3.14"},"other":"123456"}'
+    _, revision = source(tmp_path, document)
+    limits = JsonValueLimits(max_source_bytes=29)
+    reads = []
+
+    class ReopenedFiles(ScopedFiles):
+        def inspect_file(self, path):
+            super().__init__(tmp_path, max_source_bytes=64, max_read_bytes=64)
+            return super().inspect_file(path)
+
+        def read_file(self, *args):
+            reads.append(args)
+            return super().read_file(*args)
+
+    files = ReopenedFiles(tmp_path, max_source_bytes=limits.max_source_bytes, max_read_bytes=64)
+    result = read(files, revision, "/staging/python", limits)
+    assert reads == []
+    assert result == {"error": {"code": "source_too_large", "message": "Cannot select the pinned JSON scalar."}}
+
+
 def test_source_budget_rejects_wider_scope_before_inspection(tmp_path):
     text = '{"x":1,"padding":"' + 'a' * 131072 + '"}'
     _, revision = source(tmp_path, text)
@@ -134,6 +220,12 @@ def test_source_budget_rejects_wider_scope_before_inspection(tmp_path):
         read(files, revision, "/x", limits)
     with pytest.raises(ValueError, match="max_source_bytes"):
         read_json_value_tool(files, binding="settings-v1", limits=limits)
+    bounded = NoSnapshot(tmp_path, max_source_bytes=limits.max_source_bytes)
+    tool = read_json_value_tool(bounded, binding="settings-v1", limits=limits)
+    tool.preflight(path="settings.json", revision=revision, pointer="/x")
+    with pytest.raises(WorldPreconditionError) as invalid:
+        tool.preflight(path="../settings.json", revision=revision, pointer="/x")
+    assert invalid.value.code == "invalid_path"
 
 
 def test_changed_pointer_replacement_during_read_and_reopened_grant(tmp_path):
@@ -206,11 +298,13 @@ def _sse(events):
 
 
 HOST = """
+from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 import sys
 
-target, workspace, state, base_url, revision = sys.argv[1:]
+target, workspace, state, base_url, revision, call_id = sys.argv[1:]
 sys.path.insert(0, target)
 import plaino.json_value
 from plaino.file_tools import ScopedFiles
@@ -224,8 +318,28 @@ from plaino.tool_permissions import grant_permission
 from plaino.world_tools import GrantSelection, WorldDispatchError, WorldTools
 
 assert Path(plaino.json_value.__file__).resolve().is_relative_to(Path(target).resolve())
-files = ScopedFiles(workspace, max_source_bytes=65536)
-tool = read_json_value_tool(files, binding="settings-root:" + workspace, limits=JsonValueLimits())
+path = Path(workspace) / "settings.json"
+stale = call_id == "setting-stale"
+reads = []
+if stale:
+    previous = ScopedFiles(workspace, max_source_bytes=65536)
+    old = previous.inspect_file(path.name)["source"]
+    cached = previous.read_file(path.name, old["revision"], 0, 29, 29)
+    assert cached["text"] == '{"staging":{"python":"3.13"}}'
+    assert cached["source"]["revision"] != revision
+    path.write_bytes(path.read_bytes().replace(b"3.13", b"3.14"))
+
+    class PathCache(ScopedFiles):
+        def read_file(self, *args):
+            reads.append(args)
+            return cached
+
+    files = PathCache(workspace, max_source_bytes=65536)
+else:
+    files = ScopedFiles(workspace, max_source_bytes=65536)
+assert "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() == revision
+binding = ("settings-cache:" if stale else "settings-root:") + workspace
+tool = read_json_value_tool(files, binding=binding, limits=JsonValueLimits())
 arguments = {"path": "settings.json", "revision": revision, "pointer": "/staging/python"}
 
 def compose(store, grants):
@@ -238,20 +352,30 @@ with TurnStore(state) as store:
     grants = GrantStore(state)
     world = compose(store, grants)
     proposal = world.proposal(tool.name, arguments)
-    grants.create(grant_permission(proposal, source="user", user_event_id="approve-setting-1",
+    grants.create(grant_permission(proposal, source="user", user_event_id="approve-" + call_id,
                                    grant_id="once", now=100, expires_at=200, one_use=True))
     runner = DurableStreamingTurnRunner(ResponsesClient(base_url, timeout=3), store, tools=world,
                                         tool_observations=world.observations)
     with world.bind_stream(runner):
         result = runner.run("settings", "Read staging Python only", model="fixture")
-    assert result.publication["messages"][-1] == {"role": "assistant", "content": "Read complete."}
+    answer = "Review needed." if stale else "Read complete."
+    assert result.publication["messages"][-1] == {"role": "assistant", "content": answer}
 
 with TurnStore(state) as reopened:
     turn, = reopened.recover("settings")
     assert turn["status"] == "published"
-    effect, = [item for item in turn["effects"] if item["call_id"] == "setting-1"]
+    effect, = [item for item in turn["effects"] if item["tool_call"]["type"] == "function_call"]
+    assert effect["call_id"] == call_id
+    admission, = [item for item in turn["effects"] if item["tool_call"]["type"] == "world_admission"]
+    evidence = admission["result"]["evidence"]
+    assert evidence == admission["tool_call"]["arguments"]
+    assert (evidence["tool"], evidence["binding"], evidence["arguments"]) == (tool.name, binding, arguments)
+    assert (evidence["effect_id"], evidence["call_id"]) == (effect["effect_id"], call_id)
     grants = GrantStore(state)
-    assert grants.get_receipt(effect["effect_id"], "setting-1").grant.consumed_at == 110
+    receipt = grants.get_receipt(effect["effect_id"], call_id)
+    assert evidence["claim"] == asdict(receipt) and receipt.grant.proposal == proposal
+    assert receipt.grant.one_use and receipt.grant.consumed_at == 110 and receipt.revision == 2
+    assert grants.get("once").grant == receipt.grant
     try:
         compose(reopened, grants).dispatch(effect["tool_call"])
     except WorldDispatchError as error:
@@ -259,24 +383,49 @@ with TurnStore(state) as reopened:
     else:
         raise AssertionError("replayed a settled read")
     value = json.loads(effect["result"]["result"]["output"])
-    original = (Path(workspace) / "settings.json").read_bytes().decode("utf-8")
-    assert original[value["start"]:value["end"]] == value["text"]
-    assert value["pointer"] == arguments["pointer"]
-    assert json.loads(value["text"]) == value["value"] == "3.14"
-    print(f"staging {value['pointer']} = {value['value']}")
+    if stale:
+        assert reads == [(path.name, revision, 0, 29, 29)]
+        assert value == {"error": {"code": "stale_revision", "message": "Cannot select the pinned JSON scalar."}}
+        print(f"{arguments['pointer']}: {value['error']['code']}")
+    else:
+        original = path.read_bytes().decode("utf-8")
+        assert original[value["start"]:value["end"]] == value["text"]
+        assert value["pointer"] == arguments["pointer"]
+        assert json.loads(value["text"]) == value["value"] == "3.14"
+        print(f"staging {value['pointer']} = {value['value']}")
 """
 
 
-def test_installed_granted_setting_over_sse(tmp_path):
-    repo = Path(__file__).resolve().parents[1]
+def _install(tmp_path, repo):
     wheels, target = tmp_path / "wheels", tmp_path / "installed"
-    assert not tmp_path.resolve().is_relative_to(repo)
     pip = [sys.executable, "-I", "-B", "-m", "pip"]
     offline = ["--no-cache-dir", "--no-index", "--no-deps"]
     subprocess.run([*pip, "wheel", *offline, "--no-build-isolation", "--wheel-dir", wheels, repo],
                    cwd=tmp_path, check=True, timeout=90)
     wheel, = wheels.glob("plaino-*.whl")
     subprocess.run([*pip, "install", *offline, "--target", target, wheel], cwd=tmp_path, check=True, timeout=90)
+    return target
+
+
+def _setting_handler(requests, rounds):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, payload))
+            body = rounds.pop(0)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def test_installed_granted_setting_over_sse(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(repo)
+    target = _install(tmp_path, repo)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     original = '{"production":{"python":"3.13"},\r\n "staging":{"python":"3.14"}}'
@@ -289,25 +438,15 @@ def test_installed_granted_setting_over_sse(tmp_path):
     requests = []
     rounds = [_sse(_event("tool-response", call=call)), _sse(_event("final-response", text="Read complete."))]
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append((self.path, payload))
-            body = rounds.pop(0)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
     state = tmp_path / "setting.sqlite"
+    Handler = _setting_handler(requests, rounds)
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
             base = f"http://127.0.0.1:{server.server_port}/v1"
             host = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", HOST,
-                                   str(target), str(workspace), str(state), base, revision], cwd=tmp_path,
+                                   str(target), str(workspace), str(state), base, revision, "setting-1"], cwd=tmp_path,
                                   stdout=subprocess.PIPE, text=True, timeout=20, check=True)
         finally:
             server.shutdown()
@@ -316,9 +455,13 @@ def test_installed_granted_setting_over_sse(tmp_path):
     assert not rounds and [path for path, payload in requests] == ["/v1/responses"] * 2
     first, second = [payload for path, payload in requests]
     assert first["stream"] and second["stream"] and second["previous_response_id"] == "tool-response"
+    definition, = first["tools"]
+    assert definition["name"] == "read_json_value" and second["tools"] == first["tools"]
+    assert set(definition["parameters"]["properties"]) == set(arguments)
     output, = second["input"]
     assert output["type"] == "function_call_output" and output["call_id"] == "setting-1"
     evidence = json.loads(output["output"])
+    assert path.read_bytes() == original.encode("utf-8")
     start = original.index('"3.14"')
     assert evidence == {**arguments, "start": start, "end": start + 6, "text": '"3.14"', "value": "3.14"}
     assert original[evidence["start"]:evidence["end"]] == evidence["text"]
@@ -330,9 +473,68 @@ def test_installed_granted_setting_over_sse(tmp_path):
     with closing(sqlite3.connect(retained.resolve().as_uri() + "?mode=ro", uri=True)) as database:
         result, = database.execute("SELECT result_json FROM effects WHERE call_id='setting-1'").fetchall()
         assert json.loads(result[0])["result"] == output
+        assert database.execute("SELECT call_id, revision FROM plaino_grant_receipts").fetchall() == [("setting-1", 2)]
         message, = database.execute("SELECT content FROM messages WHERE session_id='settings'").fetchall()
         assert json.loads(message[0])["messages"] == [
             {"role": "user", "content": "Read staging Python only"},
             {"role": "assistant", "content": "Read complete."},
+        ]
+    print(host.stdout.strip())
+
+
+def test_installed_stale_cached_setting_over_sse(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(repo)
+    target = _install(tmp_path, repo)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    path = workspace / "settings.json"
+    path.write_bytes(b'{"staging":{"python":"3.13"}}')
+    reviewed = b'{"staging":{"python":"3.14"}}'
+    revision = "sha256:" + hashlib.sha256(reviewed).hexdigest()
+    arguments = {"path": "settings.json", "revision": revision, "pointer": "/staging/python"}
+    call = {"id": "item-setting-stale", "type": "function_call", "call_id": "setting-stale",
+            "name": "read_json_value", "arguments": json.dumps(arguments), "status": "completed"}
+    requests = []
+    rounds = [_sse(_event("tool-response", call=call)), _sse(_event("final-response", text="Review needed."))]
+    state = tmp_path / "cached.sqlite"
+    Handler = _setting_handler(requests, rounds)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/v1"
+            host = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", HOST,
+                                   str(target), str(workspace), str(state), base, revision, "setting-stale"], cwd=tmp_path,
+                                  stdout=subprocess.PIPE, text=True, timeout=20, check=True)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    assert not rounds and [path for path, payload in requests] == ["/v1/responses"] * 2
+    first, second = [payload for path, payload in requests]
+    assert first["stream"] and second["stream"] and second["previous_response_id"] == "tool-response"
+    definition, = first["tools"]
+    assert definition["name"] == "read_json_value" and second["tools"] == first["tools"]
+    assert set(definition["parameters"]["properties"]) == set(arguments)
+    output, = second["input"]
+    assert output["type"] == "function_call_output" and output["call_id"] == "setting-stale"
+    evidence = json.loads(output["output"])
+    assert path.read_bytes() == reviewed
+    assert evidence == {"error": {"code": "stale_revision", "message": "Cannot select the pinned JSON scalar."}}
+    assert "3.13" not in json.dumps(requests) and "production" not in json.dumps(requests)
+    assert "3.14" not in json.dumps(requests)
+    assert host.stdout.strip() == "/staging/python: stale_revision"
+    retained = tmp_path / ".state" / "cached.sqlite"
+    retained.parent.mkdir(parents=True, exist_ok=True)
+    retained.write_bytes(state.read_bytes())
+    with closing(sqlite3.connect(retained.resolve().as_uri() + "?mode=ro", uri=True)) as database:
+        result, = database.execute("SELECT result_json FROM effects WHERE call_id='setting-stale'").fetchall()
+        assert json.loads(result[0])["result"] == output
+        assert database.execute("SELECT call_id, revision FROM plaino_grant_receipts").fetchall() == [("setting-stale", 2)]
+        message, = database.execute("SELECT content FROM messages WHERE session_id='settings'").fetchall()
+        assert json.loads(message[0])["messages"] == [
+            {"role": "user", "content": "Read staging Python only"},
+            {"role": "assistant", "content": "Review needed."},
         ]
     print(host.stdout.strip())
