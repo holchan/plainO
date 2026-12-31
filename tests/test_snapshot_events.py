@@ -472,13 +472,62 @@ def switch_with_original(chat, endpoint, parent=None, *, receipt=None):
     return second
 
 
-@pytest.mark.parametrize("conflict", ["parent", "foreign-part", "unfinished-part"])
+def test_installed_unsolicited_parent_stays_out_of_governed_chat(chat, endpoint, installed_cli):
+    state, run = chat
+    result = switch_with_original(chat, endpoint, "other-session")
+    assert result.returncode == 1 and not result.stdout and "No automatic retry" in result.stderr
+    path = state / "json-chat.sqlite"
+    before = saved_state_snapshot(path)
+    with closing(sqlite3.connect(path)) as database:
+        published, pending = database.execute(
+            "SELECT turn_id, response_json FROM turns WHERE session_id='release' ORDER BY rowid"
+        ).fetchall()
+        assert pending[1] is None
+        assert json.loads(published[1])["messages"] == [
+            {"role": "user", "content": "First?"}, {"role": "assistant", "content": "First answer."},
+        ]
+        assert database.execute("SELECT content FROM messages").fetchall() == [(published[1],)]
+        unknown = database.execute(
+            "SELECT effect_id, json_extract(tool_call_json, '$.type') FROM effects "
+            "WHERE turn_id=? AND result_json IS NULL ORDER BY rowid", (pending[0],)
+        ).fetchall()
+        assert [kind for _, kind in unknown] == ["model_request", "stream_publication"]
+        evidence, = database.execute(
+            "SELECT tool_call_json FROM effects WHERE turn_id=? "
+            "AND json_extract(tool_call_json, '$.type')='stream_evidence'", (pending[0],)
+        ).fetchall()
+        observation = json.loads(evidence[0])["arguments"]["observation"]
+        assert observation["response_id"] is None and observation["raw_evidence"] == []
+    inspection = subprocess.run(
+        [sys.executable, "-B", "-S", "-W", "error", "-m", "plaino.cli", "--state-status",
+         "--durable-stream", "--state", path, "--session-id", "release"],
+        cwd=state.parent, env={**os.environ, "PYTHONPATH": str(installed_cli[1])},
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert inspection.returncode == 0 and not inspection.stderr
+    original, attempted = json.loads(inspection.stdout)["turns"]
+    assert original["status"] == "published" and original["turn_id"] == published[0]
+    assert attempted["status"] == "needs_reconciliation" and attempted["turn_id"] == pending[0]
+    assert [item["effect_id"] for item in attempted["effects"] if item["status"] == "unknown"] == [
+        effect_id for effect_id, _ in unknown
+    ]
+    assert all("response_id" not in item for item in attempted["effects"])
+    blocked = run("fresh", "Continue?")
+    print(blocked.stderr, file=sys.stderr, end="")
+    assert blocked.returncode == 1 and not blocked.stdout
+    assert "retained outcomes require inspection; no work sent" in blocked.stderr
+    assert pending[0] in blocked.stderr
+    for disputed in ("other-session", "json-2", "JSON answer: 3.14"):
+        assert disputed not in result.stderr + inspection.stdout + blocked.stderr + repr(before)
+    assert saved_state_snapshot(path) == before
+    assert len(endpoint[1]) == 2
+
+
+@pytest.mark.parametrize("conflict", ["foreign-part", "unfinished-part"])
 def test_installed_rejects_conflicting_json_output_on_reentry(chat, endpoint, installed_cli, conflict):
     state, run = chat
     receipt = completed("JSON answer: 3.14", response_id="json-2")
-    if conflict == "parent":
-        receipt["previous_response_id"] = "other-session"
-    elif conflict == "foreign-part":
+    if conflict == "foreign-part":
         receipt["output"][0]["content"][0]["response_id"] = "other-reply"
     else:
         receipt["output"][0]["content"][0]["status"] = "incomplete"
