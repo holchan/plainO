@@ -20,7 +20,7 @@ from plaino.session import TurnError, TurnRunner
 from plaino.stream_readback import inspect_prepared_response, prepare_direct_reconciliation
 from plaino.stream_readback import StreamReadback, inspect_stream_attempt, prepare_stream_reconciliation
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
-from test_cli import adopt_cli_rule, installed_cli, saved_state_snapshot, sse_reply, stream_events
+from test_cli import adopt_cli_rule, completed, installed_cli, saved_state_snapshot, sse_reply, stream_events
 from test_responses import json_reply, provider, reply
 from test_streaming_store import append_call, counting_tools, events, tool_stream, wire
 
@@ -761,6 +761,186 @@ def test_installed_queued_direct_readback_and_cli_reentry(installed_cli, tmp_pat
             "AND json_extract(e.result_json,'$.response.status')='queued'").fetchone() == (1,)
     print(checked.stdout.decode().strip())
     print(resumed.stdout.decode())
+
+
+CUTOFF_READBACK = """
+import json
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.responses import ResponsesClient
+from plaino.store import TurnStore
+from plaino.stream_readback import inspect_stream_attempt, prepare_stream_reconciliation
+
+path, endpoint, expected = sys.argv[1:]
+client = ResponsesClient(endpoint, timeout=3)
+adapter = ResponsesProvider(client, capabilities=ProviderCapabilities(outcome_inspection=True),
+                            inspect=client.retrieve)
+window = dict(limit=1, max_effects=3, max_bytes=100_000)
+with TurnStore(path, read_only=True) as store:
+    page = store.recovery_page("chat", **window)
+    if not page["exhausted"]:
+        window.update(after_id=page["next_after_id"], upper_id=page["upper_id"])
+        page = store.recovery_page("chat", **window)
+    turn, = page["rows"]
+    model, = [effect for effect in turn["effects"] if effect["tool_call"]["type"] == "model_request"]
+    receipt = inspect_stream_attempt(store, adapter, session_id="chat", turn_id=turn["turn_id"],
+                                     effect_id=model["effect_id"], **window)
+assert receipt.observation == json.loads(expected)
+options = dict(readback_id="lookup-73", actor="operator", decision="allow_new_turn", **window)
+
+def reject_cutoff(store):
+    try:
+        prepare_stream_reconciliation(store, receipt, **options)
+    except ValueError as error:
+        assert str(error) == "completed response declares incomplete details"
+    else:
+        raise AssertionError("Contradictory completion produced a draft")
+
+with TurnStore(path, read_only=True) as store:
+    reject_cutoff(store)
+    assert receipt.observation == json.loads(expected)
+    for details in ({}, [], False, 0, "", {"reason": "max_output_tokens"}):
+        receipt.observation["incomplete_details"] = details
+        reject_cutoff(store)
+    del receipt.observation["incomplete_details"]
+    draft = prepare_stream_reconciliation(store, receipt, **options)
+    assert draft == {
+        "session_id": "chat", "turn_id": turn["turn_id"],
+        "effect_ids": [effect["effect_id"] for effect in turn["effects"] if effect["status"] == "unknown"],
+        "provider": {"response_id": "resp-cut", "status": "completed", "readback_id": "lookup-73"},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "operator", "decision": "allow_new_turn"},
+    }
+    assert len(draft["effect_ids"]) == 2
+    receipt.observation["incomplete_details"] = None
+    assert prepare_stream_reconciliation(store, receipt, **options) == draft
+    for status in ("failed", "cancelled"):
+        receipt.observation["status"] = status
+        assert prepare_stream_reconciliation(store, receipt, **options) == {
+            **draft, "provider": {**draft["provider"], "status": status}}
+"""
+
+
+@pytest.fixture
+def installed_stream_host(installed_cli):
+    destination, target = installed_cli
+
+    def installed(script, *args):
+        bootstrap = (
+            f"import sys, runpy; from pathlib import Path; sys.path.insert(0, {str(target)!r})\n"
+            f"import plaino; assert Path(plaino.__file__).resolve().parent == Path({str(target / 'plaino')!r})\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=destination, env={**os.environ, "CHAT_KEY": "loopback-test-key"}, input=b"",
+            capture_output=True, timeout=15, check=False,
+        )
+
+    return installed
+
+
+def test_installed_cutoff_lookup_cannot_draft_stream_completion(installed_stream_host, tmp_path):
+    check_cutoff_lookup(installed_stream_host, tmp_path, seeded=True)
+
+
+def test_installed_cutoff_on_first_stream(installed_stream_host, tmp_path):
+    check_cutoff_lookup(installed_stream_host, tmp_path, seeded=False)
+
+
+def check_cutoff_lookup(installed, tmp_path, *, seeded):
+    state, rules = tmp_path / "chat.sqlite", tmp_path / "rules.sqlite"
+    partial = stream_events("Use ")[:-1]
+    partial[0]["response"]["id"] = "resp-cut"
+    remote = completed("Use Python 3.14 for CI.", response_id="resp-cut")
+    remote["incomplete_details"] = {"reason": "max_output_tokens"}
+    baseline = stream_events("3.13")
+    baseline[0]["response"]["id"] = baseline[-1]["response"]["id"] = "resp-baseline"
+    streams = iter([baseline, partial, stream_events("3.14")] if seeded else [partial])
+
+    def respond(handler):
+        if handler.command == "GET":
+            json_reply(remote)(handler)
+        else:
+            sse_reply(wire(next(streams)))(handler)
+
+    def cli(*args):
+        return installed("runpy.run_module('plaino.cli', run_name='__main__')", "--state", state, *args)
+
+    def chat_records(path):
+        with closing(sqlite3.connect(path)) as database:
+            turns = database.execute("SELECT turn_id, response_json FROM turns WHERE session_id='chat' "
+                                     "ORDER BY rowid").fetchall()
+            effects = database.execute("SELECT effect_id, tool_call_json, result_json FROM effects "
+                                       "WHERE turn_id=? ORDER BY rowid", (turns[-1][0],)).fetchall()
+        return turns, effects
+
+    question = "Which Python version should CI use?"
+    current = "What version does the current project rule specify? Reply with the version only."
+    with provider(respond) as (base, requests):
+        endpoint = base + "/v1"
+        chat = ["--model", "fixture-model", "--base-url", endpoint, "--anonymous", "--durable-stream",
+                "--governing-state", rules, "--project-scope", "catalogue"]
+        if seeded:
+            adopt_cli_rule(rules, "Use Python 3.13")
+            seed = cli(*chat, "Which version is the baseline?")
+            assert seed.returncode == 0 and seed.stdout.splitlines() == [b"3.13"], seed.stderr
+        adopt_cli_rule(rules, "Use Python 3.14")
+        stopped = cli(*chat, question)
+        assert (stopped.returncode, stopped.stdout) == (1, b"Use "), stopped.stderr
+        assert b"displayed text is partial" in stopped.stderr
+        before = saved_state_snapshot(state)
+        turns, effects = chat_records(state)
+        assert len(turns) == (2 if seeded else 1) and turns[-1][1] is None
+        if seeded:
+            assert json.loads(turns[0][1])["messages"][1] == {"role": "assistant", "content": "3.13"}
+        model, publication, diagnostic = effects
+        assert model[2] is publication[2] is None
+        assert [json.loads(row[1])["type"] for row in effects] == [
+            "model_request", "stream_publication", "stream_evidence"]
+        arguments = json.loads(diagnostic[1])["arguments"]
+        assert arguments["model_effect_id"] == model[0] and arguments["observation"]["raw_evidence"] == partial
+        assert json.loads(diagnostic[2]) == {"type": "stream_evidence_recorded"}
+        inspected = installed(CUTOFF_READBACK, state, endpoint, json.dumps(remote))
+        assert inspected.returncode == 0 and not inspected.stdout and not inspected.stderr, inspected.stderr
+        assert saved_state_snapshot(state) == before
+        status = cli("--state-status", "--durable-stream")
+        assert status.returncode == 0 and not status.stderr, status.stderr
+        pending = json.loads(status.stdout)["turns"][-1]
+        assert (pending["turn_id"], pending["status"]) == (turns[-1][0], "needs_reconciliation")
+        assert [effect["effect_id"] for effect in pending["effects"] if effect["status"] == "unknown"] == [
+            model[0], publication[0]]
+        blocked = cli(*chat, "Continue the CI answer")
+        assert (blocked.returncode, blocked.stdout) == (1, b"")
+        assert b"retained outcomes require inspection; no work sent." in blocked.stderr
+        assert saved_state_snapshot(state) == before
+        post = ("POST", "/v1/responses")
+        expected = [post] * len(turns) + [("GET", "/v1/responses/resp-cut")]
+        assert [(item["method"], item["path"]) for item in requests] == expected
+        if not seeded:
+            return
+        independent = cli(*chat, "--session-id", "independent", current)
+        assert independent.returncode == 0 and not independent.stderr, independent.stderr
+        assert independent.stdout.splitlines() == [b"3.14"]
+        print(status.stdout.decode().rstrip())
+        print(blocked.stderr.decode().rstrip(), file=sys.stderr)
+        print(independent.stdout.decode().rstrip())
+    assert [(item["method"], item["path"]) for item in requests] == expected + [post]
+    seed_request, dropped, separate = [json.loads(item["body"]) for item in requests if item["method"] == "POST"]
+    assert seed_request["instructions"] == "Use Python 3.13"
+    assert dropped["instructions"] == "Use Python 3.14" and dropped["input"][-1]["content"][0]["text"] == question
+    assert separate == {
+        "model": "fixture-model", "stream": True, "instructions": "Use Python 3.14",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": current}]}],
+    }
+    snapshot = Path(".state/atdd-cutoff-readback.sqlite")
+    snapshot.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state)) as source, closing(sqlite3.connect(snapshot)) as saved:
+        source.backup(saved)
+        assert not saved.execute("SELECT 1 FROM effects WHERE json_extract(tool_call_json, '$.type') "
+                                 "= 'stream_reconciliation'").fetchall()
+        (answer,), = saved.execute("SELECT response_json FROM turns WHERE session_id='independent'").fetchall()
+        assert json.loads(answer)["messages"] == [{"role": "user", "content": current},
+                                                  {"role": "assistant", "content": "3.14"}]
+    assert chat_records(snapshot) == (turns, effects)
 
 
 def test_terminal_inspection_to_explicit_cli_reconciliation(installed_cli, tmp_path):

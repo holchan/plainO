@@ -445,6 +445,8 @@ def prepare_stream_reconciliation(
     status = readback.observation.get("status")
     if type(status) is not str or status not in ("completed", "failed", "cancelled"):
         raise ValueError("Expected a terminal provider status")
+    if status == "completed" and readback.observation.get("incomplete_details") is not None:
+        raise ValueError("completed response declares incomplete details")
     arguments = model["tool_call"].get("arguments")
     publications = [effect for effect in turn["effects"]
                     if effect["tool_call"].get("type") == "stream_publication"]
