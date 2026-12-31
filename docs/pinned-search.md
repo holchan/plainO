@@ -45,6 +45,16 @@ literal matcher preserves original Unicode ranges, case behavior, context,
 ordering, filesystem identities and revisions. Each snapshot is checked at its
 own read; the set is not a simultaneous filesystem snapshot.
 
+`complete` covers only the pins. A sibling `.venv` junction still counts as
+an entry and reports `unsafe_path`. Matches require every pin verified, no
+cutoff and only warnings for links listed outside the pins and their ancestors.
+Ordinary search remains `unavailable`. A failed reopen of `release/lib/aaa`
+can reflect an unsafe `release`, so it blocks even if a later pin verifies.
+
+Links are never followed. A selected link or linked ancestor withholds all
+hits. Review the regular file under an approved root and request its explicit
+path and revision. Recheck authorization and revision for any later read or edit.
+
 Only `complete` releases matches. Check `status` before interpreting an empty
 list as no matches. A changed or provably missing pin is `stale`; a matching
 revision that is not text reports `binary_file` and cannot complete. A scan

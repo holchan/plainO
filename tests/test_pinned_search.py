@@ -1,6 +1,7 @@
 from contextlib import closing, contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import inspect
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,8 @@ from plaino.world_tools import GrantSelection, WorldTool, WorldTools
 DRAFT = b"Python 3.13\n"
 VERSION = b"Python 3.14\n"
 LIMITS = {"max_files": 2, "max_bytes": 12, "max_results": 4}
+CANARY = b"Python spy\n"
+LINK_ISSUE = {"path": ".venv", "code": "unsafe_path"}
 
 
 def revision(raw):
@@ -86,6 +89,7 @@ def compare_searches(root):
             "bytes": 12, "characters": 12, "revision": revision(VERSION), "encoding": "utf-8",
         }}],
     }
+    return outcome
 
 
 def test_refusals_precede_enumeration(tmp_path):
@@ -184,7 +188,137 @@ def reviewed_arguments():
             "context_chars": 6, "max_context_bytes": 12}
 
 
-def approve_search(root, database, store):
+def test_link_warning_does_not_mask_other_failures(tmp_path):
+    from test_search_tools import directory_alias
+
+    root = tmp_path / "sources"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"hit hit")
+    (root / "b.txt").write_bytes(b"extra")
+    environment = tmp_path / "environment"
+    environment.mkdir()
+    directory_alias(root / ".venv", environment)
+    search = ScopedSearch(root, provider=PinnedSearchProvider())
+    arguments = dict(LIMITS, query="hit", expected_revisions={"a.txt": revision(b"hit hit")},
+                     context_chars=4, max_context_bytes=14)
+    for limit, value in (("max_context_bytes", 13), ("max_files", 1), ("max_results", 1)):
+        outcome = search.search_text(**{**arguments, limit: value})
+        assert outcome["bytes_read"] == 7
+        assert outcome["status"] == "unavailable" and outcome["results"] == []
+        assert outcome["limits_reached"] == [limit] and outcome["issues"] == [LINK_ISSUE]
+
+    for unresolved in (".venv", "absent.txt"):
+        pins = {**arguments["expected_revisions"], unresolved: revision(b"missing")}
+        outcome = search.search_text(**{**arguments, "expected_revisions": pins})
+        assert outcome["status"] == "unavailable" and outcome["results"] == []
+        assert outcome["bytes_read"] == 7 and outcome["issues"] == [LINK_ISSUE]
+
+    (root / "denied").mkdir()
+    with patch.object(os, "scandir", side_effect=[os.scandir(root), PermissionError()]):
+        outcome = search.search_text(**arguments)
+    assert outcome["bytes_read"] == 7 and outcome["results"] == []
+    assert outcome["status"] == "unavailable"
+    assert outcome["issues"] == [LINK_ISSUE, {"path": "denied", "code": "source_unavailable"}]
+
+
+def test_listing_warning_beside_a_later_pin_is_still_disjoint(tmp_path):
+    from test_search_tools import directory_alias
+
+    root = tmp_path / "project"
+    release = root / "release"
+    release.mkdir(parents=True)
+    (root / "first.txt").write_bytes(b"Python")
+    (release / "version.txt").write_bytes(VERSION)
+    environment = tmp_path / "environment"
+    environment.mkdir()
+    directory_alias(release / "zdocs", environment)
+    search = ScopedSearch(root, provider=PinnedSearchProvider())
+    pins = {"first.txt": revision(b"Python"), "release/version.txt": revision(VERSION)}
+    outcome = search.search_text("Python", expected_revisions=pins, max_files=2, max_bytes=18, max_results=2)
+    assert outcome["issues"] == [{"path": "release/zdocs", "code": "unsafe_path"}]
+    assert outcome["status"] == "complete" and outcome["bytes_read"] == 18
+    assert [hit["source"]["path"] for hit in outcome["results"]] == list(pins)
+
+
+def test_unsafe_ancestor_on_directory_reopen_withholds_verified_context(tmp_path):
+    from test_search_tools import directory_alias
+
+    root = tmp_path / "project"
+    release = root / "release"
+    (release / "zdocs").mkdir(parents=True)
+    (release / "version.txt").write_bytes(VERSION)
+    replacement = tmp_path / "replacement"
+    (replacement / "zdocs").mkdir(parents=True)
+    (replacement / "version.txt").write_bytes(CANARY)
+    search = ScopedSearch(root, provider=PinnedSearchProvider())
+    arguments = reviewed_arguments()
+    arguments["expected_revisions"] = {"release/version.txt": revision(VERSION)}
+    read = SearchSources.read
+
+    def replace_after_read(sources, path):
+        snapshot = read(sources, path)
+        assert snapshot["text"] == VERSION.decode()
+        release.rename(tmp_path / "original")
+        directory_alias(release, replacement)
+        return snapshot
+
+    with patch.object(SearchSources, "read", replace_after_read):
+        outcome = search.search_text(**arguments)
+    assert outcome["issues"] == [{"path": "release/zdocs", "code": "unsafe_path"}]
+    assert outcome["bytes_read"] == 12 and outcome["limits_reached"] == []
+    assert outcome["entries_considered"] == 3 and outcome["files_considered"] == 1
+    assert outcome["status"] == "unavailable" and outcome["results"] == []
+
+
+def test_shared_ancestor_reopen_is_not_a_sibling_listing_warning(tmp_path):
+    from test_search_tools import directory_alias
+
+    root = tmp_path / "project"
+    release = root / "release"
+    sibling = release / "lib" / "aaa"
+    sibling.mkdir(parents=True)
+    environment = tmp_path / "environment"
+    environment.mkdir()
+    (environment / "canary.txt").write_bytes(CANARY)
+    pins = {name: revision(VERSION) for name in ("release/first.txt", "release/lib/version.txt")}
+    for name in pins:
+        (root / name).write_bytes(VERSION)
+    search = ScopedSearch(root, provider=PinnedSearchProvider())
+    arguments = dict(reviewed_arguments(), expected_revisions=pins, max_bytes=24, max_context_bytes=24)
+    clean = search.search_text(**arguments)
+    assert clean["status"] == "complete" and clean["bytes_read"] == 24
+    assert [hit["source"]["path"] for hit in clean["results"]] == list(pins)
+    warning = {"path": "release/lib/aaa", "code": "unsafe_path"}
+    original_open, original_issue = SearchSources._open, SearchSources.issue
+    parked = tmp_path / "parked"
+
+    def swap_on_reopen(sources, parts, *, directory):
+        if parts == ("release", "lib", "aaa"):
+            assert paths == ["release/first.txt"] and sources.entries == 5
+            assert release.resolve() == release and parked.resolve() == parked
+            release.rename(parked)
+            directory_alias(release, environment)
+        return original_open(sources, parts, directory=directory)
+
+    def restore_after_issue(sources, path, code):
+        original_issue(sources, path, code)
+        assert sources.issues == [warning] and release.resolve() == environment
+        assert parked.resolve() == parked and (tmp_path / "saved-link").resolve().parent == tmp_path
+        release.rename(tmp_path / "saved-link")
+        parked.rename(release)
+
+    with patch.object(SearchSources, "_open", swap_on_reopen), patch.object(
+            SearchSources, "issue", restore_after_issue), observe_reads() as (paths, chunks):
+        failed = search.search_text(**arguments)
+    assert paths == list(pins) and chunks == [(identity((root / name).stat()), VERSION) for name in pins]
+    assert failed == dict(clean, entries_considered=5, issues=[warning], status="unavailable", results=[])
+
+    sibling.rmdir()
+    directory_alias(sibling, environment)
+    assert search.search_text(**arguments) == dict(clean, entries_considered=5, issues=[warning])
+
+
+def approve_search(root, database, store, arguments=None):
     registry = ToolRegistry()
     search = register_search_tools(registry, allowed_root=root, provider=PinnedSearchProvider())
     spec, = [item for item in registry.specifications() if item["name"] == "search_text"]
@@ -199,7 +333,8 @@ def approve_search(root, database, store):
                        observations=observations, clock=lambda: 110)
     assert world.specifications() == [spec]
     grants.create(grant_permission(
-        world.proposal("search_text", reviewed_arguments()), source="user", user_event_id="review",
+        world.proposal("search_text", arguments if arguments is not None else reviewed_arguments()),
+        source="user", user_event_id="review",
         grant_id="release-search", now=100, expires_at=160, one_use=True))
     return world, observations
 
@@ -263,7 +398,7 @@ def test_spent_grant_does_not_attest_to_a_match_after_an_edit(tmp_path):
 
 
 @contextmanager
-def release_peer():
+def release_peer(arguments, expected, answer):
     requests = []
 
     class Peer(BaseHTTPRequestHandler):
@@ -272,20 +407,17 @@ def release_peer():
             requests.append((self.path, body))
             if len(requests) == 1:
                 response = {"id": "lookup", "status": "completed",
-                            "output": [search_call(reviewed_arguments())]}
+                            "output": [search_call(arguments)]}
             elif len(requests) == 2:
                 item, = body["input"]
                 outcome = json.loads(item["output"])
-                hit, = outcome["results"]
-                if (item["call_id"] != "find-1" or outcome["status"] != "complete"
-                        or hit["context"]["text"] != "Python 3.14\n"
-                        or hit["source"]["revision"] != revision(VERSION)
-                        or hit["source"]["path"] != "version.txt"):
+                if (body.get("previous_response_id") != "lookup" or item["call_id"] != "find-1"
+                        or item["type"] != "function_call_output" or outcome != expected):
                     self.send_error(422, "Missing reviewed evidence")
                     return
                 response = {"id": "answer", "status": "completed", "output": [{
                     "type": "message", "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Verified 3.14."}],
+                    "content": [{"type": "output_text", "text": answer}],
                 }]}
             else:
                 self.send_error(409, "Unexpected continuation")
@@ -307,17 +439,61 @@ def release_peer():
             thread.join()
 
 
-def run_release_host(directory):
+def check_reviewed_search(search, file_id, expected):
+    with observe_reads() as (paths, chunks):
+        outcome = search.search_text(**reviewed_arguments())
+    assert paths == ["version.txt"] and chunks == [(file_id, VERSION)]
+    assert outcome == expected
+
+
+def prepare_review(directory, directory_alias):
     root = release_files(directory)
-    compare_searches(root)
-    database = directory / "search.sqlite"
-    prompt = "Verify the reviewed Python version."
-    with TurnStore(database) as store, release_peer() as (base, requests):
-        with observe_reads() as (paths, chunks):
-            world, observations = approve_search(root, database, store)
+    expected = compare_searches(root)
+    file_id = identity((root / "version.txt").stat())
+    expected["results"][0]["context"] = {"start": 0, "end": 12, "text": "Python 3.14\n"}
+    search = ScopedSearch(root, provider=PinnedSearchProvider())
+    check_reviewed_search(search, file_id, expected)
+    if directory_alias is not None:
+        environment = directory / "environment"
+        environment.mkdir()
+        (environment / "canary.txt").write_bytes(CANARY)
+        directory_alias(root / ".venv", environment)
+        expected.update(entries_considered=3, issues=[LINK_ISSUE])
+        check_reviewed_search(search, file_id, expected)
+        broad = ScopedSearch(root).search_text(**reviewed_arguments(), include=["version.txt"])
+        assert broad == {**expected, "status": "unavailable"}
+    return root, expected
+
+
+def run_search_turn(root, database, prompt, arguments, expected, answer):
+    with release_peer(arguments, expected, answer) as (base, requests), observe_reads() as (paths, chunks):
+        with TurnStore(database) as store:
+            world, observations = approve_search(root, database, store, arguments)
             runner = TurnRunner(ResponsesClient(base, timeout=5), world, store,
                                 tool_observations=observations)
             result = runner.run("release", prompt, model="loopback")
+        with TurnStore(database, read_only=True) as reopened:
+            turn, = reopened.recover("release")
+            assert turn["status"] == "published"
+            effect, = [entry for entry in turn["effects"] if entry["tool_call"]["type"] == "function_call"]
+            assert effect["call_id"] == "find-1" and effect["tool_call"] == search_call(arguments)
+        grants = GrantStore(database, read_only=True)
+        receipt = grants.get_receipt(effect["effect_id"], "find-1")
+        assert receipt.grant.grant_id == "release-search" and receipt.grant.consumed_at == 110
+        assert receipt.grant.one_use and receipt.grant == grants.get("release-search").grant
+        assert receipt.grant.proposal == world.proposal("search_text", arguments)
+    assert requests[1][1]["input"] == [effect["result"]]
+    assert "Python spy" not in json.dumps(requests)
+    assert json.loads(effect["result"]["output"]) == expected
+    return paths, chunks, requests, world, result
+
+
+def run_release_host(directory, directory_alias=None):
+    root, expected = prepare_review(directory, directory_alias)
+    database = directory / "search.sqlite"
+    prompt = "Verify the reviewed Python version."
+    paths, chunks, requests, world, result = run_search_turn(
+        root, database, prompt, reviewed_arguments(), expected, "Verified 3.14.")
     assert paths == ["version.txt"]
     assert chunks == [(identity((root / "version.txt").stat()), VERSION)]
     first, second = requests
@@ -349,7 +525,35 @@ def run_release_host(directory):
     print(result.messages[1]["content"])
 
 
-def test_exact_set_search_in_authorized_turn(tmp_path):
+def run_refused_host(directory, directory_alias):
+    root, expected = prepare_review(directory, directory_alias)
+    arguments = dict(reviewed_arguments(), max_bytes=12 + len(CANARY), max_context_bytes=12 + len(CANARY))
+    arguments["expected_revisions"][".venv/canary.txt"] = revision(CANARY)
+    expected.update(status="unavailable", results=[])
+    prompt = "Verify the reviewed Python version."
+    paths, chunks, requests, world, result = run_search_turn(
+        root, directory / "search.sqlite", prompt, arguments, expected, "Review unavailable.")
+    assert paths == ["version.txt"] and chunks == [(identity((root / "version.txt").stat()), VERSION)]
+    first, second = requests
+    assert first[0] == second[0] == "/pinned/v1/responses"
+    common = {"model": "loopback", "stream": False, "tools": world.specifications()}
+    assert first[1] == {**common, "input": [{"role": "user", "content": prompt}]}
+    output, = second[1]["input"]
+    assert second[1] == {**common, "previous_response_id": "lookup", "input": [output]}
+    assert output == {"type": "function_call_output", "call_id": "find-1", "output": output["output"]}
+    assert "draft.txt" not in json.dumps(requests) and "3.13" not in json.dumps(requests)
+    assert result.response_ids == ("lookup", "answer")
+    assert result.messages == ({"role": "user", "content": prompt},
+                               {"role": "assistant", "content": "Review unavailable."})
+    outcome = json.loads(output["output"])
+    assert outcome == expected
+    print(f"{outcome['status']}: {outcome['issues'][0]['code']}")
+    print(result.messages[1]["content"])
+
+
+def install_and_run(tmp_path, link):
+    from test_search_tools import directory_alias
+
     repository = Path(__file__).resolve().parents[1]
     assert not tmp_path.resolve().is_relative_to(repository)
 
@@ -362,16 +566,43 @@ def test_exact_set_search_in_authorized_turn(tmp_path):
     run("-m", "pip", "install", "--no-cache-dir", "--no-index", "--no-deps", "--target", "installed", wheel)
     shutil.copyfile(__file__, tmp_path / "host.py")
     run("-S", "-W", "error", "-c", """
+import os
 import sys
 from pathlib import Path
 target = Path('installed').resolve()
 sys.path[:0] = [str(target), str(Path.cwd())]
 import plaino.pinned_search, plaino.world_tools
-from host import run_release_host
+from host import run_release_host, run_refused_host
 for module in (plaino.pinned_search, plaino.world_tools):
     assert Path(module.__file__).resolve().is_relative_to(target)
-run_release_host(Path.cwd())
-""")
+""" + inspect.getsource(directory_alias) + """
+if sys.argv[1] == "selected":
+    run_refused_host(Path.cwd(), directory_alias)
+else:
+    run_release_host(Path.cwd(), directory_alias if sys.argv[1] == "unselected" else None)
+""", link)
+    selected = link == "selected"
+    answer = "Review unavailable." if selected else "Verified 3.14."
+    with closing(sqlite3.connect((tmp_path / "search.sqlite").as_uri() + "?mode=ro", uri=True)) as database:
+        assert database.execute("SELECT grant_id, revision FROM plaino_grants").fetchall() == [("release-search", 2)]
+        assert database.execute("SELECT grant_id, call_id FROM plaino_grant_receipts").fetchall() == [
+            ("release-search", "find-1")]
+        assert database.execute("SELECT session_id, json_extract(response_json, '$.messages[1].content') "
+                                "FROM turns").fetchall() == [("release", answer)]
+        assert database.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (1,)
+        saved, = database.execute("SELECT json_extract(result_json, '$.output') FROM effects "
+                                  "JOIN plaino_grant_receipts ON attempt_id=effect_id "
+                                  "AND effects.call_id=plaino_grant_receipts.call_id").fetchall()
+        outcome = json.loads(saved[0])
+        assert outcome["issues"] == ([] if link == "none" else [LINK_ISSUE])
+        assert outcome["status"] == ("unavailable" if selected else "complete")
+        assert [item["source"]["path"] for item in outcome["results"]] == ([] if selected else ["version.txt"])
+
+
+def test_exact_set_search_in_authorized_turn(tmp_path):
+    repository = Path(__file__).resolve().parents[1]
+    assert not tmp_path.resolve().is_relative_to(repository)
+    install_and_run(tmp_path, "none")
     with closing(sqlite3.connect((tmp_path / "search.sqlite").as_uri() + "?mode=ro", uri=True)) as database:
         assert database.execute("SELECT grant_id, call_id FROM plaino_grant_receipts").fetchall() == [
             ("release-search", "find-1")]
@@ -381,3 +612,11 @@ run_release_host(Path.cwd())
         assert database.execute("SELECT json_extract(json_extract(result_json, '$.output'), "
                                 "'$.results[0].source.path') FROM effects WHERE call_id='find-1'").fetchall() == [
             ("version.txt",)]
+
+
+def test_installed_pinned_search_beside_unselected_junction(tmp_path):
+    install_and_run(tmp_path, "unselected")
+
+
+def test_installed_pinned_search_refuses_linked_ancestor(tmp_path):
+    install_and_run(tmp_path, "selected")
