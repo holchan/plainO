@@ -26,7 +26,8 @@ def line(record):
 
 
 @contextmanager
-def peer(*chunks, status=200, drop=False, wire_requests=None):
+def peer(*chunks, status=200, drop=False, wire_requests=None, chunked=True,
+         first_separator=b"\r\n", extension=b"", disconnected=None):
     requests = []
     errors = []
 
@@ -60,12 +61,25 @@ def peer(*chunks, status=200, drop=False, wire_requests=None):
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
             if status == 307:
                 self.send_header("Location", "/redirect")
+            if not chunked:
+                body = b"".join(chunks)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            for chunk in chunks:
-                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+            for index, chunk in enumerate(chunks):
+                separator = first_separator if index == 0 else b"\r\n"
+                self.wfile.write(b"%x" % len(chunk) + extension + b"\r\n" + chunk + separator)
             if not drop:
                 self.wfile.write(b"0\r\n\r\n")
+            if disconnected is not None:
+                self.connection.settimeout(5)
+                try:
+                    disconnected.append(self.connection.recv(1) == b"")
+                except ConnectionResetError:
+                    disconnected.append(True)
 
         def log_message(self, *args):
             pass
@@ -587,3 +601,134 @@ def test_installed_governed_local_interruption_preserves_fence(installed, tmp_pa
     assert preview['type'] == 'response.output_text.delta' and preview['delta'] == 'partial local answer'
     assert preview['provider_evidence'] == record and preview['response_id'].startswith('local:ollama:')
     print('Observed /api/chat=1, publications=1, unresolved model attempts=1; retry sent nothing.')
+
+
+@pytest.mark.parametrize('terminated', [True, False])
+def test_installed_invalid_separator_rejects_later_records(installed, tmp_path, terminated):
+    first = line(done('Version: ', done=False))
+    disconnected = []
+    with peer(first if terminated else first[:-1], line(done('3.14')),
+              first_separator=b'XX', disconnected=disconnected) as (endpoint, requests):
+        run_installed(installed, tmp_path, '-c', r"""
+import os
+from pathlib import Path
+import sys
+import plaino
+from plaino.ollama_stream import OllamaChatStream
+from plaino.responses import ResponsesProtocolError
+
+assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']))
+stream = OllamaChatStream(sys.argv[1], timeout=5).stream({'model': 'selected', 'input': 'Version?'})
+if sys.argv[2] == 'True':
+    preview = next(stream)
+    assert preview['type'] == 'response.output_text.delta' and preview['delta'] == 'Version: '
+try:
+    next(stream)
+except ResponsesProtocolError as error:
+    assert str(error) == 'Invalid HTTP chunk-data separator'
+    assert error.__cause__ is None
+else:
+    raise AssertionError('Damaged boundary admitted a record')
+assert list(stream) == []
+""", endpoint, str(terminated))
+        assert [request[0] for request in requests] == ['/api/chat']
+    assert disconnected == [True]
+
+
+@pytest.mark.parametrize('framing', [
+    {'chunked': False}, {'extension': b';name=value', 'first_separator': b'XX'},
+])
+def test_terminal_record_does_not_drain_unused_framing(framing):
+    with peer(line(done('complete')), **framing) as (endpoint, requests):
+        events = list(OllamaChatStream(endpoint).stream({'model': 'selected', 'input': 'Question?'}))
+        assert [event['type'] for event in events] == ['response.output_text.delta', 'response.completed']
+        assert events[-1]['response']['output'][0]['content'][0]['text'] == 'complete'
+        assert len(requests) == 1
+
+
+def test_installed_fresh_project_valid_split_chunks_publish_once(installed, tmp_path):
+    check_fresh_split_chunks(installed, tmp_path, b'\r\n', published=1)
+
+
+def test_installed_fresh_project_invalid_split_chunks_publish_none(installed, tmp_path):
+    check_fresh_split_chunks(installed, tmp_path, b'XX', published=0)
+
+
+def check_fresh_split_chunks(installed, folder, separator, *, published):
+    run_installed(installed, folder, '-c', GOVERNING_HOST, '1')
+    run_installed(installed, folder, '-c', GOVERNING_HOST, '2')
+    with peer(line(done('Version: ', done=False)), line(done('3.14')),
+              first_separator=separator, extension=b';name=value') as (endpoint, requests):
+        result = run_installed(installed, folder, '-c', REENTRY, '--durable-stream', '--state',
+                               'chat.sqlite', '--session-id', 'chat', '--governing-state', 'rules.sqlite',
+                               '--project-scope', 'release', '--base-url', endpoint, '--model', 'selected',
+                               '--api-key-env', 'TEST_CHAT_KEY', 'Version?', expected=0 if published else 1)
+        assert result.stdout == ('Version: 3.14\n' if published else 'Version: ')
+        assert result.stderr == '' if published else 'displayed text is partial' in result.stderr
+        assert requests == [('/api/chat', {'model': 'selected', 'stream': True, 'messages': [
+            {'role': 'system', 'content': 'Use Python 3.14'}, {'role': 'user', 'content': 'Version?'},
+        ]}, None)]
+    with closing(sqlite3.connect(folder / 'chat.sqlite')) as database:
+        assert database.execute("SELECT count(*) FROM events WHERE session_id='chat' AND kind='published'").fetchone() == (published,)
+        assert database.execute('SELECT count(*) FROM effects WHERE result_json IS NULL').fetchone() == (0 if published else 2,)
+    with TurnStore(folder / 'chat.sqlite', read_only=True) as store:
+        assert prepare_conversation_history(store.messages('chat')) == ([
+            {'role': 'user', 'content': 'Version?'}, {'role': 'assistant', 'content': 'Version: 3.14'},
+        ] if published else [])
+
+
+def test_installed_governed_invalid_chunk_separator_blocks_publication(installed, tmp_path):
+    record = done('Version: ', done=False)
+    with peer(line(record), line(done('3.14')), first_separator=b'XX') as (endpoint, requests):
+        options = seed_governed(installed, tmp_path, endpoint)
+        failed = run_installed(installed, tmp_path, '-c', REENTRY, *options,
+                               *selected_options(), 'Historical target?', expected=1)
+        assert failed.stdout == 'Version: '
+        assert 'displayed text is partial' in failed.stderr and 'No automatic retry' in failed.stderr
+        before = inspect_governed(tmp_path, publications=1, turns=2)
+        status = run_installed(installed, tmp_path, '-m', 'plaino.cli', '--state', 'chat.sqlite',
+                               '--session-id', 'chat', '--durable-stream', '--state-status')
+        assert 'needs_reconciliation' in status.stdout and status.stderr == ''
+        pending = json.loads(status.stdout)['turns'][1]
+        assert pending['status'] == 'needs_reconciliation'
+        unknown_ids = {effect['effect_id'] for effect in pending['effects'] if effect['status'] == 'unknown'}
+        retry = run_installed(installed, tmp_path, '-c', REENTRY, *options, 'retry', expected=1)
+        assert retry.stdout == '' and 'retained outcomes require inspection; no work sent' in retry.stderr
+        assert [request[0] for request in requests] == ['/responses', '/api/chat']
+        assert requests[0][1] == {'model': 'selected', 'instructions': 'Use Python 3.13', 'stream': True,
+                                 'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'Current target?'}]}]}
+        assert requests[1] == ('/api/chat', {'model': 'selected', 'stream': True, 'messages': [
+            {'role': 'system', 'content': 'Use Python 3.14'}, {'role': 'user', 'content': QUOTE},
+            *SEED, {'role': 'user', 'content': 'Historical target?'},
+        ]}, None)
+    assert inspect_governed(tmp_path, publications=1, turns=2) == before
+    with closing(sqlite3.connect(tmp_path / 'chat.sqlite')) as database:
+        unresolved = database.execute(
+            "SELECT turn_id, effect_id, json_extract(tool_call_json,'$.type') FROM effects "
+            "WHERE result_json IS NULL ORDER BY 3"
+        ).fetchall()
+        assert [row[2] for row in unresolved] == ['model_request', 'stream_publication']
+        assert {row[0] for row in unresolved} == {pending['turn_id']}
+        assert {row[1] for row in unresolved} == unknown_ids
+        retained = json.loads(database.execute(
+            "SELECT tool_call_json FROM effects WHERE turn_id=? "
+            "AND json_extract(tool_call_json,'$.type')='stream_evidence'", (pending['turn_id'],)
+        ).fetchone()[0])['arguments']['observation']
+        assert retained['status'] == 'failed' and retained['terminal_status'] is None
+        assert [event['provider_evidence'] for event in retained['raw_evidence']] == [record]
+        assert [event['delta'] for event in retained['raw_evidence']] == ['Version: ']
+    with TurnStore(tmp_path / 'chat.sqlite', read_only=True) as store:
+        assert prepare_conversation_history(store.messages('chat')) == SEED
+        seed, failed = DurableStreamingTurnRunner(OllamaChatStream(endpoint), store).recover('chat')
+    assert seed['status'] == 'published' and failed['status'] == 'needs_reconciliation'
+    assert failed['response'] is None and failed['request'] == before[1]
+    effects = {effect['tool_call']['type']: effect for effect in failed['effects']}
+    assert effects['model_request']['status'] == effects['stream_publication']['status'] == 'unknown'
+    assert effects['model_request']['tool_call']['arguments'] == governed_request()
+    observation = effects['stream_evidence']['tool_call']['arguments']['observation']
+    assert observation['status'] == 'failed' and observation['terminal_status'] is None
+    assert len(observation['raw_evidence']) == 1
+    preview = observation['raw_evidence'][0]
+    assert preview['type'] == 'response.output_text.delta' and preview['delta'] == 'Version: '
+    assert preview['provider_evidence'] == record and preview['response_id'].startswith('local:ollama:')
+    print('Observed /responses=1, /api/chat=1, publications=1, unresolved effects=2; retry sent nothing.')

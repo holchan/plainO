@@ -100,6 +100,13 @@ one byte less refuses before a connection. It is not a canonical-request size
 estimate. Response limits count NDJSON bytes including line terminators; HTTP
 framing is excluded. The runner independently bounds retained events.
 
+For chunked HTTP, the adapter checks the CRLF after each data chunk when it
+needs more bytes. A malformed separator raises `ResponsesProtocolError` before
+any later text or completion is delivered. A record split at that boundary is
+not admitted without its newline. After accepting a terminal record the
+adapter closes the connection without reading unused framing. Valid chunk
+extensions and non-chunked responses remain supported.
+
 `validate_request(payload)` returns a detached request without I/O. `stream`
 validates eagerly and sends one POST on first iteration; close the iterator if
 stopping early. No redirects or retries. Supply `model` and `input` (a string
@@ -133,7 +140,10 @@ unknown effects with `python -m plaino.cli --state chat.sqlite --state-status
 adapter cannot establish remote settlement; unresolved work remains fenced.
 For a governed interrupted turn, reopening retains the exact prepared request,
 its binding and evidence provenance, admitted native preview records and the
-unresolved model attempt. The failed turn has no publication. An explicit retry
+unresolved model and publication effects. For example, if the separator after
+`Version: ` is damaged, the CLI exits 1 with only that preview, even if a valid
+final record follows. Status reports `needs_reconciliation`. The failed turn
+adds nothing to conversation history. An explicit retry
 reports `retained outcomes require inspection; no work sent` without submitting
 another request. Earlier published exchanges remain intact. Provider-independent
 preflight and reconciliation semantics are unchanged.
