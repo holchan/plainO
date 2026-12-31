@@ -76,9 +76,12 @@ assert originals[0].text == "Publish drafts."
   authority. The decision must be a nonblank, same-scope `Passage` with origin
   role exactly `user`. The proposal must match the scope and current authority
   revision. The supplied current `Record` must match the proposal's entire
-  `Source` identity and selected text at the original offsets. An adoption
-  replaces the active instruction with the same key, retaining the old adoption
-  in history. First-adoption order is preserved when replacing a key.
+  `Source` identity (scope, key, revision and role) and selected text at the
+  original half-open character range. Both sides use literal Unicode text,
+  regardless of a host string's equality rules. Characters outside the range
+  are not compared. An adoption replaces the active instruction with the same
+  key, retaining the old adoption in history. First-adoption order is preserved
+  when replacing a key.
 - `revoke(authority, key, decision=..., expected_revision=...)` returns a new
   authority after checking a same-scope user decision, exact authority revision
   and an active key. Revocation removes that instruction; it never revives an
@@ -103,11 +106,13 @@ are still current, resubmit it at the same expected revision. This does not
 repair previously stored invalid history.
 
 Authority revisions are nonnegative integers; source revisions remain opaque
-strings. No lexical or numeric source revision ordering is inferred. A newer
-source record rejects an old proposal even if its text is identical. An unrelated
-accepted change also makes outstanding proposals stale. Inspect the current
-authority and source, make a fresh proposal, and obtain a user decision applicable
-to that proposal. Do not automatically reuse an old approval after rejection.
+strings. No lexical or numeric source revision ordering is inferred. For example,
+`R1` cannot stand in for `r1` even if the selected text is identical. The store
+keeps the draft and the last accepted rule; reopening chat does not adopt the
+draft. An unrelated accepted change also makes outstanding proposals stale.
+Reload the authority, select the passage from the current record, and make a
+new proposal (with a new ID if storing it). Obtain a fresh user decision before
+adopting it. Do not automatically reuse an old approval after rejection.
 
 Invalid values or preconditions raise `TypeError` or `ValueError`; no new authority
 is returned and previous values remain unchanged. Unknown or repeated revocations
@@ -127,8 +132,10 @@ next_instructions = authority.instructions
 
 The check returns `None` if the active instructions at that history prefix
 match exactly, including source scope, key, revision, role, original character
-offsets and literal text. Revision zero expects `()`. An invalid or future
-revision or mismatched tuple raises `ValueError` without quoting the input.
+offsets and literal text. The same literal comparison applies to both saved
+and accepted passages, even for `str` subclasses. Revision zero expects `()`.
+An invalid or future revision or mismatched tuple raises `ValueError` without
+quoting the input.
 Verification neither adopts nor restores anything. Later corrections and
 revocations apply to `next_instructions`.
 

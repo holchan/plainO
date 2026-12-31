@@ -201,7 +201,8 @@ class Authority:
         _revision(revision)
         if (revision > self.revision or type(passages) is not tuple
                 or any(not isinstance(item, Passage) for item in passages)
-                or passages != tuple(proposal.passage for proposal in self._active_at(revision))):
+                or tuple(map(_literal_passage, passages)) != tuple(
+                    _literal_passage(proposal.passage) for proposal in self._active_at(revision))):
             raise ValueError("governing history mismatch")
 
     @property
@@ -215,13 +216,17 @@ def _authority(authority: Authority) -> None:
         raise TypeError("expected an Authority")
 
 
+def _literal_source(source: Source) -> Source:
+    if not isinstance(source, Source):
+        raise TypeError("expected a Source")
+    return Source(str.__str__(source.scope), str.__str__(source.key),
+                  str.__str__(source.revision), str.__str__(source.role))
+
+
 def _literal_passage(passage: Passage) -> Passage:
-    if not isinstance(passage, Passage) or not isinstance(passage.source, Source):
+    if not isinstance(passage, Passage):
         raise TypeError("expected a passage with a source")
-    source = passage.source
-    identity = Source(str.__str__(source.scope), str.__str__(source.key),
-                      str.__str__(source.revision), str.__str__(source.role))
-    return Passage(identity, passage.start, passage.end, str.__str__(passage.text))
+    return Passage(_literal_source(passage.source), passage.start, passage.end, str.__str__(passage.text))
 
 
 def _literal_change(change: Change) -> Change:
@@ -278,9 +283,11 @@ def adopt(
     _user_decision(authority.scope, decision)
     if not isinstance(current_record, Record):
         raise TypeError("current_record must be a Record")
-    if current_record.source != proposal.passage.source:
+    reviewed = _literal_passage(proposal.passage)
+    current = Record(_literal_source(current_record.source), str.__str__(current_record.text))
+    if current.source != reviewed.source:
         raise ValueError("stale or mismatched source; select the current record")
-    if select(current_record, start=proposal.passage.start, end=proposal.passage.end) != proposal.passage:
+    if select(current, start=reviewed.start, end=reviewed.end) != reviewed:
         raise ValueError("proposal passage does not match the current record")
     change = Change(authority.revision + 1, proposal.key, decision, proposal)
     return Authority(authority.scope, authority.history + (change,))
