@@ -21,6 +21,22 @@ class ScopeDeniedError(PermissionError):
     """The source scope is absent from this instance's explicit allowlist."""
 
 
+class _LiteralText:
+    """Adapt once to native SQLite TEXT without invoking the host's str adapter."""
+
+    def __init__(self, value: str):
+        self.value = value
+
+    def __conform__(self, protocol):
+        if protocol is sqlite3.PrepareProtocol:
+            return self.value
+        return None
+
+
+def _text_params(*values: str) -> tuple[_LiteralText, ...]:
+    return tuple(map(_LiteralText, values))
+
+
 def _unicode(value: str) -> None:
     if any("\ud800" <= char <= "\udfff" for char in value):
         raise ValueError("evidence strings must contain only Unicode scalar values")
@@ -237,7 +253,7 @@ class EvidenceStore:
                 row = db.execute(f"""
                     SELECT {_RECORD_COLUMNS} FROM plaino_evidence_records
                     WHERE scope = ? AND source_key = ? AND revision = ?
-                """, identity).fetchone()
+                """, _text_params(*identity)).fetchone()
                 if row is not None:
                     if _record(row) != value:
                         raise SourceConflictError("pinned source identity conflicts with original evidence")
@@ -246,7 +262,7 @@ class EvidenceStore:
                     INSERT INTO plaino_evidence_records
                         (scope, source_key, revision, role, original_text)
                     VALUES (?, ?, ?, ?, ?)
-                """, (*identity, value.source.role, value.text))
+                """, _text_params(*identity, value.source.role, value.text))
                 inserted += 1
         return inserted
 
@@ -259,12 +275,12 @@ class EvidenceStore:
             row = db.execute(f"""
                 SELECT {_RECORD_COLUMNS} FROM plaino_evidence_records
                 WHERE scope = ? AND source_key = ? AND revision = ?
-            """, (source.scope, source.key, source.revision)).fetchone()
+            """, _text_params(source.scope, source.key, source.revision)).fetchone()
             if row is None:
                 exists = db.execute("""
                     SELECT 1 FROM plaino_evidence_records
                     WHERE scope = ? AND source_key = ? LIMIT 1
-                """, (source.scope, source.key)).fetchone()
+                """, _text_params(source.scope, source.key)).fetchone()
                 if exists is None:
                     raise MissingSourceError("no archived source matches the requested scope and key")
                 raise StaleSourceError("requested pinned revision is unavailable")
@@ -289,12 +305,12 @@ class EvidenceStore:
                        typeof(role), typeof(original_text)
                 FROM plaino_evidence_records
                 WHERE scope = ? AND source_key = ? AND revision = ?
-            """, (source.role, source.scope, source.key, source.revision)).fetchone()
+            """, _text_params(source.role, source.scope, source.key, source.revision)).fetchone()
             if row is None:
                 exists = db.execute("""
                     SELECT 1 FROM plaino_evidence_records
                     WHERE scope = ? AND source_key = ? LIMIT 1
-                """, (source.scope, source.key)).fetchone()
+                """, _text_params(source.scope, source.key)).fetchone()
                 if exists is None:
                     raise MissingSourceError("no archived source matches the requested scope and key")
                 raise StaleSourceError("requested pinned revision is unavailable")
@@ -444,7 +460,7 @@ class EvidenceStore:
                        typeof(role), typeof(original_text) FROM plaino_evidence_records
                 WHERE scope = ?
                 ORDER BY source_key COLLATE BINARY, revision COLLATE BINARY
-            """, (scope,))
+            """, _text_params(scope))
             for rowid, *types in rows:
                 if len(originals) >= max_records:
                     raise ValueError("archive exceeds max_records")
@@ -489,7 +505,7 @@ class EvidenceStore:
                 SELECT rowid, typeof(scope), typeof(source_key), typeof(revision), typeof(role)
                 FROM plaino_evidence_records WHERE scope = ?
                 ORDER BY source_key COLLATE BINARY, revision COLLATE BINARY
-            """, (scope,))
+            """, _text_params(scope))
             for rowid, *types in rows:
                 if len(sources) >= max_sources:
                     raise ValueError("sources exceeds max_sources")
@@ -523,7 +539,7 @@ class EvidenceStore:
                        CASE WHEN typeof(role) = 'text' THEN role END
                 FROM plaino_evidence_records
                 WHERE scope = ? AND source_key = ? ORDER BY revision COLLATE BINARY
-            """, (scope, key)).fetchall()
+            """, _text_params(scope, key)).fetchall()
         # Reuse stored-value admission without loading any original body.
         return tuple(_record((scope.encode("utf-8"), key.encode("utf-8"),
                               revision, role, b"")).source for revision, role in rows)

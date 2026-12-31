@@ -219,6 +219,13 @@ another canonical store. The derived index can be discarded and rebuilt.
   processes, is idempotent. Different text or role for the same identity raises
   `SourceConflictError` and rolls back the entire batch. New revisions preserve
   old revisions, even when the new revision has a different origin role.
+  The store binds source fields and original text as literal SQLite `TEXT`,
+  without changing or applying the host's `sqlite3` adapter for `str`. For
+  example, even if that adapter converts CRLF to LF, capturing
+  `b"CI\r\n3.13!\r\n"` preserves both line endings and the range `[4, 8)`
+  still quotes `3.13`. This cannot restore text changed before capture or
+  repair previously altered rows. Check a retained digest before relying on
+  old offsets; on mismatch, recover a verified original from a trusted copy.
 - `get(source: Source) -> Record` requires all source fields, including the
   revision and role. It never substitutes a different revision or reads a source
   key as a path. Editing or deleting an external source file cannot alter an
