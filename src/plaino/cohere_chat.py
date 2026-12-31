@@ -218,10 +218,14 @@ def _decode(raw):
         raise ValueError
     if message.get("tool_calls") not in (None, []) or message.get("tool_plan") is not None:
         raise ValueError
-    content = _parts(message.get("content"), "text", "output_text")
     status = "completed" if reason == "COMPLETE" else "incomplete"
-    output = {"type": "message", "role": "assistant", "status": status, "content": content}
-    result = {"id": identity, "status": status, "output": [output], "provider_evidence": raw}
+    blocks = message.get("content")
+    if reason == "MAX_TOKENS" and blocks == []:
+        output = []
+    else:
+        content = _parts(blocks, "text", "output_text")
+        output = [{"type": "message", "role": "assistant", "status": status, "content": content}]
+    result = {"id": identity, "status": status, "output": output, "provider_evidence": raw}
     if status == "incomplete":
         result["incomplete_details"] = {"reason": reason}
     counters = _reported_tokens(raw.get("usage"))
