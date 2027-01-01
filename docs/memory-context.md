@@ -136,7 +136,36 @@ pinned_query = RetrievalQuery("Python 3.13", ("chat-1",), "pinned",
                               selected_limits, (historical,))
 acquired = memory.acquire_pinned(pinned_query, index)
 prepared = memory.prepare(binding, acquisitions=(acquired,), **options)
+
+# Explicitly recheck a detached receipt against this host's selected archive.
+verified = memory.prepare(binding, acquisitions=(acquired,),
+                          verify_acquisitions=True, **options)
 ```
+
+The default `verify_acquisitions=False` trusts detached acquisition values and
+adds no archive reads. The flag requires an exact `bool`. With `True`, preparation
+freezes literal source fields, offsets, text, digests and query policy, then
+checks every considered candidate within `max_candidates`, including optional
+evidence later omitted by the context budget. Query scopes, complete revision
+pins, current-head policy and role filters must agree before any source read.
+String-subclass equality cannot widen that admission or change a verified quote.
+
+For each acquisition, verification calls `EvidenceStore.get` once per distinct
+candidate source, never searches, scans unrelated originals or rebuilds an
+index. Distinct originals count against that query's `max_records`; their four
+source fields and complete UTF-8 text count against aggregate `max_archive_bytes`.
+Hit counts must fit `max_results` and the query's `max_candidates`. `select_records`
+checks whole-original SHA-256 digests, exact roles and character ranges, charging
+all selected occurrences against `max_context_bytes`. Literal passage equality
+is required; planning uses the checked snapshot, not a second receipt read.
+Missing, stale, different-role, contradictory or over-budget evidence fails
+the entire preparation without replacement, partial request or submission.
+The governing revision check and all required rules, effects and messages remain.
+
+Each exact source read is a separate store operation. There is no cross-store
+lock or snapshot spanning evidence and governing state, and no authentication
+guarantee. Verification proves agreement with originals returned by the selected
+archive at read time, not who created a receipt or whether a source is authoritative.
 
 Selective acquisition rejects `all` policy before archive or provider access.
 It checks every allowed scope against the archive allowlist, then admits the
