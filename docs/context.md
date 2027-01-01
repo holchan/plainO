@@ -79,6 +79,45 @@ invocation. The CLI reads the pinned range from the archive, not a caller-writte
 The old user's words remain evidence under the current rule `Use Python 3.14`.
 Selection alone neither reads the archive nor submits a turn.
 
+## Combine selected quotes
+
+Call `plaino.context.combine_overlapping_passages` explicitly before assembly
+or conversation preparation. It returns an immutable tuple of `Passage` values
+using only the supplied text. For example, given a reopened `EvidenceStore` and
+an assistant source `pin` for `old Python 3.13 private`:
+
+```python
+from plaino.context import combine_overlapping_passages
+from plaino.context_budget import OptionalEvidence
+
+quotes = (store.select(pin, start=11, end=15), store.select(pin, start=4, end=12))
+combined = combine_overlapping_passages(
+    quotes, max_inputs=2, max_input_bytes=12, max_result_bytes=11,
+)
+selected = tuple(OptionalEvidence(passage) for passage in combined)
+```
+
+Pass `selected` to `prepare_conversation_context` alongside current authority.
+Only `Python 3.13` at `[4, 15)` remains as historical evidence. It does not
+become an instruction. Direct `assemble` still retains and charges repetitions.
+
+Only nonempty ranges sharing at least one character and the same scope, key,
+revision and origin role can merge. Source labels are compared by their literal
+built-in string contents, never host-defined equality, hashing or display conversion.
+Shared characters must agree exactly or `ValueError` is raised. Duplicates,
+contained ranges and chains of overlaps
+produce one union, retaining original character offsets. Results follow each
+group's first input position. Empty, touching and disjoint selections stay
+separate; no original is fetched and no intervening text is filled in.
+
+All three keyword limits are required nonnegative integers. `max_inputs` counts
+actual tuple entries including empty ones; tuple-subclass length and iteration
+overrides do not change admission or consumption. `max_input_bytes` counts all
+input text, including repetitions; `max_result_bytes` counts all returned text. Both use
+strict UTF-8, excluding metadata and provider framing. Exceeding a limit raises
+`ValueError` without a partial result. Supply a tuple of passages, not a reader
+or a list; invalid input types raise `TypeError`.
+
 ## Assemble context
 
 `assemble(scope, instructions=(), selected=(), messages=(), max_items=...,
