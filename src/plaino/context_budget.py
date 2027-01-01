@@ -6,6 +6,7 @@ from functools import partial
 import inspect
 from typing import Literal
 
+from .cancellation import CancellationRequested, CancellationToken
 from .context import ContextItem, Passage, assemble
 from .context_request import prepare_context_request
 
@@ -76,23 +77,54 @@ class ContextPlan:
         return self.token_count
 
 
-def _count_tokens(tokenizer: Callable[[str], int], passages: Iterable[Passage]) -> int:
-    count = tokenizer("".join(passage.text for passage in passages))
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
+def _checked_count(count: object, cancellation: CancellationToken | None, diagnostic: str) -> int:
+    if inspect.iscoroutine(count) and inspect.getcoroutinestate(count) == inspect.CORO_CREATED:
+        count.close()
+    _checkpoint(cancellation)
     if type(count) is not int or count < 0:
-        raise ValueError("tokenizer must return a nonnegative integer")
+        raise ValueError(diagnostic)
     return count
 
 
-def _text_bytes(text: str) -> int:
+def _count_tokens(
+    tokenizer: Callable[[str], int], passages: Iterable[Passage],
+    cancellation: CancellationToken | None,
+) -> int:
+    _checkpoint(cancellation)
+    text = "".join(passage.text for passage in passages)
+    _checkpoint(cancellation)
+    return _checked_count(
+        tokenizer(text), cancellation, "tokenizer must return a nonnegative integer",
+    )
+
+
+def _text_bytes(text: str, cancellation: CancellationToken | None) -> int:
     """Count strict UTF-8 bytes with fixed-size encoding scratch storage."""
+    _checkpoint(cancellation)
     count = 0
     # A slice and its encoding each need at most 16 KiB of payload, keeping
     # live counting scratch below 64 KiB including overhead. Do not stop at
     # byte overflow: an invalid Unicode tail must still fail, even for an
     # omitted passage.
     for start in range(0, len(text), 4096):
+        _checkpoint(cancellation)
         count += len(text[start:start + 4096].encode("utf-8", errors="strict"))
+        _checkpoint(cancellation)
     return count
+
+
+def _source_scalars(name: str, value: str, cancellation: CancellationToken | None) -> None:
+    _checkpoint(cancellation)
+    for start in range(0, len(value), 4096):
+        _checkpoint(cancellation)
+        if any("\ud800" <= char <= "\udfff" for char in value[start:start + 4096]):
+            raise ValueError(f"source {name} must contain only Unicode scalar values") from None
+        _checkpoint(cancellation)
 
 
 def _deferred_counter(counter: object) -> bool:
@@ -119,15 +151,15 @@ def _deferred_counter(counter: object) -> bool:
 
 def _count_request_tokens(
     counter: Callable[[dict[str, object]], int], payload: dict[str, object],
+    cancellation: CancellationToken | None,
 ) -> int:
     # The public builder creates fresh nested containers. This payload is used
     # only by the counter, never retained as the plan or reused for preparation.
-    count = counter(payload)
-    if inspect.iscoroutine(count) and inspect.getcoroutinestate(count) == inspect.CORO_CREATED:
-        count.close()
-    if type(count) is not int or count < 0:
-        raise ValueError("request_token_counter must return a nonnegative integer synchronously")
-    return count
+    _checkpoint(cancellation)
+    return _checked_count(
+        counter(payload), cancellation,
+        "request_token_counter must return a nonnegative integer synchronously",
+    )
 
 
 def plan_context(
@@ -145,6 +177,7 @@ def plan_context(
     max_request_bytes: int | None = None,
     request_token_counter: Callable[[dict[str, object]], int] | None = None,
     max_request_tokens: int | None = None,
+    cancellation: CancellationToken | None = None,
 ) -> ContextPlan:
     """Reserve required instructions and messages, then fit optional evidence.
 
@@ -173,7 +206,16 @@ def plan_context(
     detached prepared payload, excluding local provenance. ``max_request_tokens``
     optionally limits that separate count. Admission checks run in item, text
     byte, text token, request byte, then request token order.
+
+    Cancellation is cooperative around reader, ranking and synchronous counter
+    boundaries and between bounded accounting chunks. Cleanup finishes before
+    publication; cancellation returns no partial plan and records no stop or
+    external outcome on the caller's token. Running pulls, counters and sorting
+    cannot be interrupted by this API.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
     if not isinstance(scope, str) or not scope.strip():
         raise ValueError("scope must be a nonempty string")
     _limit("max_items", max_items)
@@ -204,24 +246,29 @@ def plan_context(
         # Validate configuration and empty framing before opening caller inputs.
         empty_request = prepare_context_request(
             scope, (), model=model, max_items=max_items, max_bytes=max_request_bytes,
+            cancellation=cancellation,
         )
         if request_token_counter is not None:
-            request_token_count = _count_request_tokens(request_token_counter, empty_request.payload)
+            request_token_count = _count_request_tokens(
+                request_token_counter, empty_request.payload, cancellation,
+            )
             if max_request_tokens is not None and request_token_count > max_request_tokens:
                 raise ValueError("empty request exceeds max_request_tokens")
 
     required = assemble(
         scope, instructions=instructions, messages=messages,
         max_items=max_items, max_bytes=max_bytes,
+        cancellation=cancellation,
     )
+    _checkpoint(cancellation)
     instruction_passages = tuple(item.passage for item in required if item.kind == "instruction")
     message_passages = tuple(item.passage for item in required if item.kind == "message")
     required_passages = tuple(item.passage for item in required)
-    used_bytes = sum(_text_bytes(passage.text) for passage in required_passages)
+    used_bytes = sum(_text_bytes(passage.text, cancellation) for passage in required_passages)
     if tokenizer is None:
         required_tokens = None
     else:
-        required_tokens = _count_tokens(tokenizer, required_passages)
+        required_tokens = _count_tokens(tokenizer, required_passages, cancellation)
         if max_tokens is not None and required_tokens > max_tokens:
             if message_passages:
                 raise ValueError("required instructions and messages exceed max_tokens")
@@ -230,21 +277,29 @@ def plan_context(
         # Reserve every required occurrence before opening optional evidence.
         required_request = prepare_context_request(
             scope, required, model=model, max_items=max_items, max_bytes=max_request_bytes,
+            cancellation=cancellation,
         )
         if request_token_counter is not None and required:
-            request_token_count = _count_request_tokens(request_token_counter, required_request.payload)
+            request_token_count = _count_request_tokens(
+                request_token_counter, required_request.payload, cancellation,
+            )
             if max_request_tokens is not None and request_token_count > max_request_tokens:
                 raise ValueError("required request exceeds max_request_tokens")
 
+    _checkpoint(cancellation)
     selected_iterator = iter(selected)
     primary_error = None
     try:
+        _checkpoint(cancellation)
         choices: dict[str | int, list[tuple[int, OptionalEvidence]]] = {}
         for index in range(scan_limit + 1):
+            _checkpoint(cancellation)
             try:
                 candidate = next(selected_iterator)
             except StopIteration:
+                _checkpoint(cancellation)
                 break
+            _checkpoint(cancellation)
             if index >= scan_limit:
                 name = "max_items" if max_candidates is None else "max_candidates"
                 raise ValueError(f"selected evidence exceeds {name} scan bound")
@@ -258,20 +313,25 @@ def plan_context(
 
         accepted: dict[int, OptionalEvidence] = {}
         omitted: dict[int, OmittedEvidence] = {}
+        _checkpoint(cancellation)
         ranked_choices = sorted(
             choices.values(), key=lambda members: (-members[0][1].priority, members[0][0]),
         )
+        _checkpoint(cancellation)
         for members in ranked_choices:
+            _checkpoint(cancellation)
             if len(required) + len(accepted) + len(members) > max_items:
                 for index, candidate in members:
+                    _checkpoint(cancellation)
                     omitted[index] = OmittedEvidence(candidate, "item_limit")
                 continue
             for _, candidate in members:
                 for name in ("scope", "key", "revision", "role"):
                     value = getattr(candidate.passage.source, name)
-                    if any("\ud800" <= char <= "\udfff" for char in value):
-                        raise ValueError(f"source {name} must contain only Unicode scalar values") from None
-            choice_bytes = sum(_text_bytes(candidate.passage.text) for _, candidate in members)
+                    _source_scalars(name, value, cancellation)
+            choice_bytes = sum(
+                _text_bytes(candidate.passage.text, cancellation) for _, candidate in members
+            )
             reason: _OmissionReason | None = None
             if used_bytes + choice_bytes > max_bytes:
                 reason = "byte_limit"
@@ -281,7 +341,7 @@ def plan_context(
                 prospective_evidence = tuple(combined[index].passage for index in sorted(combined))
                 prospective = instruction_passages + prospective_evidence + message_passages
                 if (max_tokens is not None and tokenizer is not None
-                        and _count_tokens(tokenizer, prospective) > max_tokens):
+                        and _count_tokens(tokenizer, prospective, cancellation) > max_tokens):
                     reason = "token_limit"
                 elif max_request_bytes is not None:
                     prospective_items = (
@@ -293,6 +353,7 @@ def plan_context(
                         prospective_request = prepare_context_request(
                             scope, prospective_items, model=model,
                             max_items=max_items, max_bytes=max_request_bytes,
+                            cancellation=cancellation,
                         )
                     except ValueError as error:
                         if str(error) != "request exceeds max_bytes":
@@ -301,6 +362,7 @@ def plan_context(
                     if reason is None and request_token_counter is not None:
                         prospective_tokens = _count_request_tokens(
                             request_token_counter, prospective_request.payload,
+                            cancellation,
                         )
                         if max_request_tokens is not None and prospective_tokens > max_request_tokens:
                             reason = "request_token_limit"
@@ -308,6 +370,7 @@ def plan_context(
                             request_token_count = prospective_tokens
             if reason is not None:
                 for index, candidate in members:
+                    _checkpoint(cancellation)
                     omitted[index] = OmittedEvidence(candidate, reason)
                 continue
             accepted.update(members)
@@ -323,11 +386,13 @@ def plan_context(
             + tuple(ContextItem("evidence", item.passage) for item in ordered)
             + tuple(item for item in required if item.kind == "message")
         )
-        token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages)
-        return ContextPlan(
+        token_count = None if tokenizer is None else _count_tokens(tokenizer, final_passages, cancellation)
+        _checkpoint(cancellation)
+        plan = ContextPlan(
             items, tuple(omitted[index] for index in sorted(omitted)), used_bytes,
             token_count, request_token_count,
         )
+        _checkpoint(cancellation)
     except BaseException as error:
         primary_error = error
         raise
@@ -347,7 +412,14 @@ def plan_context(
         except BaseException as cleanup_error:
             if primary_error is not None:
                 raise primary_error from cleanup_error
+            try:
+                _checkpoint(cancellation)
+            except CancellationRequested as cancelled:
+                raise cancelled from cleanup_error
             raise
+
+    _checkpoint(cancellation)
+    return plan
 
 
 __all__ = ["ContextPlan", "OmittedEvidence", "OptionalEvidence", "plan_context"]
