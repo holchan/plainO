@@ -16,7 +16,10 @@ from plaino.messages_stream import MessagesTextStream
 from plaino.providers import ProviderCapabilities, SnapshotLimits, UnsupportedCapability
 from plaino.responses import ResponsesProtocolError
 from plaino.streaming_turn import StreamingTurn
-from test_cli import KEY, completed, installed_cli, provider, sse_reply
+from test_cli import (
+    KEY, adopt_cli_rule, completed, installed_cli, provider, saved_state_snapshot,
+    sse_reply, sse_wire, stream_events,
+)
 
 
 REQUEST = {"model": "alias", "input": "Which version?"}
@@ -75,6 +78,82 @@ class Native:
 
     def close(self):
         self.closed.append("source")
+
+
+def textless_events(reason="max_tokens"):
+    return [
+        {"type": "message_start", "message": {
+            "id": "msg_limit", "type": "message", "role": "assistant", "content": [],
+            "model": "reported-limit", "usage": {"input_tokens": 17, "output_tokens": 0}}},
+        {"type": "message_delta", "message_id": "msg_limit",
+         "delta": {"stop_reason": reason}, "usage": {"output_tokens": 0}},
+        {"type": "message_stop", "message_id": "msg_limit"},
+    ]
+
+
+@pytest.mark.parametrize("input_tokens", [17, 0])
+def test_textless_limit_retains_exact_terminal_without_inventing_content(input_tokens):
+    values = textless_events()
+    values[0]["message"]["usage"]["input_tokens"] = input_tokens
+    client = Native([*values, {"type": "must_not_read"}])
+    adapter = MessagesTextStream(client, max_tokens=1, capabilities=CAPABILITIES, max_events=3)
+    admitted = adapter.validate_request(REQUEST)
+    stream = adapter.stream(admitted)
+    assert not client.sent and client.reads == 0 and not client.closed
+    assert next(stream) == {
+        "type": "response.created", "response": {
+            "id": "msg_limit", "model": "reported-limit", "status": "in_progress"},
+        "provider_evidence": values[0]}
+    terminal = next(stream)
+    assert client.reads == 3 and client.closed == ["reader", "source"]
+    assert terminal == {
+        "type": "response.incomplete", "response": {
+            "id": "msg_limit", "model": "reported-limit", "status": "incomplete", "output": [],
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"input_tokens": input_tokens, "output_tokens": 0}},
+        "provider_evidence": {"message_delta": values[1], "message_stop": values[2]}}
+    assert list(stream) == [] and len(client.sent) == 1
+
+
+@pytest.mark.parametrize("failure,reads", [
+    ("missing_stop", 3), ("foreign_stop", 3), ("foreign_delta", 2),
+    ("conflicting_reason", 3), ("end_turn", 2), ("open_block", 3), ("event_bound", 2),
+    ("cleanup", 3), ("cancel", 1),
+])
+def test_textless_stop_requires_confirmed_lifecycle_and_cleanup(failure, reads):
+    values = textless_events()
+    if failure == "missing_stop":
+        values.pop()
+    elif failure == "foreign_stop":
+        values[-1]["message_id"] = "foreign"
+    elif failure == "foreign_delta":
+        values[1]["delta"]["id"] = "foreign"
+    elif failure == "conflicting_reason":
+        values[-1]["stop_reason"] = "end_turn"
+    elif failure == "end_turn":
+        values[1]["delta"]["stop_reason"] = "end_turn"
+    elif failure == "open_block":
+        values.insert(1, {"type": "content_block_start", "index": 0,
+                          "content_block": {"type": "text", "text": ""}})
+
+    class Client(Native):
+        def close(self):
+            super().close()
+            if failure == "cleanup":
+                raise OSError("source cleanup failed")
+
+    client = Client(values)
+    adapter = MessagesTextStream(client, max_tokens=1, capabilities=CAPABILITIES,
+                                 max_events=2 if failure == "event_bound" else 4)
+    observed = []
+    result = StreamingTurn(adapter, REQUEST, on_output=observed.append,
+                           cancellation=lambda: failure == "cancel" and bool(observed)).run()
+    assert result.status == ("cancelled" if failure == "cancel" else "failed")
+    assert result.terminal_status is None and result.response_id == "msg_limit"
+    assert [event["type"] for event in result.raw_evidence] == ["response.created"]
+    assert all(output.event.kind != "assistant" for output in result.output_events)
+    assert client.reads == reads and client.closed == ["reader", "source"]
+    assert len(client.sent) == 1
 
 
 def test_idle_admission_detaches_both_shapes_and_delivers_each_fragment_before_reading_more():
@@ -230,6 +309,10 @@ def test_incomplete_and_cancelled_previews_do_not_become_answers():
         else:
             assert result.status == result.terminal_status == "incomplete"
             assert result.raw_evidence[-1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
+            assert result.raw_evidence[-1]["response"]["output"] == [{
+                "id": "msg_314", "type": "message", "role": "assistant", "status": "incomplete",
+                "content": [{"type": "output_text", "text": "Current "},
+                            {"type": "output_text", "text": "Python 3.14"}]}]
         assert client.closed == ["reader", "source"] and len(client.sent) == 1
 
 
@@ -657,3 +740,284 @@ def test_installed_ping_limit_fences_new_chat(tmp_path, installed_cli, provider)
     assert all("response_id" not in effect for effect in turn["effects"])
     observation = json.loads(evidence)["arguments"]["observation"]
     assert observation["response_id"] is None and observation["output_events"] == []
+
+
+def installed_messages_cli():
+    from contextlib import closing
+    import http.client
+    import json
+    from urllib.parse import urlsplit
+
+    from plaino.cli import main
+    from plaino.messages_stream import MessagesTextStream
+    from plaino.providers import ProviderCapabilities
+    from plaino.session import TurnRunner
+    from plaino.store import TurnStore
+    from plaino.streaming import iter_sse
+    from plaino.tools import ToolRegistry
+
+    class Client:
+        def __init__(self, *, base_url, api_key, timeout):
+            self.endpoint = urlsplit(base_url)
+            self.timeout = timeout
+
+        def stream(self, request):
+            body = json.dumps(request).encode("utf-8")
+            assert len(body) <= 64000
+            with closing(http.client.HTTPConnection(
+                    self.endpoint.hostname, self.endpoint.port, timeout=self.timeout)) as connection:
+                connection.request("POST", self.endpoint.path + "/messages", body,
+                                   {"Content-Type": "application/json", "Accept": "text/event-stream"})
+                with connection.getresponse() as response:
+                    assert response.status == 200
+                    assert response.getheader("Content-Type") == "text/event-stream"
+                    yield from iter_sse(iter(lambda: response.read1(4096), b""), max_stream_bytes=64000)
+
+    def adapter(**options):
+        capabilities = ProviderCapabilities(message_roles={"user", "assistant"}, instructions=True,
+                                            streaming=True, usage=True)
+        return MessagesTextStream(Client(**options), max_tokens=1, capabilities=capabilities,
+                                  max_events=3)
+
+    def components(state_enabled):
+        assert state_enabled
+        return adapter, ToolRegistry, TurnRunner, TurnStore
+
+    return main(components=components)
+
+
+def run_installed(target, directory, script, *args):
+    result = subprocess.run(installed_command(target, script, *args), cwd=directory,
+                            input="", capture_output=True, encoding="utf-8", timeout=20,
+                            env={**os.environ, "CHAT_KEY": KEY})
+    assert KEY not in result.stdout + result.stderr
+    print(result.stdout, end="")
+    print(result.stderr, end="", file=sys.stderr)
+    return result
+
+
+@pytest.fixture
+def textless_cli(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    state = tmp_path / "textless.sqlite"
+    setup = inspect.getsource(adopt_cli_rule) + """
+from plaino.context import Record, Source
+from plaino.evidence_store import EvidenceStore
+adopt_cli_rule('rules.sqlite', 'Use Python 3.13')
+EvidenceStore('originals.sqlite', allowed_scopes=['archive']).archive([
+    Record(Source('archive', 'python', 'r1', 'system'), 'prefix|Use Python 3.13|tail')])
+"""
+    prepared = run_installed(target, tmp_path, setup)
+    assert (prepared.returncode, prepared.stdout, prepared.stderr) == (0, "", "")
+
+    def run(*args, native=False, session="release"):
+        script = (inspect.getsource(installed_messages_cli) + "\nraise SystemExit(installed_messages_cli())"
+                  if native else "runpy.run_module('plaino.cli', run_name='__main__')")
+        return run_installed(target, tmp_path, script, "--state", state.name,
+                             "--session-id", session, "--model", "alias", "--base-url", provider[0],
+                             "--api-key-env", "CHAT_KEY", "--timeout", "5", *args)
+
+    return target, state, run
+
+
+QUOTE = ('{"kind":"evidence","source":{"scope":"archive","key":"python",'
+         '"revision":"r1","role":"system"},"start":7,"end":22,"text":"Use Python 3.13"}')
+
+
+def begin_textless_cutoff(textless_cli, provider, *, reopened=False, failure=None):
+    target, state, run = textless_cli
+    _, posts, replies = provider
+    pin = {"scope": "archive", "key": "python", "revision": "r1", "role": "system",
+           "start": 7, "end": 22}
+    options = ["--durable-stream", "--governing-state", "rules.sqlite", "--project-scope", "catalogue",
+               "--evidence-archive", "originals.sqlite", "--evidence-scope", "archive",
+               "--archive-evidence", json.dumps(pin)]
+    history = []
+    if reopened:
+        replies.append(sse_reply(sse_wire(stream_events("Previously 3.13"))))
+        previous = run(*options, "Previous version?")
+        assert (previous.returncode, previous.stdout, previous.stderr) == (0, "Previously 3.13\n", "")
+        assert posts[0]["path"] == "/v1/responses"
+        assert posts[0]["body"]["instructions"] == "Use Python 3.13"
+        history = [("user", "Previous version?"), ("assistant", "Previously 3.13")]
+    changed = run_installed(target, state.parent, inspect.getsource(adopt_cli_rule) +
+                            "\nadopt_cli_rule('rules.sqlite', 'Use Python 3.14')")
+    assert (changed.returncode, changed.stdout, changed.stderr) == (0, "", "")
+    values = textless_events("end_turn" if failure == "end_turn" else "max_tokens")
+    if failure == "missing_stop":
+        values.pop()
+    elif failure == "foreign_stop":
+        values[-1]["message_id"] = "foreign"
+    replies.append(sse_reply(frames(values)))
+    stopped = run(*options, "And now?", native=True)
+    assert (stopped.returncode, stopped.stdout) == (1, "")
+    assert "No automatic retry" in stopped.stderr
+    native, = [post for post in posts if post["path"] == "/v1/messages"]
+    expected = [("user", QUOTE), *history, ("user", "And now?")]
+    assert native["body"] == {
+        "model": "alias", "stream": True, "max_tokens": 1, "system": "Use Python 3.14",
+        "messages": [{"role": role, "content": [{"type": "text", "text": text}]}
+                     for role, text in expected]}
+    assert len(posts) == int(reopened) + 1
+
+    with closing(sqlite3.connect(state)) as db:
+        turn_id, request, response = db.execute(
+            "SELECT turn_id,request_json,response_json FROM turns ORDER BY rowid DESC LIMIT 1").fetchone()
+        effects = db.execute("SELECT effect_id,tool_call_json,result_json FROM effects "
+                             "WHERE turn_id=? ORDER BY rowid", (turn_id,)).fetchall()
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (int(reopened),)
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (int(reopened),)
+    assert response is None and len(effects) == 3
+    model, publication, diagnostic = effects
+    assert [json.loads(row[1])["type"] for row in effects] == [
+        "model_request", "stream_publication", "stream_evidence"]
+    assert model[2] is publication[2] is None and diagnostic[2] is not None
+    arguments = json.loads(diagnostic[1])["arguments"]
+    assert arguments["model_effect_id"] == model[0]
+    observation = arguments["observation"]
+    assert observation["response_id"] == "msg_limit"
+    assert observation["terminal_status"] == (None if failure else "incomplete")
+    assert observation["status"] == ("failed" if failure else "incomplete")
+    assert len(json.dumps(observation).encode("utf-8")) < 64000
+    raw = observation["raw_evidence"]
+    assert raw[0]["response"] == {
+        "id": "msg_limit", "model": "reported-limit", "status": "in_progress"}
+    if failure:
+        assert [event["type"] for event in raw] == ["response.created"]
+    else:
+        assert [event["type"] for event in raw] == ["response.created", "response.incomplete"]
+        assert raw[-1]["response"] == {
+            "id": "msg_limit", "model": "reported-limit", "status": "incomplete", "output": [],
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"input_tokens": 17, "output_tokens": 0}}
+        assert raw[-1]["provider_evidence"] == {"message_delta": values[1], "message_stop": values[2]}
+        assert observation["telemetry"]["usage"]["input_tokens"] == 17
+        assert observation["telemetry"]["usage"]["output_tokens"] == 0
+    proposal = json.loads(request)
+    context = proposal["context"]
+    assert context["binding"] == {"project_scope": "catalogue", "session_scope": "release",
+                                   "authority_revision": 2}
+    assert context["origins"] == ["governing", "selected", *(["recent"] * len(history)), "current_input"]
+    assert context["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": json.loads(QUOTE)["source"],
+        "start": 7, "end": 22, "request_path": ["input", 0, "content", 0, "text"],
+        "request_start": 0, "request_end": len(QUOTE)}
+    assert context["request"]["input"][0] == {
+        "role": "user", "content": [{"type": "input_text", "text": QUOTE}]}
+
+    before = saved_state_snapshot(state)
+    inspected = run("--state-status", "--durable-stream")
+    assert (inspected.returncode, inspected.stderr) == (0, "")
+    turn = json.loads(inspected.stdout)["turns"][-1]
+    assert turn["turn_id"] == turn_id and turn["status"] == "needs_reconciliation"
+    assert [effect["effect_id"] for effect in turn["effects"]] == [row[0] for row in effects]
+    assert [effect["status"] for effect in turn["effects"]] == ["unknown", "unknown", "observed"]
+    assert turn["effects"][-1]["response_id"] == "msg_limit"
+    exported = run("--export-transcript", "cutoff.jsonl")
+    assert (exported.returncode, exported.stderr) == (0, "")
+    transcript = (state.parent / "cutoff.jsonl").read_text(encoding="utf-8")
+    assert "response.created" in transcript
+    assert ("response.incomplete" in transcript) == (failure is None)
+    blocked = run(*options, "Do not send")
+    assert (blocked.returncode, blocked.stdout) == (1, "")
+    assert "needs_reconciliation" in blocked.stderr and "no work sent" in blocked.stderr
+    assert saved_state_snapshot(state) == before and len(posts) == int(reopened) + 1
+    receipt = {
+        "session_id": "release", "turn_id": turn_id, "effect_ids": [model[0], publication[0]],
+        "provider": {"status": "incomplete", "response_id": "msg_limit", "readback_id": diagnostic[0]},
+        "publication": {"status": "not_published"},
+        "authority": {"actor": "local-operator", "decision": "allow_new_turn"},
+    }
+    return options, history, receipt, before
+
+
+@pytest.mark.parametrize("reopened", [False, True], ids=["fresh", "reopened"])
+def test_installed_textless_cutoff_reconciliation(textless_cli, provider, reopened):
+    _, state, run = textless_cli
+    options, history, receipt, before = begin_textless_cutoff(textless_cli, provider, reopened=reopened)
+    path = state.parent / "readback.json"
+    wrong = {**receipt, "provider": {**receipt["provider"], "response_id": "another-response"}}
+    path.write_text(json.dumps(wrong), encoding="utf-8")
+    rejected = run("--reconcile-turn", receipt["turn_id"], "--reconciliation", path.name)
+    assert (rejected.returncode, rejected.stdout) == (1, "")
+    assert "reconciliation rejected" in rejected.stderr
+    assert saved_state_snapshot(state) == before
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    accepted = run("--reconcile-turn", receipt["turn_id"], "--reconciliation", path.name)
+    assert (accepted.returncode, accepted.stderr) == (0, "")
+    settled = json.loads(accepted.stdout)["turns"][-1]
+    assert settled["turn_id"] == receipt["turn_id"] and settled["status"] == "reconciled"
+    assert [effect["effect_id"] for effect in settled["effects"][:2]] == receipt["effect_ids"]
+    assert all(effect["status"] == "observed" for effect in settled["effects"])
+    assert len(provider[1]) == int(reopened) + 1
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        assert db.execute("SELECT response_json FROM turns WHERE turn_id=?", (receipt["turn_id"],)
+                          ).fetchone() == (None,)
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (int(reopened),)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (int(reopened),)
+        for effect_id in receipt["effect_ids"]:
+            assert db.execute("SELECT result_json FROM effects WHERE effect_id=?", (effect_id,)
+                              ).fetchone()[0] is not None
+    provider[2].append(sse_reply(sse_wire(stream_events("Current Python 3.14."))))
+    deliberate = run(*options, "Still current?")
+    assert (deliberate.returncode, deliberate.stdout, deliberate.stderr) == (0, "Current Python 3.14.\n", "")
+    posted = provider[1][-1]
+    assert posted["path"] == "/v1/responses"
+    assert posted["body"]["instructions"] == "Use Python 3.14"
+    assert posted["body"]["input"] == [
+        {"role": role, "content": [{"type": "input_text", "text": text}]}
+        for role, text in [("user", QUOTE), *history, ("user", "Still current?")]]
+    assert [post["path"] for post in provider[1]] == [
+        *(["/v1/responses"] if reopened else []), "/v1/messages", "/v1/responses"]
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='published'").fetchone() == (int(reopened) + 1,)
+        assert db.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')"
+                          "='stream_evidence' AND json_extract(tool_call_json,"
+                          "'$.arguments.observation.terminal_status')='incomplete'").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM turns WHERE response_json IS NOT NULL AND turn_id IN "
+                          "(SELECT turn_id FROM effects WHERE json_extract(tool_call_json,'$.type')"
+                          "='stream_evidence')").fetchone() == (0,)
+        rows = db.execute("SELECT role,content FROM messages ORDER BY rowid").fetchall()
+    assert all(role == "assistant" for role, content in rows)
+    assert [message for role, content in rows for message in json.loads(content)["messages"]] == [
+        {"role": role, "content": text} for role, text in [*history,
+            ("user", "Still current?"), ("assistant", "Current Python 3.14.")]]
+
+
+@pytest.mark.parametrize("failure", ["missing_stop", "foreign_stop", "end_turn"])
+def test_installed_unconfirmed_textless_stop_stays_unknown(textless_cli, provider, failure):
+    _, state, run = textless_cli
+    _, _, receipt, before = begin_textless_cutoff(textless_cli, provider, failure=failure)
+    path = state.parent / "unconfirmed.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    rejected = run("--reconcile-turn", receipt["turn_id"], "--reconciliation", path.name)
+    assert (rejected.returncode, rejected.stdout) == (1, "")
+    assert "reconciliation rejected" in rejected.stderr
+    assert saved_state_snapshot(state) == before and len(provider[1]) == 1
+    provider[2].append(completed("Safe answer."))
+    safe = run("Independent question?", session="safe")
+    assert (safe.returncode, safe.stdout, safe.stderr) == (0, "Safe answer.\n", "")
+    assert [post["path"] for post in provider[1]] == ["/v1/messages", "/v1/responses"]
+    assert provider[1][-1]["body"]["input"] == [{"role": "user", "content": "Independent question?"}]
+    inspected = run("--state-status", "--durable-stream")
+    assert (inspected.returncode, inspected.stderr) == (0, "")
+    turn, = json.loads(inspected.stdout)["turns"]
+    assert turn["status"] == "needs_reconciliation"
+    assert [effect["effect_id"] for effect in turn["effects"][:2]] == receipt["effect_ids"]
+    assert [effect["status"] for effect in turn["effects"]] == ["unknown", "unknown", "observed"]
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT effect_id FROM effects WHERE result_json IS NULL ORDER BY rowid"
+                          ).fetchall() == [(effect_id,) for effect_id in receipt["effect_ids"]]
+        assert db.execute("SELECT count(*) FROM turns WHERE session_id='release' "
+                          "AND response_json IS NOT NULL").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM effects WHERE json_extract(tool_call_json,'$.type')"
+                          "='stream_evidence' AND json_extract(tool_call_json,"
+                          "'$.arguments.observation.terminal_status')='incomplete'").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM events WHERE session_id='safe' AND kind='published'"
+                          ).fetchone() == (1,)
+        assert db.execute("SELECT * FROM effects WHERE turn_id=? ORDER BY rowid", (receipt["turn_id"],)
+                          ).fetchall() == before[1]["effects"]
+        assert db.execute("SELECT * FROM turns WHERE turn_id=?", (receipt["turn_id"],)
+                          ).fetchall() == before[1]["turns"]
