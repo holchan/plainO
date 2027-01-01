@@ -65,6 +65,74 @@ consume any one-use grant as described in [tool permissions](tool-permissions.md
 The source labels in this example document provenance; they do not authenticate
 an actor.
 
+## Admit a complete batch before dispatch
+
+A standalone continuation owner can admit every native call before making any
+permission decision. Pass the complete, ordered collection of assembled native
+envelopes to `normalize_batch`; do not normalize and dispatch one envelope at a
+time when a later invalid proposal must prevent earlier effects.
+
+Run the following inside the example's `with TemporaryDirectory()` block, while
+the file and registry are available. This deliberately supplied batch inspects
+the same file twice under distinct call identities:
+
+```python
+envelopes = [
+    {"type": "function_call", "id": "item-first", "call_id": "inspect-first",
+     "name": "inspect_file", "arguments": ' { "path": "notes.txt" } '},
+    {"type": "function_call", "id": "item-second", "call_id": "inspect-second",
+     "name": "inspect_file", "arguments": '{"path":"notes.txt"}'},
+]
+proposals = responses.normalize_batch(envelopes, max_calls=2, max_batch_bytes=4096)
+# Admission and synchronous reader release have finished before any authorization.
+for proposal in proposals:
+    scope = PermissionProposal("chat", proposal.name, "read")
+    if not authorize(scope, permission=grant, now=2).allowed:
+        raise PermissionError("Read permission is required")
+    observation = registry.dispatch(proposal.call)
+    print(responses.format_result(observation))
+```
+
+The returned tuple contains immutable `NormalizedToolCall` values in literal
+input order, retaining original arguments and detached envelopes. No prefix is
+returned on rejection. Both presentations reject a repeated executable call ID,
+even with different names or arguments. Responses additionally rejects reuse of
+any supplied item `id` by distinct calls; omitted item IDs remain supported.
+Arguments are not parsed here: malformed JSON and schema validation still belong
+to registry dispatch.
+
+Both required limits must be nonnegative exact integers, excluding `bool`, and
+are checked before acquiring input. Strings, byte strings, mappings and set-like
+unordered collections are rejected. Lists, tuples and ordered readers are
+supported. `max_calls=0` admits only an empty batch; detecting an excess consumes
+its first entry, never the later tail. `max_batch_bytes` counts the ASCII byte
+length of the compact `ensure_ascii=True` JSON **array of original envelopes**,
+including brackets, commas, escaped Unicode, whitespace inside argument strings
+and every repeated occurrence. An empty batch costs two bytes. An exact fit
+succeeds; a one-byte shortage rejects. Each envelope is counted with bounded
+scratch before allocating its serialized snapshot. The view's `max_call_bytes`
+continues to apply independently to each call.
+
+Batch admission acquires one reader with `iter(envelopes)` and synchronously
+closes only that acquired reader before returning or raising. It releases on
+exhaustion, invalid/inactive/unfinished envelopes, duplicate IDs, count or byte
+overflow, and iterator failure. Rejection does not drain, retry, notify registry
+observers or consume registry call IDs. Acquisition failure has no reader to
+close. Cleanup failure prevents success; on dual failure the original admission
+or iteration exception stays primary with cleanup as its explicit cause.
+Deferred cleanup is rejected with
+`TypeError("native-batch iterator cleanup must be synchronous")`, using the same
+producer-ownership convention as active-name selection: only fresh native
+coroutines are disposed; no deferred body is executed.
+
+This API admits a native tool batch for a host that owns continuation. It does
+not replace `TurnRunner`'s Responses response preflight, which checks response
+messages and turn-local call correlations within that runner's continuation.
+It adds no runner, automatic dispatch, authorization or settlement. Admission
+does **not** make handler execution atomic: if a later authorized handler fails,
+an earlier handler's effects remain. Current permissions, dispatch validation,
+attempt records and reconciliation retain their existing owners.
+
 ## Presentation contract
 
 | Boundary | `responses` | `chat_completions` |
@@ -128,8 +196,11 @@ response, assistant message, textual command or stream delta. For Responses,
 optional `id` must be a nonempty scalar string; optional `status` must be
 `"completed"`. Its item `id` is evidence distinct from executable `call_id`.
 Chat Completions requires exactly `id`, `type` and `function`, whose fields are
-exactly `name` and `arguments`. Both formats reject extra fields, hybrid formats,
-inactive names, missing identity, partial calls, structured arguments and
+exactly `name` and `arguments`. Field names, including nested function fields,
+must be exact plain strings, not objects with custom equality or hashing. For
+both single calls and batches, `type` and any supplied `status` must also be
+plain `str` values matching the native literals exactly. Both formats reject
+extra fields, hybrid formats, inactive names, missing identity, partial calls, structured arguments and
 non-scalar strings with payload-free `ValueError` diagnostics before dispatch.
 There is no format guessing or text-command fallback. Providers must assemble
 streamed calls and reject duplicate envelope JSON keys before producing a dict.
@@ -236,7 +307,11 @@ checking Windows handle release before garbage collection. Literal serialized
 envelopes test exact-fit byte admission in both
 formats, and an isolated `tracemalloc` regression checks rejection of an existing
 4 MiB argument with less than 256 KiB of admission scratch. These tests establish
-adapter protocol behavior, not real-model competence. With the configured wheel
+adapter protocol behavior, not real-model competence. Complete-batch tests also
+exercise a deliberate host authorization/dispatch boundary, ordered real file
+effects and consumed-ID protection across views. An offline wheel is installed
+into a temporary isolated environment outside the checkout for batch admission
+and file readback; no shared environment is modified. With the configured wheel
 build dependencies, the installed-host test sends two pinned reads in call
 order, withholds a missing-terminal continuation, checks SQLite outcomes and
 grant receipts after reopen, and runs ordinary chat. The HTTP replies are
