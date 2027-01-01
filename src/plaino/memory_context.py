@@ -3,12 +3,14 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import json
 import re
 
 from .cancellation import CancellationToken
 from .context import Passage, Record, Source
 from .context_budget import OptionalEvidence
+from .context_selection import RecordSelection, select_records
 from .conversation_context import (
     ConversationBinding, PreparedConversationContext, prepare_conversation_context,
 )
@@ -108,6 +110,88 @@ class PreparedMemoryContext:
 
     context: PreparedConversationContext
     acquisitions: tuple[EvidenceAcquisition, ...]
+
+
+def _literal(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("verification fields must be strings")
+    return str.__str__(value)
+
+
+def _source_snapshot(source: Source) -> Source:
+    return Source(*(_literal(getattr(source, name))
+                    for name in ("scope", "key", "revision", "role")))
+
+
+def _verified_passages(
+    archive: EvidenceStore, acquisitions: tuple[EvidenceAcquisition, ...], max_candidates: int,
+) -> tuple[Passage, ...]:
+    allowed = frozenset(_literal(scope) for scope in archive.allowed_scopes)
+    grouped = []
+    remaining = max_candidates
+    for acquisition in acquisitions:
+        original_query = acquisition.query
+        query = RetrievalQuery(
+            _literal(original_query.text), tuple(map(_literal, original_query.allowed_scopes)),
+            _literal(original_query.revision_policy), original_query.limits,
+            tuple(map(_source_snapshot, original_query.pins)),
+            None if original_query.allowed_roles is None else tuple(map(_literal, original_query.allowed_roles)),
+        )
+        if not set(query.allowed_scopes) <= allowed:
+            raise ScopeDeniedError("acquisition scope is not allowed")
+        hits = tuple(islice(acquisition.result.hits, remaining + 1))
+        if len(hits) > remaining:
+            raise ValueError("selected evidence exceeds max_candidates scan bound")
+        if len(hits) > query.limits.max_results:
+            raise ValueError("verified acquisitions exceed max_results")
+        if len(hits) > query.limits.max_candidates:
+            raise ValueError("verified acquisitions exceed max_candidates")
+        snapshots = []
+        for hit in hits:
+            passage = hit.passage
+            snapshot = Passage(_source_snapshot(passage.source), passage.start, passage.end,
+                               _literal(passage.text))
+            source = snapshot.source
+            if source.scope not in query.allowed_scopes:
+                raise ScopeDeniedError("acquired passage scope is not allowed")
+            if query.revision_policy in ("pinned", "current") and source not in query.pins:
+                raise ValueError("acquired passage conflicts with revision policy")
+            if query.allowed_roles is not None and source.role not in query.allowed_roles:
+                raise ValueError("acquired passage conflicts with role filter")
+            snapshots.append((snapshot, _literal(hit.sha256)))
+        sources = tuple(dict.fromkeys(passage.source for passage, digest in snapshots))
+        if len(sources) > query.limits.max_records:
+            raise ValueError("verified acquisitions exceed max_records")
+        grouped.append((query, snapshots, sources))
+        remaining -= len(hits)
+
+    checked = []
+    for query, snapshots, sources in grouped:
+        originals = []
+        archive_bytes = 0
+        for source in sources:
+            original = archive.get(source)
+            original = Record(_source_snapshot(original.source), _literal(original.text))
+            archive_bytes += sum(len(value.encode("utf-8")) for value in (
+                original.source.scope, original.source.key, original.source.revision,
+                original.source.role, original.text,
+            ))
+            if archive_bytes > query.limits.max_archive_bytes:
+                raise ValueError("verified acquisitions exceed max_archive_bytes")
+            originals.append(original)
+        selections = tuple(RecordSelection(
+            passage.source.scope, passage.source.key, passage.source.revision,
+            passage.start, passage.end, digest, expected_role=passage.source.role,
+        ) for passage, digest in snapshots)
+        verified = select_records(
+            originals, selections, max_records=query.limits.max_records,
+            max_selections=query.limits.max_candidates,
+            max_selected_bytes=query.limits.max_context_bytes,
+        )
+        if tuple(passage for passage, digest in snapshots) != verified:
+            raise ValueError("verified acquisition passage differs from archived source")
+        checked.extend(verified)
+    return tuple(checked)
 
 
 class MemoryContext:
@@ -233,6 +317,7 @@ class MemoryContext:
         max_candidates: int,
         max_tokens: int | None = None,
         tokenizer: Callable[[str], int] | None = None,
+        verify_acquisitions: bool = False,
     ) -> PreparedMemoryContext:
         """Read current rules and require the caller's exact observed revision.
 
@@ -240,9 +325,14 @@ class MemoryContext:
         governing rules enter instructions. Acquired originals remain optional
         evidence even if their text quotes a superseded governing rule.
         Required rules, effects, recent messages and input cannot be dropped.
+        Opt-in verification rereads candidate originals from this archive and
+        checks literal source, range, text and whole-original digest. It does
+        not authenticate receipts or lock evidence and governing stores.
         """
         if not isinstance(binding, ConversationBinding):
             raise TypeError("binding must be a ConversationBinding")
+        if type(verify_acquisitions) is not bool:
+            raise TypeError("verify_acquisitions must be a bool")
         if type(max_candidates) is not int or max_candidates < 0:
             raise ValueError("max_candidates must be a nonnegative integer")
         if type(acquisitions) is not tuple:
@@ -252,10 +342,20 @@ class MemoryContext:
         for acquisition in acquisitions:
             if not isinstance(acquisition, EvidenceAcquisition):
                 raise TypeError("acquisitions must contain EvidenceAcquisition values")
-            if not set(acquisition.query.allowed_scopes) <= self.archive.allowed_scopes:
+            if (not verify_acquisitions
+                    and not set(acquisition.query.allowed_scopes) <= self.archive.allowed_scopes):
                 raise ScopeDeniedError("acquisition scope is not allowed")
 
+        authority = self.governing.load(binding.project_scope)
+        if authority.revision != binding.authority_revision:
+            raise RevisionConflict(binding.authority_revision, authority.revision)
+        verified = (_verified_passages(self.archive, acquisitions, max_candidates)
+                    if verify_acquisitions else None)
+
         def selected():
+            if verified is not None:
+                yield from (OptionalEvidence(passage) for passage in verified)
+                return
             # Let the planner stop at its candidate bound, and reserve required
             # governing state before examining optional acquired passages.
             for acquisition in acquisitions:
@@ -264,9 +364,6 @@ class MemoryContext:
                         raise ScopeDeniedError("acquired passage scope is not allowed")
                     yield OptionalEvidence(hit.passage)
 
-        authority = self.governing.load(binding.project_scope)
-        if authority.revision != binding.authority_revision:
-            raise RevisionConflict(binding.authority_revision, authority.revision)
         context = prepare_conversation_context(
             binding, authority=authority, current_input=current_input, model=model,
             selected=selected(),

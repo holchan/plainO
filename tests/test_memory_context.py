@@ -23,7 +23,7 @@ from plaino.context_selection import MissingSourceError, StaleSourceError
 from plaino.conversation_context import ConversationBinding
 from plaino.evidence_store import EvidenceStore, ScopeDeniedError, SourceConflictError
 from plaino.governing_state import GoverningStore, RevisionConflict
-from plaino.memory_context import MemoryContext, select_published_messages
+from plaino.memory_context import EvidenceAcquisition, MemoryContext, select_published_messages
 from plaino.responses import ResponsesClient
 from plaino.retrieval import Candidate, LexicalIndex, RetrievalLimits, RetrievalQuery
 from plaino.session import TurnError, TurnRunner
@@ -836,6 +836,170 @@ def test_selective_reopen_prepares_literal_old_evidence_under_current_rules(sele
     assert provider.queries == [request]
 
 
+@pytest.fixture
+def verification_receipt(tmp_path):
+    path = tmp_path / "receiving.sqlite"
+    governing = GoverningStore(path)
+    accept(governing, "3.13", 0)
+    accept(governing, "3.14", 1)
+    old = record("chat-1", "discussion", "r1", "Use Python 3.13 then Python 3.13.")
+    archive = ObservedArchive(path, allowed_scopes=("chat-1",))
+    archive.archive((old,))
+    owner = MemoryContext(governing, archive)
+    size = sum(len(value.encode()) for value in ("chat-1", "discussion", "r1", "user", old.text))
+    request = query("pinned", (old.source,), limits=RetrievalLimits(1, size, 2, 2, 11))
+    acquired = owner.acquire_pinned(request, ClaimProvider(claim(old, 4, 15)))
+    archive.calls.clear()
+    return owner, old, acquired
+
+
+def test_detached_acquisition_recheck_uses_selected_archive_and_query_budgets(verification_receipt, tmp_path):
+    owner, old, acquired = verification_receipt
+    initial = prepare(owner, acquisitions=(acquired,))
+    assert owner.archive.calls == []
+    assert prepare(owner, acquisitions=(acquired,), verify_acquisitions=True) == initial
+    assert owner.archive.calls == [("get", old.source)]
+    for suffix, changed, error in (("text", replace(old, text=old.text.replace("3.13", "3.12")), StaleSourceError),
+                                   ("suffix", replace(old, text=old.text[:-1] + "!"), StaleSourceError),
+                                   ("missing", None, MissingSourceError),
+                                   ("role", replace(old, source=replace(old.source, role="assistant")), SourceConflictError)):
+        receiving = ObservedArchive(tmp_path / (suffix + ".sqlite"), allowed_scopes=("chat-1",))
+        if changed is not None:
+            receiving.archive((changed,))
+        other = MemoryContext(owner.governing, receiving)
+        assert prepare(other, acquisitions=(acquired,)) == initial
+        assert receiving.calls == []
+        with pytest.raises(error):
+            prepare(other, acquisitions=(acquired,), verify_acquisitions=True, max_items=2)
+        assert receiving.calls == [("get", old.source)]
+        assert prepare(owner, acquisitions=(acquired,)) == initial
+    for name, value, reads in (("max_archive_bytes", acquired.query.limits.max_archive_bytes - 1, 1),
+                                ("max_context_bytes", 10, 1), ("max_records", 0, 0),
+                                ("max_candidates", 0, 0), ("max_results", 0, 0)):
+        owner.archive.calls.clear()
+        request = replace(acquired.query, limits=replace(acquired.query.limits, **{name: value}))
+        with pytest.raises(ValueError):
+            prepare(owner, acquisitions=(replace(acquired, query=request),), verify_acquisitions=True)
+        assert len(owner.archive.calls) == reads
+    for invalid in (1, "yes", None):
+        with pytest.raises(TypeError, match="verify_acquisitions"):
+            prepare(owner, verify_acquisitions=invalid)
+    owner.archive.calls.clear()
+    accept(owner.governing, "3.15", 2)
+    with pytest.raises(RevisionConflict):
+        prepare(owner, acquisitions=(acquired,), verify_acquisitions=True)
+    assert owner.archive.calls == []
+
+
+class Folded(str):
+    def __eq__(self, other):
+        return isinstance(other, str) and str.casefold(self) == str.casefold(other)
+
+    def __hash__(self):
+        return hash(str.casefold(self))
+
+
+@pytest.mark.parametrize("conflict", ["scope", "allowlist", "policy", "pin-scope", "pin-key",
+                                    "pin-revision", "pin-role", "role", "missing-pin"])
+def test_verification_policy_uses_literal_identities_before_reads(verification_receipt, conflict, tmp_path):
+    owner, old, acquired = verification_receipt
+    request = acquired.query
+    if conflict == "scope":
+        request = replace(request, allowed_scopes=(Folded("CHAT-1"),))
+    elif conflict == "allowlist":
+        class DeniedArchive(ObservedArchive):
+            @property
+            def allowed_scopes(self):
+                return frozenset((Folded("CHAT-1"),))
+        owner = MemoryContext(owner.governing, DeniedArchive(tmp_path / "denied.sqlite", allowed_scopes=()))
+    elif conflict == "policy":
+        request = replace(request, revision_policy=Folded("PINNED"))
+    elif conflict.startswith("pin-"):
+        field = conflict.removeprefix("pin-")
+        request = replace(request, revision_policy="current",
+                          pins=(replace(old.source, **{field: Folded(getattr(old.source, field).upper())}),))
+    elif conflict == "role":
+        request = replace(request, allowed_roles=(Folded("USER"),))
+    else:
+        request = replace(request, pins=())
+    with pytest.raises((ValueError, ScopeDeniedError)):
+        prepare(owner, acquisitions=(replace(acquired, query=request),), verify_acquisitions=True)
+    assert owner.archive.calls == []
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role", "text"])
+def test_verification_compares_literal_passage_fields(verification_receipt, field):
+    owner, old, acquired = verification_receipt
+    hit, = acquired.result.hits
+    if field == "text":
+        letter = record("chat-1", "letter", "r1", "K")
+        owner.archive.archive((letter,))
+        request = query("pinned", (letter.source,), limits=replace(LIMITS, max_context_bytes=1))
+        acquired = owner.acquire_pinned(request, ClaimProvider(claim(letter)))
+        hit, = acquired.result.hits
+        passage = replace(hit.passage, text=Folded("\u212a"))
+    else:
+        passage = replace(hit.passage, source=replace(hit.passage.source,
+                          **{field: Folded(getattr(hit.passage.source, field).upper())}))
+    forged = replace(acquired, result=replace(acquired.result, hits=(replace(hit, passage=passage),)))
+    owner.archive.calls.clear()
+    with pytest.raises(ScopeDeniedError if field == "scope" else ValueError):
+        prepare(owner, acquisitions=(forged,), verify_acquisitions=True)
+    assert len(owner.archive.calls) == (1 if field == "text" else 0)
+
+
+def test_verification_reads_distinct_sources_and_plans_from_one_snapshot(verification_receipt):
+    owner, old, acquired = verification_receipt
+    hit, = acquired.result.hits
+    repeated = replace(acquired, query=replace(acquired.query,
+                       limits=replace(acquired.query.limits, max_context_bytes=22)),
+                       result=replace(acquired.result, hits=(hit, hit)))
+    prepare(owner, acquisitions=(repeated,), verify_acquisitions=True)
+    assert owner.archive.calls == [("get", old.source)]
+    with pytest.raises(ValueError, match="max_selected_bytes"):
+        prepare(owner, acquisitions=(replace(repeated, query=acquired.query),), verify_acquisitions=True)
+
+    class ChangingHit:
+        sha256 = hit.sha256
+        reads = 0
+
+        @property
+        def passage(self):
+            self.reads += 1
+            return hit.passage if self.reads == 1 else replace(hit.passage, text="Python 9.99")
+
+    changing = ChangingHit()
+    receipt = replace(acquired, result=replace(acquired.result, hits=(changing,)))
+    prepared = prepare(owner, acquisitions=(receipt,), verify_acquisitions=True)
+    assert changing.reads == 1
+    envelope = json.loads(prepared.context.request.payload["input"][0]["content"][0]["text"])
+    assert envelope["text"] == "Python 3.13" and envelope["source"]["role"] == "user"
+
+
+def test_verification_aggregates_distinct_originals_before_optional_omission(verification_receipt):
+    owner, old, acquired = verification_receipt
+    second = replace(old, source=replace(old.source, key="discussion-2"))
+    owner.archive.archive((second,))
+    size = acquired.query.limits.max_archive_bytes * 2 + 2
+    request = replace(acquired.query, pins=(old.source, second.source),
+                      limits=RetrievalLimits(2, size, 2, 2, 22))
+    receipt = owner.acquire_pinned(request, ClaimProvider(claim(old, 4, 15), claim(second, 4, 15)))
+    owner.archive.calls.clear()
+    prepared = prepare(owner, acquisitions=(receipt,), verify_acquisitions=True, max_items=2)
+    assert owner.archive.calls == [("get", old.source), ("get", second.source)]
+    assert len(prepared.context.plan.omitted) == 2
+    for change, expected_reads in (({"max_archive_bytes": size - 1}, 2), ({"max_records": 1}, 0)):
+        owner.archive.calls.clear()
+        short = replace(receipt, query=replace(request, limits=replace(request.limits, **change)))
+        with pytest.raises(ValueError):
+            prepare(owner, acquisitions=(short,), verify_acquisitions=True, max_items=2)
+        assert len(owner.archive.calls) == expected_reads
+    owner.archive.calls.clear()
+    with pytest.raises(ValueError, match="max_candidates"):
+        prepare(owner, acquisitions=(receipt,), verify_acquisitions=True, max_candidates=1)
+    assert owner.archive.calls == []
+
+
 def test_selective_empty_pins_read_nothing_and_filter_provider_claims(selected_saved):
     owner, old, _, _ = selected_saved
     provider = ClaimProvider(claim(old))
@@ -1162,6 +1326,182 @@ else:
         "item_index": 1, "kind": "evidence", "source": source, "start": 0, "end": 15,
         "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope),
     }
+
+
+def test_installed_recheck_acquisition_before_governed_chat(tmp_path, installed_cli, provider):
+    _, target = installed_cli
+    base_url, posts, replies = provider
+    endpoint = base_url.removesuffix("/v1")
+    bootstrap = f"import runpy, sys; sys.path.insert(0, {str(target)!r})\n"
+
+    def installed(script, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + script, *args],
+            cwd=tmp_path, env={**os.environ, "CHAT_KEY": KEY}, capture_output=True,
+            encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    observed = json.loads(installed('''
+from dataclasses import asdict, replace
+from pathlib import Path
+import json, sys
+import plaino.memory_context
+from plaino.authority import propose
+from plaino.context import Record, Source, select
+from plaino.conversation_context import ConversationBinding
+from plaino.context_selection import MissingSourceError, StaleSourceError
+from plaino.evidence_store import EvidenceStore, ScopeDeniedError
+from plaino.governing_state import GoverningStore, RevisionConflict
+from plaino.memory_context import MemoryContext
+from plaino.responses import ResponsesClient
+from plaino.retrieval import Candidate, RetrievalLimits, RetrievalQuery
+from plaino.streaming_turn import compose_streamed_turn
+import hashlib
+
+assert Path(plaino.memory_context.__file__).is_relative_to(Path(sys.path[0]))
+store = GoverningStore("rules.sqlite")
+for revision, text in enumerate(("Use Python 3.13", "Use Python 3.14")):
+    rule = Record(Source("project", "python", str(revision), "user"), text)
+    proposal = propose(store.load("project"), "python", select(rule, start=0, end=len(text)))
+    store.record_proposal(str(revision), proposal, original_record=rule)
+    store.adopt("project", str(revision), expected_revision=revision, current_record=rule,
+                decision=select(rule, start=0, end=len(text)))
+old = Record(Source("old", "discussion", "r1", "user"), "Use Python 3.13 then Python 3.13.")
+size = sum(len(value.encode()) for value in (*asdict(old.source).values(), old.text))
+limits = RetrievalLimits(1, size, 1, 1, 11)
+request = RetrievalQuery("Python 3.13", ("old",), "pinned", limits, (old.source,))
+origin = EvidenceStore("origin.sqlite", allowed_scopes=("old",))
+origin.archive((old,))
+class Provider:
+    def search(self, query):
+        return (Candidate(old.source, 4, 15, hashlib.sha256(old.text.encode()).hexdigest(), 1),)
+acquired = MemoryContext(store, origin).acquire_pinned(request, Provider())
+del origin
+class Receiving(EvidenceStore):
+    reads = 0
+    def get(self, source):
+        self.reads += 1
+        return super().get(source)
+    def records(self, *args, **kwargs):
+        raise AssertionError("Verification must not scan history")
+def options(receipt=acquired):
+    question = Record(Source("verified", "draft", "1", "user"), "What applies now?")
+    return dict(current_input=select(question, start=0, end=len(question.text)), model="fixture",
+                acquisitions=(receipt,), max_items=8, max_bytes=1000,
+                max_request_bytes=8000, max_candidates=1)
+binding = ConversationBinding("project", "verified", 2)
+matching = Receiving("matching.sqlite", allowed_scopes=("old",))
+matching.archive((old,))
+matching.archive((Record(Source("old", "unrelated", "r1", "user"), "unrelated" * 1000),))
+owner = MemoryContext(GoverningStore("rules.sqlite"), Receiving("matching.sqlite", allowed_scopes=("old",)))
+initial = owner.prepare(binding, **options())
+assert owner.archive.reads == 0
+verified = owner.prepare(binding, verify_acquisitions=True, **options())
+assert owner.archive.reads == 1 and verified == initial
+for name, text, error in (("different", old.text.replace("3.13", "3.12"), StaleSourceError),
+                           ("suffix", old.text[:-1] + "!", StaleSourceError),
+                           ("missing", None, MissingSourceError)):
+    receiver = Receiving(name + ".sqlite", allowed_scopes=("old",))
+    if text is not None:
+        receiver.archive((replace(old, text=text),))
+    other = MemoryContext(GoverningStore("rules.sqlite"), receiver)
+    assert other.prepare(binding, **options()) == initial and receiver.reads == 0
+    try:
+        bad = other.prepare(binding, verify_acquisitions=True, **options())
+    except error:
+        pass
+    else:
+        compose_streamed_turn(ResponsesClient(sys.argv[1]), bad.context.request.payload)
+        raise AssertionError("Mismatched archive was admitted")
+    assert receiver.reads == 1
+for field, value in (("max_archive_bytes", size - 1), ("max_context_bytes", 10)):
+    short = replace(acquired, query=replace(request, limits=replace(limits, **{field: value})))
+    try:
+        owner.prepare(binding, verify_acquisitions=True, **options(short))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("One-byte-short allowance was admitted")
+before = owner.archive.reads
+for receipt, expected in ((replace(acquired, query=replace(request, pins=())), ValueError),
+                           (replace(acquired, query=replace(request, allowed_scopes=("denied",), pins=())), ScopeDeniedError)):
+    try:
+        owner.prepare(binding, verify_acquisitions=True, **options(receipt))
+    except expected:
+        pass
+    else:
+        raise AssertionError("Conflicting policy was admitted")
+try:
+    owner.prepare(replace(binding, authority_revision=1), verify_acquisitions=True, **options())
+except RevisionConflict:
+    pass
+else:
+    raise AssertionError("Changed governing revision was admitted")
+assert owner.archive.reads == before
+assert owner.prepare(binding, **options()) == initial
+provenance = verified.context.request.provenance[1]
+pin = {**asdict(provenance.source), "start": provenance.start, "end": provenance.end}
+assert pin == {"scope":"old", "key":"discussion", "revision":"r1", "role":"user", "start":4, "end":15}
+assert verified.context.request.payload["instructions"] == "Use Python 3.14"
+assert EvidenceStore("matching.sqlite", allowed_scopes=("old",)).get(provenance.source) == old
+print(json.dumps({"pin":pin, "whole_digest":acquired.result.hits[0].sha256}))
+''', endpoint + "/mismatch/v1"))
+    assert posts == []
+    pin = observed["pin"]
+    assert observed["whole_digest"] == hashlib.sha256(b"Use Python 3.13 then Python 3.13.").hexdigest()
+    question = "What applies now?"
+    answer = "Verified history under 3.14"
+    source = {"scope": "old", "key": "discussion", "revision": "r1", "role": "user"}
+    envelope = json.dumps({"kind": "evidence", "source": source, "start": 4, "end": 15,
+                           "text": "Python 3.13"}, separators=(",", ":"))
+    expected = {"model": "fixture", "instructions": "Use Python 3.14", "stream": True,
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}
+                          for text in (envelope, question)]}
+
+    def checked_reply(handler):
+        if handler.path != "/verified/v1/responses" or posts[-1]["body"] != expected:
+            handler.send_error(400, "Unexpected verified input")
+            return
+        sse_reply(sse_wire(stream_events(answer)))(handler)
+
+    replies.append(checked_reply)
+    reply = installed("runpy.run_module('plaino.cli', run_name='__main__')",
+                      "--durable-stream", "--state", "chat.sqlite", "--session-id", "verified",
+                      "--model", "fixture", "--base-url", endpoint + "/verified/v1", "--api-key-env", "CHAT_KEY",
+                      "--governing-state", "rules.sqlite", "--project-scope", "project",
+                      "--evidence-archive", "matching.sqlite", "--evidence-scope", "old",
+                      "--archive-evidence", json.dumps(pin), question)
+    assert reply == answer + "\n"
+    print(reply, end="")
+    assert [post["path"] for post in posts] == ["/verified/v1/responses"]
+    assert posts[0]["body"] == expected
+    state = tmp_path / "chat.sqlite"
+    evidence = Path(__file__).resolve().parents[1] / ".state" / "atdd-verified-memory.sqlite"
+    evidence.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(state)) as database, closing(sqlite3.connect(evidence)) as snapshot:
+        database.backup(snapshot)
+    with closing(sqlite3.connect(evidence)) as database:
+        (request_json, publication), = database.execute(
+            "SELECT request_json, response_json FROM turns WHERE session_id='verified'")
+        assert database.execute("SELECT * FROM plaino_cli_bindings").fetchall() == [
+            ("verified", str((tmp_path / "rules.sqlite").resolve()), "project")]
+        assert database.execute("SELECT role, content FROM messages WHERE session_id='verified'").fetchall() == [
+            ("assistant", publication)]
+        assert database.execute("SELECT count(*) FROM events WHERE session_id='verified' AND kind='published'"
+                                ).fetchone() == (1,)
+    retained = json.loads(request_json)
+    assert retained["request"] == expected
+    assert retained["context"]["binding"] == {
+        "project_scope": "project", "session_scope": "verified", "authority_revision": 2}
+    assert retained["context"]["origins"] == ["governing", "selected", "current_input"]
+    assert retained["context"]["provenance"][1] == {
+        "item_index": 1, "kind": "evidence", "source": source, "start": 4, "end": 15,
+        "request_path": ["input", 0, "content", 0, "text"], "request_start": 0, "request_end": len(envelope)}
+    assert json.loads(publication)["messages"] == [
+        {"role": "user", "content": question}, {"role": "assistant", "content": answer}]
 
 
 def test_installed_example_uses_public_modules_outside_checkout(tmp_path):
