@@ -165,7 +165,8 @@ reads one fresh recovery page. It checks the session, turn, model and diagnostic
 effect and call IDs, recorded diagnostic link and remote response ID. It requires
 an unpublished `plaino.streaming.proposal/1` with exactly one unknown streamed
 model, its unknown publication and one recorded diagnostic. You can inspect a
-later tool round, but that lookup cannot account for the other effects.
+later tool round, but that lookup alone cannot account for the other effects.
+The Python host helper below requires an independent tool receipt as well.
 
 For example, given `receipt` from `inspect_saved` for `turns.sqlite`, reuse the
 same page bounds. The detached draft lists unknown IDs in store order and omits
@@ -210,11 +211,64 @@ the lookup provenance outside this text-free draft. Do not interpret the draft o
 the CLI's accepted caller statement as proof of remote quiescence or exactly-once
 execution.
 
+## Prepare an interrupted tool continuation for a Python host
+
+`prepare_tool_continuation_reconciliation` handles exactly five ordered effects:
+one completed initial stream proposing one completed declared function, its pending
+publication, one successful correlated dispatch, one unknown follow-up and its
+recorded diagnostic. It checks the original request, literal arguments, dispatch
+result, exact continuation input and `previous_response_id` together. Extras,
+unaccounted tools, competing attempts and changed outcomes remain fenced.
+
+After reopening, use `inspect_stream_attempt` to GET only the interrupted response.
+Independently verify the tool effect at its destination and retain an identified
+receipt outside the journal. Neither a successful handler nor the provider lookup
+substitutes for that independent observation. For example, after checking the
+append bytes, while serializing **all** work on this session:
+
+```python
+from plaino.stream_readback import prepare_tool_continuation_reconciliation
+
+with TurnStore("turns.sqlite", read_only=True) as store:
+    draft = prepare_tool_continuation_reconciliation(
+        store, receipt, tool_effect_id=tool_effect_id, tool_call_id=tool_call_id,
+        tool_readback_id="verified-file-receipt-42", tool_outcome="confirmed",
+        readback_id="provider-lookup-73", actor="local-operator", decision="allow_new_turn",
+        limit=1, max_effects=5, max_bytes=100_000,
+    )
+```
+
+This reads one fresh bounded recovery page, without lookup, dispatch or mutation.
+The detached compact UTF-8 JSON is at most 64 KiB: session/turn, ordered unknown
+IDs, both model references, tool and diagnostic references, both external receipt
+references, terminal status, nonpublication and operator decision. It contains no
+arguments, bodies or previews. The terminal lookup must agree with raw-prefix
+positions, IDs, item/content kinds and ownership, not necessarily earlier wording.
+An empty cancelled lookup is valid. Explicit nested/top-level call IDs are checked
+even on extension events; omitted index/type can inherit only from the same item.
+The explicit completed initial function is mandatory. Unrelated telemetry stays opaque.
+Supported content-part declarations also establish message kinds. Initial progress
+snapshots may preview arguments; completed declarations must match the dispatch
+exactly. Terminal reasoning may omit its status, but summary/content must use
+supported text parts with string payloads and no explicitly unfinished statuses.
+
+Review the JSON. Under the same caller serialization, prepare it again from fresh
+state and compare it before explicitly calling `runner.reconcile(session_id,
+turn_id, draft)`. Reopen and send only a deliberate new question with current rules.
+The old turn remains unpublished and its original partial evidence is unchanged.
+These are caller attestations, not authenticated receipts, a session lease, remote
+quiescence or exactly-once proof. Leave unsupported turns fenced; never replay to
+discover what happened. Queued-direct, single-stream CLI and tool-continuation
+helpers reject crossed receipt shapes. The CLI still rejects tool continuations.
+This draft is for the Python runner, whose `reconcile` trusts caller evidence;
+it does not authenticate these receipts or perform this helper's chain checks.
+
 From a checkout with pytest, exercise a scripted two-round loopback provider
 and a real SQLite reopen (no live credentials):
 
 ```console
 python -B -m pytest -q -s -o pythonpath=src tests/test_stream_readback.py::test_inspect_interrupted_second_round
+python -B -m pytest -q -s -W error -o pythonpath=src tests/test_stream_readback.py::test_reconcile_interrupted_tool_continuation_from_readbacks tests/test_stream_readback.py::test_tool_continuation_draft_rejects_unaccounted_effects
 python -B -m pytest -q -s -W error -o pythonpath=src tests/test_stream_readback.py::test_terminal_inspection_to_explicit_cli_reconciliation
 python -B -W error -m pytest -q -s -p no:cacheprovider -o pythonpath=src tests/test_stream_readback.py::test_installed_cutoff_lookup_cannot_draft_stream_completion
 ```
