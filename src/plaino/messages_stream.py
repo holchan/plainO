@@ -84,8 +84,9 @@ class _Message:
         if kind == "message_delta":
             delta = _object(event.get("delta"))
             _match_identity(delta, self.identity)
-            _check(self.fragments is None and self.content and
+            _check(self.fragments is None and
                    delta.get("stop_reason") in ("end_turn", "max_tokens"))
+            _check(self.content or delta["stop_reason"] == "max_tokens")
             _check(event.get("stop_reason", delta["stop_reason"]) == delta["stop_reason"])
             _check(delta.get("stop_sequence") is None
                    or isinstance(delta.get("stop_sequence"), str))
@@ -126,7 +127,8 @@ class _Message:
         status = "completed" if reason == "end_turn" else "incomplete"
         message = {"id": self.identity, "type": "message", "role": "assistant",
                    "status": status, "content": self.content}
-        response = {"id": self.identity, **self.model, "status": status, "output": [message]}
+        response = {"id": self.identity, **self.model, "status": status,
+                    "output": [message] if self.content else []}
         if self.usage:
             response["usage"] = self.usage
         if status == "incomplete":
