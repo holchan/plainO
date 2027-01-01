@@ -185,6 +185,78 @@ def select_line_window(
     return select(record, start=start, end=end)
 
 
+def combine_overlapping_passages(
+    passages: tuple[Passage, ...], *, max_inputs: int, max_input_bytes: int,
+    max_result_bytes: int,
+) -> tuple[Passage, ...]:
+    """Join agreeing strict overlaps per source, ordered by first contribution.
+
+    Count every input, including empty selections. Charge strict UTF-8 text
+    bytes separately before and after combining, without consulting originals.
+    """
+    if not isinstance(passages, tuple):
+        raise TypeError("passages must be a tuple")
+    _bound("max_inputs", max_inputs)
+    _bound("max_input_bytes", max_input_bytes)
+    _bound("max_result_bytes", max_result_bytes)
+    if tuple.__len__(passages) > max_inputs:
+        raise ValueError("passages exceed max_inputs")
+
+    groups: dict[tuple[str, ...], list[tuple[int, Passage]]] = {}
+    results: list[tuple[int, Passage]] = []
+    input_bytes = 0
+    for index, passage in enumerate(tuple.__iter__(passages)):
+        if not isinstance(passage, Passage):
+            raise TypeError("passages must contain Passage values")
+        if len(passage.text) > max_input_bytes - input_bytes:
+            raise ValueError("passages exceed max_input_bytes")
+        input_bytes += _utf8_size(passage.text, None)
+        if input_bytes > max_input_bytes:
+            raise ValueError("passages exceed max_input_bytes")
+        if passage.start == passage.end:
+            results.append((index, passage))
+        else:
+            source = passage.source
+            identity = tuple(str.__str__(getattr(source, name))
+                             for name in ("scope", "key", "revision", "role"))
+            groups.setdefault(identity, []).append((index, passage))
+
+    result_bytes = 0
+    for entries in groups.values():
+        entries.sort(key=lambda entry: entry[1].start)
+        cursor = 0
+        while cursor < len(entries):
+            first_index, first = entries[cursor]
+            cursor += 1
+            rightmost = first
+            pieces = [first.text]
+            first_bytes = _utf8_size(first.text, None)
+            if first_bytes > max_result_bytes - result_bytes:
+                raise ValueError("combined passages exceed max_result_bytes")
+            result_bytes += first_bytes
+            while cursor < len(entries) and entries[cursor][1].start < rightmost.end:
+                index, passage = entries[cursor]
+                cursor += 1
+                first_index = min(first_index, index)
+                offset = passage.start - rightmost.start
+                shared = min(rightmost.end, passage.end) - passage.start
+                if rightmost.text[offset:offset + shared] != passage.text[:shared]:
+                    raise ValueError("overlapping passages disagree")
+                if passage.end > rightmost.end:
+                    suffix = passage.text[shared:]
+                    suffix_bytes = _utf8_size(suffix, None)
+                    if suffix_bytes > max_result_bytes - result_bytes:
+                        raise ValueError("combined passages exceed max_result_bytes")
+                    result_bytes += suffix_bytes
+                    pieces.append(suffix)
+                    rightmost = passage
+            combined = Passage(first.source, first.start, rightmost.end, "".join(pieces))
+            results.append((first_index, combined))
+
+    results.sort(key=lambda entry: entry[0])
+    return tuple(passage for _, passage in results)
+
+
 def _close_reader(reader: Iterator[Passage]) -> None:
     close = getattr(reader, "close", None)
     if close is None:

@@ -14,9 +14,14 @@ import pytest
 
 from plaino import Passage, Record, Source, assemble, select
 from plaino import context
+from plaino.authority import Authority, adopt, propose
 from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import select_line_window
+from plaino.context_budget import OptionalEvidence
 from plaino.context_request import prepare_context_request
+from plaino.conversation_context import ConversationBinding, prepare_conversation_context
+from plaino.evidence_store import EvidenceStore
+from plaino.session import TurnRunner
 from test_cli import KEY, adopt_cli_rule, installed_cli, provider, sse_reply, sse_wire, stream_events
 
 
@@ -775,6 +780,222 @@ def test_explicit_old_passage_retains_revision_offsets_scope_and_origin_role():
         },
     }
     assert newer.text == "Changed later."
+
+
+def test_overlapping_archive_quotes_in_turn(tmp_path):
+    path = tmp_path / "archive.sqlite"
+    pin = Source("past", "answer", "r7", "assistant")
+    archive = EvidenceStore(path, allowed_scopes=("past",))
+    assert archive.archive((Record(pin, "old Python 3.13 private"),)) == 1
+    reopened = EvidenceStore(path, allowed_scopes=("past",))
+    quotes = (reopened.select(pin, start=11, end=15), reopened.select(pin, start=4, end=12))
+    assert [quote.text for quote in quotes] == ["3.13", "Python 3"]
+    assert sum(len(quote.text.encode("utf-8")) for quote in quotes) == 12
+
+    rule = record("Use Python 3.14", scope="project", key="runtime")
+    initial = Authority("project")
+    authority = adopt(initial, propose(initial, "runtime", whole(rule)),
+                      decision=whole(record("Adopt.", scope="project", key="decision")),
+                      current_record=rule)
+    requests = []
+
+    class Provider:
+        def create(self, payload):
+            requests.append(json.dumps(payload))
+            return {"id": "reply", "status": "completed", "output": [
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "3.14"}]},
+            ]}
+
+    runner = TurnRunner(Provider())
+
+    def submit(passages, *, max_inputs=2, max_input_bytes=12, max_result_bytes=11):
+        combined = context.combine_overlapping_passages(
+            passages, max_inputs=max_inputs, max_input_bytes=max_input_bytes,
+            max_result_bytes=max_result_bytes,
+        )
+        assert combined == (Passage(pin, 4, 15, "Python 3.13"),)
+        assert len(combined[0].text.encode("utf-8")) == 11
+        prepared = prepare_conversation_context(
+            ConversationBinding("project", "chat", authority.revision), authority=authority,
+            current_input=whole(record("Which version?")), model="example-model",
+            selected=(OptionalEvidence(combined[0]),),
+            max_items=3, max_bytes=40, max_request_bytes=10_000,
+        )
+        assert prepared.origins == ("governing", "selected", "current_input")
+        assert prepared.plan.text_bytes == 40
+        provenance = prepared.request.provenance[1]
+        assert (provenance.source, provenance.start, provenance.end) == (pin, 4, 15)
+        return runner.run("chat", "Which version?", model="example-model",
+                          prepared_context=prepared, authority=authority)
+
+    with pytest.raises(ValueError, match="max_inputs"):
+        submit(quotes, max_inputs=1)
+    with pytest.raises(ValueError, match="max_input_bytes"):
+        submit(quotes, max_input_bytes=11)
+    with pytest.raises(ValueError, match="max_result_bytes"):
+        submit(quotes, max_result_bytes=10)
+    with pytest.raises(ValueError, match="overlapping passages"):
+        submit((Passage(pin, 11, 15, "2.13"), quotes[1]))
+    assert requests == []
+    result = submit(quotes)
+    assert result.messages == ({"role": "user", "content": "Which version?"},
+                               {"role": "assistant", "content": "3.14"})
+    captured, = requests
+    assert "private" not in captured and captured.count("Python 3.13") == 1
+    payload = json.loads(captured)
+    envelope = ('{"kind":"evidence","source":{"scope":"past","key":"answer",'
+                '"revision":"r7","role":"assistant"},"start":4,"end":15,"text":"Python 3.13"}')
+    assert payload == {
+        "model": "example-model", "instructions": "Use Python 3.14",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": envelope}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Which version?"}]},
+        ],
+    }
+    evidence = json.loads(payload["input"][0]["content"][0]["text"])
+    print(f"quote={evidence['text']} range={evidence['start']}..{evidence['end']} "
+          f"rule={payload['instructions']}")
+
+
+def test_combine_overlapping_passages_preserves_ranges_order_and_gaps():
+    original = record("a\U0001f642bcdefghi", scope="archive", key="notes",
+                      revision="r1", role="assistant")
+    selections = (
+        select(original, start=8, end=9),
+        select(original, start=5, end=7),
+        select(original, start=1, end=4),
+        select(original, start=3, end=6),
+        select(original, start=1, end=4),
+        select(original, start=2, end=3),
+    )
+    combined = context.combine_overlapping_passages(
+        selections, max_inputs=6, max_input_bytes=19, max_result_bytes=10,
+    )
+    assert combined == (select(original, start=8, end=9),
+                        select(original, start=1, end=7))
+    assert [passage.text for passage in combined] == ["h", "\U0001f642bcdef"]
+    assert [(passage.start, passage.end, passage.source.role) for passage in combined] == [
+        (8, 9, "assistant"), (1, 7, "assistant"),
+    ]
+    with pytest.raises(ValueError, match="max_input_bytes"):
+        context.combine_overlapping_passages(
+            selections, max_inputs=6, max_input_bytes=18, max_result_bytes=10,
+        )
+    with pytest.raises(ValueError, match="max_result_bytes"):
+        context.combine_overlapping_passages(
+            selections, max_inputs=6, max_input_bytes=19, max_result_bytes=9,
+        )
+    with pytest.raises(ValueError, match="max_inputs"):
+        context.combine_overlapping_passages(
+            selections, max_inputs=5, max_input_bytes=19, max_result_bytes=10,
+        )
+
+    other_revision = select(record(original.text, scope="archive", key="notes",
+                                    revision="r2", role="assistant"), start=1, end=5)
+    other_role = select(record(original.text, scope="archive", key="notes",
+                                revision="r1", role="user"), start=1, end=5)
+    empty = select(original, start=3, end=3)
+    separated = context.combine_overlapping_passages(
+        (selections[2], empty, other_revision, other_role),
+        max_inputs=4, max_input_bytes=21, max_result_bytes=21,
+    )
+    assert separated == (selections[2], empty, other_revision, other_role)
+
+    repeated = assemble("archive", selected=(selections[2], selections[2]),
+                        max_items=2, max_bytes=12)
+    assert [item.passage for item in repeated] == [selections[2], selections[2]]
+    with pytest.raises(ValueError, match="max_bytes"):
+        assemble("archive", selected=(selections[2], selections[2]),
+                 max_items=2, max_bytes=11)
+
+
+def test_combining_keeps_touching_ranges_empty_selections_and_first_contributor_order():
+    source = Source("past", "answer", "r7", "assistant")
+    inside = Passage(source, 5, 6, "b")
+    empty = Passage(source, 5, 5, "")
+    touching = Passage(source, 7, 9, "de")
+    outer = Passage(source, 4, 7, "abc")
+    other_key = Passage(Source("past", "other", "r7", "assistant"), 4, 7, "xyz")
+    other_scope = Passage(Source("elsewhere", "answer", "r7", "assistant"), 4, 7, "xyz")
+    combined = context.combine_overlapping_passages(
+        (inside, empty, touching, other_key, outer, empty, other_scope),
+        max_inputs=7, max_input_bytes=12, max_result_bytes=11,
+    )
+    assert combined == (outer, empty, touching, other_key, empty, other_scope)
+    with pytest.raises(ValueError, match="overlapping passages"):
+        context.combine_overlapping_passages(
+            (Passage(source, 5, 6, "B"), outer),
+            max_inputs=2, max_input_bytes=4, max_result_bytes=3,
+        )
+
+
+def test_combining_requires_a_bounded_tuple_of_passages():
+    limits = dict(max_inputs=0, max_input_bytes=0, max_result_bytes=0)
+    assert context.combine_overlapping_passages((), **limits) == ()
+    with pytest.raises(TypeError, match="tuple"):
+        context.combine_overlapping_passages([], **limits)
+    for name in limits:
+        with pytest.raises(ValueError, match=name):
+            context.combine_overlapping_passages((), **{**limits, name: False})
+    with pytest.raises(TypeError, match="Passage"):
+        context.combine_overlapping_passages(
+            (record(""),), max_inputs=1, max_input_bytes=0, max_result_bytes=0,
+        )
+
+
+@pytest.mark.parametrize("field", ["scope", "key", "revision", "role"])
+def test_combining_uses_literal_source_labels_in_serialized_evidence(field):
+    class HostLabel(str):
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+        def __hash__(self):
+            return hash(self.casefold())
+
+        def __str__(self):
+            raise AssertionError("host display conversion must not be used")
+
+    lower = dict(scope="notes", key="report", revision="r1", role="assistant")
+    upper = {**lower, field: lower[field].upper()}
+    first = Record(Source(**{name: HostLabel(value) for name, value in upper.items()}), "ABCxy")
+    second = Record(Source(**{name: HostLabel(value) for name, value in lower.items()}), "zzCDE")
+    combined = context.combine_overlapping_passages(
+        (select(first, start=0, end=3), select(second, start=2, end=5)),
+        max_inputs=2, max_input_bytes=6, max_result_bytes=6,
+    )
+    items = assemble("chat", selected=combined, max_items=2, max_bytes=6)
+    request = prepare_context_request("chat", items, model="m", max_items=2, max_bytes=1000)
+    assert [json.loads(message["content"][0]["text"]) for message in request.payload["input"]] == [
+        {"kind": "evidence", "source": upper, "start": 0, "end": 3, "text": "ABC"},
+        {"kind": "evidence", "source": lower, "start": 2, "end": 5, "text": "CDE"},
+    ]
+    exact = select(Record(Source(**upper), "ABCxy"), start=2, end=5)
+    union, = context.combine_overlapping_passages(
+        (combined[0], exact), max_inputs=2, max_input_bytes=6, max_result_bytes=5,
+    )
+    assert (union.start, union.end, union.text) == (0, 5, "ABCxy")
+
+
+def test_combining_counts_and_consumes_actual_host_tuple_entries():
+    class SelectionBatch(tuple):
+        def __len__(self):
+            return 0
+
+        def __iter__(self):
+            return iter(())
+
+    empty = whole(record(""))
+    batch = SelectionBatch((empty, empty))
+    assert len(batch) == 0 and list(batch) == []
+    for count in (0, 1):
+        with pytest.raises(ValueError, match="max_inputs"):
+            context.combine_overlapping_passages(
+                batch, max_inputs=count, max_input_bytes=0, max_result_bytes=0,
+            )
+    assert context.combine_overlapping_passages(
+        batch, max_inputs=2, max_input_bytes=0, max_result_bytes=0,
+    ) == (empty, empty)
 
 
 def test_reference_identity_is_not_read_or_expanded(tmp_path):
