@@ -258,10 +258,77 @@ or evidence that an external effect has settled. The separate
 `transcript_memory.import_messages` and CLI acquisition paths keep their existing
 contracts; they do not acquire this revision binding automatically.
 
+## Locate unpaired attempts in a saved turn
+
+Use `inspect_exported_turn` with a [TurnStore export](store.md) or the JSONL
+from `--export-transcript`. Bring the exact session and turn IDs, for example
+from `--state-status` at export time. A host with only the file and those IDs
+can locate the originals without opening the journal:
+
+```python
+from plaino.transcript import Limits, browse_jsonl, inspect_exported_turn, select_jsonl
+
+path = "notes.jsonl"
+limits = Limits(max_records=10_000, max_bytes=16_000_000, max_record_bytes=1_000_000)
+page = browse_jsonl(path, limits=limits, page_count=1, max_metadata_bytes=4096)
+turn = inspect_exported_turn(
+    path, limits=limits, expected_revision=page.revision, session_id="notes",
+    turn_id="t1", max_attempts=32, max_metadata_bytes=16_384,
+)
+originals = select_jsonl(
+    path, limits=limits, expected_revision=turn.revision,
+    identities=turn.unpaired_attempt_identities,
+    max_selected_count=32, max_selected_bytes=2_000_000,
+)
+```
+
+For a proposal, a `c1` attempt, its observation and a `c2` attempt at event IDs
+1 through 4, `turn.unpaired_attempt_identities` is `("event:4",)` and
+`originals[0].content["data"]["call_id"]` is `"c2"`. The frozen `ExportedTurn`
+contains no prompts, arguments, results or other turns. Its `attempts` tuple
+is in attempt order. Each frozen `ExportedAttempt` carries the original
+`effect_id`, `call_id`, optional `call_type` (from `data.type`), `attempt_identity`
+and optional `observation_identity`. An omitted or `null` type gives `None`;
+otherwise the type must be a nonblank string. Selection preserves the original
+field, including the distinction between absent and `null`.
+Only an observation for that exact effect
+in that turn pairs it. Repeated call IDs, proximity and references inside
+arguments do not count. A paired stream diagnostic can preserve a preview
+while the model and publication attempts both remain unpaired.
+
+Inspection checks the whole literal revision and file stability as for selection.
+Unlike generic browsing, it requires one session's recorded messages followed
+by store events, with increasing IDs within each group (gaps allowed). IDs are
+nonblank and never trimmed. Every turn needs one proposal before its effects;
+an effect has one owner and at most one later observation. Publication requires
+all its attempts to be paired and ends that turn. The session must have one
+assistant message per publication with the same strict JSON response, in each
+group's own commit order. Compact sorted UTF-8 digests compare decoded objects,
+so key order and Unicode escaping may differ, but payloads and sequence must
+agree. User messages are independent and ID gaps do not affect this check.
+A missing target, malformed
+tail, inconsistent lifecycle, changed revision or budget overflow raises
+`TranscriptError`, never a partial report. Browse again after a file change
+and deliberately choose whether to inspect the new revision.
+
+`max_attempts` counts all attempts in the requested turn. `max_metadata_bytes`
+caps `metadata_bytes`: one compact, sorted UTF-8 JSON object containing
+`session_id`, `turn_id`, `revision`, `proposal_identity` and `publication_identity`,
+then one object per attempt with the five fields above. Use the same encoding as
+selection, including one LF per object and explicit `null` for missing values.
+The byte count itself, tuple framing and derived unpaired identities are not
+charged. Both allowances are nonnegative integers, excluding bool. Whole-file
+`Limits` bound the scan and identity, ownership and per-turn bookkeeping.
+
+These are links in a historical snapshot, **not recovery decisions**. An
+observation need not mean success; its absence does not mean nothing happened.
+Inspection never consults current state, reconciles, publishes or authorizes
+replay. Use the live journal and current evidence for recovery.
+
 ## Cooperative cancellation
 
-`export_jsonl`, `import_jsonl`, `browse_jsonl`, `find_published_text` and
-`select_jsonl` accept the optional keyword-only
+`export_jsonl`, `import_jsonl`, `browse_jsonl`, `find_published_text`,
+`select_jsonl` and `inspect_exported_turn` accept the optional keyword-only
 `cancellation=None`. Supply a `plaino.cancellation.CancellationToken` to let the
 host request a stop. Other values raise `TypeError` before path resolution,
 file opening, iterator acquisition or staging. An already requested token raises
