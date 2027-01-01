@@ -15,6 +15,8 @@ import math
 import re
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
+from .cancellation import CancellationRequested, CancellationToken
+
 if TYPE_CHECKING:
     from .authority import Authority
     from .conversation_context import ConversationBinding
@@ -61,9 +63,18 @@ def _bounded_name(value: object, name: str, *, max_chars: int = MAX_REFERENCE_CH
     return value
 
 
+def _checkpoint(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None:
+        cancellation.checkpoint()
+
+
 @contextmanager
-def _finalize_iterator(iterator: Iterator[object]) -> Iterator[None]:
+def _finalize_iterator(iterator: Iterator[object] | _CancellableHistory) -> Iterator[None]:
     """Release an acquired iterator without replacing an admission failure."""
+    cancellation = None
+    if type(iterator) is _CancellableHistory:
+        cancellation = iterator.cancellation
+        iterator = iterator.reader
     primary: BaseException | None = None
     try:
         yield
@@ -86,7 +97,12 @@ def _finalize_iterator(iterator: Iterator[object]) -> Iterator[None]:
                         returned.close()
                     raise TypeError("message iterator cleanup must be synchronous") from None
         except BaseException as cleanup_error:
-            if primary is not None:
+            if primary is None and not isinstance(cleanup_error, CancellationRequested):
+                try:
+                    _checkpoint(cancellation)
+                except CancellationRequested as cancelled:
+                    primary = cancelled
+            if primary is not None and primary is not cleanup_error:
                 # Nested snapshot guards can attach more than one release
                 # failure to the same admission exception. Retain earlier
                 # causes rather than overwriting their diagnostic evidence.
@@ -295,11 +311,41 @@ def _json_byte_sizes(value: object) -> Iterable[int]:
         raise TypeError("unsupported message JSON value")
 
 
+@dataclass(slots=True)
+class _CancellableHistory:
+    """Check pulls without moving reader startup inside a generator body."""
+
+    reader: Iterator[Message]
+    cancellation: CancellationToken
+
+    def __iter__(self) -> Iterator[Message]:
+        return self._checked_pulls(iter(self.reader))
+
+    def _checked_pulls(self, reader: Iterator[Message]) -> Iterator[Message]:
+        while True:
+            self.cancellation.checkpoint()
+            try:
+                message = next(reader)
+            except StopIteration:
+                return
+            yield message
+
+
+def _text_content(message: Message, cancellation: CancellationToken | None) -> list[dict[str, str]]:
+    content = []
+    for part in message.content:
+        _checkpoint(cancellation)
+        if isinstance(part, TextPart):
+            content.append({"type": "input_text", "text": part.text})
+    return content
+
+
 def to_responses_input(
     messages: Iterable[Message],
     *,
     max_messages: int = MAX_MESSAGES,
     max_bytes: int = MAX_INPUT_BYTES,
+    cancellation: CancellationToken | None = None,
 ) -> list[dict[str, object]]:
     """Convert a complete, bounded history to Responses API ``input`` items.
 
@@ -315,7 +361,12 @@ def to_responses_input(
     using ``json.dumps(input, ensure_ascii=False, separators=(',', ':'))``.
     This includes JSON framing, escaped strings, names and correlation IDs;
     it excludes other request fields such as the caller's current instructions.
+    Optional cancellation releases the acquired history reader and raises
+    without returning a prefix or recording stop on the caller-owned token.
     """
+    if cancellation is not None and not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken or None")
+    _checkpoint(cancellation)
     _bound("max_messages", max_messages)
     _bound("max_bytes", max_bytes)
     if max_messages > MAX_MESSAGES:
@@ -324,12 +375,17 @@ def to_responses_input(
         raise ValueError(f"max_bytes cannot exceed {MAX_INPUT_BYTES}")
     if isinstance(messages, (str, bytes, bytearray, Mapping, set, frozenset)):
         raise TypeError("messages must be an ordered iterable of Message values")
+    _checkpoint(cancellation)
+    iterator: Iterator[Message] | _CancellableHistory
     try:
         iterator = iter(messages)
     except TypeError as error:
         raise TypeError("messages must be an iterable of Message values") from error
 
+    if cancellation is not None:
+        iterator = _CancellableHistory(iterator, cancellation)
     with _finalize_iterator(iterator):
+        _checkpoint(cancellation)
         result: list[dict[str, object]] = []
         calls: set[str] = set()
         results: set[str] = set()
@@ -337,6 +393,7 @@ def to_responses_input(
         if used_bytes > max_bytes:
             raise ValueError("input exceeds max_bytes")
         for message in iterator:
+            _checkpoint(cancellation)
             if len(result) >= max_messages:
                 raise ValueError("input exceeds max_messages")
             if not isinstance(message, Message):
@@ -344,11 +401,7 @@ def to_responses_input(
             part = message.content[0] if message.role == "tool" else None
 
             if message.role == "user":
-                content = [part for part in message.content if isinstance(part, TextPart)]
-                result.append({
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": item.text} for item in content],
-                })
+                result.append({"role": "user", "content": _text_content(message, cancellation)})
             elif message.role == "assistant" and isinstance(message.content[0], FunctionCallPart):
                 call = message.content[0]
                 if call.call_id in calls:
@@ -361,11 +414,7 @@ def to_responses_input(
                     "arguments": call.arguments,
                 })
             elif message.role == "assistant":
-                content = [part for part in message.content if isinstance(part, TextPart)]
-                result.append({
-                    "role": "assistant",
-                    "content": [{"type": "input_text", "text": item.text} for item in content],
-                })
+                result.append({"role": "assistant", "content": _text_content(message, cancellation)})
             else:
                 call_id = message.tool_call_id
                 assert call_id is not None and isinstance(part, TextPart)
@@ -379,16 +428,20 @@ def to_responses_input(
                     "call_id": call_id,
                     "output": part.text,
                 })
+            _checkpoint(cancellation)
             used_bytes += int(len(result) > 1)  # Comma between array items.
             for size in _json_byte_sizes(result[-1]):
+                _checkpoint(cancellation)
                 used_bytes += size
                 if used_bytes > max_bytes:
                     raise ValueError("input exceeds max_bytes")
 
+        _checkpoint(cancellation)
         missing_results = calls - results
         if missing_results:
             raise ValueError("function calls are missing results") from None
-        return result
+    _checkpoint(cancellation)
+    return result
 
 
 def _exchange_question(proposal: dict) -> dict:

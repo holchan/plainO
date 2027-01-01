@@ -21,6 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(1, str(Path(__file__).resolve().parent))
 
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.messages import (  # noqa: E402
     FunctionCallPart,
     MAX_ARGUMENT_BYTES,
@@ -668,6 +669,495 @@ class _AdmissionCollection:
 
     def close(self):
         self.closes += 1
+
+
+def test_cancellation_admission_does_not_acquire_history():
+    source = _AdmissionCollection(_AdmissionIterator([]))
+
+    class Unsupported:
+        def checkpoint(self):
+            pytest.fail("unsupported token was invoked")
+
+    for unsupported in (False, object(), Unsupported()):
+        with pytest.raises(TypeError, match="cancellation must be a CancellationToken or None"):
+            to_responses_input(source, cancellation=unsupported)
+    token = CancellationToken(turn_id=" turn-\u6771\\u1234 ")
+    token.request(" stop \u00e9\\n ")
+    before = token.snapshot()
+    with pytest.raises(CancellationRequested) as failure:
+        to_responses_input(source, cancellation=token)
+    assert (failure.value.reason, failure.value.turn_id) == (
+        " stop \u00e9\\n ", " turn-\u6771\\u1234 ",
+    )
+    assert token.snapshot() == before
+    assert (source.acquisitions, source.closes) == (0, 0)
+    assert (source.iterator.pulls, source.iterator.closes) == (0, 0)
+
+
+def _check_resource_cancellation(directory):
+    from pathlib import Path
+    from plaino.cancellation import CancellationRequested, CancellationToken
+    from plaino.messages import Message, SourceReference, TextPart, to_responses_input
+
+    path = Path(directory) / "retained-history.txt"
+    path.write_text("caf\u00e9\nnext message\n", encoding="utf-8")
+    reference = SourceReference("notes", "retained-history.txt", "rev-1", "document", 0, 4)
+    token = CancellationToken(turn_id=" literal-\u6771\\n ")
+    reason = " stop \u00e9\\u1234 "
+
+    class Reader:
+        def __init__(self):
+            self.file = path.open(encoding="utf-8")
+            self.pulls = self.closes = 0
+            self.yielded = []
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.pulls += 1
+            text = next(self.file).rstrip("\n")
+            message = Message("user", [TextPart(text)], [reference])
+            self.yielded.append(message)
+            token.request(reason)
+            return message
+
+        def close(self):
+            self.closes += 1
+            self.file.close()
+
+    class History:
+        def __init__(self):
+            self.reader = Reader()
+            self.closes = 0
+
+        def __iter__(self):
+            return self.reader
+
+        def close(self):
+            self.closes += 1
+
+    history = History()
+    payload = None
+    try:
+        try:
+            payload = to_responses_input(history, cancellation=token)
+        except CancellationRequested as failure:
+            assert (failure.reason, failure.turn_id) == (reason, " literal-\u6771\\n ")
+        else:
+            raise AssertionError("cancelled conversion returned a payload")
+        assert payload is None
+        assert (history.reader.pulls, history.reader.closes, history.closes) == (1, 1, 0)
+        assert history.reader.file.closed
+        assert history.reader.yielded[0].content == (TextPart("caf\u00e9"),)
+        assert history.reader.yielded[0].source_references[0] is reference
+        snapshot = token.snapshot()
+        assert snapshot.requested and snapshot.reason == reason
+        assert not snapshot.stopped and not snapshot.closed and not snapshot.external_outcome_unknown
+        renamed = path.with_name("released-history.txt")
+        path.rename(renamed)
+        with renamed.open(encoding="utf-8") as reader:
+            assert reader.read() == "caf\u00e9\nnext message\n"
+        assert to_responses_input(
+            history.reader.yielded, cancellation=CancellationToken(),
+        ) == [{"role": "user", "content": [{"type": "input_text", "text": "caf\u00e9"}]}]
+        reopened = []
+
+        def retained_history():
+            with renamed.open(encoding="utf-8") as reader:
+                reopened.append(reader)
+                for line in reader:
+                    yield Message("user", [TextPart(line.rstrip("\n"))], [reference])
+
+        fresh_reader = retained_history()
+        assert to_responses_input(fresh_reader, cancellation=CancellationToken()) == [
+            {"role": "user", "content": [{"type": "input_text", "text": "caf\u00e9"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "next message"}]},
+        ]
+        assert reopened[0].closed
+    finally:
+        if not history.reader.file.closed:
+            history.reader.file.close()
+
+
+def test_cancellation_releases_retained_resource_reader(tmp_path):
+    _check_resource_cancellation(tmp_path)
+
+
+def test_resource_cancellation_in_isolated_interpreter(installed_cli, tmp_path):
+    _, target = installed_cli
+    script = inspect.getsource(_check_resource_cancellation) + (
+        "\nimport sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[2])\n"
+        "import plaino\n"
+        "assert Path(plaino.__file__).resolve().parent == Path(sys.argv[2]).resolve() / 'plaino'\n"
+        "_check_resource_cancellation(sys.argv[1])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", script, str(tmp_path), str(target)],
+        cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize("boundary", ["acquisition", "startup", "exhaustion", "cleanup"])
+def test_cancellation_at_history_boundaries_prevents_return(boundary):
+    token = CancellationToken()
+
+    class Reader(_AdmissionIterator):
+        def __iter__(self):
+            if boundary == "startup":
+                token.request(boundary)
+            return self
+
+        def __next__(self):
+            if boundary == "exhaustion":
+                token.request(boundary)
+            return super().__next__()
+
+        def close(self):
+            super().close()
+            if boundary == "cleanup":
+                token.request(boundary)
+
+    class History(_AdmissionCollection):
+        def __iter__(self):
+            if boundary == "acquisition":
+                token.request(boundary)
+            return super().__iter__()
+
+    reader = Reader([])
+    history = History(reader)
+    with pytest.raises(CancellationRequested) as failure:
+        to_responses_input(history, cancellation=token)
+    assert failure.value.reason == boundary
+    assert reader.pulls == (0 if boundary in ("acquisition", "startup") else 1)
+    assert (reader.closes, history.closes) == (1, 0)
+
+
+def test_exhaustion_cancellation_precedes_missing_result_validation():
+    token = CancellationToken()
+    call = Message("assistant", [FunctionCallPart("call-1", "lookup", "{}")])
+
+    class Reader(_AdmissionIterator):
+        def __next__(self):
+            if self.pulls == 1:
+                token.request("cancel at end of history")
+            return super().__next__()
+
+    reader = Reader([call])
+    with pytest.raises(CancellationRequested, match="cancel at end of history"):
+        to_responses_input(reader, cancellation=token)
+    assert (reader.pulls, reader.closes) == (2, 1)
+    with pytest.raises(ValueError, match="function calls are missing results"):
+        to_responses_input([call], cancellation=CancellationToken())
+
+
+@pytest.mark.parametrize("settings", [{}, {"cancellation": CancellationToken()}])
+def test_reader_iteration_failure_precedes_cleanup(settings):
+    failure = RuntimeError("reader cannot start iteration")
+    cleanup = OSError("release failed")
+
+    class Reader(_AdmissionIterator):
+        def __iter__(self):
+            raise failure
+
+    reader = Reader([], cleanup_error=cleanup)
+    history = _AdmissionCollection(reader)
+    with pytest.raises(RuntimeError) as raised:
+        to_responses_input(history, **settings)
+    assert raised.value is failure
+    assert raised.value.__cause__ is cleanup
+    assert (reader.pulls, reader.closes, history.closes) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("with_token", [False, True])
+def test_reader_startup_stop_iteration_remains_primary(tmp_path, cleanup_fails, with_token):
+    path = tmp_path / "history.txt"
+    path.touch()
+    cleanup = OSError("release failed") if cleanup_fails else None
+
+    class Reader(_AdmissionIterator):
+        def __iter__(self):
+            try:
+                next(stream)
+            except StopIteration as error:
+                self.missing_header = error
+                raise
+            return self
+
+        def close(self):
+            stream.close()
+            super().close()
+
+    with path.open(encoding="utf-8") as stream:
+        reader = Reader([], cleanup_error=cleanup)
+        history = _AdmissionCollection(reader)
+        with pytest.raises(StopIteration) as raised:
+            settings = {"cancellation": CancellationToken()} if with_token else {}
+            to_responses_input(history, **settings)
+        assert raised.value is reader.missing_header
+        assert raised.value.__cause__ is cleanup
+        assert (reader.pulls, reader.closes, history.closes) == (0, 1, 0)
+        assert stream.closed
+
+
+def test_cancellation_between_bounded_json_chunks_preserves_originals(monkeypatch):
+    text = '\u6771\U0001f600"\\\n\x00' * 8000
+    reference = SourceReference("notes", "literal", "rev-1", "document", 1, 4)
+    part = TextPart(text)
+    history = [Message("assistant", [part], [reference, reference])]
+    encoded_chunks = []
+    original_dumps = json.dumps
+
+    def observe_encoding(value, **kwargs):
+        if isinstance(value, str) and len(value) > 100:
+            encoded_chunks.append(value)
+        return original_dumps(value, **kwargs)
+
+    class DuringAccounting(CancellationToken):
+        def checkpoint(self):
+            if len(encoded_chunks) == 2:
+                self.request(" stop \u6771\\n ")
+            super().checkpoint()
+
+    token = DuringAccounting(turn_id=" literal-\u00e9\\u1234 ")
+    reader = _AdmissionIterator(history)
+    monkeypatch.setattr(json, "dumps", observe_encoding)
+    payload = None
+    with pytest.raises(CancellationRequested) as failure:
+        payload = to_responses_input(reader, cancellation=token)
+    assert payload is None
+    assert (failure.value.reason, failure.value.turn_id) == (
+        " stop \u6771\\n ", " literal-\u00e9\\u1234 ",
+    )
+    assert encoded_chunks == [text[:1024], text[1024:2048]]
+    assert (reader.pulls, reader.closes) == (1, 1)
+    assert history[0].content[0] is part and part.text == text
+    assert history[0].source_references == (reference, reference)
+    assert all(item is reference for item in history[0].source_references)
+    snapshot = token.snapshot()
+    assert not snapshot.stopped and not snapshot.closed and not snapshot.external_outcome_unknown
+    expected = [{"role": "assistant", "content": [{"type": "input_text", "text": text}]}]
+    assert to_responses_input(history, cancellation=CancellationToken()) == expected
+    assert to_responses_input(history, cancellation=None) == expected
+    assert to_responses_input(history) == expected
+    wire_bytes = len(original_dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert to_responses_input(
+        history, max_bytes=wire_bytes, cancellation=CancellationToken(),
+    ) == expected
+    with pytest.raises(ValueError, match="input exceeds max_bytes"):
+        to_responses_input(history, max_bytes=wire_bytes - 1, cancellation=CancellationToken())
+
+
+def test_cancellation_between_parts_does_not_read_later_parts():
+    token = CancellationToken()
+    visited = []
+    converting = False
+
+    class ObservedText(TextPart):
+        def __getattribute__(self, name):
+            value = super().__getattribute__(name)
+            if name == "text":
+                visited.append(value)
+                if converting and value == "first":
+                    token.request("between parts")
+            return value
+
+    message = Message("user", [ObservedText("first"), ObservedText("second")])
+    visited.clear()
+    converting = True
+    reader = _AdmissionIterator([message, message])
+    with pytest.raises(CancellationRequested, match="between parts"):
+        to_responses_input(reader, cancellation=token)
+    assert visited == ["first"]
+    assert (reader.pulls, reader.closes) == (1, 1)
+
+
+def test_observed_cancellation_remains_exact_primary_when_cleanup_fails():
+    class RecordingToken(CancellationToken):
+        observed = None
+
+        def checkpoint(self):
+            try:
+                super().checkpoint()
+            except CancellationRequested as error:
+                self.observed = error
+                raise
+
+    token = RecordingToken(turn_id="turn-literal")
+    cleanup = OSError("reader release failed")
+
+    class Reader(_AdmissionIterator):
+        def __next__(self):
+            token.request("literal reason")
+            return super().__next__()
+
+    reader = Reader([Message("user", [TextPart("retained")])], cleanup_error=cleanup)
+    with pytest.raises(CancellationRequested) as failure:
+        to_responses_input(reader, cancellation=token)
+    assert failure.value is token.observed
+    assert failure.value.__cause__ is cleanup
+    assert (failure.value.reason, failure.value.turn_id) == ("literal reason", "turn-literal")
+    assert (reader.pulls, reader.closes) == (1, 1)
+
+
+@pytest.mark.parametrize("failure_kind", ["iterator", "validation", "cleanup"])
+def test_cleanup_cancellation_preserves_earlier_failures(failure_kind):
+    token = CancellationToken()
+    earlier = RuntimeError("iteration failed")
+    cleanup = OSError("release failed")
+
+    class Reader(_AdmissionIterator):
+        def close(self):
+            token.request("during release")
+            super().close()
+
+    reader = Reader(
+        [object()] if failure_kind == "validation" else [],
+        iteration_error=earlier if failure_kind == "iterator" else None,
+        cleanup_error=cleanup,
+    )
+    expected = {"iterator": RuntimeError, "validation": TypeError, "cleanup": CancellationRequested}
+    with pytest.raises(expected[failure_kind]) as failure:
+        to_responses_input(reader, cancellation=token)
+    if failure_kind == "iterator":
+        assert failure.value is earlier
+    elif failure_kind == "validation":
+        assert str(failure.value) == "messages must contain Message values"
+    else:
+        assert failure.value.reason == "during release"
+    assert failure.value.__cause__ is cleanup
+    assert reader.closes == 1
+
+
+@pytest.mark.parametrize("request_boundary", ["pull", "cleanup"])
+def test_cancellation_preserves_existing_cause_and_cleanup_failure(request_boundary):
+    original_cause = LookupError("original checkpoint cause")
+    cleanup = OSError("release failed")
+    observed = []
+
+    class RecordingToken(CancellationToken):
+        def checkpoint(self):
+            try:
+                super().checkpoint()
+            except CancellationRequested as error:
+                observed.append(error)
+                raise error from original_cause
+
+    token = RecordingToken(turn_id=" turn-\u6771\\n ")
+    reason = " stop \u00e9\\u1234 "
+
+    class Reader(_AdmissionIterator):
+        def __next__(self):
+            if request_boundary == "pull":
+                token.request(reason)
+            return super().__next__()
+
+        def close(self):
+            if request_boundary == "cleanup":
+                token.request(reason)
+            super().close()
+
+    reader = Reader([], cleanup_error=cleanup)
+    history = _AdmissionCollection(reader)
+    with pytest.raises(CancellationRequested) as failure:
+        to_responses_input(history, cancellation=token)
+    assert observed == [failure.value]
+    assert (failure.value.reason, failure.value.turn_id) == (reason, " turn-\u6771\\n ")
+    assert type(failure.value.__cause__) is ExceptionGroup
+    assert failure.value.__cause__.exceptions == (original_cause, cleanup)
+    assert (reader.pulls, reader.closes, history.closes) == (1, 1, 0)
+    snapshot = token.snapshot()
+    assert not snapshot.stopped and not snapshot.closed and not snapshot.external_outcome_unknown
+
+
+@pytest.mark.parametrize("earlier_failure", [None, "iterator", "validation"])
+def test_cancellation_raised_by_cleanup_is_not_observed_again(earlier_failure):
+    original_cause = LookupError("original checkpoint cause")
+    earlier = RuntimeError("pull failed")
+    observed = []
+
+    class RecordingToken(CancellationToken):
+        def checkpoint(self):
+            try:
+                super().checkpoint()
+            except CancellationRequested as error:
+                observed.append(error)
+                raise error from original_cause
+
+    token = RecordingToken(turn_id="retained-turn")
+
+    class Reader(_AdmissionIterator):
+        def close(self):
+            super().close()
+            token.request("during release")
+            token.checkpoint()
+
+    reader = Reader(
+        [object()] if earlier_failure == "validation" else [],
+        iteration_error=earlier if earlier_failure == "iterator" else None,
+    )
+    expected = {None: CancellationRequested, "iterator": RuntimeError, "validation": TypeError}
+    with pytest.raises(expected[earlier_failure]) as failure:
+        to_responses_input(reader, cancellation=token)
+    assert len(observed) == 1
+    cancelled = observed[0]
+    assert (cancelled.reason, cancelled.turn_id) == ("during release", "retained-turn")
+    assert cancelled.__cause__ is original_cause
+    if earlier_failure is None:
+        assert failure.value is cancelled
+    else:
+        if earlier_failure == "iterator":
+            assert failure.value is earlier
+        else:
+            assert str(failure.value) == "messages must contain Message values"
+        assert failure.value.__cause__ is cancelled
+    assert (reader.pulls, reader.closes) == (1, 1)
+
+
+def test_cleanup_only_failure_with_token_prevents_success_without_changing_facts():
+    token = CancellationToken(turn_id="retained-facts")
+    token.close()
+    before = token.snapshot()
+    cleanup = OSError("release failed")
+    reader = _AdmissionIterator([], cleanup_error=cleanup)
+    with pytest.raises(OSError) as failure:
+        to_responses_input(reader, cancellation=token)
+    assert failure.value is cleanup
+    assert token.snapshot() == before
+    assert (reader.pulls, reader.closes) == (1, 1)
+
+
+def test_cancellation_rejects_deferred_cleanup_without_running_or_warning():
+    executed = []
+    token = CancellationToken()
+
+    async def deferred_close():
+        executed.append("ran")
+
+    class Reader(_AdmissionIterator):
+        def __next__(self):
+            token.request("during pull")
+            return super().__next__()
+
+    with warnings.catch_warnings(record=True) as diagnostics:
+        warnings.simplefilter("always")
+        deferred = deferred_close()
+        reader = Reader([], cleanup_result=deferred)
+        with pytest.raises(CancellationRequested) as failure:
+            to_responses_input(reader, cancellation=token)
+        assert type(failure.value.__cause__) is TypeError
+        assert str(failure.value.__cause__) == "message iterator cleanup must be synchronous"
+        assert failure.value.reason == "during pull"
+        assert (reader.pulls, reader.closes) == (1, 1)
+        assert inspect.getcoroutinestate(deferred) == inspect.CORO_CLOSED
+        assert executed == []
+        del deferred, reader
+        gc.collect()
+    assert diagnostics == []
 
 
 def test_invalid_configuration_does_not_acquire_or_close_inputs():
