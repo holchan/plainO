@@ -4,6 +4,7 @@ import base64
 from contextlib import closing, contextmanager
 from copy import deepcopy
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import inspect
 import json
@@ -12,27 +13,32 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from threading import Thread
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from plaino.chat_completions import ChatCompletionsProvider
 from plaino.composition import compose_host
 from plaino.context import Record, Source
 from plaino.conversation_context import ConversationBinding
 from plaino.evidence_store import EvidenceStore
+from plaino.file_tools import ScopedFiles
 from plaino.governing_state import GoverningStore
 from plaino.grant_store import GrantStore
 from plaino.patch_tools import LocalPatchProvider
 from plaino.process_tools import AmbiguousLaunch, LocalProcessProvider, ProcessRequest
-from plaino.responses import ResponsesTransportError
+from plaino.providers import ProviderCapabilities
+from plaino.responses import ResponsesClient, ResponsesTransportError
 from plaino.retrieval import LexicalIndex, RetrievalLimits, RetrievalQuery
 from plaino.session import MemoryTurnStore, ToolObservations, TurnError, TurnRunner
 from plaino.store import TurnStore
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from plaino.tool_permissions import PermissionProposal
 from plaino.tool_views import ToolView
+from plaino.tools import ToolRegistry
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -978,6 +984,325 @@ def test_live_experiment_requires_explicit_opt_in_before_io(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="PLAINO_LIVE_PROVIDER=1"):
         workflow.live_experiment(tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_host_selection_is_explicit_and_idle(tmp_path):
+    class FalseyStream:
+        def __bool__(self):
+            return False
+
+        stream = Mock()
+
+    client = embedded.FixtureClient("shared")
+    stream = FalseyStream()
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    with TurnStore(tmp_path / "idle.sqlite") as store:
+        store.create_session("chat")
+        shared = compose_host(client, store=store, streaming=True, tools=tools,
+                              tool_observations=observations)
+        assert shared.turns.client is shared.streams.client is client
+        assert shared.turns.tools is shared.streams.tools is tools
+        assert shared.turns.tool_observations is shared.streams.tool_observations is observations
+        direct = compose_host(client, store=store, streaming=True, stream_client=stream,
+                              tools_for="direct", tools=tools, tool_observations=observations)
+        assert direct.streams.client is stream and direct.turns.client is client
+        assert direct.turns.tools is tools and direct.turns.tool_observations is observations
+        assert direct.streams.tools is direct.streams.tool_observations is None
+        for invalid in ("all", None, []):
+            with pytest.raises(ValueError, match="tools_for"):
+                compose_host(client, tools_for=invalid)
+        with pytest.raises(ValueError, match="streaming"):
+            compose_host(client, tools_for="stream")
+        with pytest.raises(ValueError, match="streaming"):
+            compose_host(client, stream_client=stream)
+        with pytest.raises(ValueError, match="TurnStore"):
+            compose_host(client, streaming=True, stream_client=stream)
+        with pytest.raises(TypeError, match="create"):
+            compose_host(stream, streaming=True, store=store)
+        with pytest.raises(TypeError, match="stream"):
+            compose_host(client, streaming=True, store=store, stream_client=False)
+        with pytest.raises(TypeError, match="stream"):
+            compose_host(SimpleNamespace(create=client.create), streaming=True, store=store, stream_client=None)
+        assert not store.events("chat") and not store.recover("chat")
+    assert not client.requests and not observations.events()
+    stream.stream.assert_not_called()
+
+
+def test_host_selection_uses_underlying_text_while_idle(tmp_path):
+    class Mode(str):
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+    class DisplayMode(Mode):
+        def __str__(self):
+            return "direct"
+
+    client = Mock(spec=["create"])
+    stream = Mock(spec=["stream"])
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("read_label", "Read the label.",
+                   {"type": "object", "properties": {}, "additionalProperties": False}, Mock())
+    tools.dispatch = Mock(wraps=tools.dispatch)
+    path = tmp_path / "selector.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        before = ledger_rows(path)
+        for selector in (Mode, DisplayMode):
+            with pytest.raises(ValueError, match="tools_for"):
+                compose_host(client, store=store, streaming=True, stream_client=stream,
+                             tools=tools, tool_observations=observations, tools_for=selector("STREAM"))
+            with pytest.raises(ValueError, match="streaming"):
+                compose_host(client, store=store, tools_for=selector("stream"))
+            host = compose_host(client, store=store, streaming=True, stream_client=stream,
+                                tools=tools, tool_observations=observations, tools_for=selector("stream"))
+            assert host.turns.tools is host.turns.tool_observations is None
+            assert host.streams.tools is host.tools is tools
+            assert host.streams.tool_observations is host.tool_observations is observations
+        assert ledger_rows(path) == before and not observations.events()
+    client.create.assert_not_called()
+    stream.stream.assert_not_called()
+    tools.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("tools_for", ["direct", "both", "stream"])
+def test_streaming_host_rejects_invalid_observer_while_idle(tmp_path, tools_for):
+    path = tmp_path / f"invalid-observer-{tools_for}.sqlite"
+    client = Mock(spec=["create", "stream"])
+    events = []
+    broken_bridge = ToolObservations()
+    broken_bridge.events = None
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        before = ledger_rows(path)
+        for observer in (events.append, broken_bridge):
+            tools = ToolRegistry(observe=observer)
+            tools.register("read_label", "Read the label.",
+                           {"type": "object", "properties": {}, "additionalProperties": False}, lambda: "blue")
+            tools.dispatch = Mock(wraps=tools.dispatch)
+            with pytest.raises(TypeError, match="tool_observations"):
+                compose_host(client, store=store, streaming=True, tools_for=tools_for,
+                             tools=tools, tool_observations=observer)
+            tools.dispatch.assert_not_called()
+        client.create.assert_not_called()
+        client.stream.assert_not_called()
+        assert not events and ledger_rows(path) == before
+
+
+@contextmanager
+def switch_receiver(*, drop=False):
+    posts, errors = [], []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append((self.path, request))
+            identifier = "selection" if len(posts) == 1 else "answer"
+            events = [{"type": "response.created", "response": {"id": identifier, "status": "in_progress"}}]
+            if not drop:
+                if len(posts) == 1:
+                    reply = workflow.call_reply("responses", identifier, "read-1", "read_colour", {})
+                    reply["output"][0]["status"] = "completed"
+                else:
+                    output, = request["input"]
+                    reply = workflow.text_reply("responses", identifier, json.loads(output["output"])["text"])
+                events.append({"type": "response.completed", "response": reply})
+            body = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Server(HTTPServer):
+        def handle_error(self, request, client_address):
+            errors.append(sys.exception())
+
+    with Server(("127.0.0.1", 0), Receiver) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/switch/v1", posts
+        finally:
+            server.shutdown()
+            thread.join()
+            if errors:
+                raise AssertionError("Switch receiver failed") from errors[0]
+
+
+class NativeText:
+    def __init__(self):
+        self.requests = []
+
+    def create(self, request):
+        self.requests.append(deepcopy(request))
+        history = [item["content"] for item in request["messages"] if item["role"] == "assistant"]
+        answer = history[-1] if history else "Ready."
+        return {"id": f"native-{len(self.requests)}", "choices": [{
+            "index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": answer},
+        }]}
+
+
+def split_host(store, native, url, tools, observations):
+    direct = ChatCompletionsProvider(native, instruction_role="developer", capabilities=ProviderCapabilities(
+        instructions=True, message_roles={"user", "assistant", "developer"},
+    ))
+    direct.create = Mock(wraps=direct.create)
+    stream = SimpleNamespace(stream=Mock(wraps=ResponsesClient(url, timeout=5).stream))
+    host = compose_host(direct, stream_client=stream, streaming=True, store=store,
+                        tools=tools, tool_observations=observations, tools_for="stream")
+    assert host.turns.client is direct and host.streams.client is stream
+    assert host.turns.store is host.streams.store is host.store is store
+    assert host.turns.tools is host.turns.tool_observations is None
+    assert host.tools is host.streams.tools is tools
+    assert host.tool_observations is host.streams.tool_observations is observations
+    direct.create.assert_not_called()
+    stream.stream.assert_not_called()
+    return host
+
+
+def exercise_split_host(path, url, drop):
+    source = path.parent / "source"
+    source.mkdir()
+    (source / "colour.txt").write_bytes(b"colour: blue\n")
+    files = ScopedFiles(source, max_read_bytes=4)
+    revision = files.inspect_file("colour.txt")["source"]["revision"]
+    reads = []
+
+    def read_colour():
+        if reads:
+            raise PermissionError("Only one selection authorized")
+        result = files.read_file("colour.txt", revision, 8, 12, 4)
+        reads.append(result)
+        return result
+
+    observations = ToolObservations()
+    tools = ToolRegistry(observe=observations)
+    tools.register("read_colour", "Read the approved colour.",
+                   {"type": "object", "properties": {}, "additionalProperties": False}, read_colour)
+    native = NativeText()
+    with TurnStore(path) as store:
+        store.create_session("chat")
+        host = split_host(store, native, url, tools, observations)
+        if drop:
+            with pytest.raises(DurableStreamingTurnError) as stopped:
+                host.streams.run("chat", "Read the colour.", instructions="Use the approved range.")
+            assert stopped.value.code == "stream_unknown"
+            assert stopped.value.stream_result.response_id == "selection"
+            assert stopped.value.stream_result.terminal_status is None
+            host.turns.client.create.assert_not_called()
+            host.streams.client.stream.assert_called_once()
+        else:
+            host.turns.run("chat", "Are you ready?", instructions="Greet me.")
+            assert not reads and not observations.events()
+            host.streams.run("chat", "Read the colour.", instructions="Use the approved range.", max_tool_rounds=1)
+    before = ledger_rows(path)
+    with TurnStore(path) as reopened:
+        replacement = NativeText()
+        resumed = split_host(reopened, replacement, url, tools, observations)
+        if drop:
+            pending, = resumed.streams.recover("chat")
+            assert pending["status"] == "needs_reconciliation" and pending["response"] is None
+            for runner, error in ((resumed.turns, TurnError), (resumed.streams, DurableStreamingTurnError)):
+                with pytest.raises(error) as blocked:
+                    runner.run("chat", "Continue.")
+                assert blocked.value.code == "needs_reconciliation"
+            resumed.turns.client.create.assert_not_called()
+            resumed.streams.client.stream.assert_not_called()
+            assert not observations.events() and not reads and not reopened.messages("chat")
+            assert ledger_rows(path) == before
+            return {"direct": len(native.requests) + len(replacement.requests), "status": pending["status"]}
+        result = resumed.turns.run("chat", "Repeat it.", instructions="Use history only.")
+        assert [event["phase"] for event in observations.events()] == ["attempted", "completed"]
+        return {"native": native.requests + replacement.requests, "reads": reads,
+                "answer": result.messages[-1]["content"]}
+
+
+def run_installed_switch(target, path, url, *, drop=False):
+    script = (
+        "from pathlib import Path; import json, runpy, sys; sys.path.insert(0, sys.argv[1]); import plaino; "
+        "assert Path(plaino.__file__).is_relative_to(Path(sys.argv[1])); "
+        "exercise = runpy.run_path(sys.argv[2])['exercise_split_host']; "
+        "print(json.dumps(exercise(Path(sys.argv[3]), sys.argv[4], sys.argv[5] == 'True')))"
+    )
+    completed = subprocess.run([
+        sys.executable, "-I", "-B", "-W", "error", "-c", script, str(target), str(Path(__file__).resolve()),
+        str(path), url, str(drop),
+    ], cwd=path.parent, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    return json.loads(completed.stdout)
+
+
+def test_split_host_clients_share_only_published_history(tmp_path, installed_wheel):
+    path = tmp_path / "switch.sqlite"
+    with switch_receiver() as (url, posts):
+        report = run_installed_switch(installed_wheel, path, url)
+    history = [{"role": "user", "content": "Are you ready?"}, {"role": "assistant", "content": "Ready."},
+               {"role": "user", "content": "Read the colour."}, {"role": "assistant", "content": "blue"},
+               {"role": "user", "content": "Repeat it."}, {"role": "assistant", "content": "blue"}]
+    assert report["native"] == [
+        {"model": "gpt-4.1", "stream": False, "messages": [{"role": "developer", "content": "Greet me."}, history[0]]},
+        {"model": "gpt-4.1", "stream": False, "messages": [
+            {"role": "developer", "content": "Use history only."}, *history[:5]]},
+    ]
+    assert [route for route, _ in posts] == ["/switch/v1/responses"] * 2
+    first, second = [request for _, request in posts]
+    common = {"model": "gpt-4.1", "stream": True, "instructions": "Use the approved range.", "tools": [{
+        "type": "function", "name": "read_colour", "description": "Read the approved colour.", "strict": False,
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    }]}
+    assert first == {**common, "input": history[:3]}
+    output, = second["input"]
+    assert second == {**common, "previous_response_id": "selection", "input": [
+        {"type": "function_call_output", "call_id": "read-1", "output": output["output"]}]}
+    evidence = {"kind": "evidence", "start": 8, "end": 12, "text": "blue", "selected_bytes": 4, "source": {
+        "path": "colour.txt", "revision": "sha256:" + hashlib.sha256(b"colour: blue\n").hexdigest(),
+        "encoding": "utf-8", "bytes": 13, "characters": 13,
+    }}
+    assert json.loads(output["output"]) == evidence and report["reads"] == [evidence]
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT response_json FROM turns WHERE session_id='chat' ORDER BY rowid").fetchall()
+        assert [json.loads(row)["messages"] for row, in rows] == [history[:2], history[2:4], history[4:]]
+        receipt, = db.execute("SELECT result_json FROM effects WHERE call_id='read-1'").fetchall()
+        assert json.loads(receipt[0])["result"] == output
+    assert report["answer"] == "blue"
+    print(f"direct={len(report['native'])} streamed={len(posts)} reads={len(report['reads'])} answer={report['answer']}")
+
+
+def test_split_host_interruption_blocks_both_clients(tmp_path, installed_wheel):
+    path = tmp_path / "split-drop.sqlite"
+    with switch_receiver(drop=True) as (url, posts):
+        report = run_installed_switch(installed_wheel, path, url, drop=True)
+    assert [route for route, _ in posts] == ["/switch/v1/responses"]
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT response_json FROM turns").fetchall() == [(None,)]
+        unknown = db.execute("SELECT tool_call_json FROM effects WHERE result_json IS NULL").fetchall()
+        assert sorted(json.loads(call)["type"] for call, in unknown) == ["model_request", "stream_publication"]
+    assert report == {"direct": 0, "status": "needs_reconciliation"}
+    print(f"direct={report['direct']} status={report['status']}")
+
+
+@pytest.fixture(scope="module")
+def installed_wheel(tmp_path_factory):
+    """Build/install only into this test's target; never modify the shared environment."""
+    tmp_path = tmp_path_factory.mktemp("provider-wheel")
+    wheel_dir, target = tmp_path / "wheels", tmp_path / "installed"
+    build = subprocess.run([
+        sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", str(wheel_dir), str(ROOT),
+    ], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert build.returncode == 0, build.stdout + build.stderr
+    wheel, = wheel_dir.glob("*.whl")
+    install = subprocess.run([
+        sys.executable, "-B", "-m", "pip", "install", "--no-index", "--no-deps",
+        "--target", str(target), str(wheel),
+    ], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert install.returncode == 0, install.stdout + install.stderr
+    return target
 
 
 def test_complete_examples_run_against_an_isolated_installed_wheel(tmp_path):

@@ -44,8 +44,9 @@ crash and reconciliation comparisons retain their original snapshots.
 
 For stateless chat, use a fresh `TurnRunner(client).run("chat", prompt)` per
 prompt. Reuse a runner or `compose_host(client)` for in-memory session history.
-On reopen or provider switch, `compose_host` wires the journal, registry and
-observer once for both runners. No app, graph or particular provider is required.
+`compose_host` only wires caller-owned components. It does not open a database,
+create a session, submit a prompt or dispatch a tool. No app, graph or particular
+provider is required.
 
 ```python
 from plaino.composition import compose_host
@@ -58,23 +59,73 @@ with TurnStore(path) as store:
     previous = host.streams.recover("chat")  # existing session, no submission
 ```
 
-Serialize turns and recovery on caller-owned stores. Streaming needs a journal
-and a client with `create` and `stream`. Omit tools and observations for chat.
+The direct client needs `create(payload)`. With `streaming=True`, supply a
+`TurnStore` and either give that client `stream(payload)` too or pass a separate
+`stream_client`. Omitting `stream_client` or passing `None` reuses the direct
+client. A missing method fails at construction, not by switching clients at run
+time. Omit tools and observations for ordinary chat.
 Each context store works alone; `host.memory` requires both. Pass `prepared_context`
 and current `authority` explicitly. The [example](../examples/embedded_composition.py)
 checks both chat lifetimes and two scripted streams across reopen. `replay=0`
 describes these requests, not remote exactly-once delivery.
 
-If `client.capabilities` is a `ProviderCapabilities` declaration with
-`streaming=False`, `compose_host(..., streaming=True)` raises
+If the selected stream client's `capabilities` is a `ProviderCapabilities`
+declaration with `streaming=False`, `compose_host(..., streaming=True)` raises
 `UnsupportedCapability` with `capability == "streaming"` before recording a
 turn or sending a request. There is no automatic fallback. Choose a compatible
-client with `compose_host(streaming_client, store=store, streaming=True)` on
+client with `compose_host(client, stream_client=streaming_client, store=store, streaming=True)` on
 the same journal, or choose direct chat with `compose_host(client, store=store)`.
 Only `run` submits the prompt. If a previous stream disconnected after sending,
 switching clients does not clear its unknown effects. Inspect them with
 `python -m plaino.cli --state chat.sqlite --state-status --durable-stream`
 and follow [stream recovery](streaming-store.md) before continuing.
+
+### Switch clients within one conversation
+
+For a create-only `ChatCompletionsProvider` and a separate Responses stream,
+keep the registry and its `ToolObservations` bridge off the direct path. Given
+a new journal, a registry built with `observe=observations` and a host-approved
+read handler, submit each prompt explicitly:
+
+```python
+def open_host(store):
+    return compose_host(text_provider, store=store, streaming=True,
+                        stream_client=responses, tools_for="stream",
+                        tools=registry, tool_observations=observations)
+
+with TurnStore(path) as store:
+    store.create_session("chat")
+    host = open_host(store)
+    host.turns.run("chat", "Are you ready?", instructions="Greet me.")
+    host.streams.run("chat", "Read the colour.", instructions="Use the approved range.",
+                     max_tool_rounds=1)
+
+with TurnStore(path) as reopened:
+    answer = open_host(reopened).turns.run("chat", "Repeat it.", instructions="Use history only.")
+    print(answer.messages[-1]["content"])
+```
+
+`tools_for="both"` (default) shares the supplied registry and observer with
+all enabled runners. `"direct"` or `"stream"` gives them only to that runner;
+`host.tools` and `host.tool_observations` still reference the supplied objects.
+With streaming enabled, any supplied bridge must be a `ToolObservations` with
+callable `events()`, even for `"direct"`. A plain registry callback is not a
+bridge and fails at construction, before a turn or tool attempt is recorded.
+Neither selection grants permission. The host controls the allowed read, path,
+revision and range. A stream override or `"stream"` selection requires streaming.
+
+Serialize submissions and recovery for the session. Each runner owns its own
+continuation; the shared journal carries published conversation text, not old
+instructions or tool results, into the next prompt. If a stream drops, the
+other client is not a fallback. Even after reopening with new clients, both
+runners refuse new work with `needs_reconciliation` until the caller establishes
+the outcome and [reconciles the stream](streaming-store.md).
+
+Run `python -B -m pytest -q -s -W error -o pythonpath=src tests/test_provider_workflows.py -k split_host`
+to exercise the installed wheel with a scripted native client, loopback HTTP/SSE,
+a real pinned file read and SQLite reopen. Expect `direct=2 streamed=2 reads=1 answer=blue`
+and, for a separate interrupted stream, `direct=0 status=needs_reconciliation`.
+These checks do not contact a live model.
 
 In `tests/test_provider_workflows.py`, `project_search_host` exposes only
 `search_text` via its Chat Completions view. A legacy edit gets `unapproved_tool`
