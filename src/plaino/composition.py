@@ -5,8 +5,10 @@ from __future__ import annotations
 import inspect
 import math
 import re
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Literal, Protocol
 
 from .evidence_store import EvidenceStore
 from .governing_state import GoverningStore
@@ -118,6 +120,10 @@ def preview_direct_request(runner: TurnRunner, session_id: str, user_input: str,
     return deepcopy(result)
 
 
+class StreamClient(Protocol):
+    def stream(self, payload: dict) -> Iterator[dict]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ConversationHost:
     """Selected runners and dependencies; ``store`` names only a supplied journal."""
@@ -138,15 +144,29 @@ def compose_host(client: ResponsesClient, *, tools: ToolRegistry | None = None,
                  evidence: EvidenceStore | None = None,
                  tool_observations: ToolObservations | None = None,
                  streaming: bool = False,
-                 limits: StreamingTurnLimits | None = None) -> ConversationHost:
+                 limits: StreamingTurnLimits | None = None,
+                 stream_client: StreamClient | None = None,
+                 tools_for: Literal["both", "direct", "stream"] = "both") -> ConversationHost:
     """Wire selected components without submitting work or opening stores.
 
     TurnRunner keeps history in memory unless given a journal. Streaming
-    requires that same journal, both create and stream, and streaming support
-    when the client declares ProviderCapabilities.
+    requires that same journal and uses client.stream unless a separate
+    client is supplied. Route the registry and its observer together.
     """
     if type(streaming) is not bool:
         raise TypeError("streaming must be a bool")
+    if not isinstance(tools_for, str):
+        raise ValueError("tools_for must be 'both', 'direct' or 'stream'")
+    tools_for = str.__str__(tools_for)
+    if tools_for not in ("both", "direct", "stream"):
+        raise ValueError("tools_for must be 'both', 'direct' or 'stream'")
+    if not streaming and (stream_client is not None or tools_for == "stream"):
+        raise ValueError("stream_client and tools_for='stream' require streaming=True")
+    if streaming and tool_observations is not None:
+        if not isinstance(tool_observations, ToolObservations):
+            raise TypeError("tool_observations must be ToolObservations or None")
+        if not callable(getattr(tool_observations, "events", None)):
+            raise TypeError("tool_observations must provide events()")
     if governing is not None and not isinstance(governing, GoverningStore):
         raise TypeError("governing must be a GoverningStore or None")
     if evidence is not None and not isinstance(evidence, EvidenceStore):
@@ -154,15 +174,20 @@ def compose_host(client: ResponsesClient, *, tools: ToolRegistry | None = None,
     if streaming:
         if store is None:
             raise ValueError("durable streaming requires a caller-owned TurnStore")
-        capabilities = getattr(client, "capabilities", None)
+        capabilities = getattr(client if stream_client is None else stream_client, "capabilities", None)
         if isinstance(capabilities, ProviderCapabilities):
             capabilities.require(ProviderCapabilities(streaming=True))
     memory = (MemoryContext(governing, evidence)
               if governing is not None and evidence is not None else None)
-    turns = TurnRunner(client, tools, store, tool_observations=tool_observations)
-    streams = (DurableStreamingTurnRunner(client, store, tools=tools,
-                                          tool_observations=tool_observations,
-                                          limits=limits)
-               if streaming else None)
+    turns = TurnRunner(client, tools if tools_for != "stream" else None, store,
+                       tool_observations=tool_observations if tools_for != "stream" else None)
+    streams = None
+    if streaming:
+        streams = DurableStreamingTurnRunner(
+            client if stream_client is None else stream_client, store,
+            tools=tools if tools_for != "direct" else None,
+            tool_observations=tool_observations if tools_for != "direct" else None,
+            limits=limits,
+        )
     return ConversationHost(turns, streams, memory, governing, evidence,
                             tools, store, tool_observations)
