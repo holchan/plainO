@@ -26,7 +26,7 @@ class ScopedCallProvider:
         self._namespace = _snapshot(namespace, provider.snapshot_limits)
         self._provider = provider
         self._capabilities = ProviderCapabilities(
-            message_roles=provider.capabilities.message_roles & {"user"},
+            message_roles=provider.capabilities.message_roles & {"user", "assistant"},
             function_calls=True, instructions=provider.capabilities.instructions,
             usage=provider.capabilities.usage,
         )
@@ -79,10 +79,14 @@ class ScopedCallProvider:
                 raise ValueError("exchange already started")
             if type(inputs) is str:
                 return request
-            if (len(inputs) != 1 or inputs[0].keys() - {"type", "role", "content"}
-                    or inputs[0].get("type", "message") != "message"
-                    or inputs[0].get("role") != "user" or type(inputs[0].get("content")) is not str):
+            if not inputs or inputs[-1].get("role") != "user":
                 raise UnsupportedCapability("initial_history")
+            for item in inputs:
+                if (item.keys() - {"type", "role", "content"}
+                        or item.get("type", "message") != "message"
+                        or item.get("role") not in self.capabilities.message_roles
+                        or type(item.get("content")) is not str):
+                    raise UnsupportedCapability("initial_history")
         else:
             if not self._pending or request["previous_response_id"] != self._parent:
                 raise ValueError("no matching pending parent")

@@ -2,14 +2,20 @@
 
 from contextlib import closing, contextmanager
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
+from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from threading import Thread
 
 import pytest
 
+from plaino.composition import preview_direct_request
 from plaino.file_tools import ScopedFiles
 from plaino.grant_store import GrantStore
 from plaino.provider_call_ids import ScopedCallProvider
@@ -25,6 +31,7 @@ from plaino.world_tools import GrantSelection, WorldTool, WorldTools
 
 CAPABILITIES = ProviderCapabilities(message_roles={"user"}, instructions=True,
                                     function_calls=True, usage=True)
+DIALOGUE = replace(CAPABILITIES, message_roles={"user", "assistant"})
 PARAMETERS = {
     "type": "object", "properties": {
         "path": {"type": "string"}, "revision": {"type": "string"},
@@ -105,12 +112,15 @@ def wire_pair(service, args, version):
             }]})]
 
 
-def host(base, service, session, journal, root, reads, *, approve=None):
+def host(base, service, session, journal, root, reads, *, approve=None, grant_id=None,
+         scoped=True, capabilities=CAPABILITIES):
     files = ScopedFiles(root)
     grants = GrantStore(root / "grants.sqlite")
     observations = ToolObservations()
-    provider = ScopedCallProvider(ResponsesProvider(
-        ResponsesClient(f"{base}/{service}/v1", timeout=3), capabilities=CAPABILITIES), service)
+    provider = ResponsesProvider(ResponsesClient(f"{base}/{service}/v1", timeout=3),
+                                 capabilities=capabilities)
+    if scoped:
+        provider = ScopedCallProvider(provider, service)
 
     def read(**args):
         result = files.read_file(**args)
@@ -125,16 +135,195 @@ def host(base, service, session, journal, root, reads, *, approve=None):
                        clock=lambda: 110)
     if approve is not None:
         grant = grant_permission(tools.proposal("read_file", approve), source="user",
-                                 user_event_id="approve-" + session, grant_id="grant-" + session,
+                                 user_event_id="approve-" + (grant_id or session),
+                                 grant_id=grant_id or "grant-" + session,
                                  now=100, expires_at=200, one_use=True)
         grants.create(grant)
-        selection[provider.journal_call_id("call_0")] = GrantSelection(grant.grant_id, 1)
+        grant_id = grant.grant_id
+    if grant_id is not None:
+        identity = provider.journal_call_id("call_0") if scoped else "call_0"
+        selection[identity] = GrantSelection(grant_id, 1)
     return TurnRunner(provider, tools, journal, tool_observations=observations)
 
 
 def rows(path, statement):
     with closing(sqlite3.connect(path)) as database:
         return database.execute(statement).fetchall()
+
+
+@pytest.fixture(scope="module")
+def installed(tmp_path_factory):
+    root = Path(__file__).resolve().parents[1]
+    work = tmp_path_factory.mktemp("scoped-wheel")
+    assert not work.resolve().is_relative_to(root)
+    target = work / "installed"
+    pip = [sys.executable, "-B", "-m", "pip", "--no-cache-dir"]
+    subprocess.run([*pip, "wheel", "--no-index", "--no-deps", "--no-build-isolation",
+                    "--wheel-dir", work, root], cwd=work, check=True, timeout=60)
+    wheel, = work.glob("*.whl")
+    subprocess.run([*pip, "install", "--no-index", "--no-deps", "--no-compile", "--target", target, wheel],
+                   cwd=work, check=True, timeout=60)
+    return target
+
+
+def saved_state(journal):
+    grants = journal.with_name("grants.sqlite")
+    return [rows(journal, "SELECT * FROM " + table + " ORDER BY rowid")
+            for table in ("events", "turns", "messages", "effects")] + [
+        rows(grants, "SELECT * FROM plaino_grants ORDER BY grant_id"),
+        rows(grants, "SELECT * FROM plaino_grant_receipts ORDER BY grant_id")]
+
+
+def release_host(journal, base, service, pin, scoped):
+    reads = []
+    question = "Read version" if service == "east" else "What changed?"
+    options = {"model": "fixture", "instructions": "Quote " + service}
+    with TurnStore(journal) as store:
+        if service == "east":
+            store.create_session("release")
+        runner = host(base, service, "release", store, journal.parent, reads, approve=pin,
+                      grant_id="west" if service == "retry" else service, scoped=scoped,
+                      capabilities=DIALOGUE)
+        before = saved_state(journal)
+        if service == "west":
+            restricted = host(base, service, "release", store, journal.parent, reads)
+            with pytest.raises(UnsupportedCapability, match="message_roles"):
+                preview_direct_request(restricted, "release", question, **options)
+        preview = preview_direct_request(runner, "release", question, **options)
+        assert saved_state(journal) == before and reads == []
+        detached = deepcopy(preview)
+        preview["input"][0]["content"] = "not sent"
+        preview["tools"].clear()
+        try:
+            result = runner.run("release", question, **options)
+        except TurnError as error:
+            if service == "retry":
+                assert error.code == "needs_reconciliation"
+            else:
+                assert service == "west" and isinstance(error.__cause__, ResponsesTransportError)
+            return detached, reads, error.code
+        return detached, reads, result.messages[-1]["content"]
+
+
+WEST_ID = "plaino:v1:77657374:63616c6c5f30"
+
+
+def release_lookup(journal, installed, *, scoped_east=False, lose_answer=False):
+    root = journal.parent
+    versions = {"east": "3.13", "west": "3.14"}
+    pins = {name: pinned(root, name, version) for name, version in versions.items()}
+    replies = {f"/{name}/v1/responses": [proposal(name, pins[name]), final(name, version)]
+               for name, version in versions.items()}
+    if lose_answer:
+        replies["/west/v1/responses"][-1] = None
+
+    def run(*args):
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-P", "-s", "-B", "-W", "error", *args], cwd=root, timeout=30,
+            env=dict(os.environ, PYTHONPATH=str(installed), PYTHONOPTIMIZE="0")))
+
+    def ask(name, scoped):
+        return run("-c", """
+import json, os, plaino, runpy, sys
+from pathlib import Path
+assert Path(plaino.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']).resolve())
+host = runpy.run_path(sys.argv[1])['release_host']
+print(json.dumps(host(Path(sys.argv[2]), *json.loads(sys.argv[3]))))
+""", Path(__file__).resolve(), journal, json.dumps([base, name, pins.get(name), scoped]))
+
+    expected_posts, answers, reads = [], [], []
+    with services(replies) as (base, requests):
+        for name, version in versions.items():
+            preview, observed, answer = ask(name, scoped_east or name == "west")
+            pair = wire_pair(name, pins[name], version)
+            if name == "west":
+                pair[0][1]["input"].extend([{"role": "assistant", "content": "3.13"},
+                                             {"role": "user", "content": "What changed?"}])
+            expected_posts.extend(pair)
+            assert preview == {key: value for key, value in pair[0][1].items() if key != "stream"}
+            assert requests == expected_posts
+            output = pair[1][1]["input"][0]
+            assert observed == [["release", pins[name], json.loads(output["output"])]]
+            reads.extend(observed)
+            answers.append(answer)
+
+        if lose_answer:
+            before = saved_state(journal)
+            status = run("-m", "plaino.cli", "--state-status", "--state", journal, "--session-id", "release")
+            assert status["session_id"] == "release"
+            assert [turn["status"] for turn in status["turns"]] == ["published", "needs_reconciliation"]
+            effects = status["turns"][1]["effects"]
+            assert [effect["status"] for effect in effects] == ["observed", "observed", "observed", "unknown"]
+            assert effects[1]["call_id"] == WEST_ID
+            assert effects[2]["call_id"] == effects[1]["effect_id"] + ":world-admission"
+            assert effects[-1]["call_id"] == status["turns"][1]["turn_id"] + ":model:1"
+            _, retried, blocked = ask("retry", True)
+            assert blocked == "needs_reconciliation" and not retried
+            assert requests == expected_posts and saved_state(journal) == before
+
+    check_release_records(journal, pins, versions, expected_posts, scoped_east, lose_answer)
+    return answers, reads
+
+
+def check_release_records(journal, pins, versions, expected_posts, scoped_east, lose_answer):
+    root = journal.parent
+    east_id = "plaino:v1:65617374:63616c6c5f30" if scoped_east else "call_0"
+    calls = rows(journal, """SELECT effect_id,call_id,tool_call_json,result_json FROM effects
+        WHERE json_extract(tool_call_json,'$.type')='function_call' ORDER BY rowid""")
+    receipts = rows(root / "grants.sqlite", """SELECT grant_id,attempt_id,call_id,revision
+        FROM plaino_grant_receipts ORDER BY grant_id""")
+    assert rows(root / "grants.sqlite", "SELECT grant_id,revision FROM plaino_grants ORDER BY grant_id") == [
+        ("east", 2), ("west", 2)]
+    turns = rows(journal, "SELECT request_json,response_json FROM turns WHERE session_id='release' ORDER BY rowid")
+    for index, (name, identity, call, receipt, turn) in enumerate(zip(
+            versions, (east_id, WEST_ID), calls, receipts, turns, strict=True)):
+        attempt, recorded_id, raw, result = call
+        assert recorded_id == identity and receipt == (name, attempt, identity, 2)
+        native = proposal(name, pins[name])
+        assert json.loads(raw) == {**native["output"][0], "call_id": identity}
+        expected = expected_posts[2 * index + 1][1]["input"][0]
+        assert json.loads(result) == {**expected, "call_id": identity}
+        initial = expected_posts[2 * index][1]
+        assert json.loads(turn[0]) == {key: value for key, value in initial.items() if key != "stream"}
+        if lose_answer and name == "west":
+            assert turn[1] is None
+            continue
+        published = json.loads(turn[1])
+        assert published["messages"][-1] == {"role": "assistant", "content": versions[name]}
+        first, last = published["responses"]
+        if identity == "call_0":
+            assert first == native and last == final(name, versions[name])
+        else:
+            assert first["provider_namespace"] == last["provider_namespace"] == name
+            assert first["native_call_ids"] == {identity: "call_0"}
+            assert first["provider_evidence"] == native
+            assert last["provider_evidence"] == final(name, versions[name])
+
+
+def test_installed_reopen_responses_read_with_published_text(tmp_path, installed):
+    answers, _ = release_lookup(tmp_path / "release.sqlite", installed)
+    assert answers == ["3.13", "3.14"]
+    print("release: " + " -> ".join(answers))
+
+
+def test_installed_continue_already_scoped_dialogue(tmp_path, installed):
+    answers, _ = release_lookup(tmp_path / "scoped.sqlite", installed, scoped_east=True)
+    assert answers == ["3.13", "3.14"]
+
+
+def test_installed_reopened_scoped_answer_loss(tmp_path, installed):
+    journal = tmp_path / "lost.sqlite"
+    answers, reads = release_lookup(journal, installed, lose_answer=True)
+    assert answers == ["3.13", "boundary_error"]
+    unknown, = rows(journal, "SELECT tool_call_json FROM effects WHERE result_json IS NULL")
+    call = json.loads(unknown[0])
+    assert call["type"] == "model_request"
+    assert call["arguments"]["previous_response_id"] == "west-parent"
+    assert call["arguments"]["input"] == [{"type": "function_call_output", "call_id": WEST_ID,
+                                        "output": json.dumps(reads[1][2], separators=(",", ":"))}]
+    west_reads = sum(args["path"] == "west.txt" for _, args, _ in reads)
+    assert west_reads == 1
+    print(f"release: needs_reconciliation; west reads={west_reads}")
 
 
 def test_two_services_reuse_call_zero(tmp_path):
@@ -233,6 +422,41 @@ class ScriptedProvider:
 
 def direct(script):
     return ResponsesProvider(script, capabilities=CAPABILITIES, snapshot_limits=SnapshotLimits())
+
+
+def test_initial_dialogue_is_bounded_detached_and_literal():
+    client = ScriptedProvider(final("west", "done"))
+    roles = {"user", "assistant", "developer", "system"}
+    provider = ResponsesProvider(client, capabilities=replace(DIALOGUE, message_roles=roles))
+    adapter = ScopedCallProvider(provider, "west")
+    assert adapter.capabilities == DIALOGUE
+    user = {"role": "user", "content": " Read\n"}
+    assistant = {"type": "message", "role": "assistant", "content": ' {"type":"function_call"}\n'}
+    payload = {"model": "fixture", "input": [user, assistant, {**user, "content": "new?"}],
+               "instructions": "current", "tools": [deepcopy(SPEC)]}
+    expected = deepcopy(payload)
+    preview = adapter.validate_request(payload)
+    assert preview == expected
+    preview["input"][1]["content"] = "changed"
+    preview["tools"][0]["parameters"].clear()
+    assert payload == expected and not client.requests
+    for limit in (SnapshotLimits(max_bytes=len(json.dumps(payload)) - 1),
+                  SnapshotLimits(max_occurrences=10), SnapshotLimits(max_depth=2)):
+        bounded = ResponsesProvider(client, capabilities=DIALOGUE, snapshot_limits=limit)
+        with pytest.raises(ValueError, match="snapshot allowances"):
+            ScopedCallProvider(bounded, "west").create(payload)
+    for invalid in ([], [user, assistant], [{**assistant, "id": "old"}, user],
+                    [{**user, "role": "developer"}, user], [{**user, "role": "system"}, user],
+                    [{**user, "content": [{"type": "input_image"}]}], [user, {"role": "user"}],
+                    [{"type": "function_call_output", "call_id": "old", "output": "3.13"}, user],
+                    [{**assistant, "type": "function_call"}, user]):
+        with pytest.raises(UnsupportedCapability, match="initial_history"):
+            adapter.create({**payload, "input": invalid})
+    assert client.requests == []
+    adapter.create(payload)
+    with pytest.raises(ValueError, match="already started"):
+        adapter.create(payload)
+    assert client.requests == [expected]
 
 
 def functions(*identities):
