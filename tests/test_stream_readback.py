@@ -1,7 +1,9 @@
 """Scripted provider replies over real loopback HTTP, with durable local effects."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from copy import deepcopy
 from dataclasses import asdict, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ from plaino.store import TurnStore
 from plaino.session import TurnError, TurnRunner
 from plaino.stream_readback import inspect_prepared_response, prepare_direct_reconciliation
 from plaino.stream_readback import StreamReadback, inspect_stream_attempt, prepare_stream_reconciliation
+from plaino.stream_readback import prepare_tool_continuation_reconciliation
 from plaino.streaming_store import DurableStreamingTurnError, DurableStreamingTurnRunner
 from test_cli import adopt_cli_rule, completed, installed_cli, saved_state_snapshot, sse_reply, stream_events
 from test_responses import json_reply, provider, reply
@@ -83,6 +86,9 @@ def test_direct_readback_is_detached_and_never_settles(queued_direct, local_stat
     with TurnStore(path, read_only=True) as store:
         before = store.recover("release"), store.events("release")
         receipt = inspect_prepared_response(store, remote, **selection)
+        with pytest.raises(TypeError):
+            prepare_tool_continuation_reconciliation(store, receipt, tool_effect_id="not-a-tool", tool_call_id="none",
+                tool_readback_id="file-receipt", tool_outcome="confirmed", **DECISION, **WINDOW)
         assert (receipt.local_status, receipt.call_id, receipt.response_id) == (local_status, "direct:model:0", "job-7")
         remote.observation["status"] = "changed"
         assert receipt.observation["status"] == status
@@ -383,6 +389,374 @@ def test_inspect_interrupted_second_round(tmp_path):
         lookup = requests[-1]
         print(f"{lookup['method']} {lookup['path']} remote={receipt.observation['status']} "
               f"local={receipt.local_status} dispatches={len(dispatches)}")
+
+
+CONTINUATION_HOST = r'''
+import json, sys
+from dataclasses import asdict
+from pathlib import Path
+from plaino.providers import ProviderCapabilities, ResponsesProvider
+from plaino.responses import ResponsesClient
+from plaino.session import ToolObservations
+from plaino.store import TurnStore
+from plaino.stream_readback import StreamReadback, inspect_stream_attempt, prepare_tool_continuation_reconciliation
+from plaino.streaming_store import DurableStreamingTurnRunner, DurableStreamingTurnError
+from plaino.tools import ToolRegistry
+
+action, state, destination, endpoint = sys.argv[1:]
+data = json.load(sys.stdin)
+client = ResponsesClient(endpoint, timeout=3)
+window = dict(limit=1, max_effects=5, max_bytes=100_000)
+with TurnStore(state) as store:
+    if action == "start":
+        def append(value):
+            with Path(destination).open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(value + "\n")
+            return {"appended": value}
+        observations = ToolObservations()
+        tools = ToolRegistry(observe=observations)
+        tools.register("append", "Append one value", {
+            "type": "object", "properties": {"value": {"type": "string"}},
+            "required": ["value"], "additionalProperties": False}, append)
+        store.create_session("chat")
+        runner = DurableStreamingTurnRunner(client, store, tools=tools, tool_observations=observations)
+        try:
+            runner.run("chat", "Append first and summarize", model="fixture-model", instructions="Original rule.")
+        except DurableStreamingTurnError as error:
+            assert error.code == "stream_unknown"
+        else:
+            raise AssertionError("Expected a dropped continuation")
+        print(json.dumps(store.recover("chat")[0]))
+    else:
+        runner = DurableStreamingTurnRunner(client, store)
+        if action == "inspect":
+            adapter = ResponsesProvider(client, capabilities=ProviderCapabilities(outcome_inspection=True), inspect=client.retrieve)
+            receipt = inspect_stream_attempt(store, adapter, session_id="chat", **data, **window)
+            print(json.dumps(asdict(receipt)))
+        else:
+            receipt = StreamReadback(**data["receipt"])
+            before = store.events("chat")
+            try:
+                draft = prepare_tool_continuation_reconciliation(store, receipt, **data["options"], **window)
+            except ValueError:
+                assert data.get("reject"), "Unexpected refusal"
+                draft = "rejected"
+            assert store.events("chat") == before
+            try:
+                runner.run("chat", "Must not send", model="fixture-model")
+            except DurableStreamingTurnError as error:
+                assert error.code == "needs_reconciliation"
+            else:
+                raise AssertionError("Draft released the fence")
+            if action == "apply":
+                assert draft == data["draft"]
+                runner.reconcile("chat", receipt.turn_id, draft)
+            else:
+                print(json.dumps(dict(draft=draft, status=runner.recover("chat")[0]["status"])))
+if action == "apply":
+    with TurnStore(state) as store:
+        runner = DurableStreamingTurnRunner(client, store)
+        assert runner.recover("chat")[0]["status"] == "reconciled" and not store.messages("chat")
+        runner.run("chat", "New question", model="fixture-model", instructions="Corrected rule.")
+    print(json.dumps("reconciled"))
+'''
+
+
+@contextmanager
+def continuation_host(installed_cli, state, *, first=None, partial=None, remote=None, progress=False):
+    destination, target = installed_cli
+    appended = state.with_name("appended.txt")
+    call = append_call()
+    added = dict(type="response.output_item.added", output_index=0, item=dict(call, status="in_progress"))
+    done = dict(type="response.output_item.done", item={key: value for key, value in call.items() if key != "type"})
+    initial = first if first is not None else [tool_stream(call, identity="resp_first")[0], added,
+        dict(type="future.provider.metric", item_id=call["id"], name="latency_ms",
+             item={"id": call["id"], "type": "opaque-metric"}),
+        dict(type="response.function_call_arguments.done", item_id=call["id"], arguments=call["arguments"]),
+        done, tool_stream(call, identity="resp_first")[-1]]
+    if progress:
+        initial.insert(2, dict(type="response.in_progress", response=dict(id="resp_first", status="in_progress",
+            output=[dict(call, status="in_progress", arguments="{")])))
+    prefix = partial if partial is not None else events("resp_second")[:-1]
+    response = remote if remote is not None else dict(events("resp_second", "Readback wording")[-1]["response"],
+                                                     previous_response_id="resp_first")
+    streams = iter((initial, prefix, events("fresh", "New answer")))
+
+    def respond(handler):
+        if handler.command == "GET":
+            json_reply(response)(handler)
+            return
+        stream = next(streams)
+        body = wire(stream)
+        if stream is not prefix:
+            reply(handler, body, media_type="text/event-stream")
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(body) + 100))
+        handler.end_headers()
+        handler.wfile.write(body)
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    def host(action, **data):
+        bootstrap = f"import sys; sys.path.insert(0, {str(target)!r})\n"
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-W", "error", "-c", bootstrap + CONTINUATION_HOST,
+                                 action, state, appended, base + "/v1"], cwd=destination,
+                                input=json.dumps(data).encode(), capture_output=True, timeout=20, check=False)
+        assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    with provider(respond) as (base, requests):
+        turn = host("start")
+        initial, publication, tool, model, diagnostic = turn["effects"]
+        assert diagnostic["tool_call"]["arguments"]["observation"]["raw_evidence"] == prefix
+        assert appended.read_bytes() == b"first\n"
+        options = dict(DECISION, tool_effect_id=tool["effect_id"], tool_call_id=tool["call_id"],
+                       tool_readback_id="appended.txt:sha256:" + hashlib.sha256(appended.read_bytes()).hexdigest(),
+                       tool_outcome="confirmed")
+        receipt = host("inspect", turn_id=turn["turn_id"], effect_id=model["effect_id"])
+        assert [(entry["method"], entry["path"]) for entry in requests] == [
+            ("POST", "/v1/responses"), ("POST", "/v1/responses"), ("GET", "/v1/responses/resp_second")]
+        assert json.loads(requests[0]["body"]) == initial["tool_call"]["arguments"]
+        assert json.loads(requests[1]["body"])["input"] == [tool["result"]["result"]]
+        yield host, turn, options, receipt, requests
+        assert appended.read_bytes() == b"first\n"
+
+
+@pytest.mark.parametrize("variant", ["control", "content_part.added", "content_part.done", "progress", "reasoning"])
+def test_reconcile_interrupted_tool_continuation_from_readbacks(installed_cli, tmp_path, variant):
+    state = tmp_path / "continuation.sqlite"
+    message = events("resp_second")[-1]["response"]["output"][0]
+    prefix = events("resp_second")[:-1] + [dict(type="response.output_item.done", item={
+        key: value for key, value in message.items() if key != "type"})]
+    if variant.startswith("content_part."):
+        prefix = [prefix[0], dict(type="response." + variant, item_id=message["id"], output_index=0,
+                  content_index=0, part={"type": "output_text", "text": ""}), prefix[-1]]
+    remote = dict(events("resp_second", "Readback wording")[-1]["response"], previous_response_id="resp_first")
+    if variant == "reasoning":
+        remote["output"].append(dict(id="reason_second", type="reasoning", summary=[dict(type="summary_text", text="Summary")],
+                                     content=[dict(type="reasoning_text", text="Reason")]))
+    with continuation_host(installed_cli, state, partial=prefix, remote=remote, progress=variant == "progress") as (
+            host, turn, options, receipt, requests):
+        before = saved_state_snapshot(state)
+        review = host("draft", receipt=receipt, options=options)
+        assert review["status"] == "needs_reconciliation" and saved_state_snapshot(state) == before
+        draft = review["draft"]
+        initial, publication, tool, model, diagnostic = turn["effects"]
+        assert draft["effect_ids"] == [publication["effect_id"], model["effect_id"]]
+        assert set(draft) == {"session_id", "turn_id", "effect_ids", "initial_model", "publication",
+                              "tool", "provider", "diagnostic", "authority"}
+        for name, effect in (("initial_model", initial), ("publication", publication), ("tool", tool),
+                             ("provider", model), ("diagnostic", diagnostic)):
+            assert {key: draft[name][key] for key in ("effect_id", "call_id")} == {
+                key: effect[key] for key in ("effect_id", "call_id")}
+        with TurnStore(state, read_only=True) as store:
+            typed = StreamReadback(**deepcopy(receipt))
+            assert prepare_tool_continuation_reconciliation(store, typed, **options, **WINDOW) == draft
+            encoded = json.dumps(draft, ensure_ascii=False, separators=(",", ":")).encode()
+            space = 65536 - len(encoded)
+            exact = dict(options, actor=options["actor"] + "\u00e9" * (space // 2) + "x" * (space % 2))
+            bounded = prepare_tool_continuation_reconciliation(store, typed, **exact, **WINDOW)
+            assert len(json.dumps(bounded, ensure_ascii=False, separators=(",", ":")).encode()) == 65536
+            with pytest.raises(ValueError, match="64 KiB"):
+                prepare_tool_continuation_reconciliation(store, typed, **dict(exact, actor=exact["actor"] + "x"), **WINDOW)
+            typed.observation.clear()
+            assert review["draft"] == draft and "Readback wording" not in json.dumps(draft)
+        assert host("apply", receipt=receipt, options=options, draft=draft) == "reconciled"
+        assert len(requests) == 4 and sum(entry["method"] == "POST" for entry in requests) == 3
+        assert json.loads(requests[-1]["body"]) == {"model": "fixture-model", "stream": True,
+            "instructions": "Corrected rule.", "input": [{"role": "user", "content": "New question"}]}
+    with TurnStore(state, read_only=True) as store:
+        old, new = store.recover("chat")
+        assert old["response"] is None and old["request"] == turn["request"]
+        assert old["effects"][::2] == [initial, tool, diagnostic]
+        assert old["effects"][1]["result"] == old["effects"][3]["result"] == {
+            "schema": "plaino.streaming.reconciliation/1", "evidence": draft}
+        assert new["response"]["messages"] == [{"role": "user", "content": "New question"},
+                                                {"role": "assistant", "content": "New answer"}]
+        assert len(store.messages("chat")) == 1
+        with pytest.raises(ValueError):
+            prepare_tool_continuation_reconciliation(store, StreamReadback(**receipt), **options, **WINDOW)
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT count(*) FROM turns WHERE response_json IS NULL").fetchone() == (1,)
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (0,)
+    print(f"reconciled=resp_second appends=1 answer=New answer posts=3 gets=1 unpublished=1 unknown=0 variant={variant}")
+
+
+def test_tool_continuation_draft_rejects_unaccounted_effects(installed_cli, tmp_path):
+    state = tmp_path / "unmatched.sqlite"
+    with continuation_host(installed_cli, state) as (host, turn, options, receipt, requests):
+        before = saved_state_snapshot(state)
+        for change in ({"tool_call_id": "wrong"}, {"tool_readback_id": " "}, {"tool_outcome": None}):
+            review = host("draft", receipt=receipt, options=dict(options, **change), reject=True)
+            assert review == {"draft": "rejected", "status": "needs_reconciliation"}
+        with TurnStore(state, read_only=True) as store:
+            typed = StreamReadback(**receipt)
+            for change in ({"tool_effect_id": "wrong"}, {"readback_id": ""}, {"actor": " "}, {"decision": "retry"},
+                           {"after_id": 1}, {"upper_id": 0}, {"max_effects": 4}, {"max_bytes": 1}):
+                with pytest.raises(ValueError):
+                    prepare_tool_continuation_reconciliation(store, typed, **{**options, **WINDOW, **change})
+            for changed in (replace(typed, call_id="wrong"), replace(typed, evidence_call_id="wrong"),
+                            replace(typed, observation=dict(typed.observation, status="in_progress")),
+                            replace(typed, observation=dict(typed.observation, response_id="wrong")),
+                            replace(typed, observation=dict(typed.observation, error={"code": "contradiction"})),
+                            replace(typed, observation=dict(typed.observation, previous_response_id="wrong"))):
+                with pytest.raises(ValueError):
+                    prepare_tool_continuation_reconciliation(store, changed, **options, **WINDOW)
+            with pytest.raises(ValueError):
+                prepare_stream_reconciliation(store, typed, **DECISION, **WINDOW)
+            with pytest.raises(TypeError):
+                prepare_direct_reconciliation(store, typed, **DECISION, **WINDOW)
+        for changed in inconsistent_tool_chains(turn):
+            with TurnStore(":memory:") as journal:
+                journal.create_session("chat")
+                journal.begin_turn("chat", turn["turn_id"], changed["request"])
+                for effect in changed["effects"]:
+                    journal.record_attempt(turn["turn_id"], effect["effect_id"], effect["tool_call"])
+                    if effect["result"] is not None:
+                        journal.record_observation(turn["turn_id"], effect["effect_id"], effect["result"])
+                original = journal.events("chat")
+                with pytest.raises(ValueError):
+                    prepare_tool_continuation_reconciliation(journal, typed, **options, **WINDOW)
+                assert journal.events("chat") == original
+        assert saved_state_snapshot(state) == before and len(requests) == 3
+    with closing(sqlite3.connect(state)) as database:
+        assert database.execute("SELECT count(*) FROM effects WHERE result_json IS NULL").fetchone() == (2,)
+    print("draft=rejected status=needs_reconciliation posts=2 gets=1 appends=1 unknown=2")
+
+
+def inconsistent_tool_chains(original):
+    records = ("tool_call", "arguments", "observation", "output_events", 0)
+    schema_flag = ("tool_call", "arguments", "tools", 0, "parameters", "additionalProperties")
+    for index, path, value in [
+        (4, (*records, "event", "raw"), "{}"), (4, (*records, "input_index"), 1),
+        (4, (*records, "event", "reference", "origin"), "other"),
+        (4, (*records, "event", "reference", "turn"), "other"),
+        (4, (*records, "event", "kind"), "tool_proposal"), (4, (*records, "response_id"), "resp_first"),
+        (0, ("result", "output_events", -1, "call_id"), "other"),
+        (0, ("result", "output_events", -1, "item_id"), "other"),
+        (0, ("result", "output_events", -1, "event", "reference", "source"), "events/91/response/output/47"),
+        (0, schema_flag, 0), (3, schema_flag, 0), (0, ("tool_call", "arguments", "model"), "other"),
+        (0, ("result", "terminal_status"), "incomplete"),
+        (0, ("result", "raw_evidence", -1, "response", "output", 0, "type"), None),
+        (0, ("result", "raw_evidence", -1, "response", "output", 0, "name"), "other"),
+        (1, ("tool_call", "arguments", "model_effect_id"), original["effects"][3]["effect_id"]),
+        (1, ("result",), {"type": "stream_publication_recorded"}), (2, ("result",), None),
+        (2, ("result", "dispatch", "phase"), "failed"), (2, ("result", "dispatch", "handler_started"), False),
+        (2, ("result", "dispatch", "call", "arguments"), '{"value":"first"}'),
+        (2, ("result", "dispatch", "result", "output"), "different"),
+        (3, ("tool_call", "arguments", "stream"), 1), (3, ("tool_call", "arguments", "previous_response_id"), "other"),
+        (3, ("tool_call", "arguments", "input", 0, "call_id"), "other"),
+        (3, ("tool_call", "arguments", "input", 0, "output"), "different"),
+        (4, ("tool_call", "arguments", "observation", "raw_evidence", 0, "response", "id"), "other"),
+        (4, ("tool_call", "arguments", "observation", "raw_evidence", 0, "response", "status"), "completed"),
+        (4, ("tool_call", "arguments", "model_effect_id"), original["effects"][0]["effect_id"]),
+    ]:
+        turn = deepcopy(original)
+        target = turn["effects"][index]
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+        yield turn
+    for retained in (True, False):
+        previews = [dict(type="response.in_progress", response=dict(id="resp_first", status="in_progress", output=[item]))
+                    for item in (dict(append_call(), status="in_progress", call_id="other"),
+                                 dict(append_call(), status="in_progress", id="other"),
+                                 dict(append_call(), status="in_progress", name="other"),
+                                 dict(append_call(), status="completed", arguments="{}"))]
+        for event in [*previews, dict(type="response.in_progress", output_index=0, item=dict(append_call(), call_id="other")),
+                      dict(type="response.output_item.updated", item_id=append_call()["id"], call_id="other"),
+                      dict(type="response.function_call_arguments.done", item_id="wrong", arguments=append_call()["arguments"]),
+                      dict(type="response.function_call_arguments.done", item_id=append_call()["id"], output_index=True),
+                      dict(type="response.function_call_arguments.done", item_id=append_call()["id"], output_index=1),
+                      dict(type="response.function_call_arguments.done", item_id=append_call()["id"], output_index=0.0),
+                      dict(type="response.function_call_arguments.done", item_id=append_call()["id"], output_index=None),
+                      dict(type="response.output_item.done", output_index=0, item={"id": "unbound"}),
+                      dict(type="response.custom_tool_call_input.delta", item_id=append_call()["id"], output_index=0, delta="other")]:
+            turn = deepcopy(original)
+            stream = turn["effects"][0]["result"]
+            stream["raw_evidence"].insert(-1, event)
+            if not retained:
+                del stream["output_events"]
+            yield turn
+    turn = deepcopy(original)
+    turn["request"]["request"]["tools"] = []
+    for index in (0, 3):
+        turn["effects"][index]["tool_call"]["arguments"]["tools"] = []
+    yield turn
+    turn = deepcopy(original)
+    extra = deepcopy(turn["effects"][3])
+    extra["effect_id"], extra["call_id"], extra["tool_call"]["call_id"] = "extra", "extra", "extra"
+    turn["effects"].append(extra)
+    yield turn
+
+
+@pytest.mark.parametrize("conflict", ["id", "position", "kind", "content", "duplicate", "nested_call", "extension_call",
+    "reasoning_call", "reasoning_summary", "reasoning_payload", "reasoning_in_progress", "reasoning_incomplete", "reasoning_failed",
+    "cancelled", "failed"])
+def test_tool_readback_correlations_stay_fenced(installed_cli, tmp_path, conflict):
+    remote = dict(events("resp_second")[-1]["response"], previous_response_id="resp_first")
+    message = remote["output"][0]
+    prefix = events("resp_second")[:-1]
+    if conflict == "id":
+        message["id"] = "other"
+    elif conflict == "position":
+        remote["output"].insert(0, dict(message, id="other"))
+    elif conflict == "kind":
+        message["type"] = "reasoning"
+    elif conflict == "content":
+        message["content"] = [{"type": "refusal", "refusal": "Different content kind"}]
+    elif conflict == "duplicate":
+        remote["output"].append(deepcopy(message))
+    elif conflict in ("nested_call", "extension_call"):
+        prefix.append(dict(type="response.in_progress" if conflict == "nested_call" else "response.output_item.updated",
+                           output_index=1, item=dict(append_call("extra"), name="undeclared")))
+        remote.update(status="cancelled", output=[])
+    elif conflict.startswith("reasoning_"):
+        reasoning = dict(id="reason_second", type="reasoning", status="completed", summary=[])
+        if conflict == "reasoning_call":
+            reasoning["content"] = [append_call("extra")]
+        elif conflict == "reasoning_summary":
+            reasoning["summary"] = [dict(type="summary_text", text=42)]
+        elif conflict == "reasoning_payload":
+            reasoning["content"] = [dict(type="reasoning_text", text="Preview", status="in_progress")]
+        else:
+            reasoning["status"] = conflict.removeprefix("reasoning_")
+        remote["output"].append(reasoning)
+    else:
+        remote.update(status=conflict, output=[])
+    allowed = conflict in ("cancelled", "failed")
+    state = tmp_path / "correlations.sqlite"
+    with continuation_host(installed_cli, state, partial=prefix, remote=remote) as (host, turn, options, receipt, requests):
+        before = saved_state_snapshot(state)
+        review = host("draft", receipt=receipt, options=options, reject=not allowed)
+        assert (review["draft"] != "rejected") == allowed
+        if allowed:
+            turn["effects"][0]["result"].pop("output_events")
+            turn["effects"][4]["tool_call"]["arguments"]["observation"].pop("output_events")
+            with TurnStore(":memory:") as journal:
+                journal.create_session("chat")
+                journal.begin_turn("chat", turn["turn_id"], turn["request"])
+                for effect in turn["effects"]:
+                    journal.record_attempt(turn["turn_id"], effect["effect_id"], effect["tool_call"])
+                    if effect["result"] is not None:
+                        journal.record_observation(turn["turn_id"], effect["effect_id"], effect["result"])
+                assert prepare_tool_continuation_reconciliation(journal, StreamReadback(**receipt), **options, **WINDOW) == review["draft"]
+        if conflict in ("nested_call", "extension_call"):
+            changed = deepcopy(turn)
+            del changed["effects"][4]["tool_call"]["arguments"]["observation"]["output_events"]
+            with TurnStore(":memory:") as journal:
+                journal.create_session("chat")
+                journal.begin_turn("chat", changed["turn_id"], changed["request"])
+                for effect in changed["effects"]:
+                    journal.record_attempt(changed["turn_id"], effect["effect_id"], effect["tool_call"])
+                    if effect["result"] is not None:
+                        journal.record_observation(changed["turn_id"], effect["effect_id"], effect["result"])
+                with pytest.raises(ValueError):
+                    prepare_tool_continuation_reconciliation(journal, StreamReadback(**receipt), **options, **WINDOW)
+        assert saved_state_snapshot(state) == before and len(requests) == 3
+        print(f"correlation={conflict} draft={'allowed' if allowed else 'rejected'} status={review['status']}")
 
 
 def record_diagnostic(store, identity, response_id, *, link="model", marker="stream_evidence_recorded"):

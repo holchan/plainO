@@ -7,7 +7,9 @@ from typing import Protocol
 
 from .context import ContextItem, Passage, Source
 from .context_request import prepare_context_request
+from .event_output import EventOutputLimits, adapt_response_events
 from .providers import ProviderCapabilities, UnsupportedCapability
+from .recovery import _same_json
 from .responses import ResponsesProtocolError
 from .store import TurnStore
 
@@ -210,6 +212,14 @@ def _direct_observation(value: object, response_id: str) -> dict:
             raise ValueError("Duplicate output identity")
     except (ValueError, RecursionError) as error:
         raise ResponsesProtocolError("Conflicting direct response evidence") from error
+    _inspection_output(output, status)
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError, UnicodeError) as error:
+        raise ResponsesProtocolError("Inspection must be Unicode JSON evidence") from error
+
+
+def _inspection_output(output: list, status: str) -> None:
     allowed_states = ("completed", "in_progress", "incomplete") if status in ("queued", "in_progress") else ("completed",)
     for item in output:
         if type(item) is not dict or item.get("status", "completed") not in allowed_states:
@@ -231,10 +241,6 @@ def _direct_observation(value: object, response_id: str) -> dict:
                     or part.get("status", "completed") not in allowed_states
                     or type(part.get("text" if part["type"] == "output_text" else "refusal")) is not str):
                 raise ResponsesProtocolError("Unusable direct inspection message content")
-    try:
-        return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-    except (TypeError, ValueError, UnicodeError) as error:
-        raise ResponsesProtocolError("Inspection must be Unicode JSON evidence") from error
 
 
 def inspect_prepared_response(
@@ -284,6 +290,219 @@ def prepare_direct_reconciliation(
         "provider": {"response_id": response["id"], "status": observation["status"], "readback_id": readback_id},
         "publication": {"status": "not_published"}, "authority": {"actor": actor, "decision": decision},
     }
+    if len(json.dumps(draft, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        raise ValueError("Reconciliation exceeds 64 KiB")
+    return draft
+
+
+def _continuation_stream(observation: dict, response_id: str, turn_id: str, effect_id: str,
+                         limits: EventOutputLimits, call: dict | None, previous_id: str | None) -> list:
+    events = observation.get("raw_evidence")
+    complete = call is not None
+    if (observation.get("schema") != "plaino.streaming.observation/1"
+            or observation.get("response_id") != response_id or type(events) is not list or not events
+            or observation.get("status") not in (("completed",) if complete else ("partial", "failed"))
+            or observation.get("terminal_status") != ("completed" if complete else None)
+            or (complete and observation.get("error") is not None)):
+        raise ValueError("Unexpected retained stream observation")
+    try:
+        sources = adapt_response_events(events, response_id=response_id, origin=effect_id,
+                                        turn=turn_id, limits=limits)
+    except TypeError as error:
+        raise ValueError("Invalid retained stream events") from error
+    records = observation.get("output_events", [])
+    if type(records) is not list or (records and not _same_json(records, [asdict(source) for source in sources])):
+        raise ValueError("Retained output records differ from raw evidence")
+    positions = {source.input_index: source for source in reversed(sources)}
+    kinds, identified = {}, False
+    for index, event in enumerate(events):
+        response, item, kind = event.get("response", {}), event.get("item", {}), event["type"]
+        source = positions[index]
+        if "output_index" in event and (type(event["output_index"]) is not int or event["output_index"] < 0):
+            raise ValueError("Invalid explicit output index")
+        if (response.get("id", response_id) != response_id
+                or response.get("previous_response_id", previous_id) != previous_id
+                or event.get("response_id", response_id) != response_id):
+            raise ValueError("Conflicting retained response identity")
+        identified |= "id" in response or "response_id" in event
+        _response_links(response, response_id)
+        _response_links(item, response_id)
+        for declaration in (event, item):
+            if "call_id" in declaration and (call is None or declaration["call_id"] != call["call_id"]):
+                raise ValueError("Unaccounted explicit call identity")
+        arguments = kind.startswith("response.function_call_arguments.")
+        family = kind.removeprefix("response.").partition(".")[0]
+        if kind.startswith("response.") and not arguments and (
+                "call" in family.split("_") or family.startswith(("tool_", "mcp_"))):
+            raise ValueError("Unsupported tool event")
+        occurrence = kind in ("response.output_item.added", "response.output_item.done")
+        declared = item.get("type") if occurrence else None
+        if arguments:
+            declared = "function_call"
+        elif kind.startswith(("response.output_text.", "response.refusal.")) or (
+                kind in ("response.content_part.added", "response.content_part.done")
+                and event["part"].get("type") in ("output_text", "refusal")):
+            declared = "message"
+        elif kind.startswith(("response.reasoning.", "response.reasoning_text.", "response.reasoning_summary_")):
+            declared = "reasoning"
+        if source.item_id is not None and declared is not None:
+            if source.item_id in kinds and kinds[source.item_id] != declared:
+                raise ValueError("Conflicting item kind")
+            kinds[source.item_id] = declared
+        if occurrence or arguments or "call_id" in event or "call_id" in item:
+            if call is None:
+                if kinds.get(source.item_id) not in ("message", "reasoning") or source.call_id is not None:
+                    raise ValueError("Unsupported follow-up item")
+            elif (source.item_id != call["id"] or type(source.output_index) is not int
+                  or source.output_index != 0 or (occurrence and kinds.get(source.item_id) != "function_call")
+                  or event.get("name", call["name"]) != call["name"]
+                  or item.get("name", call["name"]) != call["name"]
+                  or (kind.endswith(".done") and (arguments or (occurrence and item.get("status") == "completed"))
+                      and (event if arguments else item).get("arguments") != call["arguments"])):
+                raise ValueError("Retained event differs from dispatched function")
+        _continuation_items(response.get("output", []), call, completed=kind == "response.completed")
+        if kind in ("response.completed", "response.failed", "response.cancelled", "response.incomplete", "error"):
+            if not complete or index != len(events) - 1 or kind != "response.completed":
+                raise ValueError("Unexpected retained terminal")
+        elif response.get("status") in ("completed", "failed", "cancelled", "incomplete"):
+            raise ValueError("Unexpected terminal declaration")
+    if not identified or (complete and events[-1]["type"] != "response.completed"):
+        raise ValueError("Missing retained response identity or terminal")
+    return events
+
+
+def _continuation_items(items: object, call: dict | None, *, completed: bool = True) -> None:
+    if type(items) is not list:
+        raise ValueError("Expected response output list")
+    for item in items:
+        if type(item) is not dict:
+            raise ValueError("Invalid output item")
+        if call is not None:
+            if completed or item.get("status") == "completed":
+                matches = _same_json(items, [call])
+            else:
+                matches = (len(items) == 1 and item.get("id") == call["id"]
+                    and item.get("status") == "in_progress" and type(item.get("arguments", "")) is str
+                    and all(item.get(key, call[key]) == call[key] for key in ("type", "call_id", "name")))
+            if not matches:
+                raise ValueError("Initial output differs from dispatched function")
+        elif item.get("type") not in ("message", "reasoning") or "call_id" in item:
+            raise ValueError("Unsupported follow-up output")
+
+
+def prepare_tool_continuation_reconciliation(
+    store: TurnStore, readback: StreamReadback, *, tool_effect_id: str, tool_call_id: str,
+    tool_readback_id: str, tool_outcome: str, readback_id: str, actor: str, decision: str,
+    limit: int, max_effects: int, max_bytes: int, after_id: int = 0, upper_id: int | None = None,
+) -> dict:
+    """Prepare detached runner-only evidence; the caller verifies receipts and serializes work."""
+    if not isinstance(readback, StreamReadback):
+        raise TypeError("readback must be a StreamReadback")
+    for name, value in (("tool_effect_id", tool_effect_id), ("tool_call_id", tool_call_id),
+                        ("tool_readback_id", tool_readback_id), ("readback_id", readback_id), ("actor", actor)):
+        _identifier(name, value)
+    if type(tool_outcome) is not str or tool_outcome != "confirmed" or decision != "allow_new_turn":
+        raise ValueError("Expected confirmed tool outcome and explicit allow_new_turn")
+    turn, model, evidence, response_id = _stream_attempt(
+        store, session_id=readback.session_id, turn_id=readback.turn_id, effect_id=readback.effect_id,
+        limit=limit, max_effects=max_effects, max_bytes=max_bytes, after_id=after_id, upper_id=upper_id)
+    remote = readback.observation
+    if (readback.local_status != model["status"] or readback.call_id != model["call_id"]
+            or readback.evidence_effect_id != evidence["effect_id"]
+            or readback.evidence_call_id != evidence["call_id"] or readback.response_id != response_id
+            or type(remote) is not dict or remote.get("id") != response_id
+            or remote.get("status") not in ("completed", "failed", "cancelled")
+            or (remote.get("status") != "failed" and remote.get("error") is not None)
+            or remote.get("incomplete_details") is not None):
+        raise ValueError("Expected a matching terminal stream readback")
+    effects, proposal, turn_id = turn["effects"], turn["request"], turn["turn_id"]
+    if (proposal.get("schema") != "plaino.streaming.proposal/1" or turn["response"] is not None
+            or len(effects) != 5 or effects[3] is not model or effects[4] is not evidence):
+        raise ValueError("Expected exactly one unpublished two-round tool turn")
+    initial, publication, tool = effects[:3]
+    identities = [("model_request", "responses.stream", f"{turn_id}:model:0", "observed"),
+                  ("stream_publication", "stream.publish", f"{turn_id}:publication", "unknown"),
+                  ("function_call", tool["tool_call"].get("name"), tool_call_id, "observed"),
+                  ("model_request", "responses.stream", f"{turn_id}:model:1", "unknown"),
+                  ("stream_evidence", "stream.evidence", f"{turn_id}:evidence:{evidence['effect_id']}", "observed")]
+    for effect, identity in zip(effects, identities, strict=True):
+        _identifier("effect_id", effect["effect_id"])
+        _check_call(effect)
+        if (effect["tool_call"].get("type"), effect["tool_call"].get("name"), effect["call_id"], effect["status"]) != identity:
+            raise ValueError("Unexpected attempt identity or settlement")
+    if (tool["effect_id"] != tool_effect_id or len({effect["call_id"] for effect in effects}) != 5
+            or publication["tool_call"].get("arguments") != {"model_effect_id": initial["effect_id"]}
+            or evidence["result"] != {"type": "stream_evidence_recorded"}):
+        raise ValueError("Conflicting tool, publication or diagnostic link")
+    request, call = proposal.get("request"), tool["tool_call"]
+    if (type(request) is not dict or request.get("stream") is not True
+            or type(request.get("input")) is not list or not request["input"]
+            or "previous_response_id" in request or not _same_json(initial["tool_call"].get("arguments"), request)
+            or type(proposal.get("max_tool_rounds")) is not int or proposal["max_tool_rounds"] < 1):
+        raise ValueError("Invalid original tool request")
+    _identifier("model", request.get("model"))
+    for field in ("id", "name", "arguments"):
+        _identifier(field, call.get(field))
+    definitions = request.get("tools")
+    if (call.get("status") != "completed" or type(definitions) is not list
+            or sum(type(item) is dict and item.get("type") == "function" and item.get("name") == call["name"]
+                   for item in definitions) != 1):
+        raise ValueError("Expected one completed declared function")
+    result = tool["result"]
+    output, dispatch = result.get("result"), result.get("dispatch")
+    if (type(output) is not dict or output.get("type") != "function_call_output"
+            or output.get("call_id") != tool_call_id or type(output.get("output")) is not str
+            or type(dispatch) is not dict or dispatch.get("phase") != "completed"
+            or dispatch.get("handler_started") is not True or not _same_json(dispatch.get("result"), output)
+            or dispatch.get("call") != {key: call[key] for key in ("call_id", "name", "arguments")}):
+        raise ValueError("Expected a successful correlated dispatch")
+    bounds = proposal.get("limits")
+    if type(bounds) is not dict:
+        raise ValueError("Missing original stream bounds")
+    limits = EventOutputLimits(**{key: bounds[key] for key in ("max_events", "max_event_chars", "max_depth", "max_nodes")
+                                 if key in bounds}, max_total_chars=bounds.get("max_raw_evidence_chars", 1_000_000))
+    first_id = _identifier("initial response_id", initial["result"].get("response_id"))
+    first = _continuation_stream(initial["result"], first_id, turn_id, initial["effect_id"], limits, call, None)
+    terminal = first[-1].get("response", {})
+    if (terminal.get("id") != first_id or terminal.get("status") != "completed"
+            or terminal.get("error") is not None or terminal.get("incomplete_details") is not None
+            or not _same_json(terminal.get("output"), [call])):
+        raise ValueError("Expected the explicit completed initial function")
+    continuation = {key: request[key] for key in ("model", "stream", "tools", "instructions") if key in request}
+    continuation.update(previous_response_id=first_id, input=[output])
+    if (not _same_json(model["tool_call"].get("arguments"), continuation) or first_id == response_id
+            or remote.get("previous_response_id", first_id) != first_id):
+        raise ValueError("Conflicting continuation request or receipt")
+    diagnostic = evidence["tool_call"]["arguments"]["observation"]
+    prefix = _continuation_stream(diagnostic, response_id, turn_id, model["effect_id"], limits, None, first_id)
+    _response_links(remote, response_id)
+    _continuation_items(remote.get("output"), None)
+    for item in remote["output"]:
+        if item["type"] == "message" and item.get("status") != "completed":
+            raise ValueError("Unfinished terminal output item")
+    try:
+        _inspection_output(remote["output"], remote["status"])
+    except ResponsesProtocolError as error:
+        raise ValueError("Invalid terminal output content") from error
+    if len(json.dumps(remote, ensure_ascii=False, allow_nan=False).encode("utf-8")) > max_bytes:
+        raise ValueError("Provider readback exceeds byte bound")
+    try:
+        adapt_response_events([*prefix, {"type": "response." + remote["status"], "response": remote}],
+                              response_id=response_id, origin=model["effect_id"], turn=turn_id,
+                              limits=replace(limits, max_events=limits.max_events + 1,
+                                             max_total_chars=limits.max_total_chars + max_bytes * 6,
+                                             max_event_chars=max(limits.max_event_chars, max_bytes * 6)))
+    except TypeError as error:
+        raise ValueError("Invalid terminal readback") from error
+    def reference(effect):
+        return {"effect_id": effect["effect_id"], "call_id": effect["call_id"]}
+    draft = {"session_id": turn["session_id"], "turn_id": turn_id,
+             "effect_ids": [effect["effect_id"] for effect in effects if effect["status"] == "unknown"],
+             "initial_model": {**reference(initial), "response_id": first_id},
+             "tool": {**reference(tool), "readback_id": tool_readback_id, "outcome": tool_outcome},
+             "provider": {**reference(model), "response_id": response_id, "status": remote["status"], "readback_id": readback_id},
+             "diagnostic": reference(evidence), "publication": {**reference(publication), "status": "not_published"},
+             "authority": {"actor": actor, "decision": decision}}
     if len(json.dumps(draft, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
         raise ValueError("Reconciliation exceeds 64 KiB")
     return draft
