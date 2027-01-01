@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import hmac
 import inspect
@@ -89,6 +89,35 @@ class TranscriptPage:
     revision: str
     metadata_bytes: int
     continuation: TranscriptContinuation | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExportedAttempt:
+    """Pointers to original events, not an assessment of the effect."""
+
+    effect_id: str
+    call_id: str
+    call_type: str | None
+    attempt_identity: str
+    observation_identity: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExportedTurn:
+    """One turn's metadata at a specific literal export revision."""
+
+    session_id: str
+    turn_id: str
+    revision: str
+    proposal_identity: str
+    publication_identity: str | None
+    attempts: tuple[ExportedAttempt, ...]
+    metadata_bytes: int
+
+    @property
+    def unpaired_attempt_identities(self) -> tuple[str, ...]:
+        return tuple(attempt.attempt_identity for attempt in self.attempts
+                     if attempt.observation_identity is None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,3 +699,152 @@ def find_published_text(
     result = PublishedTextResult(tuple(hits), truncated)
     _checkpoint(cancellation)
     return result
+
+
+def _nonblank(value: object) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _publication_digest(value: dict, maximum: int) -> bytes:
+    _check_json(value, maximum)
+    return hashlib.sha256(_encode(value, maximum)).digest()
+
+
+def _store_events(records: Iterable[Evidence], session_id: str, maximum: int) -> Iterator[Evidence]:
+    last_message = last_event = 0
+    assistant_receipts = hashlib.sha256()
+    publications = hashlib.sha256()
+    for record in records:
+        content = record.content
+        if type(content) is not dict or content.get("session_id") != session_id:
+            raise TranscriptError("invalid store envelope or session mismatch")
+        if record.kind == "message":
+            if (last_event or record.order <= last_message
+                    or record.identity != f"message:{record.order}"
+                    or record.state != "recorded" or record.role not in ("user", "assistant")
+                    or set(content) != {"message_id", "session_id", "content"}
+                    or type(content["message_id"]) is not int or content["message_id"] != record.order
+                    or type(content["content"]) is not str):
+                raise TranscriptError("invalid store message envelope or order")
+            last_message = record.order
+            if record.role == "assistant":
+                receipt = _decode(content["content"].encode("utf-8"))
+                assistant_receipts.update(_publication_digest(receipt, maximum))
+                del receipt
+        else:
+            if (record.kind != "event" or record.role != "store" or record.order <= last_event
+                    or record.identity != f"event:{record.order}"
+                    or set(content) != {"event_id", "session_id", "turn_id", "effect_id", "data"}
+                    or type(content["event_id"]) is not int or content["event_id"] != record.order
+                    or not _nonblank(content["turn_id"]) or type(content["data"]) is not dict):
+                raise TranscriptError("invalid store event envelope or order")
+            last_event = record.order
+            if record.state == "published":
+                publications.update(_publication_digest(content["data"], maximum))
+            yield record
+        del record, content
+    if assistant_receipts.digest() != publications.digest():
+        raise TranscriptError("store publication receipts do not match assistant messages")
+
+
+def _check_attempt(data: dict) -> None:
+    if (not _nonblank(data.get("call_id")) or not _nonblank(data.get("name"))
+            or type(data.get("arguments")) not in (str, dict)
+            or (data.get("type") is not None and not _nonblank(data["type"]))):
+        raise TranscriptError("invalid store attempt call")
+
+
+def _turn_links(
+    events: Iterable[Evidence], turn_id: str, max_attempts: int,
+) -> tuple[str | None, str | None, tuple[ExportedAttempt, ...]]:
+    """Validate every lifecycle, retaining call metadata only for the chosen turn."""
+    pending: dict[str, int] = {}
+    published: set[str] = set()
+    owners: dict[str, str | None] = {}
+    attempts: dict[str, ExportedAttempt] = {}
+    proposal = publication = None
+    for event in events:
+        owner = event.content["turn_id"]
+        effect = event.content["effect_id"]
+        if owner in published:
+            raise TranscriptError("event after store publication")
+        if event.state == "proposal":
+            if effect is not None or owner in pending:
+                raise TranscriptError("invalid or duplicate store proposal")
+            pending[owner] = 0
+            if owner == turn_id:
+                proposal = event.identity
+        elif owner not in pending:
+            raise TranscriptError("store event without proposal")
+        elif event.state == "published":
+            if effect is not None or pending[owner]:
+                raise TranscriptError("inconsistent store publication")
+            published.add(owner)
+            if owner == turn_id:
+                publication = event.identity
+        elif not _nonblank(effect):
+            raise TranscriptError("invalid store effect identity")
+        elif event.state == "attempt":
+            if effect in owners:
+                raise TranscriptError("duplicate store effect")
+            _check_attempt(event.content["data"])
+            owners[effect] = owner
+            pending[owner] += 1
+            if owner == turn_id:
+                if len(attempts) >= max_attempts:
+                    raise TranscriptError("turn exceeds max_attempts")
+                call = event.content["data"]
+                attempts[effect] = ExportedAttempt(effect, call["call_id"], call.get("type"),
+                                                   event.identity, None)
+                del call
+        elif event.state == "observation":
+            if owners.get(effect) != owner:
+                raise TranscriptError("orphaned or duplicate store observation")
+            owners[effect] = None
+            pending[owner] -= 1
+            if owner == turn_id:
+                attempts[effect] = replace(attempts[effect], observation_identity=event.identity)
+        else:
+            raise TranscriptError("invalid store event state")
+        del event
+    return proposal, publication, tuple(attempts.values())
+
+
+def inspect_exported_turn(
+    path: str | os.PathLike[str], *, limits: Limits, expected_revision: str,
+    session_id: str, turn_id: str, max_attempts: int, max_metadata_bytes: int,
+    cancellation: CancellationToken | None = None,
+) -> ExportedTurn:
+    """Locate attempts and their observations in one pinned TurnStore export.
+
+    Charge one compact UTF-8 JSON line for the turn identifiers and revision,
+    then one per attempt, including nulls and each LF. No recovery is performed.
+    """
+    _checkpoint(cancellation)
+    _limits(limits)
+    _require_revision(expected_revision)
+    for name, value in (("session_id", session_id), ("turn_id", turn_id)):
+        if not _nonblank(value):
+            raise ValueError(f"{name} must be a nonblank string")
+        _check_json(value, limits.max_record_bytes)
+    for name, value in (("max_attempts", max_attempts), ("max_metadata_bytes", max_metadata_bytes)):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    digest = hashlib.sha256()
+    with _stable_reader(Path(path).absolute(), cancellation, "turn inspection") as stream:
+        records = _validated_records(stream, limits, cancellation, digest)
+        proposal, publication, attempts = _turn_links(
+            _store_events(records, session_id, limits.max_record_bytes), turn_id, max_attempts)
+    if digest.hexdigest() != expected_revision:
+        raise TranscriptError("transcript revision changed; restart browsing")
+    if proposal is None:
+        raise TranscriptError("exported turn not found")
+    header = dict(session_id=session_id, turn_id=turn_id, revision=expected_revision,
+                  proposal_identity=proposal, publication_identity=publication)
+    overflow = "turn exceeds max_metadata_bytes"
+    size = len(_encode(header, max_metadata_bytes, overflow_message=overflow))
+    for attempt in attempts:
+        _checkpoint(cancellation)
+        size += len(_encode(asdict(attempt), max_metadata_bytes - size, overflow_message=overflow))
+    _checkpoint(cancellation)
+    return ExportedTurn(**header, attempts=attempts, metadata_bytes=size)
