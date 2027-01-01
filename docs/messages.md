@@ -129,6 +129,10 @@ the affected input. Count limits still pull the first item beyond the limit;
 byte overflow stops before pulling the next history item. Snapshots retain
 exact part and reference order, identity and repeated occurrences.
 
+With or without cancellation, `StopIteration` from the acquired history
+reader's `__iter__()` is a startup failure. Only `StopIteration` from
+`next(reader)` signals normal exhaustion.
+
 Cleanup must complete synchronously. A cleanup exception prevents a successful
 return; when admission also fails, the original admission exception remains
 primary and cleanup is its explicit cause. If a cause is already attached,
@@ -142,6 +146,44 @@ without running their bodies; other deferred work remains caller-owned.
 Rejected admission returns no partial value and does not change caller-owned
 records or unsent collections. A consumed iterator is not rewound: to retry,
 the host must supply a new reader over its retained original evidence.
+
+`to_responses_input(history, *, cancellation=None)` optionally accepts a
+caller-owned `plaino.cancellation.CancellationToken`. Other values raise
+`TypeError` before acquiring history. A prerequested token raises
+`CancellationRequested` before reading history; its literal `reason` and
+`turn_id` are preserved. For example:
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+
+token = CancellationToken(turn_id="preview-1")
+token.request("Preview superseded")
+try:
+    payload = to_responses_input(history, cancellation=token)
+except CancellationRequested as cancelled:
+    assert cancelled.reason == "Preview superseded"
+```
+
+The converter checks for cancellation around reader acquisition and each
+pull, between parts and bounded JSON accounting chunks, at exhaustion before
+validating outstanding function calls, and after cleanup before returning.
+Once it observes cancellation, it consumes no further history and closes only
+the acquired reader. It returns no partial array and preserves the original
+messages and source references. Blocking iterator or cleanup code must return
+before the converter can check for cancellation again.
+
+An observed cancellation remains the exact primary exception if cleanup also
+fails, with cleanup evidence chained by the policy above. An earlier iterator
+or validation failure remains primary even if cleanup requests cancellation.
+If cleanup first requests cancellation, the converter observes it before
+success; a simultaneous cleanup failure is chained using the same policy,
+retaining any explicit cause already attached to that cancellation. If cleanup
+itself raises `CancellationRequested`, that exact exception and its existing
+cause survive without a second checkpoint. Deferred cleanup is still rejected
+synchronously. Conversion does not mark the token stopped,
+closed or externally unknown. Those observations remain caller-owned. A
+deliberate retry uses a fresh token and a new reader over retained history;
+omitting cancellation preserves the existing payload and limit behavior.
 
 `max_bytes` limits the UTF-8 bytes of the complete compact JSON input array,
 counted as `json.dumps(payload, ensure_ascii=False, separators=(",", ":"))`.
