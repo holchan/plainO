@@ -13,6 +13,8 @@ import traceback
 
 import pytest
 
+import plaino.context_budget as context_budget
+from plaino.cancellation import CancellationRequested, CancellationToken
 from plaino.context import ContextItem, Passage, Record, Source, assemble, select
 from plaino.context_budget import ContextPlan, OmittedEvidence, OptionalEvidence, plan_context
 from plaino.context_request import RequestProvenance, prepare_context_request
@@ -2564,3 +2566,469 @@ def test_request_counter_mutation_cannot_change_passages_provenance_or_later_pre
     assert prepare_context_request(
         "chat", plan.items, model="m", max_items=3, max_bytes=4096,
     ) == prepared
+
+
+@pytest.mark.parametrize("invalid", [False, 1, "cancel", object()])
+def test_invalid_cancellation_precedes_all_readers_and_counters(invalid):
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid cancellation acquired a reader")
+
+    def counter(value):
+        pytest.fail("invalid cancellation entered a counter")
+
+    with pytest.raises(TypeError, match="^cancellation must be a CancellationToken or None$"):
+        plan_context(
+            "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+            max_items=3, max_bytes=100, model="m", max_request_bytes=4096,
+            tokenizer=counter, request_token_counter=counter, cancellation=invalid,
+        )
+
+
+def test_requested_cancellation_precedes_empty_measurement_and_preserves_observations():
+    token = CancellationToken(turn_id="  planning-\U0001f642  ")
+    token.request("keep this exact reason \u00e9")
+    token.mark_stopped()
+    token.mark_unknown()
+    token.close()
+    before = token.snapshot()
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("requested cancellation acquired a reader")
+
+    def counter(value):
+        pytest.fail("requested cancellation entered a counter")
+
+    published = []
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(plan_context(
+            "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+            max_items=0, max_bytes=0, model="m", max_request_bytes=4096,
+            tokenizer=counter, request_token_counter=counter, cancellation=token,
+        ))
+    assert (caught.value.reason, caught.value.turn_id) == (before.reason, before.turn_id)
+    assert token.snapshot() == before
+    assert published == []
+
+
+def test_empty_request_preparation_receives_same_active_token_before_counter_entry():
+    token = CancellationToken(turn_id="empty-preparation")
+    slices, measured, published = [], [], []
+
+    class Model(str):
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            slices.append(key)
+            token.request("stop model validation")
+            return value
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("cancelled preparation opened planner inputs")
+
+    def counter(payload):
+        measured.append(payload)
+        return 7
+
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(plan_context(
+            "chat", instructions=Unopened(), messages=Unopened(), selected=Unopened(),
+            max_items=0, max_bytes=0, model=Model("m" * 8192), max_request_bytes=100_000,
+            request_token_counter=counter, cancellation=token,
+        ))
+    assert (caught.value.reason, caught.value.turn_id) == ("stop model validation", "empty-preparation")
+    assert len(slices) == 1 and measured == published == []
+    assert not token.snapshot().stopped and not token.snapshot().external_outcome_unknown
+
+
+@pytest.mark.parametrize("group", ["instructions", "messages", "selected"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_cancelled_file_yield_closes_exact_reader_without_later_work(tmp_path, group, cleanup_fails):
+    path = tmp_path / "evidence.txt"
+    path.write_text("first\nsecond\n", encoding="utf-8")
+    token = CancellationToken(turn_id="file-plan")
+    events, published = [], []
+    cleanup_error = RuntimeError("close sentinel")
+
+    class Reader:
+        def __init__(self):
+            self.handle = path.open(encoding="utf-8")
+            self.close_calls = 0
+
+        def __iter__(self):
+            pytest.fail("reacquired the exact reader")
+
+        def __next__(self):
+            text = next(self.handle).rstrip("\n")
+            events.append(text)
+            token.request("stop after first file yield")
+            value = passage(text, role="user")
+            return OptionalEvidence(value) if group == "selected" else value
+
+        def close(self):
+            self.close_calls += 1
+            self.handle.close()
+            if cleanup_fails:
+                raise cleanup_error
+
+    class Provider:
+        reader = None
+
+        def __iter__(self):
+            assert self.reader is None
+            self.reader = Reader()
+            return self.reader
+
+        def close(self):
+            pytest.fail("provider remains caller-owned")
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("cancellation opened a later group")
+
+    measured = []
+
+    def counter(text):
+        measured.append(text)
+        return len(text)
+
+    provider = Provider()
+    options = {name: Unopened() for name in ("instructions", "messages", "selected")}
+    if group != "instructions":
+        options["instructions"] = ()
+    if group == "selected":
+        options["messages"] = ()
+    options[group] = provider
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(plan_context(
+            "chat", **options, max_items=10, max_bytes=100, tokenizer=counter,
+            cancellation=token,
+        ))
+    assert (caught.value.reason, caught.value.turn_id) == ("stop after first file yield", "file-plan")
+    assert caught.value.__cause__ is (cleanup_error if cleanup_fails else None)
+    assert events == ["first"]
+    assert provider.reader.handle.closed and provider.reader.close_calls == 1
+    assert measured == ([""] if group == "selected" else [])
+    assert published == []
+    assert not token.snapshot().stopped and not token.snapshot().external_outcome_unknown
+
+
+@pytest.mark.parametrize("boundary", ["acquisition", "exhaustion", "close"])
+def test_optional_reader_boundary_cancellation_prevents_plan(boundary):
+    token = CancellationToken()
+
+    class Reader(_OptionalReader):
+        def __next__(self):
+            if boundary == "exhaustion":
+                token.request(boundary)
+            return super().__next__()
+
+        def close(self):
+            super().close()
+            if boundary == "close":
+                token.request(boundary)
+
+    class Provider(_OptionalProvider):
+        def __iter__(self):
+            reader = super().__iter__()
+            if boundary == "acquisition":
+                token.request(boundary)
+            return reader
+
+    reader = Reader()
+    provider = Provider(reader)
+    published = []
+    with pytest.raises(CancellationRequested, match=f"^{boundary}$"):
+        published.append(plan_context(
+            "chat", selected=provider, max_items=0, max_bytes=0, cancellation=token,
+        ))
+    assert provider.iter_calls == reader.close_calls == 1
+    assert provider.close_calls == reader.iter_calls == 0
+    assert reader.pulls == int(boundary != "acquisition")
+    assert published == []
+
+
+def test_optional_close_request_preserves_simultaneous_cleanup_failure():
+    token = CancellationToken(turn_id="cleanup")
+    failure = OSError("close failed")
+
+    def close():
+        token.request("stop during close")
+        raise failure
+
+    reader = _OptionalReader(cleanup=close)
+    with pytest.raises(CancellationRequested) as caught:
+        plan_context("chat", selected=reader, max_items=0, max_bytes=0, cancellation=token)
+    assert (caught.value.reason, caught.value.turn_id) == ("stop during close", "cleanup")
+    assert caught.value.__cause__ is failure
+    assert reader.close_calls == 1
+
+
+@pytest.mark.parametrize("measurement", ["required", "candidate", "final"])
+def test_text_counter_cancellation_stops_after_valid_count(measurement):
+    token = CancellationToken(turn_id="text-counter")
+    measured, published = [], []
+    stop_at = {"required": 1, "candidate": 2, "final": 4}[measurement]
+    reader = _OptionalReader([OptionalEvidence(passage("a"), 9), OptionalEvidence(passage("b"), 1)])
+    provider = _OptionalProvider(reader)
+
+    def counter(text):
+        measured.append(text)
+        if len(measured) == stop_at:
+            token.request(measurement)
+        return len(text)
+
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(plan_context(
+            "chat", instructions=[passage("R")], selected=provider, messages=[passage("Q")],
+            max_items=4, max_bytes=4, max_tokens=4, tokenizer=counter, cancellation=token,
+        ))
+    assert (caught.value.reason, caught.value.turn_id) == (measurement, "text-counter")
+    assert measured == ["RQ", "RaQ", "RabQ", "RabQ"][:stop_at]
+    assert provider.iter_calls == reader.close_calls == int(measurement != "required")
+    assert reader.pulls == (0 if measurement == "required" else 3)
+    assert published == []
+
+
+def test_cancelled_tokenizer_releases_unstarted_result_and_reader():
+    token = CancellationToken(turn_id="preview")
+    reader = _OptionalReader([OptionalEvidence(passage("A"))])
+    returned = []
+
+    async def deferred():
+        pytest.fail("planning must not execute deferred tokenization")
+
+    def tokenizer(text):
+        if not text:
+            return 0
+        token.request("stop counting")
+        returned.append(deferred())
+        return returned[0]
+
+    try:
+        with pytest.raises(CancellationRequested) as caught:
+            plan_context("chat", selected=reader, max_items=1, max_bytes=1,
+                         tokenizer=tokenizer, max_tokens=1, cancellation=token)
+        assert (caught.value.reason, caught.value.turn_id) == ("stop counting", "preview")
+        assert reader.close_calls == len(returned) == 1
+        assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+    finally:
+        for work in returned:
+            work.close()
+
+
+@pytest.mark.parametrize("measurement", ["empty", "required", "candidate"])
+def test_request_counter_cancellation_stops_after_valid_count(measurement):
+    token = CancellationToken(turn_id="request-counter")
+    measured, published = [], []
+    stop_at = {"empty": 1, "required": 2, "candidate": 3}[measurement]
+    reader = _OptionalReader([OptionalEvidence(passage("a"), 9), OptionalEvidence(passage("b"), 1)])
+    provider = _OptionalProvider(reader)
+
+    def counter(payload):
+        measured.append(deepcopy(payload))
+        if len(measured) == stop_at:
+            token.request(measurement)
+        return framed_character_counter(payload)
+
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(plan_context(
+            "chat", instructions=[passage("R")], selected=provider,
+            messages=[passage("Q", role="user")], max_items=4, max_bytes=4,
+            model="m", max_request_bytes=4096, request_token_counter=counter,
+            cancellation=token,
+        ))
+    assert (caught.value.reason, caught.value.turn_id) == (measurement, "request-counter")
+    assert len(measured) == stop_at
+    assert [len(value["input"]) for value in measured] == [0, 1, 2][:stop_at]
+    assert provider.iter_calls == reader.close_calls == int(measurement == "candidate")
+    assert published == []
+
+
+def test_cancellation_returning_from_ranking_closes_reader_before_any_candidate(monkeypatch):
+    token = CancellationToken()
+    reader = _OptionalReader([OptionalEvidence(passage("a"), 9), OptionalEvidence(passage("b"), 1)])
+    measured, published = [], []
+
+    def ranking(*args, **kwargs):
+        result = sorted(*args, **kwargs)
+        token.request("sort finished")
+        return result
+
+    def counter(text):
+        measured.append(text)
+        return len(text)
+
+    monkeypatch.setattr(context_budget, "sorted", ranking, raising=False)
+    with pytest.raises(CancellationRequested, match="^sort finished$"):
+        published.append(plan_context(
+            "chat", selected=reader, max_items=2, max_bytes=2, tokenizer=counter,
+            max_tokens=2, cancellation=token,
+        ))
+    assert measured == [""]
+    assert reader.pulls == 3 and reader.close_calls == 1
+    assert published == []
+
+
+@pytest.mark.parametrize("field", ["metadata", "body"])
+def test_cancellation_during_bounded_accounting_stops_later_chunks_and_counters(field):
+    token = CancellationToken()
+    slices, encodings, measured, published = [], [], [], []
+
+    class Chunk(str):
+        def encode(self, *args, **kwargs):
+            result = super().encode(*args, **kwargs)
+            encodings.append(len(self))
+            token.request("stop accounting")
+            return result
+
+    class Text(str):
+        def __getitem__(self, key):
+            result = super().__getitem__(key)
+            slices.append((key.start, key.stop))
+            if field == "metadata":
+                token.request("stop accounting")
+                return result
+            return Chunk(result)
+
+    value = Text("\u00e9\U0001f642" * 10_000)
+    quote = passage(value if field == "body" else "a", key=value if field == "metadata" else "key")
+    reader = _OptionalReader([OptionalEvidence(quote), OptionalEvidence(passage("later"))])
+
+    def counter(text):
+        measured.append(text)
+        return len(text)
+
+    with pytest.raises(CancellationRequested, match="^stop accounting$"):
+        published.append(plan_context(
+            "chat", selected=reader, max_items=2, max_bytes=100_000, tokenizer=counter,
+            max_tokens=100_000, cancellation=token,
+        ))
+    assert len(slices) == 1 and 0 < slices[0][1] <= 4096
+    assert encodings == ([4096] if field == "body" else [])
+    assert measured == [""]
+    assert reader.close_calls == 1 and published == []
+
+
+@pytest.mark.parametrize("item_limit", [False, True], ids=["bytes", "items"])
+def test_linked_omissions_stop_between_members_when_cancelled(monkeypatch, item_limit):
+    token = CancellationToken(turn_id="linked-preview")
+    reader = _OptionalReader([
+        OptionalEvidence(passage("a"), group="pair"),
+        OptionalEvidence(passage("b"), group="pair"),
+        OptionalEvidence(passage("later"), -1),
+    ])
+    constructed, published = [], []
+
+    def omit(candidate, reason):
+        result = OmittedEvidence(candidate, reason)
+        constructed.append(result)
+        token.request("stop linked omissions")
+        return result
+
+    monkeypatch.setattr(context_budget, "OmittedEvidence", omit)
+    with pytest.raises(CancellationRequested) as caught:
+        published.append(plan_context(
+            "chat", selected=reader, max_candidates=3,
+            max_items=0 if item_limit else 3, max_bytes=0, cancellation=token,
+        ))
+    assert (caught.value.reason, caught.value.turn_id) == ("stop linked omissions", "linked-preview")
+    assert [entry.reason for entry in constructed] == ["item_limit" if item_limit else "byte_limit"]
+    assert reader.close_calls == 1 and reader.pulls == 4
+    assert published == []
+
+
+def test_final_publication_checkpoint_observes_cancellation_during_plan_construction(monkeypatch):
+    token = CancellationToken()
+    reader = _OptionalReader()
+    constructed, published = [], []
+
+    def construct(*args):
+        plan = ContextPlan(*args)
+        constructed.append(plan)
+        token.request("stop publication")
+        return plan
+
+    monkeypatch.setattr(context_budget, "ContextPlan", construct)
+    with pytest.raises(CancellationRequested, match="^stop publication$"):
+        published.append(plan_context(
+            "chat", selected=reader, max_items=0, max_bytes=0, cancellation=token,
+        ))
+    assert reader.close_calls == len(constructed) == 1
+    assert published == []
+
+
+def test_active_cancellation_preserves_priority_counts_literal_provenance_and_prior_plans():
+    rule = passage("Use Python 3.14", key="policy", revision="r2", role="user", start=4)
+    old = passage("Use Python 3.13", scope="archive", key="policy", role="user", start=9)
+    small = passage("\u00e9\U0001f642", scope="archive", key="small", role="assistant", start=8)
+    empty = passage("", scope="archive", key="policy", role="user", start=24)
+    question = passage("Which Python version?", key="question", role="user", start=2)
+    candidates = [OptionalEvidence(small, 3), OptionalEvidence(old, 9),
+                  OptionalEvidence(small, 2), OptionalEvidence(empty, 1)]
+    original = deepcopy((rule, candidates, question))
+    previous = plan_context("archive", instructions=[old], max_items=1, max_bytes=15, tokenizer=len)
+    previous_before = asdict(previous)
+    old_envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"policy",'
+                    '"revision":"r1","role":"user"},"start":9,"end":24,"text":"Use Python 3.13"}')
+    small_envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"small",'
+                      '"revision":"r1","role":"assistant"},"start":8,"end":10,"text":"\u00e9\U0001f642"}')
+    empty_envelope = ('{"kind":"evidence","source":{"scope":"archive","key":"policy",'
+                      '"revision":"r1","role":"user"},"start":24,"end":24,"text":""}')
+    expected_payload = {"model": "m", "instructions": "Use Python 3.14", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": text}]}
+        for text in (small_envelope, old_envelope, small_envelope, empty_envelope, question.text)
+    ]}
+    expected_items = (ContextItem("instruction", rule), ContextItem("evidence", small),
+                      ContextItem("evidence", old), ContextItem("evidence", small),
+                      ContextItem("evidence", empty), ContextItem("message", question))
+    expected_provenance = (
+        RequestProvenance(0, "instruction", rule.source, 4, 19, ("instructions",), 0, 15),
+        RequestProvenance(1, "evidence", small.source, 8, 10, ("input", 0, "content", 0, "text"), 0, 128),
+        RequestProvenance(2, "evidence", old.source, 9, 24, ("input", 1, "content", 0, "text"), 0, 137),
+        RequestProvenance(3, "evidence", small.source, 8, 10, ("input", 2, "content", 0, "text"), 0, 128),
+        RequestProvenance(4, "evidence", empty.source, 24, 24, ("input", 3, "content", 0, "text"), 0, 123),
+        RequestProvenance(5, "message", question.source, 2, 23, ("input", 4, "content", 0, "text"), 0, 21),
+    )
+    assert [len(text) for text in (small_envelope, old_envelope, empty_envelope)] == [128, 137, 123]
+    assert framed_character_counter(expected_payload) == 584
+    wire_bytes = len(json.dumps(expected_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    token = CancellationToken(turn_id="active-plan")
+    for cancellation in ({}, {"cancellation": None}, {"cancellation": token}):
+        options = dict(
+            instructions=[rule], selected=candidates, messages=[question], max_items=6,
+            max_candidates=4, max_bytes=63, max_tokens=55, tokenizer=len,
+            model="m", max_request_bytes=wire_bytes, request_token_counter=framed_character_counter,
+            max_request_tokens=584, **cancellation,
+        )
+        plan = plan_context("chat", **options)
+        assert plan == ContextPlan(expected_items, (), 63, 55, 584)
+        prepared = prepare_context_request("chat", plan.items, model="m", max_items=6, max_bytes=wire_bytes)
+        assert prepared.payload == expected_payload
+        assert prepared.provenance == expected_provenance
+        priority_fit = plan_context("chat", **{**options, "max_bytes": 51})
+        assert priority_fit == ContextPlan(
+            (ContextItem("instruction", rule), ContextItem("evidence", old),
+             ContextItem("evidence", empty), ContextItem("message", question)),
+            (OmittedEvidence(candidates[0], "byte_limit"), OmittedEvidence(candidates[2], "byte_limit")),
+            51, 51, 318,
+        )
+        for change, reason in (({"max_bytes": 62}, "byte_limit"),
+                               ({"max_tokens": 54}, "token_limit"),
+                               ({"max_request_bytes": wire_bytes - 1}, "request_byte_limit"),
+                               ({"max_request_tokens": 583}, "request_token_limit")):
+            overflow = plan_context("chat", **{**options, **change})
+            omitted_index = 3 if reason.startswith("request_") else 2
+            assert overflow.omitted == (OmittedEvidence(candidates[omitted_index], reason),)
+            assert [item.passage for item in overflow.items] == [
+                item.passage for index, item in enumerate(expected_items) if index != omitted_index + 1
+            ]
+            assert plan == ContextPlan(expected_items, (), 63, 55, 584)
+        unopened = _OptionalProvider(_OptionalReader(candidates))
+        with pytest.raises(ValueError, match="required request exceeds max_request_tokens"):
+            plan_context("chat", **{**options, "selected": unopened, "max_request_tokens": 47})
+        assert unopened.iter_calls == unopened.reader.close_calls == 0
+    assert not token.requested
+    assert (rule, candidates, question) == original
+    assert asdict(previous) == previous_before

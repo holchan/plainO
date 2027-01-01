@@ -415,12 +415,69 @@ does not bound these admitted payload allocations or total execution time.
 This API neither resolves source revisions nor authenticates provenance;
 manually supplied passages must describe their originals truthfully.
 
+## Stop local planning
+
+`plan_context(..., cancellation=None)` accepts a keyword-only
+`CancellationToken` or `None`. Other values raise `TypeError` before any
+instructions, messages or selected reader is acquired or counter is entered.
+A previously requested token raises `CancellationRequested` with its exact
+`reason` and `turn_id`, even before empty-request measurement. Omitting the
+argument, passing `None`, or passing an active token preserves admission order,
+counts, original provenance and omission reasons.
+
+The same token is forwarded to public `assemble` and
+`prepare_context_request`. Planning checks around optional iterator acquisition,
+pulls and exhaustion, before and after priority sorting, between ranked
+choices and linked members, between bounded metadata/body-accounting chunks,
+and around synchronous tokenizer and request-counter calls. If a counter requests
+cancellation while returning a valid count, the checkpoint after its return
+raises before another measurement, candidate or completed plan reaches the
+caller. Text concatenation for tokenization also has surrounding checkpoints.
+If either callback returns an unstarted native coroutine instead of a count,
+the planner closes it without running its body. It then raises
+`CancellationRequested` if cancellation was requested, or `ValueError` for the
+invalid count otherwise.
+
+If the acquired optional reader offers `close()`, the planner calls it once
+before returning or raising. A distinct provider remains caller-owned. A
+checkpoint after cleanup catches a request made by `close()` itself. If cleanup
+also fails, `CancellationRequested` retains the cleanup error as its explicit
+cause. An earlier primary failure still takes precedence.
+No partial items, omissions or completed plan
+are returned after cancellation is observed. Original passages and earlier plans
+remain unchanged, so a deliberate later call can use a new token.
+
+```python
+from plaino.cancellation import CancellationRequested, CancellationToken
+from plaino.context_budget import plan_context
+
+token = CancellationToken(turn_id="context-preview")
+token.request("host stopped preview")
+try:
+    plan_context("chat", max_items=0, max_bytes=0, cancellation=token)
+except CancellationRequested as stopped:
+    assert stopped.reason == "host stopped preview"
+    assert stopped.turn_id == "context-preview"
+else:
+    raise AssertionError("cancelled planning returned a plan")
+assert not token.snapshot().stopped
+assert not token.snapshot().external_outcome_unknown
+```
+
+Cooperative cancellation cannot interrupt a callback, iterator pull,
+sort or text concatenation already executing. Reader cleanup still runs to
+completion and can fail. The planner does not request, close or mark observations
+on the caller's token; existing stop and external-outcome observations remain
+intact. This local API establishes no remote cancellation, remote quiescence or
+effect resolution.
+
 ## Verification
 
 Run the focused checks from the repository root with the project source visible:
 
 ```powershell
-python -B -m pytest tests/test_context_budget.py tests/test_context_request.py tests/test_linked_evidence.py -q -o pythonpath=src
+python -m pytest tests/test_context_budget.py tests/test_context.py tests/test_context_request.py -q -o pythonpath=src
+python -B -m pytest tests/test_linked_evidence.py -q -o pythonpath=src
 ```
 
 Use the configured Python environment with pytest installed. A successful check
@@ -459,6 +516,14 @@ values, and cover acquired-iterator ownership, zero capacity, exact exhaustion,
 required-first rejection, cleanup failures and deferred cleanup results. A
 released reader's Unicode quote retains exact order, byte/token counts and
 public request provenance, with original values and earlier plans unchanged.
+Cancellation checks cover requested/invalid tokens before readers and empty
+measurement, real-file required/optional yields with cleanup failure causes,
+optional acquisition/exhaustion/close, ranking, linked omissions, Unicode
+metadata/body chunks, valid counter returns and final publication. Literal
+current Python 3.14 and archived
+Python 3.13 fixtures include smaller Unicode, repeated and empty evidence,
+caller-order output, exact counts/provenance, one-unit omission boundaries and
+required-first refusal with omitted, `None` and active tokens.
 Text-byte limits exclude request framing; opt-in request fitting additionally
 enforces the request preparer's complete wire-byte contract. These checks do not
 establish conformance to a provider tokenizer or provider request limits.
