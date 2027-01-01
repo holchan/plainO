@@ -10,11 +10,13 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from threading import Thread
 import traceback
+import venv
 
 import pytest
 
@@ -937,3 +939,568 @@ def test_responses_provider_contract_retains_native_item_and_call_identity():
     output = registry.dispatch(proposal.call)
     assert view.format_result(output) == {"type": "function_call_output", "call_id": "call-native",
                                          "output": '{"matches":["blue"]}'}
+
+
+@pytest.mark.parametrize("presentation", FORMATS)
+def test_batch_preserves_literal_order_raw_arguments_and_detached_envelopes(presentation):
+    registry, entries, events = simple_registry()
+    if presentation == "responses":
+        envelopes = [
+            {"type": "function_call", "id": "item-z", "call_id": "call-z",
+             "name": "search", "arguments": ' \n{ "query": "caf\u00e9 \U0001f600" }\t'},
+            {"type": "function_call", "id": "item-a", "status": "completed", "call_id": "call-a",
+             "name": "hidden", "arguments": "not JSON"},
+        ]
+    else:
+        envelopes = [
+            {"type": "function", "id": "call-z", "function": {
+                "name": "search", "arguments": ' \n{ "query": "caf\u00e9 \U0001f600" }\t'}},
+            {"type": "function", "id": "call-a", "function": {
+                "name": "hidden", "arguments": "not JSON"}},
+        ]
+    original = deepcopy(envelopes)
+    view = ToolView(registry, ["search", "hidden"], presentation=presentation)
+    batch = view.normalize_batch(envelopes, max_calls=2, max_batch_bytes=4096)
+    assert type(batch) is tuple
+    assert [call.call for call in batch] == [
+        {"call_id": "call-z", "name": "search", "arguments": ' \n{ "query": "caf\u00e9 \U0001f600" }\t'},
+        {"call_id": "call-a", "name": "hidden", "arguments": "not JSON"},
+    ]
+    assert [call.presentation for call in batch] == [presentation, presentation]
+    envelopes[0].clear()
+    envelopes[1].clear()
+    for call in batch:
+        call.source.clear()
+        call.call.clear()
+        with pytest.raises(AttributeError):
+            call.call_id = "changed"
+    assert [call.source for call in batch] == original
+    assert entries == events == []
+    # Argument JSON admission remains an observable registry boundary.
+    result = registry.dispatch(batch[1].call)
+    assert json.loads(result["output"])["error"]["code"] == "invalid_arguments"
+    assert entries == []
+
+
+@pytest.mark.parametrize("presentation,literal", [
+    ("responses", b'[{"type":"function_call","call_id":"z","name":"search","arguments":" \\u00e9"},'
+     b'{"type":"function_call","call_id":"a","name":"hidden","arguments":""}]'),
+    ("chat_completions", b'[{"type":"function","id":"z","function":{"name":"search","arguments":" \\u00e9"}},'
+     b'{"type":"function","id":"a","function":{"name":"hidden","arguments":""}}]'),
+])
+def test_batch_byte_allowance_matches_literal_array_and_preserves_per_call_limit(presentation, literal):
+    registry, entries, events = simple_registry()
+    envelopes = json.loads(literal)
+    view = ToolView(registry, ["search", "hidden"], presentation=presentation)
+    batch = view.normalize_batch(envelopes, max_calls=2, max_batch_bytes=len(literal))
+    assert [call.source for call in batch] == envelopes
+    with pytest.raises(ValueError, match="^native batch exceeds byte allowance$"):
+        view.normalize_batch(envelopes, max_calls=2, max_batch_bytes=len(literal) - 1)
+    bounded = ToolView(registry, ["search", "hidden"], presentation=presentation, max_call_bytes=0)
+    with pytest.raises(ValueError, match="^native call exceeds byte allowance$"):
+        bounded.normalize_batch(envelopes, max_calls=2, max_batch_bytes=len(literal))
+    # The same object repeated still pays for its second occurrence before the
+    # duplicate-ID check. It cannot fit in the space for a single occurrence.
+    with pytest.raises(ValueError, match="^native batch exceeds byte allowance$"):
+        view.normalize_batch([envelopes[0], envelopes[0]], max_calls=2,
+                             max_batch_bytes=len(literal) - 1)
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("limit", [True, False, -1, 1.5, float("inf"), "100", None])
+@pytest.mark.parametrize("field", ["max_calls", "max_batch_bytes"])
+def test_batch_limits_are_validated_before_acquiring_input(field, limit):
+    registry, entries, events = simple_registry()
+
+    class Unopened:
+        def __iter__(self):
+            pytest.fail("invalid limits acquired input")
+
+    options = {"max_calls": 2, "max_batch_bytes": 4096, field: limit}
+    with pytest.raises(ValueError, match=field):
+        ToolView(registry, ["search"], presentation="responses").normalize_batch(Unopened(), **options)
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("envelopes", ["", "[]", b"[]", bytearray(b"[]"), {}, {"call": {}}, set(),
+                                      frozenset(), {}.keys(), {}.items()])
+def test_batch_rejects_text_mappings_and_unordered_collections(envelopes):
+    registry, entries, events = simple_registry()
+    with pytest.raises(ValueError, match="ordered iterable"):
+        ToolView(registry, ["search"], presentation="responses").normalize_batch(
+            envelopes, max_calls=2, max_batch_bytes=4096)
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("presentation", FORMATS)
+@pytest.mark.parametrize("change", ["same", "name", "arguments"])
+def test_batch_rejects_duplicate_executable_ids_even_when_payload_differs(presentation, change):
+    registry, entries, events = simple_registry()
+    first = native(presentation)
+    second = native(presentation, name="hidden" if change == "name" else "search",
+                    arguments="{}" if change == "arguments" else first.get(
+                        "arguments", first.get("function", {}).get("arguments")))
+    if presentation == "responses":
+        second["id"] = "another-item"
+    with pytest.raises(ValueError, match="duplicate executable call ID"):
+        ToolView(registry, ["search", "hidden"], presentation=presentation).normalize_batch(
+            [first, second], max_calls=2, max_batch_bytes=4096)
+    assert entries == events == []
+
+
+class FileBatch:
+    """Strongly retain a file-backed reader distinct from its acquired source."""
+
+    def __init__(self, path, envelopes, failure=None):
+        path.write_text("".join(json.dumps(call) + "\n" for call in envelopes), encoding="utf-8")
+        self.reader = FileNameReader(path, failure)
+        self.iter_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        assert self.iter_calls == 1, "source was acquired again"
+        return self.reader
+
+    def close(self):
+        pytest.fail("only the acquired reader may be closed")
+
+
+@pytest.mark.parametrize("outcome,expected_pulls", [
+    ("success", 3), ("malformed", 2), ("inactive", 2), ("unfinished", 2),
+    ("duplicate", 2), ("item-duplicate", 2), ("count", 2), ("bytes", 2),
+    ("iteration", 2), ("zero-calls", 1), ("zero-bytes", 0),
+])
+def test_batch_releases_distinct_file_reader_without_draining_tail(tmp_path, outcome, expected_pulls):
+    registry, entries, events = simple_registry()
+    first = {"type": "function_call", "call_id": "c1", "id": "i1", "name": "search", "arguments": "{}"}
+    second = {"type": "function_call", "call_id": "c2", "id": "i2", "name": "search", "arguments": "{}"}
+    if outcome == "malformed":
+        second = {"private": "FAKE_PRIVATE"}
+    elif outcome == "inactive":
+        second["name"] = "hidden"
+    elif outcome == "unfinished":
+        second["status"] = "in_progress"
+    elif outcome == "duplicate":
+        second["call_id"] = "c1"
+    elif outcome == "item-duplicate":
+        second["id"] = "i1"
+    envelopes = [first, second]
+    if outcome != "success":
+        envelopes.append("UNTOUCHED LATER SENTINEL")
+    failure = RuntimeError("reader unavailable") if outcome == "iteration" else None
+    path = tmp_path / "batch.jsonl"
+    source = FileBatch(path, envelopes, failure)
+    max_calls = 0 if outcome == "zero-calls" else 1 if outcome == "count" else 2
+    # Independent literal oracle for the two original envelopes above.
+    literal = (b'[{"type":"function_call","call_id":"c1","id":"i1","name":"search","arguments":"{}"},'
+               b'{"type":"function_call","call_id":"c2","id":"i2","name":"search","arguments":"{}"}]')
+    max_bytes = 0 if outcome == "zero-bytes" else len(literal) - 1 if outcome == "bytes" else 4096
+    try:
+        view = ToolView(registry, ["search"], presentation="responses")
+        if outcome == "success":
+            batch = view.normalize_batch(source, max_calls=max_calls, max_batch_bytes=max_bytes)
+            assert [call.call_id for call in batch] == ["c1", "c2"]
+        else:
+            with pytest.raises(RuntimeError if failure else ValueError) as caught:
+                view.normalize_batch(source, max_calls=max_calls, max_batch_bytes=max_bytes)
+            if failure:
+                assert caught.value is failure
+                assert traceback.extract_tb(caught.value.__traceback__)[-1].name == "__next__"
+            assert "FAKE_PRIVATE" not in str(caught.value)
+        assert source.iter_calls == source.reader.close_calls == 1
+        assert source.reader.next_calls == expected_pulls
+        assert source.reader.handle.closed
+        moved = path.rename(tmp_path / "released.jsonl")
+        assert [json.loads(line) for line in moved.read_text(encoding="utf-8").splitlines()] == envelopes
+        assert entries == events == []
+    finally:
+        source.reader.handle.close()
+
+
+def test_empty_batch_costs_two_bytes_and_zero_calls_still_detects_first_excess():
+    registry, entries, events = simple_registry()
+    view = ToolView(registry, [], presentation="responses")
+    assert view.normalize_batch([], max_calls=0, max_batch_bytes=2) == ()
+    for allowance in (0, 1):
+        with pytest.raises(ValueError, match="byte allowance"):
+            view.normalize_batch([], max_calls=0, max_batch_bytes=allowance)
+    reader = NameReader([{}, "untouched"])
+    with pytest.raises(ValueError, match="call allowance"):
+        view.normalize_batch(reader, max_calls=0, max_batch_bytes=2)
+    assert reader.next_calls == reader.close_calls == reader.iter_calls == 1
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("outcome", ["success", "admission", "iteration"])
+def test_batch_cleanup_failure_prevents_success_and_preserves_primary_error(outcome):
+    registry, entries, events = simple_registry()
+    primary = RuntimeError("iteration failed")
+    cleanup = OSError("release failed")
+
+    class Reader(NameReader):
+        def __next__(self):
+            if outcome == "iteration":
+                raise primary
+            return super().__next__()
+
+        def close(self):
+            super().close()
+            raise cleanup
+
+    reader = Reader([{}] if outcome == "admission" else [native("responses")])
+    with pytest.raises((ValueError, RuntimeError, OSError)) as caught:
+        ToolView(registry, ["search"], presentation="responses").normalize_batch(
+            reader, max_calls=1, max_batch_bytes=4096)
+    if outcome == "success":
+        assert caught.value is cleanup
+    else:
+        assert caught.value.__cause__ is cleanup
+        if outcome == "iteration":
+            assert caught.value is primary
+        else:
+            assert str(caught.value) == "unsupported Responses function call envelope"
+    assert reader.close_calls == 1
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("kind,started", [
+    ("coroutine", False), ("generator", False), ("async-generator", False), ("awaitable", False),
+    ("coroutine", True), ("generator", True), ("async-generator", True),
+])
+def test_batch_rejects_deferred_cleanup_and_preserves_producer_ownership(kind, started):
+    registry, entries, events = simple_registry()
+    view = ToolView(registry, ["search"], presentation="responses")
+    executed, finalized = [], []
+
+    class Awaitable:
+        def __await__(self):
+            executed.append("FAKE_PRIVATE awaitable")
+            yield
+
+        def close(self):
+            pytest.fail("a custom awaitable belongs to its producer")
+
+        def __repr__(self):
+            pytest.fail("cleanup diagnostics must not inspect returned payloads")
+
+    async def coroutine():
+        try:
+            await Awaitable()
+        finally:
+            finalized.append("coroutine")
+
+    def generator():
+        try:
+            executed.append("FAKE_PRIVATE generator")
+            yield
+        finally:
+            finalized.append("generator")
+
+    async def async_generator():
+        try:
+            executed.append("FAKE_PRIVATE async generator")
+            yield
+        finally:
+            finalized.append("async-generator")
+
+    returned = {"coroutine": coroutine, "generator": generator, "async-generator": async_generator,
+                "awaitable": Awaitable}[kind]()
+
+    class DeferredReader(NameReader):
+        def close(self):
+            super().close()
+            return returned
+
+    envelopes = [native("responses")]
+    if kind == "awaitable":
+        envelopes.append({})
+    reader = DeferredReader(envelopes)
+    try:
+        if started:
+            if kind == "async-generator":
+                with pytest.raises(StopIteration):
+                    returned.__anext__().send(None)
+            else:
+                returned.send(None)
+        before = executed.copy()
+        with pytest.raises(ValueError if kind == "awaitable" else TypeError) as caught:
+            view.normalize_batch(reader, max_calls=2, max_batch_bytes=4096)
+        if kind == "awaitable":
+            assert str(caught.value) == "unsupported Responses function call envelope"
+            cleanup_error = caught.value.__cause__
+        else:
+            cleanup_error = caught.value
+        assert type(cleanup_error) is TypeError
+        assert str(cleanup_error) == "native-batch iterator cleanup must be synchronous"
+        assert "FAKE_PRIVATE" not in "".join(traceback.format_exception(caught.value))
+        assert reader.iter_calls == reader.close_calls == 1
+        assert executed == before
+        assert finalized == entries == events == []
+        if kind == "coroutine":
+            expected = inspect.CORO_SUSPENDED if started else inspect.CORO_CLOSED
+            assert inspect.getcoroutinestate(returned) == expected
+        elif kind == "generator":
+            expected = inspect.GEN_SUSPENDED if started else inspect.GEN_CREATED
+            assert inspect.getgeneratorstate(returned) == expected
+        elif kind == "async-generator":
+            assert returned.ag_frame is not None
+    finally:
+        if kind == "async-generator":
+            asyncio.run(returned.aclose())
+        elif kind in ("coroutine", "generator"):
+            returned.close()
+    assert finalized == ([kind] if started else [])
+
+
+def test_batch_acquisition_failure_has_no_reader_to_release():
+    registry, entries, events = simple_registry()
+    failure = OSError("batch unavailable")
+
+    class Unavailable:
+        def __iter__(self):
+            raise failure
+
+        def close(self):
+            pytest.fail("no reader acquired")
+
+    with pytest.raises(OSError) as caught:
+        ToolView(registry, [], presentation="responses").normalize_batch(
+            Unavailable(), max_calls=0, max_batch_bytes=2)
+    assert caught.value is failure and caught.value.__cause__ is None
+    assert entries == events == []
+
+
+@pytest.mark.parametrize("presentation", FORMATS)
+@pytest.mark.parametrize("rejection", ["invalid", "duplicate", "nonliteral", "name-key", "type-key", "container-key"])
+def test_standalone_host_admits_all_calls_before_authorization_and_real_effects(tmp_path, presentation, rejection):
+    path = tmp_path / "effects.txt"
+    events, decisions = [], []
+    registry = ToolRegistry(observe=events.append)
+
+    def write(text):
+        path.write_text(text, encoding="utf-8")
+        return "written"
+
+    def append(text):
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        return "appended"
+
+    registry.register("write", "Write fixture text", schema(text="string"), write)
+    registry.register("append", "Append fixture text", schema(text="string"), append)
+    view = ToolView(registry, ["write", "append"], presentation=presentation)
+    first = native(presentation, "write", "write-1", '{"text":"first;"}')
+    second = native(presentation, "append", "append-2", '{"text":"second"}')
+    if presentation == "responses":
+        second["id"] = "second-item"
+    invalid = deepcopy(second)
+    if rejection == "duplicate":
+        invalid["call_id" if presentation == "responses" else "id"] = "write-1"
+    elif rejection in ("name-key", "type-key", "container-key"):
+        class FoldedText(str):
+            def __eq__(self, other):
+                return self.casefold() == other.casefold()
+
+            def __hash__(self):
+                return hash(self.casefold())
+
+        target = invalid
+        key = "type"
+        if rejection == "name-key":
+            target = invalid if presentation == "responses" else invalid["function"]
+            key = "name"
+        elif rejection == "container-key":
+            key = "status" if presentation == "responses" else "function"
+        target[FoldedText(key.upper())] = target.pop(key)
+    elif rejection == "nonliteral":
+        class CaseInsensitiveText(str):
+            def __eq__(self, other):
+                return self.casefold() == other.casefold()
+
+            def __ne__(self, other):
+                return not self == other
+
+        field = "status" if presentation == "responses" else "type"
+        invalid[field] = CaseInsensitiveText(second[field].upper())
+    elif presentation == "responses":
+        invalid["status"] = "in_progress"
+    else:
+        invalid["function"]["name"] = "inactive"
+
+    def host(envelopes):
+        proposals = view.normalize_batch(envelopes, max_calls=2, max_batch_bytes=4096)
+        results = []
+        for proposal in proposals:
+            scope = PermissionProposal("chat", proposal.name, "write")
+            grant = grant_permission(scope, source="user", user_event_id="user-1",
+                grant_id=proposal.call_id, now=1, expires_at=10, one_use=False)
+            decision = authorize(scope, permission=grant, now=2)
+            decisions.append(decision.allowed)
+            assert decision.allowed
+            results.append(registry.dispatch(proposal.call))
+        return results
+
+    reader = NameReader([first, invalid, "UNTOUCHED LATER SENTINEL"])
+    with pytest.raises(ValueError):
+        host(reader)
+    assert reader.iter_calls == reader.close_calls == 1
+    assert reader.next_calls == 2
+    assert not path.exists()
+    assert decisions == events == []
+    results = host([first, second])  # Deliberate new submission of the same IDs.
+    assert [json.loads(result["output"]) for result in results] == ["written", "appended"]
+    assert path.read_bytes() == b"first;second"
+    assert decisions == [True, True]
+    assert [(event["phase"], event["call"]["call_id"]) for event in events] == [
+        ("attempted", "write-1"), ("completed", "write-1"),
+        ("attempted", "append-2"), ("completed", "append-2"),
+    ]
+    other_format = "chat_completions" if presentation == "responses" else "responses"
+    other = ToolView(registry, ["write", "append"], presentation=other_format)
+    replay = other.normalize_batch([
+        native(other_format, "write", "write-1", '{"text":"overwritten"}')],
+        max_calls=1, max_batch_bytes=4096)
+    duplicate = registry.dispatch(replay[0].call)
+    assert json.loads(duplicate["output"])["error"]["code"] == "duplicate_call"
+    assert path.read_bytes() == b"first;second"
+    assert len(events) == 4
+
+
+def test_batch_admission_rejects_large_snapshot_with_bounded_accounting_scratch():
+    script = r'''
+import json
+import tracemalloc
+from plaino.tools import ToolRegistry
+from plaino.tool_views import ToolView
+
+registry = ToolRegistry()
+registry.register("search", "Search", {"type": "object"}, lambda: None)
+arguments = 'x' * (4 * 1024 * 1024)
+envelopes = {
+    "responses": {"type": "function_call", "call_id": "c", "name": "search", "arguments": arguments},
+    "chat_completions": {"type": "function", "id": "c", "function": {
+        "name": "search", "arguments": arguments}},
+}
+peaks = {}
+for presentation, envelope in envelopes.items():
+    view = ToolView(registry, ["search"], presentation=presentation)
+    tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        view.normalize_batch([envelope], max_calls=1, max_batch_bytes=256)
+    except ValueError as error:
+        assert str(error) == "native batch exceeds byte allowance"
+    else:
+        raise AssertionError("oversized batch accepted")
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    peaks[presentation] = peak - baseline
+
+view = ToolView(registry, ["search"], presentation="responses")
+padded = {"type": "function_call", "call_id": " " + arguments, "name": "search", "arguments": "{}"}
+tracemalloc.start()
+try:
+    view.normalize_batch([padded], max_calls=1, max_batch_bytes=256)
+except ValueError as error:
+    assert str(error) == "native batch exceeds byte allowance"
+else:
+    raise AssertionError("oversized padded ID accepted")
+_, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+assert peak < 256 * 1024, peak
+print(json.dumps(peaks))
+'''
+    result = subprocess.run([sys.executable, "-B", "-c", script],
+                            cwd=Path(__file__).resolve().parents[1] / "src",
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    peaks = json.loads(result.stdout)
+    assert set(peaks) == set(FORMATS)
+    assert all(peak < 256 * 1024 for peak in peaks.values()), peaks
+
+
+def test_installed_wheel_admits_complete_batches_before_host_dispatch(tmp_path):
+    # Use the existing package-test build pattern: offline wheel, isolated venv,
+    # pip targeting that venv, and an isolated interpreter outside the checkout.
+    root = Path(__file__).resolve().parents[1]
+    environment = tmp_path / "environment"
+    venv.EnvBuilder(with_pip=False).create(environment)
+    executable = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    def run(*args):
+        result = subprocess.run([str(arg) for arg in args], cwd=tmp_path,
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    run(sys.executable, "-B", "-m", "pip", "wheel", "--no-index", "--no-deps",
+        "--no-build-isolation", "--wheel-dir", tmp_path, root)
+    wheels = list(tmp_path.glob("*.whl"))
+    assert len(wheels) == 1
+    run(sys.executable, "-B", "-m", "pip", "--python", executable, "install",
+        "--no-index", "--no-deps", wheels[0])
+    probe = r'''
+import json
+from pathlib import Path
+import plaino.tool_views
+from plaino.tools import ToolRegistry
+from plaino.tool_views import ToolView
+
+class FoldedText(str):
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __hash__(self):
+        return hash(self.casefold())
+
+for presentation in ("responses", "chat_completions"):
+    path = Path(presentation + ".txt")
+    observations, decisions = [], []
+    registry = ToolRegistry(observe=observations.append)
+
+    def write(text):
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        return "written"
+
+    registry.register("write", "Write text", {"type": "object", "properties": {
+        "text": {"type": "string"}}, "required": ["text"], "additionalProperties": False}, write)
+    view = ToolView(registry, ["write"], presentation=presentation)
+    if presentation == "responses":
+        calls = [
+            {"type": "function_call", "id": "i1", "call_id": "z", "name": "write", "arguments": '{"text":"one;"}'},
+            {"type": "function_call", "id": "i2", "call_id": "a", "name": "write", "arguments": '{"text":"two"}'},
+        ]
+    else:
+        calls = [
+            {"type": "function", "id": "z", "function": {"name": "write", "arguments": '{"text":"one;"}'}},
+            {"type": "function", "id": "a", "function": {"name": "write", "arguments": '{"text":"two"}'}},
+        ]
+    nonliteral = json.loads(json.dumps(calls[1]))
+    function = nonliteral if presentation == "responses" else nonliteral["function"]
+    function[FoldedText("NAME")] = function.pop("name")
+    for invalid in ({}, calls[0], nonliteral):
+        try:
+            batch = view.normalize_batch([calls[0], invalid], max_calls=2, max_batch_bytes=4096)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid later call admitted")
+        assert not path.exists() and observations == decisions == []
+    batch = view.normalize_batch(calls, max_calls=2, max_batch_bytes=4096)
+    assert type(batch) is tuple and [call.call_id for call in batch] == ["z", "a"]
+    assert not path.exists() and observations == []
+    for proposal in batch:
+        decisions.append(proposal.call_id)  # Deliberate trusted host approval.
+        assert json.loads(registry.dispatch(proposal.call)["output"]) == "written"
+    assert path.read_bytes() == b"one;two"
+    assert decisions == ["z", "a"]
+    assert [event["phase"] for event in observations] == ["attempted", "completed"] * 2
+print(json.dumps({"module": str(Path(plaino.tool_views.__file__).resolve()), "formats": 2}))
+'''
+    result = json.loads(run(executable, "-I", "-B", "-c", probe))
+    assert Path(result["module"]).is_relative_to(environment)
+    assert not Path(result["module"]).is_relative_to(root)
+    assert result["formats"] == 2
+    assert (tmp_path / "responses.txt").read_bytes() == b"one;two"
+    assert (tmp_path / "chat_completions.txt").read_bytes() == b"one;two"
