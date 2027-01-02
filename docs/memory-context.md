@@ -215,6 +215,63 @@ globally synchronized archive revision. Archive access policy is caller supplied
 not database authentication. Acquisition receipts are local data values, not
 signed permission grants; callers must not fabricate their contents.
 
+## Carry only reviewed search hits
+
+`MemoryContext.prepare(..., hit_choices=None)` preserves automatic consideration
+of every supplied acquisition. To send only reviewed occurrences, supply an
+explicit tuple of unique `(acquisition_index, hit_index)` pairs in caller order.
+These zero-based indexes refer only to the exact immutable `acquisitions` tuple
+and its result hit tuples, **not** portable source pins. `()` selects no hits
+while retaining the receipts for inspection. Booleans, negative or missing
+indexes, malformed pairs and duplicates fail before preparation returns.
+Receipt count and choice count cannot exceed the finite `max_candidates` bound.
+
+For example, an exact pinned `Python` search of the archived original
+`Python draft only.\n\nUse Python 3.13` returns two hits: `[0,18)` and `[20,35)`.
+After reviewing those results, select the second occurrence:
+
+```python
+original = Record(Source("chat-1", "release.txt", "r1", "document"),
+                  "Python draft only.\n\nUse Python 3.13")
+archive.archive((original,))
+limits = RetrievalLimits(1, 4000, 4, 2, 1000)
+index.rebuild((original,), limits=limits)
+query = RetrievalQuery("Python", ("chat-1",), "pinned", limits, (original.source,))
+acquired = memory.acquire_pinned(query, index)
+receipts = (acquired,)
+reviewed = memory.prepare(
+    binding, acquisitions=receipts, hit_choices=((0, 1),),
+    verify_acquisitions=True, **options,
+)
+assert reviewed.acquisitions is receipts
+quote, = (item.passage for item in reviewed.context.plan.items if item.kind == "evidence")
+assert (quote.text, quote.start, quote.end) == ("Use Python 3.13", 20, 35)
+```
+
+This example requires that two-hit acquisition, one current project rule and
+budgets sufficient for the rule, chosen quote, required history and question.
+The default can admit the first hit and report `item_limit` for the second.
+Explicit selection instead admits every chosen whole hit or raises `ValueError`
+with the budget omission reasons; it never substitutes a different hit or
+silently drops a chosen quote. Required current rules, effect facts, history and
+input remain required. Text, source role, scope, key, revision and offsets are
+unchanged, as are acquisition results and metrics. No requery or index rebuild
+occurs. With `verify_acquisitions=True`, **all** hits in all supplied receipts
+are still verified, even unchosen hits and with `hit_choices=()`. Selection does
+not loosen the verification scan or archive budgets and uses its verified
+snapshot without a second read. The default still reports optional omissions.
+
+Preparation sends nothing and selection grants no permission. After separate
+authorization, a host can pass `reviewed.context` as `prepared_context` with the
+matching current `authority` to `DurableStreamingTurnRunner.run` on the same
+journal as its CLI history. See [durable streaming](streaming-store.md) for submission
+and recovery. The installed scenario in `tests/test_memory_hit_selection.py`
+seeds governed CLI `--durable-stream` history under 3.13, corrects to 3.14, sends
+only the reviewed old 3.13 quote, then reopens with `--state-status
+--durable-stream`. It checks two publications and no replay against captured
+loopback requests and the retained `.state/chosen-memory.sqlite`. Its replies
+are scripted protocol evidence, not live-model instruction-following proof.
+
 ## Stop historical acquisition
 
 `records`, `acquire` and `acquire_pinned` accept an optional keyword-only

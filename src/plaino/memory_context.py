@@ -309,6 +309,7 @@ class MemoryContext:
         current_input: Passage,
         model: str,
         acquisitions: tuple[EvidenceAcquisition, ...] = (),
+        hit_choices: tuple[tuple[int, int], ...] | None = None,
         recent: Iterable[Passage] = (),
         required_effects: Iterable[Passage] = (),
         max_items: int,
@@ -328,6 +329,10 @@ class MemoryContext:
         Opt-in verification rereads candidate originals from this archive and
         checks literal source, range, text and whole-original digest. It does
         not authenticate receipts or lock evidence and governing stores.
+        hit_choices selects unique (acquisition_index, hit_index) occurrences
+        from this exact receipt tuple, in caller order. None considers all hits;
+        an explicit selection must fit whole or preparation fails. These local
+        indexes are not portable pins and confer no permission to send.
         """
         if not isinstance(binding, ConversationBinding):
             raise TypeError("binding must be a ConversationBinding")
@@ -346,6 +351,33 @@ class MemoryContext:
                     and not set(acquisition.query.allowed_scopes) <= self.archive.allowed_scopes):
                 raise ScopeDeniedError("acquisition scope is not allowed")
 
+        positions = []
+        if hit_choices is not None:
+            if type(hit_choices) is not tuple:
+                raise TypeError("hit_choices must be a tuple or None")
+            if len(hit_choices) > max_candidates:
+                raise ValueError("hit_choices exceed max_candidates")
+            offsets = []
+            offset = 0
+            for acquisition in acquisitions:
+                if type(acquisition.result.hits) is not tuple:
+                    raise TypeError("hit_choices requires immutable hit tuples")
+                offsets.append(offset)
+                offset += len(acquisition.result.hits)
+            seen = set()
+            for choice in hit_choices:
+                if (type(choice) is not tuple or len(choice) != 2
+                        or any(type(index) is not int or index < 0 for index in choice)):
+                    raise ValueError("hit_choices must contain nonnegative integer pairs")
+                if choice in seen:
+                    raise ValueError("duplicate hit choice")
+                seen.add(choice)
+                acquisition_index, hit_index = choice
+                if (acquisition_index >= len(acquisitions)
+                        or hit_index >= len(acquisitions[acquisition_index].result.hits)):
+                    raise ValueError("hit choice index out of range")
+                positions.append(offsets[acquisition_index] + hit_index)
+
         authority = self.governing.load(binding.project_scope)
         if authority.revision != binding.authority_revision:
             raise RevisionConflict(binding.authority_revision, authority.revision)
@@ -353,6 +385,16 @@ class MemoryContext:
                     if verify_acquisitions else None)
 
         def selected():
+            if hit_choices is not None:
+                for (acquisition_index, hit_index), position in zip(hit_choices, positions, strict=True):
+                    acquisition = acquisitions[acquisition_index]
+                    passage = (verified[position] if verified is not None
+                               else acquisition.result.hits[hit_index].passage)
+                    if (verified is None
+                            and passage.source.scope not in acquisition.query.allowed_scopes):
+                        raise ScopeDeniedError("acquired passage scope is not allowed")
+                    yield OptionalEvidence(passage)
+                return
             if verified is not None:
                 yield from (OptionalEvidence(passage) for passage in verified)
                 return
@@ -371,6 +413,9 @@ class MemoryContext:
             max_items=max_items, max_bytes=max_bytes, max_request_bytes=max_request_bytes,
             max_candidates=max_candidates, max_tokens=max_tokens, tokenizer=tokenizer,
         )
+        if hit_choices is not None and context.plan.omitted:
+            reasons = ", ".join(dict.fromkeys(item.reason for item in context.plan.omitted))
+            raise ValueError(f"chosen hits do not fit context: {reasons}")
         return PreparedMemoryContext(context, acquisitions)
 
 
