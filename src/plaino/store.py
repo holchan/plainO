@@ -145,6 +145,15 @@ _RECOVERY_COLUMNS = (
     "CAST(t.response_json AS BLOB) AS response_json, typeof(t.response_json) AS response_json_type "
 )
 
+_UNPUBLISHED_SELECT = (
+    "SELECT t.rowid AS id, "
+    "CAST(t.session_id AS BLOB) AS session_id, typeof(t.session_id) AS session_id_type, "
+    "CAST(t.turn_id AS BLOB) AS turn_id, typeof(t.turn_id) AS turn_id_type "
+    "FROM turns t "
+    "WHERE t.response_json IS NULL AND t.rowid > ? AND t.rowid <= ? "
+    "ORDER BY t.rowid LIMIT ?"
+)
+
 _EFFECT_COLUMNS = (
     "CAST(effect_id AS BLOB) AS effect_id, typeof(effect_id) AS effect_id_type, "
     "CAST(call_id AS BLOB) AS call_id, typeof(call_id) AS call_id_type, "
@@ -203,6 +212,34 @@ _DISPATCH_CONFLICT = """
         )
     END LIMIT 1
 """
+
+
+def _effect_keys(cursor: sqlite3.Cursor, first: int, last: int, max_key_bytes: int):
+    """Reject oversized keys before reading their contents, even without an index."""
+    if sqlite3.sqlite_version_info >= (3, 43, 0):
+        yield from cursor.execute(
+            "SELECT CAST(turn_id AS BLOB), typeof(result_json) = 'null' FROM effects "
+            "WHERE CASE WHEN octet_length(turn_id) <= ? THEN turn_id END IN ("
+            "SELECT turn_id FROM turns WHERE rowid BETWEEN ? AND ? AND response_json IS NULL)",
+            (max_key_bytes, first, last),
+        )
+    else:
+        cursor.execute("SELECT rowid, typeof(result_json) = 'null' FROM effects WHERE typeof(turn_id) = 'text'")
+        for position, unobserved in cursor:
+            with cursor.connection.blobopen("effects", "turn_id", position, readonly=True) as key:
+                if len(key) <= max_key_bytes:
+                    yield key.read(), unobserved
+
+
+def _count_page_effects(cursor: sqlite3.Cursor, rows: list[dict[str, Any]], encoding: str) -> None:
+    """Scan effect keys and NULL flags without indexing result bodies for a join."""
+    by_turn = {row["turn_id"].encode(encoding): row for row in rows}
+    for row in rows:
+        row.update(attempt_count=0, unobserved_count=0)
+    for key, unobserved in _effect_keys(cursor, rows[0]["id"], rows[-1]["id"], max(map(len, by_turn))):
+        if key in by_turn:
+            by_turn[key]["attempt_count"] += 1
+            by_turn[key]["unobserved_count"] += unobserved
 
 
 def _validate_metadata_page(limit: int, max_metadata_bytes: int, after_id: int, upper_id: int | None) -> None:
@@ -884,6 +921,17 @@ class TurnStore:
                 with closing(self._connection.execute("RELEASE SAVEPOINT plaino_recovery_page")):
                     pass
 
+    def unpublished_page(
+        self, *, limit: int, max_metadata_bytes: int,
+        after_id: int = 0, upper_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Locate unpublished turns across sessions, including those without attempts.
+
+        Positions address recovery_page. Counts include local markers and do not
+        classify the turn or authorize more work. Reuse upper_id to fence inserts.
+        """
+        return self._locator_page("turns", limit, max_metadata_bytes, after_id, upper_id)
+
     def unobserved_page(
         self, *, limit: int, max_metadata_bytes: int,
         after_id: int = 0, upper_id: int | None = None,
@@ -894,55 +942,73 @@ class TurnStore:
         captured upper boundary fences later attempts, while each call reads
         the current ``result_json IS NULL`` state.
         """
+        return self._locator_page("effects", limit, max_metadata_bytes, after_id, upper_id)
+
+    def _locator_page(
+        self, table: str, limit: int, max_metadata_bytes: int, after_id: int, upper_id: int | None,
+    ) -> dict[str, Any]:
         _validate_metadata_page(limit, max_metadata_bytes, after_id, upper_id)
+        if table == "turns":
+            query, outcome, label = _UNPUBLISHED_SELECT, "response_json", "unpublished turn"
+            identities = ("session_id", "turn_id")
+            numbers = ("id",)
+        else:
+            query, outcome, label = _UNOBSERVED_SELECT, "result_json", "unobserved effect"
+            identities = ("session_id", "turn_id", "effect_id", "call_id")
+            numbers = ("id", "turn_position")
 
         owns_snapshot = not self._connection.in_transaction
         if owns_snapshot:
-            with closing(self._connection.execute("SAVEPOINT plaino_unobserved_page")):
+            with closing(self._connection.execute("SAVEPOINT plaino_locator_page")):
                 pass
         try:
             with closing(self._connection.cursor()) as cursor:
                 if upper_id is None:
-                    cursor.execute("SELECT COALESCE(MAX(rowid), 0) FROM effects")
+                    cursor.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {table}")
                     upper_id = cursor.fetchone()[0]
                 sqlite_max = 2**63 - 1
                 cursor.execute(
-                    _UNOBSERVED_SELECT,
+                    query,
                     (min(after_id, sqlite_max), min(upper_id, sqlite_max), min(limit, sqlite_max)),
                 )
                 result = []
-                exhausted = True
+                exhausted = False
                 size = 0
                 for row in cursor:
-                    identities = self._attempt_identities(row)
+                    values = {
+                        name: _identifier(name, _stored_text(row, name, self._text_encoding))
+                        for name in identities
+                    }
                     identity_bytes = sum(
-                        len(value.encode("utf-8", errors="strict")) for value in identities.values()
+                        len(value.encode("utf-8", errors="strict")) for value in values.values()
                     )
                     if size + identity_bytes > max_metadata_bytes:
                         if not result:
                             raise ValueError(
-                                "unobserved effect identities exceed max_metadata_bytes; "
+                                f"{label} identities exceed max_metadata_bytes; "
                                 "increase max_metadata_bytes"
                             )
-                        exhausted = False
                         break
-                    result.append({
-                        "id": row["id"], "turn_position": row["turn_position"], **identities,
-                    })
+                    result.append({**{name: row[name] for name in numbers}, **values})
                     size += identity_bytes
-                if len(result) == limit:
-                    cursor.execute(
-                        "SELECT rowid FROM effects WHERE result_json IS NULL AND rowid > ? AND rowid <= ? "
-                        "ORDER BY rowid LIMIT 1", (result[-1]["id"], min(upper_id, sqlite_max)),
-                    )
-                    exhausted = cursor.fetchone() is None
+                else:
+                    exhausted = True
+                    if len(result) == limit:
+                        cursor.execute(
+                            f"SELECT rowid FROM {table} WHERE {outcome} IS NULL "
+                            "AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 1",
+                            (result[-1]["id"], min(upper_id, sqlite_max)),
+                        )
+                        exhausted = cursor.fetchone() is None
+                if table == "turns" and result:
+                    _count_page_effects(cursor, result, self._text_encoding)
                 return {
                     "rows": result, "upper_id": upper_id,
                     "next_after_id": None if exhausted else result[-1]["id"], "exhausted": exhausted,
                 }
         finally:
             if owns_snapshot:
-                with closing(self._connection.execute("RELEASE SAVEPOINT plaino_unobserved_page")):
+                with closing(self._connection.execute("RELEASE SAVEPOINT plaino_locator_page")):
                     pass
 
     def _attempt_identities(self, row: sqlite3.Row) -> dict[str, str]:
