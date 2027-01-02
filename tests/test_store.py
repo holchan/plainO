@@ -523,6 +523,178 @@ def test_recovery_pages_reopen_complete_records_and_preserve_originals(recovery_
     assert (raw_database_snapshot(recovery_pages_database), recovery_pages_database.read_bytes()) == before
 
 
+def test_unpublished_page_counts_effects_without_reading_bodies(paged_database):
+    with TurnStore(paged_database) as store:
+        store.record_attempt("pending", "known", tool_call("known-call"))
+        store.record_observation("pending", "known", {})
+        store.begin_turn("chat", "observed", {})
+        store.record_attempt("observed", "only", tool_call("only-call"))
+        store.record_observation("observed", "only", {})
+        store.begin_turn("other", "last", {})
+        store.publish_turn("last", {})
+    with closing(sqlite3.connect(paged_database)) as sql, sql:
+        sql.execute("UPDATE turns SET request_json = CAST(x'ff' AS TEXT)")
+        sql.execute("UPDATE turns SET response_json = x'ff' WHERE response_json IS NOT NULL")
+        sql.execute("UPDATE effects SET tool_call_json = x'ff'")
+        sql.execute("UPDATE effects SET result_json = 'null' WHERE result_json IS NOT NULL")
+        sql.execute("UPDATE messages SET content = x'ff'")
+        sql.execute("UPDATE events SET payload_json = x'ff'")
+    before = raw_database_snapshot(paged_database)
+    with TurnStore(paged_database, read_only=True) as store:
+        assert store.unpublished_page(limit=3, max_metadata_bytes=100) == {
+            "rows": [
+                {"id": 3, "session_id": "chat", "turn_id": "pending", "attempt_count": 2, "unobserved_count": 1},
+                {"id": 4, "session_id": "other", "turn_id": "other-pending", "attempt_count": 0, "unobserved_count": 0},
+                {"id": 5, "session_id": "chat", "turn_id": "observed", "attempt_count": 1, "unobserved_count": 0},
+            ], "upper_id": 6, "next_after_id": None, "exhausted": True,
+        }
+    assert raw_database_snapshot(paged_database) == before
+
+
+def test_unpublished_page_counts_without_loading_large_observations_on_read_only_store(tmp_path):
+    path = tmp_path / "observations.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("returning")
+        store.begin_turn("returning", "unsent", {})
+        store.create_session("other")
+        store.begin_turn("other", "published", {})
+        store.record_attempt("published", "done", tool_call())
+        store.record_observation("published", "done", {"output": "a" * (1 << 20)})
+        store.publish_turn("published", {})
+        store.begin_turn("returning", "observed", {})
+        store.record_attempt("observed", "large", tool_call("second"))
+        store.record_observation("observed", "large", {"output": "b" * (1 << 20)})
+    with TurnStore(path, read_only=True) as store:
+        store._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
+        assert store.unpublished_page(limit=1, max_metadata_bytes=15, upper_id=1) == {
+            "rows": [{"id": 1, "session_id": "returning", "turn_id": "unsent",
+                      "attempt_count": 0, "unobserved_count": 0}],
+            "upper_id": 1, "next_after_id": None, "exhausted": True,
+        }
+        assert store.unpublished_page(limit=1, max_metadata_bytes=17, after_id=1)["rows"] == [
+            {"id": 3, "session_id": "returning", "turn_id": "observed",
+             "attempt_count": 1, "unobserved_count": 0},
+        ]
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_unpublished_page_ignores_oversized_off_page_effect_key(tmp_path, encoding):
+    path = tmp_path / "effect-keys.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute(f"PRAGMA encoding='{encoding}'")
+        sql.execute("CREATE TABLE seed (value TEXT)")
+    with TurnStore(path) as store:
+        store.create_session("a")
+        store.begin_turn("a", "t", {})
+        large_id = "f" * (1 << 20)
+        store.begin_turn("a", large_id, {})
+        store.record_attempt(large_id, "large", tool_call("outside"))
+        store.begin_turn("a", "u", {})
+        store.record_attempt("u", "small", tool_call("inside"))
+    with TurnStore(path, read_only=True) as store:
+        store._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
+        first = {"id": 1, "session_id": "a", "turn_id": "t", "attempt_count": 0, "unobserved_count": 0}
+        assert store.unpublished_page(limit=1, max_metadata_bytes=2, upper_id=1) == {
+            "rows": [first], "upper_id": 1, "next_after_id": None, "exhausted": True}
+        assert store.unpublished_page(limit=1, max_metadata_bytes=2) == {
+            "rows": [first], "upper_id": 3, "next_after_id": 1, "exhausted": False}
+        assert store.unpublished_page(limit=1, max_metadata_bytes=2, after_id=2)["rows"] == [
+            {**first, "id": 3, "turn_id": "u", "attempt_count": 1, "unobserved_count": 1}]
+
+
+@pytest.mark.parametrize("locator, budget", [("unpublished_page", 2), ("unobserved_page", 4)])
+def test_locator_page_does_not_fetch_large_identity_past_limit(tmp_path, locator, budget):
+    path = tmp_path / "lookahead.sqlite"
+    with TurnStore(path) as store:
+        store.create_session("a")
+        store.begin_turn("a", "t", {})
+        large_id = "f" * (1 << 20)
+        if locator == "unpublished_page":
+            store.create_session(large_id)
+            store.begin_turn(large_id, "u", {})
+        else:
+            store.record_attempt("t", "e", tool_call("c"))
+            store.begin_turn("a", "u", {})
+            store.record_attempt("u", large_id, tool_call("d"))
+    with TurnStore(path, read_only=True) as store:
+        store._connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
+        read = getattr(store, locator)
+        page = read(limit=1, max_metadata_bytes=budget)
+        assert page["upper_id"] == 2 and page["next_after_id"] == 1 and not page["exhausted"]
+        assert [row["turn_id"] for row in page["rows"]] == ["t"]
+        assert read(limit=1, max_metadata_bytes=budget, upper_id=1) == {
+            "rows": page["rows"], "upper_id": 1, "next_after_id": None, "exhausted": True,
+        }
+
+
+def test_unpublished_page_snapshots_then_refreshes_within_boundary(paged_database):
+    with closing(sqlite3.connect(paged_database)) as sql:
+        assert sql.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with TurnStore(paged_database) as writer, TurnStore(paged_database, read_only=True) as reader:
+        writer.begin_turn("chat", "remaining", {})
+        writer.record_attempt("remaining", "later", tool_call("later-call"))
+        committed = []
+
+        def change_after_boundary(statement):
+            if statement.startswith("SELECT") and "MAX(" not in statement and not committed:
+                writer.record_observation("pending", "unknown", {})
+                writer.publish_turn("other-pending", {})
+                writer.record_observation("remaining", "later", {})
+                writer.begin_turn("other", "new", {})
+                committed.append(True)
+
+        reader._connection.set_trace_callback(change_after_boundary)
+        try:
+            first = reader.unpublished_page(limit=1, max_metadata_bytes=100)
+        finally:
+            reader._connection.set_trace_callback(None)
+        assert committed and first["rows"][0]["unobserved_count"] == 1
+        assert first["upper_id"] == 5 and first["next_after_id"] == 3 and not first["exhausted"]
+        rest = reader.unpublished_page(limit=10, max_metadata_bytes=100, after_id=first["next_after_id"],
+                                       upper_id=first["upper_id"])
+        assert rest == {
+            "rows": [{"id": 5, "session_id": "chat", "turn_id": "remaining",
+                      "attempt_count": 1, "unobserved_count": 0}],
+            "upper_id": 5, "next_after_id": None, "exhausted": True,
+        }
+        assert reader.unpublished_page(limit=1, max_metadata_bytes=100, after_id=5)["rows"][0]["turn_id"] == "new"
+
+
+def test_unpublished_page_identity_budget_and_caller_savepoint(tmp_path):
+    path = tmp_path / "unpublished.sqlite"
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute("PRAGMA encoding='UTF-16le'")
+        sql.execute("CREATE TABLE seed (value TEXT)")
+    with TurnStore(path) as store:
+        for name in ("limit", "max_metadata_bytes", "after_id", "upper_id"):
+            with pytest.raises(ValueError, match=name):
+                store.unpublished_page(**{"limit": 1, "max_metadata_bytes": 10, name: True})
+        assert store.unpublished_page(limit=1, max_metadata_bytes=0) == {
+            "rows": [], "upper_id": 0, "next_after_id": None, "exhausted": True}
+        store.create_session("\u00e9")
+        store.begin_turn("\u00e9", "\U0001f680", {})
+        store.begin_turn("\u00e9", "x", {})
+        with pytest.raises(ValueError, match="increase max_metadata_bytes"):
+            store.unpublished_page(limit=2, max_metadata_bytes=5)
+        assert not store._connection.in_transaction
+        first = store.unpublished_page(limit=2, max_metadata_bytes=6)
+        assert first["next_after_id"] == 1 and not first["exhausted"]
+        assert store.unpublished_page(limit=2, max_metadata_bytes=8) == first
+        last = store.unpublished_page(limit=1, after_id=1, upper_id=2, max_metadata_bytes=3)
+        assert last["exhausted"] and last["rows"][0]["turn_id"] == "x"
+        assert store.unpublished_page(limit=10**30, max_metadata_bytes=9)["rows"] == first["rows"] + last["rows"]
+        connection = store._connection
+        connection.execute("SAVEPOINT caller")
+        connection.execute("INSERT INTO sessions(session_id) VALUES (x'61')")
+        connection.execute("UPDATE turns SET session_id = x'61' WHERE rowid = 2")
+        assert store.unpublished_page(limit=1, max_metadata_bytes=6) == first
+        with pytest.raises(ValueError, match="invalid stored turn text"):
+            store.unpublished_page(limit=2, max_metadata_bytes=100)
+        connection.execute("ROLLBACK TO caller")
+        connection.execute("RELEASE caller")
+        assert store.unpublished_page(limit=1, after_id=1, max_metadata_bytes=3) == last
+
+
 def test_unobserved_page_validates_before_sql_and_handles_empty_and_large_positions(tmp_path):
     path = tmp_path / "empty-pages.sqlite"
     with TurnStore(path) as store:
@@ -2026,6 +2198,16 @@ def interrupted_stream():
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
+            if self.path == "/fresh/v1/responses":
+                answer = {"id": "msg_fresh", "type": "message", "role": "assistant", "status": "completed",
+                          "content": [{"type": "output_text", "text": "Fresh answer."}]}
+                completed = {"id": "resp_fresh", "status": "completed", "model": "fixture-model", "output": [answer]}
+                for event in (
+                    {"type": "response.created", "response": {"id": "resp_fresh", "status": "in_progress"}},
+                    {"type": "response.completed", "response": completed},
+                ):
+                    self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+                return
             for event in (
                 {"type": "response.created", "response": {"id": "resp_notes", "status": "in_progress"}},
                 {"type": "response.output_text.delta", "item_id": "msg_notes", "output_index": 0,
@@ -2347,6 +2529,151 @@ def test_reconciled_stream_is_not_a_publication(release_cli, installed_python):
         with pytest.raises(KeyError):
             store.publication("release", turn["turn_id"], max_bytes=65_536)
     assert len(posts) == 1
+
+
+def test_installed_cli_discovers_unpublished_turn_before_first_attempt(tmp_path, installed_store, interrupted_stream):
+    base_url, posts = interrupted_stream
+    database = tmp_path / ".state" / "atdd-unpublished.sqlite"
+    database.parent.mkdir()
+
+    def run(*arguments, expected=0):
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-S", "-W", "error", *arguments], cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(installed_store), "OPENAI_API_KEY": "fixture-only",
+                 "NO_PROXY": "127.0.0.1", "PYTHONOPTIMIZE": "0"}, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        return result
+
+    def send(session, route, prompt, expected=1):
+        return run("-m", "plaino.cli", "--state", database, "--session-id", session, "--durable-stream",
+                   "--base-url", f"{base_url.removesuffix('/v1')}/{route}/v1", "--model", "fixture-model",
+                   prompt, expected=expected)
+
+    run("-c", r'''
+import pathlib, sys, plaino.store
+assert pathlib.Path(plaino.store.__file__).resolve().is_relative_to(sys.argv[1])
+with plaino.store.TurnStore(sys.argv[2]) as store:
+    store.create_session("blocked")
+''', installed_store, database)
+    with closing(sqlite3.connect(database)) as sql:
+        sql.execute("CREATE TRIGGER fail_first_attempt BEFORE INSERT ON events WHEN NEW.kind = 'attempt' "
+                    "BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        failed = send("blocked", "fresh", "Interrupted before send")
+        sql.execute("DROP TRIGGER fail_first_attempt")
+        assert not failed.stdout and "stream failed" in failed.stderr and "No automatic retry" in failed.stderr
+        (position, session, turn_id, proposal, response), = sql.execute(
+            "SELECT rowid, session_id, turn_id, request_json, response_json FROM turns")
+        assert session == "blocked" and response is None
+        assert sql.execute("SELECT kind, turn_id, payload_json FROM events").fetchall() == [
+            ("proposal", turn_id, proposal)]
+        assert sql.execute("SELECT COUNT(*) FROM effects").fetchone() == (0,)
+    before = raw_database_snapshot(database)
+    refused = send("blocked", "fresh", "Do not replay retained work")
+    assert "retained outcomes require inspection" in refused.stderr and not refused.stdout and not posts
+
+    host = r'''
+import json, sys
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+
+class NoProvider:
+    def stream(self, payload):
+        raise AssertionError("inspection cannot send")
+
+def inspect(runner, row):
+    position = row["id"]
+    turn, = runner.recovery_page(row["session_id"], after_id=position - 1, upper_id=position,
+                                 limit=1, max_effects=4, max_bytes=65536)["rows"]
+    for key in ("id", "session_id", "turn_id"):
+        assert turn[key] == row[key]
+    assert turn["request"]["schema"] == "plaino.streaming.proposal/1"
+    assert turn["request"]["request"]["stream"] is True and turn["response"] is None
+    return turn
+
+bounds = dict(limit=10, max_metadata_bytes=1024)
+'''
+    discovery = run("-c", host + r'''
+with TurnStore(sys.argv[1], read_only=True) as store:
+    assert store.unobserved_page(**bounds)["rows"] == []
+    selected, = store.unpublished_page(**bounds)["rows"]
+    turn = inspect(DurableStreamingTurnRunner(NoProvider(), store), selected)
+    print(json.dumps([selected, turn]))
+''', database)
+    selected, turn = json.loads(discovery.stdout)
+    assert selected == {"id": position, "session_id": session, "turn_id": turn_id,
+                        "attempt_count": 0, "unobserved_count": 0}
+    assert turn["request"] == json.loads(proposal) and turn["effects"] == []
+    assert turn["request"]["request"]["input"] == [{"role": "user", "content": "Interrupted before send"}]
+    assert turn["status"] == "needs_reconciliation" and raw_database_snapshot(database) == before
+
+    with closing(sqlite3.connect(database)) as sql:
+        assert sql.execute("SELECT rowid, session_id, turn_id, response_json FROM turns").fetchall() == [
+            (position, session, turn_id, None)]
+        assert sql.execute("SELECT COUNT(*) FROM effects").fetchone() == (0,)
+        assert sql.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
+    before_posts = len(posts)
+    assert before_posts == 0
+    decision = {"actor": "operator", "decision": "allow_new_turn", "turn_id": turn_id,
+                "loopback_posts": before_posts, "publication": "not_published", "provider": "not_entered"}
+    run("-c", host + r'''
+with TurnStore(sys.argv[1]) as store:
+    runner = DurableStreamingTurnRunner(NoProvider(), store)
+    row, = store.unpublished_page(**bounds)["rows"]
+    assert row == json.loads(sys.argv[2])
+    current = inspect(runner, row)
+    assert current["status"] == "needs_reconciliation" and current["effects"] == []
+    runner.reconcile(row["session_id"], row["turn_id"], json.loads(sys.argv[3]))
+''', database, json.dumps(selected), json.dumps(decision))
+    reopened = run("-c", host + r'''
+with TurnStore(sys.argv[1], read_only=True) as store:
+    row, = store.unpublished_page(**bounds)["rows"]
+    print(json.dumps([row, inspect(DurableStreamingTurnRunner(NoProvider(), store), row)]))
+''', database)
+    row, reconciled = json.loads(reopened.stdout)
+    assert row == {**selected, "attempt_count": 1}
+    assert reconciled["status"] == "reconciled" and reconciled["request"] == turn["request"]
+    marker, = reconciled["effects"]
+    assert marker["tool_call"]["type"] == "stream_reconciliation" and marker["result"]["evidence"] == decision
+    assert not posts
+    fresh = send("blocked", "fresh", "Only this fresh prompt", expected=0)
+    assert fresh.stdout == "Fresh answer.\n" and len(posts) == 1
+    route, body = posts[0]
+    assert route == "/fresh/v1/responses"
+    request = json.loads(body)
+    assert request["stream"] is True and request["input"] == [{"role": "user", "content": "Only this fresh prompt"}]
+    with closing(sqlite3.connect(database)) as sql:
+        (role, receipt), = sql.execute("SELECT role, content FROM messages")
+        assert role == "assistant" and json.loads(receipt)["messages"] == [
+            *request["input"], {"role": "assistant", "content": "Fresh answer."}]
+        assert sql.execute("SELECT response_json FROM turns ORDER BY rowid").fetchall() == [(None,), (receipt,)]
+
+    partial = send("dropped", "drop", "Attempted and dropped")
+    assert partial.stdout == "Partial answer." and "displayed text is partial" in partial.stderr
+    dropped_before = raw_database_snapshot(database)
+    run("-c", host + r'''
+with TurnStore(sys.argv[1], read_only=True) as store:
+    old, dropped = store.unpublished_page(**bounds)["rows"]
+    assert old == json.loads(sys.argv[2]) and dropped["session_id"] == "dropped"
+    assert (dropped["attempt_count"], dropped["unobserved_count"]) == (3, 2)
+    turn = inspect(DurableStreamingTurnRunner(NoProvider(), store), dropped)
+    assert turn["status"] == "needs_reconciliation"
+    assert [effect["tool_call"]["type"] for effect in turn["effects"] if effect["status"] == "unknown"] == [
+        "model_request", "stream_publication"]
+''', database, json.dumps(row))
+    blocked = send("dropped", "drop", "Never retry")
+    assert not blocked.stdout and "retained outcomes require inspection" in blocked.stderr
+    assert raw_database_snapshot(database) == dropped_before
+    routes = [path for path, body in posts]
+    assert routes == ["/fresh/v1/responses", "/drop/v1/responses"]
+    artifact = tmp_path / "read-only-comparison" / database.name
+    artifact.parent.mkdir(exist_ok=True)
+    artifact.write_bytes(database.read_bytes())
+    assert raw_database_snapshot(artifact) == dropped_before
+    print(f"{session} attempts={selected['attempt_count']} unobserved={selected['unobserved_count']} "
+          f"before_posts={before_posts} reconciled_attempts={row['attempt_count']} "
+          f"fresh_posts={routes.count('/fresh/v1/responses')} dropped_posts={routes.count('/drop/v1/responses')}")
 
 
 def test_locate_unobserved_attempts_across_reopened_cli_sessions(tmp_path, installed_store, interrupted_stream):

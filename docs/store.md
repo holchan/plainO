@@ -140,10 +140,10 @@ with TurnStore("interrupted.sqlite3", read_only=True) as store:
 ```
 
 Read-only stores support `sessions`, `session_page`, `messages`, `events`, `message_page`,
-`event_page`, `publication`, `recovery_page`, `unobserved_page`, `read_unobserved_attempt`,
+`event_page`, `publication`, `recovery_page`, `unpublished_page`, `unobserved_page`, `read_unobserved_attempt`,
 `read_pending_dispatch`, `recover` and `export_transcript`
 with their normal detached return values and ordering. Except for `sessions`,
-`session_page` and `unobserved_page`, these APIs include original payloads; use
+`session_page`, `unpublished_page` and `unobserved_page`, these APIs include original payloads; use
 the [CLI status command](cli.md#inspect-saved-recovery-state) for the restricted
 identity/status projection. Every mutation (`create_session`,
 `append_user_message`, `begin_turn`, `record_attempt`, `record_observation`,
@@ -435,6 +435,66 @@ including local changes, and retains its lifetime. Subsequent calls normally
 see newer commits while still honoring an explicitly reused upper boundary.
 These reads do not create a second journal, reconcile, publish, or execute work.
 Existing complete reads and transcript export retain their contracts.
+
+## Locate unpublished turns across sessions
+
+```python
+unpublished_page(*, limit, max_metadata_bytes, after_id=0, upper_id=None)
+```
+
+If execution stopped between a durable proposal and its first attempt,
+`unobserved_page` has no effect to find. Instead, look for turns whose
+`response_json` is SQL `NULL`. Each appears once in turn insertion order as
+`{id, session_id, turn_id, attempt_count, unobserved_count}`. The counts include
+all stored effects and the subset with SQL `NULL` results, respectively,
+including local markers. No request, response, message, event, call or result
+body is decoded. The store selects the page first, then counts matching
+effects in the same snapshot. On an unindexed database this can scan the
+effects table, but it does not build an index of result bodies. The scan skips
+effect keys larger than the largest selected turn ID in the database encoding
+before reading their contents. Both locators
+check for more rows at the count limit by position alone, without fetching
+the next identities. Unpublished history includes **reconciled** turns: recording
+an operator decision does not publish the abandoned answer.
+
+For streamed chat, use the turn position `id` to read just the selected record
+through the [durable runner](streaming-store.md), not the generic store's
+`proposed` status. Here `client` is the host's streaming client; inspection
+does not call it.
+
+```python
+from plaino.store import TurnStore
+from plaino.streaming_store import DurableStreamingTurnRunner
+
+with TurnStore("conversation.sqlite", read_only=True) as store:
+    page = store.unpublished_page(limit=20, max_metadata_bytes=4096)
+    if page["rows"]:
+        selected = page["rows"][0]
+        runner = DurableStreamingTurnRunner(client, store)
+        rows = runner.recovery_page(
+            selected["session_id"], after_id=selected["id"] - 1, upper_id=selected["id"],
+            limit=1, max_effects=20, max_bytes=65_536,
+        )["rows"]
+        if not rows or any(rows[0][key] != selected[key] for key in ("id", "session_id", "turn_id")):
+            raise RuntimeError("Position changed; rediscover the turn")
+        print(rows[0]["status"])
+```
+
+As with `session_page`, pass a positive `limit` and nonnegative byte budget.
+Only the strict UTF-8 bytes of both identities per row count. Exact fits succeed;
+a later overflow leaves the next row for continuation. If the first row cannot
+fit, increase `max_metadata_bytes` after `ValueError`. Until `exhausted`, pass
+`next_after_id` as the exclusive `after_id` and reuse the inclusive `upper_id`:
+the initial maximum position across **all** turns (zero if empty). Each call
+uses one snapshot and preserves any caller transaction. Otherwise later pages
+reflect new observations and omit newly published turns, but exclude inserts
+beyond that boundary. Restart discovery if the database or positions change.
+
+Neither counts nor empty pages prove remote status or grant clearance. Even
+zero attempts can classify as `needs_reconciliation`. Serialize session access,
+recheck current identities, effects and publication, and independently verify
+provider entry or outcome before an explicit operator decision via `runner.reconcile`
+on a writable store. An interrupted request is not evidence of no provider entry.
 
 ## Locate unobserved attempts
 
