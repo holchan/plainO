@@ -47,8 +47,10 @@ def interrupted(tmp_path):
 
 
 def assert_rejected(row, receipt, **options):
+    before = deepcopy((row, receipt))
     with pytest.raises(ValueError, match=r"\ACannot verify the inspected answer against the interrupted stream\Z"):
         select_inspected_answer(row, receipt, **options)
+    assert (row, receipt) == before
 
 
 def test_ordered_get_parts_at_exact_combined_limits(interrupted):
@@ -62,8 +64,7 @@ def test_ordered_get_parts_at_exact_combined_limits(interrupted):
     assert isinstance(parts, tuple)
     assert [(part.item_id, part.output_index, part.content_index, part.kind, part.text) for part in parts] == [
         ("msg-1", 0, 0, "output_text", "Final."), ("msg-1", 0, 1, "refusal", "No."),
-        ("msg-2", 1, 0, "output_text", "End."),
-    ]
+        ("msg-2", 1, 0, "output_text", "End.")]
     for part in parts:
         assert (part.session_id, part.turn_id, part.response_id) == ("chat", row["turn_id"], "resp-77")
         assert (part.model_effect_id, part.model_call_id) == (receipt.effect_id, receipt.call_id)
@@ -76,13 +77,6 @@ def test_ordered_get_parts_at_exact_combined_limits(interrupted):
     assert parts[0].text == "Final."
     with pytest.raises(FrozenInstanceError):
         parts[0].text = "changed"
-
-
-def test_reject_nested_snapshot_omitting_get_content_part(interrupted):
-    row, receipt, raw = interrupted
-    first = receipt.observation["output"][0]
-    raw[1]["item"] = {**deepcopy(first), "content": first["content"][:1]}
-    assert_rejected(row, receipt)
 
 
 @pytest.mark.parametrize("metric", [{"type": "response.tokens_per_call.reported", "value": 17},
@@ -162,9 +156,11 @@ def test_structured_calls_are_not_text(interrupted):
     declared, progress = part.copy(), deepcopy(receipt.observation["output"])
     raw.append({**raw[1], "type": "response.content_part.added", "part": declared})
     raw.append({"type": "response.in_progress", "response": {"output": progress}})
+    extension = {"type": "response.output_item.updated", "item": deepcopy(last)}
+    raw.append(extension)
     assert select_inspected_answer(row, receipt)[-1].text == "function_call"
     call = {"name": "read", "arguments": "{}"}
-    for target in (raw[3]["item"], last, part, declared, nested):
+    for target in (raw[3]["item"], last, part, declared, nested, extension, extension["item"]):
         target["function_call"] = call
         assert_rejected(row, receipt)
         del target["function_call"]
@@ -207,12 +203,15 @@ def test_reject_conflicting_or_incomplete_originals_as_a_whole(interrupted, nest
     response = receipt.observation
     first, last = response["output"]
     if nested:
+        raw[1]["item"] = {**deepcopy(first), "content": first["content"][:1]}
+        assert_rejected(row, receipt)
         del raw[1]["item_id"], raw[2]
         raw[1]["item"] = deepcopy(first)
         raw[1]["item"]["content"][1]["refusal"] = "Preview"
         assert select_inspected_answer(row, receipt)[1].text == "No."
     for changes in [
         {"id": "foreign"}, {"status": "incomplete"}, {"error": {"message": "private"}},
+        {"incomplete_details": {"reason": "max_output_tokens"}}, {"incomplete_details": {}},
         {"output": [first]}, {"output": [last, first]}, {"output": [first, last, first]},
         {"output": [first, {**last, "id": "foreign"}]}, {"output": [first, {**last, "role": "user"}]},
         {"output": [first, {**last, "status": "in_progress"}]},
@@ -228,9 +227,12 @@ def test_reject_conflicting_or_incomplete_originals_as_a_whole(interrupted, nest
     raw[-1]["item"]["content"] = [{"type": "refusal", "refusal": "private"}]
     assert_rejected(row, receipt)
     raw[-1]["item"]["content"] = []
-    raw.append({"type": "response.completed", "response": response})
-    assert_rejected(row, receipt)
-    raw.pop()
+    for event in ({"type": "response.completed", "response": response},
+                  {"type": "response.output_item.updated", "output_index": 2, "item": {
+                      "id": "fc-1", "type": "function_call", "call_id": "call-1", "name": "write", "arguments": "{}"}}):
+        raw.append(event)
+        assert_rejected(row, receipt)
+        raw.pop()
     raw.insert(1, {"type": "response.in_progress", "item_id": "msg-1", "call_id": "tool"})
     assert_rejected(row, receipt)
 
@@ -264,7 +266,6 @@ with journal.TurnStore(path, read_only=True) as store:
 
 
 def test_installed_verify_remote_answer_before_cli_reconciliation(installed_stream_host, tmp_path):
-    installed = installed_stream_host
     prefix = events("resp-77")[:2]
     streams = iter((prefix, prefix, stream_events("Fresh answer.")))
 
@@ -278,7 +279,7 @@ def test_installed_verify_remote_answer_before_cli_reconciliation(installed_stre
             sse_reply(sse_wire(next(streams)))(handler)
 
     def cli(*args):
-        return installed("runpy.run_module('plaino.cli', run_name='__main__')", "--state", state, *args)
+        return installed_stream_host("runpy.run_module('plaino.cli', run_name='__main__')", "--state", state, *args)
 
     with provider(respond) as (base, requests):
         for scenario in ("conflict", "matched"):
@@ -301,7 +302,7 @@ def test_installed_verify_remote_answer_before_cli_reconciliation(installed_stre
                 assert database.execute("SELECT count(*) FROM events WHERE kind='attempt' AND payload_json=?",
                                         (original,)).fetchone() == (1,)
             adopt_cli_rule(rules, "Use Python 3.14")
-            inspected = installed(INSPECT, state, endpoint, draft)
+            inspected = installed_stream_host(INSPECT, state, endpoint, draft)
             assert not inspected.stderr and saved_state_snapshot(state) == before, inspected.stderr
             print(inspected.stdout.decode().rstrip())
             if scenario == "conflict":

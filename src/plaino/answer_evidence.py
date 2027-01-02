@@ -88,13 +88,11 @@ def _no_calls(item: dict) -> bool:
 
 
 def _check_snapshot(item: dict, final: dict | None = None, *, partial: bool = False) -> None:
-    """Nested snapshots can name parts without separate content events."""
     content = item.get("content", [])
     _require(_no_calls(item) and type(content) is list and all(map(_no_calls, content)))
     summary = item.get("summary", [])
     if final is not None:
-        _require(item["id"] == final["id"] and all(item[key] == final[key]
-                                                   for key in ("type", "role") if key in item))
+        _require(item["id"] == final["id"] and all(item[key] == final[key] for key in ("type", "role") if key in item))
     if (final or item)["type"] == "reasoning":
         _require(type(summary) is list and all(_no_calls(part) and part["type"] == "summary_text" for part in summary))
         _require(all(part["type"] == "reasoning_text" for part in content))
@@ -107,14 +105,14 @@ def _check_snapshot(item: dict, final: dict | None = None, *, partial: bool = Fa
 
 
 def _checked_output(events: list[dict], receipt: StreamReadback, limits: EventOutputLimits) -> list[dict]:
-    """Keep prefix positions separate: a GET cannot supply a missing binding."""
     adapter = ResponsesEventAdapter(receipt.response_id, limits=limits)
     prefix = [adapter.feed(event)[0] for event in events]
     _require(adapter.response_status == "in_progress")
     response = receipt.observation
     terminal = adapter.feed({"type": "response.completed", "response": response})
     _require(all(entry.call_id is None for entry in terminal))
-    _require(response["id"] == receipt.response_id and response.get("error") is None and _no_calls(response))
+    _require(response["id"] == receipt.response_id and response.get("error") is None
+             and response.get("incomplete_details") is None and _no_calls(response))
     output = response["output"]
     positions, owners, identified = {}, {}, False
 
@@ -125,6 +123,8 @@ def _checked_output(events: list[dict], receipt: StreamReadback, limits: EventOu
 
     for event, seen in zip(events, prefix):
         _require(seen.event.kind != "tool_proposal" and not _UNSUPPORTED.match(seen.event_type))
+        _require(seen.call_id is None and not event.get("tool_calls")
+                 and event.get("function_call") is None and _no_calls(event.get("part", {})))
         snapshot = event.get("response", {})
         identified |= receipt.response_id in (snapshot.get("id"), event.get("response_id"))
         _require(snapshot.get("status") in (None, "in_progress", "queued")
@@ -133,16 +133,16 @@ def _checked_output(events: list[dict], receipt: StreamReadback, limits: EventOu
             _check_snapshot(item, output[index])
             bind(index, item["id"])
         name = seen.event_type
+        if "item" in event:
+            _check_snapshot(event["item"], output[seen.output_index], partial=name == "response.output_item.added")
         if seen.event.kind == "metadata" and name not in ("response.output_item.added", "response.output_item.done",
                 "response.content_part.added", "response.content_part.done", "response.output_text.annotation.added"):
             continue
         index = seen.output_index if seen.output_index is not None else positions[seen.item_id]
         identity = seen.item_id or owners[index]
         final, part = output[index], event.get("part", {})
-        _require(seen.call_id is None and _no_calls(event) and _no_calls(part))
+        _require(_no_calls(event))
         bind(index, identity)
-        if "item" in event:
-            _check_snapshot(event["item"], final, partial=name == "response.output_item.added")
         if name.startswith("response.output_item."):
             continue
         kind = part["type"] if name.startswith("response.content_part.") else name.split(".")[1]
@@ -170,8 +170,7 @@ def _select(row: dict, receipt: StreamReadback, limits: EventOutputLimits) -> tu
             parts.append(InspectedAnswerPart(
                 receipt.session_id, receipt.turn_id, receipt.effect_id, receipt.call_id,
                 receipt.evidence_effect_id, receipt.evidence_call_id, receipt.response_id,
-                item_id, position, index, kind, part[field],
-            ))
+                item_id, position, index, kind, part[field]))
     _require(bool(parts))
     return tuple(parts)
 
