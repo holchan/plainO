@@ -27,6 +27,32 @@ Chat requires a model name, a provider API base URL (the prefix before `/respons
 
 The CLI does not execute tools. It offers stateless chat, optional in-memory streaming previews (`--stream`), and optional SQLite-backed conversation, durable-streaming and governed-context modes. See the [CLI guide](docs/cli.md) for state and recovery commands, limits and failure behavior. The [durable chat example](examples/durable_chat.py) shows a public Python composition that previews by default and requires `--send` to submit a request.
 
+### Choose CLI reentry before the first turn
+
+A Python host may explicitly bind an existing empty session before it prepares
+or sends its first governed request:
+
+```python
+from plaino.cli_binding import bind_cli_session
+from plaino.store import TurnStore
+
+with TurnStore("chat.db") as store:
+    store.create_session("notes")
+binding = bind_cli_session("chat.db", "notes", governing_path="rules.db",
+                           project_scope="catalogue")
+```
+
+The journal, exact session and governing store must already exist; missing targets
+are never created. The frozen result records the resolved absolute governing path,
+literal session ID and project scope, matching lookup after restart.
+Binding sends nothing and does not load
+or adopt authority: the host must load and prepare current authority itself.
+It cannot retrofit an unbound turn. The same locator can be bound again, but a
+changed file or project is rejected. Serialize binding and execution for the
+same session; this operation is not a session lease.
+UTF-16 journals reject U+FFFE/U+FFFF in the session, resolved path or scope
+before lookup or insertion, because SQLite cannot preserve those bindings.
+
 ### Find a saved conversation's project
 
 A Python host that knows only the journal and exact session ID can inspect the
